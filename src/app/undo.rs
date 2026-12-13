@@ -10,6 +10,7 @@ use std::{
     time::Duration,
 };
 
+use slint::Timer;
 use tokio::task::AbortHandle;
 
 use super::{
@@ -177,6 +178,16 @@ impl App {
             return;
         };
         self.drop_toast_action();
+        if matches!(edit, Edit::Queue(_)) {
+            // Smart Shuffle waited on the Undo. A turn later, so an edit
+            // offered in its place is held first.
+            let weak = Rc::downgrade(self);
+            Timer::single_shot(Duration::ZERO, move || {
+                if let Some(app) = weak.upgrade() {
+                    app.prefetch_next();
+                }
+            });
+        }
         let Some(request) = edit.request() else {
             return self.edit_sent(edit);
         };

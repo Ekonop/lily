@@ -134,13 +134,14 @@ impl App {
                 self.queue_model.remove(row);
             }
         }
-        self.queue_edited();
         let message = trn!(
             "Removed {n} song from the queue",
             "Removed {n} songs from the queue",
             removed.len() as u64
         );
+        // Held first, so Smart Shuffle waits on the Undo.
         self.offer_undo(message, Edit::Queue(removed));
+        self.queue_edited();
     }
 
     pub(in crate::app) fn queue_play_next(self: &Rc<Self>, mut rows: Vec<usize>) {
@@ -202,10 +203,10 @@ impl App {
             state.queue.clear_upcoming()
         };
         self.refresh_queue();
-        self.queue_edited();
         if let Some(cleared) = cleared {
             self.offer_undo(tr!("Queue cleared").into(), Edit::Queue(cleared));
         }
+        self.queue_edited();
     }
 
     /// Undone: back as it was, unless the queue changed meanwhile.

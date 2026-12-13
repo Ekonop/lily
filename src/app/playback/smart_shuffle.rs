@@ -130,6 +130,10 @@ impl App {
     /// Puts recommendations among the upcoming tracks where they are due,
     /// and asks for a batch when the pool runs dry.
     pub(in crate::app) fn smart_top_up(self: &Rc<Self>) {
+        // Inserting now would shift the places Undo puts songs back to.
+        if self.queue_edit_held() {
+            return;
+        }
         let (before, inserted, fetch) = {
             let mut state = self.state.borrow_mut();
             if !state.settings.smart_shuffle {
