@@ -1,4 +1,4 @@
-//! The taskbar's jump list: Search, Downloads and Play, each launching the
+//! The taskbar's jump list: Search, Downloads, Play and two quick plays, each launching the
 //! exe with its argument, which a running copy is handed (`launch`).
 
 use std::{
@@ -36,10 +36,12 @@ const TITLE: PROPERTYKEY = PROPERTYKEY {
     pid: 2,
 };
 /// Named in English, shown through `i18n::text`.
-const TASKS: [(&str, &str); 3] = [
+const TASKS: [(&str, &str); 5] = [
     (tr_noop!("Search"), "--search"),
     (tr_noop!("Downloads"), "--downloads"),
     (tr_noop!("Play"), "--play"),
+    (tr_noop!("Liked music"), "--liked"),
+    (tr_noop!("Shuffle downloads"), "--shuffle-downloads"),
 ];
 
 fn stamp_path() -> PathBuf {

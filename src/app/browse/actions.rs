@@ -854,7 +854,7 @@ impl App {
 
     /// A Shuffle button turns shuffle on; Play leaves it, and Smart Shuffle,
     /// as they are.
-    fn play_tracks(self: &Rc<Self>, tracks: Vec<Track>, shuffle: bool) {
+    pub(in crate::app) fn play_tracks(self: &Rc<Self>, tracks: Vec<Track>, shuffle: bool) {
         if tracks.is_empty() {
             self.toast(tr!("Nothing to play here"));
             return;

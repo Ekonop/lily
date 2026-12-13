@@ -569,6 +569,8 @@ impl App {
                     app.seek_to(app.position() + f64::from(value) * app.effective_speed())
                 }
                 "seek-to" => app.seek_to(f64::from(value) * app.effective_speed()),
+                "shuffle" => app.set_shuffle(value != 0.0),
+                "repeat" => app.set_repeat(crate::queue::Repeat::from_index(value as i32)),
                 _ => {}
             }
         );

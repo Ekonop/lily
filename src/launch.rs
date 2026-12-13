@@ -19,6 +19,8 @@ const SEPARATOR: char = '\0';
 const MAX_QUERY: usize = 200;
 /// Far past any playlist or channel ID.
 const MAX_ID: usize = 64;
+/// The longest sleep timer, 12 hours, as the player's own custom timer.
+const MAX_SLEEP_MINUTES: u32 = 12 * 60;
 /// Uploaded albums' and artists' browse IDs grow with their title.
 const MAX_UPLOAD_ID: usize = 1024;
 /// Hosts whose watch links name a video.
@@ -40,6 +42,12 @@ pub enum Command {
     Show,
     /// Started at sign-in; true to stay in the tray.
     Autostart(bool),
+    LikedSongs,
+    ShuffleDownloads,
+    /// Likes the song playing, never taking a like back.
+    Like,
+    /// A sleep timer of this many minutes.
+    Sleep(u32),
 }
 
 /// What a YouTube or YouTube Music link points at.
@@ -220,7 +228,8 @@ pub fn is_bad_link(arguments: &str) -> bool {
 }
 
 impl Command {
-    /// None for anything else, or anything too long.
+    /// None for anything else, or too long. Flags count only as the first argument, which the
+    /// installer's `"%1"` makes a link's own `lily:` text, so no link can turn into a flag.
     pub fn parse(arguments: &str) -> Option<Self> {
         if arguments.len() > MAX_LEN {
             return None;
@@ -242,6 +251,20 @@ impl Command {
                 Some(link) => Link::parse(link).map(|link| Self::Play(Some(link))),
             },
             AUTOSTART => Some(Self::Autostart(args.next() == Some(TRAY))),
+            "--liked" => Some(Self::LikedSongs),
+            "--shuffle-downloads" => Some(Self::ShuffleDownloads),
+            // It writes to the account, so nothing may trail it.
+            "--like" => args.next().is_none().then_some(Self::Like),
+            "--sleep" => match (args.next(), args.next()) {
+                // Digits only, as `parse` would take a leading `+`.
+                (Some(minutes), None) if minutes.bytes().all(|b| b.is_ascii_digit()) => {
+                    let minutes = minutes.parse::<u32>().ok();
+                    minutes
+                        .filter(|m| (1..=MAX_SLEEP_MINUTES).contains(m))
+                        .map(Self::Sleep)
+                }
+                _ => None,
+            },
             link if args.next().is_none() => Self::link(link),
             _ => None,
         }
@@ -352,6 +375,62 @@ mod tests {
             parse(&["--autostart", "x"]),
             Some(Command::Autostart(false))
         );
+    }
+
+    #[test]
+    fn reads_shortcut_commands() {
+        assert_eq!(parse(&["--liked"]), Some(Command::LikedSongs));
+        assert_eq!(
+            parse(&["--shuffle-downloads"]),
+            Some(Command::ShuffleDownloads)
+        );
+        assert_eq!(parse(&["--like"]), Some(Command::Like));
+        assert_eq!(parse(&["--like", "x"]), None);
+        assert_eq!(parse(&["--sleep", "1"]), Some(Command::Sleep(1)));
+        assert_eq!(parse(&["--sleep", "045"]), Some(Command::Sleep(45)));
+        assert_eq!(parse(&["--sleep", "720"]), Some(Command::Sleep(720)));
+        for args in [
+            &["--sleep"][..],
+            &["--sleep", ""],
+            &["--sleep", "0"],
+            &["--sleep", "721"],
+            &["--sleep", "x"],
+            &["--sleep", "+5"],
+            &["--sleep", "-5"],
+            &["--sleep", "5.5"],
+            &["--sleep", " 5"],
+            &["--sleep", "99999999999"],
+            &["--sleep", "5", "6"],
+        ] {
+            assert_eq!(parse(args), None, "{args:?}");
+        }
+    }
+
+    #[test]
+    fn links_never_become_flags() {
+        // As the shell would split a link with a space or a quote in it.
+        for args in [
+            &["lily://play/dQw4w9WgXcQ --like"][..],
+            &["lily://play/dQw4w9WgXcQ", "--like"],
+            &["lily://play/dQw4w9WgXcQ\"", "--like"],
+            &["lily:", "--like", ""],
+            &["lily:\\", "--like"],
+            &["lily:--like"],
+            &["lily:--sleep", "5"],
+            &["LILY:--liked"],
+            &["lily://like"],
+            &["lily://liked"],
+            &["lily://shuffle-downloads"],
+            &["lily://sleep?m=5"],
+            &["lily://sleep/5"],
+            &["lily://open?url=--like"],
+            &["lily://play/dQw4w9WgXcQ%20--like"],
+            &["lily://play/dQw4w9WgXcQ%22%20--like"],
+        ] {
+            let joined = args.join("\0");
+            assert_eq!(Command::parse(&joined), None, "{args:?}");
+            assert!(is_bad_link(&joined), "{args:?}");
+        }
     }
 
     #[test]

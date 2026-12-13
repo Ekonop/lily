@@ -302,13 +302,15 @@ fn window_failed(error: slint::PlatformError) -> ! {
     start_failed(i18n::tr!("Lily couldn't open its window."), error)
 }
 
-/// `--play` with a song picks what plays itself, and a start with Windows stays quiet;
-/// a page link plays nothing, so the last song is still resumed.
+/// Song plays, `--liked` and `--shuffle-downloads` pick what plays, and a start with Windows
+/// stays quiet; page links, `--like` and `--sleep` still resume the last song.
 fn should_resume_on_open(command: Option<&launch::Command>) -> bool {
     !matches!(
         command,
         Some(
             launch::Command::Play(None | Some(launch::Link::Song(..)))
+                | launch::Command::LikedSongs
+                | launch::Command::ShuffleDownloads
                 | launch::Command::Autostart(_)
         )
     )
@@ -484,7 +486,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn resume_on_open_skips_song_plays_and_autostart_only() {
+    fn resume_on_open_skips_chosen_plays_and_autostart_only() {
         assert!(should_resume_on_open(None));
         assert!(should_resume_on_open(Some(&launch::Command::Show)));
         assert!(should_resume_on_open(Some(&launch::Command::Downloads)));
@@ -497,7 +499,13 @@ mod tests {
         assert!(should_resume_on_open(Some(&launch::Command::Play(Some(
             launch::Link::Page(api::Route::Album("MPREb_123".into()))
         )))));
+        assert!(should_resume_on_open(Some(&launch::Command::Like)));
+        assert!(should_resume_on_open(Some(&launch::Command::Sleep(30))));
 
+        assert!(!should_resume_on_open(Some(&launch::Command::LikedSongs)));
+        assert!(!should_resume_on_open(Some(
+            &launch::Command::ShuffleDownloads
+        )));
         assert!(!should_resume_on_open(Some(&launch::Command::Play(None))));
         assert!(!should_resume_on_open(Some(&launch::Command::Play(Some(
             launch::Link::Song("dQw4w9WgXcQ".into(), 0)

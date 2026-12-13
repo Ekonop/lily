@@ -42,6 +42,7 @@ impl App {
         ui.set_shuffle(settings.shuffle);
         ui.set_smart_shuffle(settings.smart_shuffle);
         ui.set_repeat_mode(settings.repeat);
+        self.show_media_modes();
         ui.set_normalise(settings.normalise.index());
         ui.set_discord(settings.discord);
         ui.set_discord_display(settings.discord_display.index());

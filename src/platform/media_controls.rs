@@ -10,15 +10,18 @@ use raw_window_handle::{RawWindowHandle, WindowHandle};
 use windows::{
     Foundation::{TimeSpan, TypedEventHandler},
     Media::{
-        MediaPlaybackStatus, MediaPlaybackType, PlaybackPositionChangeRequestedEventArgs,
-        SystemMediaTransportControls, SystemMediaTransportControlsButton,
-        SystemMediaTransportControlsButtonPressedEventArgs,
+        AutoRepeatModeChangeRequestedEventArgs, MediaPlaybackAutoRepeatMode, MediaPlaybackStatus,
+        MediaPlaybackType, PlaybackPositionChangeRequestedEventArgs,
+        ShuffleEnabledChangeRequestedEventArgs, SystemMediaTransportControls,
+        SystemMediaTransportControlsButton, SystemMediaTransportControlsButtonPressedEventArgs,
         SystemMediaTransportControlsDisplayUpdater, SystemMediaTransportControlsTimelineProperties,
     },
     Storage::Streams::{DataWriter, InMemoryRandomAccessStream, RandomAccessStreamReference},
     Win32::{Foundation::HWND, System::WinRT::ISystemMediaTransportControlsInterop},
-    core::{HSTRING, Result, factory},
+    core::{HSTRING, Ref, Result, factory},
 };
+
+use crate::queue::Repeat;
 
 const SEEK_STEP: Duration = Duration::from_secs(10);
 const TICKS_PER_SEC: f64 = 10_000_000.0;
@@ -34,6 +37,8 @@ pub enum Action {
     // Seeks relative to the current spot in seconds.
     SeekBy(f64),
     SeekTo(f64),
+    Shuffle(bool),
+    Repeat(Repeat),
 }
 
 // Agile WinRT thumbnail stream built off the UI thread and handed to SMTC.
@@ -65,6 +70,10 @@ pub struct Controls {
     pos: TimeSpan,
     button_token: i64,
     position_token: i64,
+    shuffle_token: i64,
+    repeat_token: i64,
+    // What Windows was last told, so unchanged modes cost no COM calls.
+    modes: Option<(bool, Repeat)>,
 }
 
 impl Controls {
@@ -105,11 +114,7 @@ impl Controls {
             SystemMediaTransportControlsButtonPressedEventArgs,
         > = TypedEventHandler::new({
             let on_action = Arc::clone(&on_action);
-            move |_,
-                  args: windows::core::Ref<
-                '_,
-                SystemMediaTransportControlsButtonPressedEventArgs,
-            >| {
+            move |_, args: Ref<'_, SystemMediaTransportControlsButtonPressedEventArgs>| {
                 let Some(args) = args.as_ref() else {
                     return Ok(());
                 };
@@ -132,38 +137,91 @@ impl Controls {
             }
         });
         let button_token = controls.ButtonPressed(&button_handler)?;
-
-        let position_handler: TypedEventHandler<
-            SystemMediaTransportControls,
-            PlaybackPositionChangeRequestedEventArgs,
-        > = TypedEventHandler::new(
-            move |_, args: windows::core::Ref<'_, PlaybackPositionChangeRequestedEventArgs>| {
-                let Some(args) = args.as_ref() else {
-                    return Ok(());
-                };
-                let secs = args.RequestedPlaybackPosition()?.Duration.max(0) as f64 / TICKS_PER_SEC;
-                (on_action.lock().unwrap_or_else(PoisonError::into_inner))(Action::SeekTo(secs));
-                Ok(())
-            },
-        );
-        let position_token = match controls.PlaybackPositionChangeRequested(&position_handler) {
-            Ok(token) => token,
-            Err(e) => {
-                let _ = controls.RemoveButtonPressed(button_token);
-                let _ = controls.SetIsEnabled(false);
-                return Err(e);
-            }
-        };
-
-        Ok(Self {
+        // From here a failed registration drops `this`, which unhooks what was registered.
+        let mut this = Self {
             controls,
             display_updater,
             timeline,
             end: TimeSpan::default(),
             pos: TimeSpan::default(),
             button_token,
-            position_token,
-        })
+            position_token: 0,
+            shuffle_token: 0,
+            repeat_token: 0,
+            modes: None,
+        };
+
+        let position_handler: TypedEventHandler<
+            SystemMediaTransportControls,
+            PlaybackPositionChangeRequestedEventArgs,
+        > = TypedEventHandler::new({
+            let on_action = Arc::clone(&on_action);
+            move |_, args: Ref<'_, PlaybackPositionChangeRequestedEventArgs>| {
+                let Some(args) = args.as_ref() else {
+                    return Ok(());
+                };
+                let secs = args.RequestedPlaybackPosition()?.Duration.max(0) as f64 / TICKS_PER_SEC;
+                (on_action.lock().unwrap_or_else(PoisonError::into_inner))(Action::SeekTo(secs));
+                Ok(())
+            }
+        });
+        this.position_token = this
+            .controls
+            .PlaybackPositionChangeRequested(&position_handler)?;
+
+        // Having these handlers is what turns on the shuffle and repeat controls.
+        let shuffle_handler: TypedEventHandler<
+            SystemMediaTransportControls,
+            ShuffleEnabledChangeRequestedEventArgs,
+        > = TypedEventHandler::new({
+            let on_action = Arc::clone(&on_action);
+            move |_, args: Ref<'_, ShuffleEnabledChangeRequestedEventArgs>| {
+                if let Some(args) = args.as_ref() {
+                    let on = args.RequestedShuffleEnabled()?;
+                    (on_action.lock().unwrap_or_else(PoisonError::into_inner))(Action::Shuffle(on));
+                }
+                Ok(())
+            }
+        });
+        this.shuffle_token = this
+            .controls
+            .ShuffleEnabledChangeRequested(&shuffle_handler)?;
+
+        let repeat_handler: TypedEventHandler<
+            SystemMediaTransportControls,
+            AutoRepeatModeChangeRequestedEventArgs,
+        > = TypedEventHandler::new(
+            move |_, args: Ref<'_, AutoRepeatModeChangeRequestedEventArgs>| {
+                if let Some(args) = args.as_ref()
+                    && let Some(repeat) = repeat_from(args.RequestedAutoRepeatMode()?)
+                {
+                    (on_action.lock().unwrap_or_else(PoisonError::into_inner))(Action::Repeat(
+                        repeat,
+                    ));
+                }
+                Ok(())
+            },
+        );
+        this.repeat_token = this
+            .controls
+            .AutoRepeatModeChangeRequested(&repeat_handler)?;
+        Ok(this)
+    }
+
+    /// Shows Lily's shuffle and repeat, telling Windows only when they changed.
+    pub fn set_modes(&mut self, shuffle: bool, repeat: Repeat) {
+        if self.modes == Some((shuffle, repeat)) {
+            return;
+        }
+        match self.update_modes(shuffle, repeat) {
+            Ok(()) => self.modes = Some((shuffle, repeat)),
+            Err(e) => log::debug!("could not update media modes: {e:?}"),
+        }
+    }
+
+    fn update_modes(&self, shuffle: bool, repeat: Repeat) -> Result<()> {
+        self.controls.SetShuffleEnabled(shuffle)?;
+        self.controls.SetAutoRepeatMode(repeat_mode(repeat))
     }
 
     pub fn set_track(
@@ -262,8 +320,29 @@ impl Drop for Controls {
         let _ = self
             .controls
             .RemovePlaybackPositionChangeRequested(self.position_token);
+        let _ = self
+            .controls
+            .RemoveShuffleEnabledChangeRequested(self.shuffle_token);
+        let _ = self
+            .controls
+            .RemoveAutoRepeatModeChangeRequested(self.repeat_token);
         let _ = self.controls.SetIsEnabled(false);
     }
+}
+
+// Lily's repeat-all is Windows' List and repeat-one its Track.
+fn repeat_mode(repeat: Repeat) -> MediaPlaybackAutoRepeatMode {
+    match repeat {
+        Repeat::Off => MediaPlaybackAutoRepeatMode::None,
+        Repeat::All => MediaPlaybackAutoRepeatMode::List,
+        Repeat::One => MediaPlaybackAutoRepeatMode::Track,
+    }
+}
+
+fn repeat_from(mode: MediaPlaybackAutoRepeatMode) -> Option<Repeat> {
+    [Repeat::Off, Repeat::All, Repeat::One]
+        .into_iter()
+        .find(|&repeat| repeat_mode(repeat) == mode)
 }
 
 // Writes cached cover bytes into an in-memory WinRT stream so Windows never fetches URLs.
@@ -282,5 +361,25 @@ fn to_timespan(secs: f64) -> TimeSpan {
         TimeSpan::from(Duration::from_secs_f64(secs.min(MAX_TIMESPAN_SECS)))
     } else {
         TimeSpan::default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn repeat_maps_both_ways() {
+        for (repeat, mode) in [
+            (Repeat::Off, MediaPlaybackAutoRepeatMode::None),
+            (Repeat::All, MediaPlaybackAutoRepeatMode::List),
+            (Repeat::One, MediaPlaybackAutoRepeatMode::Track),
+        ] {
+            assert_eq!(repeat_mode(repeat), mode);
+            assert_eq!(repeat_from(mode), Some(repeat));
+        }
+        // Windows numbers them None, Track, List, unlike Lily's Off, All, One.
+        assert_ne!(repeat_mode(Repeat::All).0, Repeat::All.index());
+        assert_eq!(repeat_from(MediaPlaybackAutoRepeatMode(7)), None);
     }
 }

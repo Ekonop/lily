@@ -22,7 +22,7 @@ use windows_sys::Win32::{
 use super::App;
 use crate::{
     Api as ApiGlobal, AppWindow, CastState, Icons, SettingsExtras,
-    api::Route,
+    api::{Rating, Route},
     i18n::tr,
     images,
     launch::{Command, Link},
@@ -207,6 +207,8 @@ impl App {
             Action::Toggle | Action::ShowHide | Action::Show => self.show_window(),
             // Signing in again shouldn't pop up a copy already running.
             Action::Launch(Command::Autostart(_)) => {}
+            // These act on what's playing, so they leave the window where it is.
+            Action::Launch(command @ (Command::Like | Command::Sleep(_))) => self.launch(command),
             Action::Launch(command) => {
                 self.show_window();
                 self.launch(command);
@@ -401,6 +403,28 @@ impl App {
                 }
             }
             Command::Play(Some(link)) => self.open_link(link),
+            Command::LikedSongs if !ui.global::<ApiGlobal>().get_signed_in() => {
+                self.toast(tr!("Sign in to play your liked music."));
+            }
+            Command::LikedSongs => self.play_card("playlist", "LM".into(), false),
+            Command::ShuffleDownloads => {
+                let tracks = self.state.borrow().downloads.tracks();
+                self.play_tracks(tracks, true);
+            }
+            // Signed in and not a local file, and never on a liked song, as liking again unlikes.
+            Command::Like => {
+                let api = ui.global::<ApiGlobal>();
+                let before = self.playing_rating();
+                if before != Rating::Like
+                    && api.get_signed_in()
+                    && !api.get_playing_local()
+                    && let Some(id) = self.playing_id()
+                {
+                    self.rate(id, Rating::Like, before);
+                }
+            }
+            Command::Sleep(_) if !ui.get_has_track() => self.toast(tr!("Nothing is queued")),
+            Command::Sleep(minutes) => self.set_sleep(minutes as i32),
             Command::Show | Command::Autostart(_) => {}
         }
     }

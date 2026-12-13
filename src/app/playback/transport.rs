@@ -554,14 +554,29 @@ impl App {
 
     /// Cycles the shuffle button: off, shuffle, Smart Shuffle.
     pub(in crate::app) fn toggle_shuffle(self: &Rc<Self>) {
-        let (shuffle, smart) = {
-            let settings = &self.state.borrow().settings;
-            match (settings.shuffle, settings.smart_shuffle) {
-                (false, _) => (true, false),
-                (true, false) => (true, true),
-                (true, true) => (false, false),
-            }
+        let next = match self.shuffle_modes() {
+            (false, _) => (true, false),
+            (true, false) => (true, true),
+            (true, true) => (false, false),
         };
+        self.set_shuffle_modes(next);
+    }
+
+    /// Windows' shuffle switch: on keeps Smart Shuffle as it is.
+    pub(in crate::app) fn set_shuffle(self: &Rc<Self>, on: bool) {
+        let (_, smart) = self.shuffle_modes();
+        self.set_shuffle_modes((on, on && smart));
+    }
+
+    fn shuffle_modes(&self) -> (bool, bool) {
+        let settings = &self.state.borrow().settings;
+        (settings.shuffle, settings.smart_shuffle)
+    }
+
+    fn set_shuffle_modes(self: &Rc<Self>, (shuffle, smart): (bool, bool)) {
+        if self.shuffle_modes() == (shuffle, smart) {
+            return;
+        }
         {
             let mut state = self.state.borrow_mut();
             if !smart {
@@ -579,11 +594,14 @@ impl App {
     }
 
     pub(in crate::app) fn cycle_repeat(self: &Rc<Self>) {
-        let repeat = {
-            let mut state = self.state.borrow_mut();
-            state.queue.repeat = state.queue.repeat.next();
-            state.queue.repeat
-        };
+        let next = self.state.borrow().queue.repeat.next();
+        self.set_repeat(next);
+    }
+
+    pub(in crate::app) fn set_repeat(self: &Rc<Self>, repeat: crate::queue::Repeat) {
+        if std::mem::replace(&mut self.state.borrow_mut().queue.repeat, repeat) == repeat {
+            return;
+        }
         self.update_settings(|s| s.repeat = repeat.index());
         self.prefetch_next();
     }

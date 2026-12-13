@@ -1250,6 +1250,8 @@ impl App {
                 Action::Stop => ("pause", 0.0),
                 Action::SeekBy(by) => ("seek-by", by),
                 Action::SeekTo(at) => ("seek-to", at),
+                Action::Shuffle(on) => ("shuffle", f64::from(u8::from(on))),
+                Action::Repeat(repeat) => ("repeat", f64::from(repeat.index())),
             };
             let _ = weak
                 .upgrade_in_event_loop(move |ui| ui.invoke_media_action(name.into(), value as f32));
@@ -1257,11 +1259,23 @@ impl App {
         let created = controls.is_some();
         *self.media.borrow_mut() = controls;
         if created {
+            self.show_media_modes();
             let current = self.state.borrow().queue.current().cloned();
             if let Some(track) = current {
                 self.show_media_track(&track);
                 self.update_media_state();
             }
+        }
+    }
+
+    /// Tells Windows' media controls the shuffle and repeat settings; unchanged ones cost nothing.
+    pub(super) fn show_media_modes(&self) {
+        let (shuffle, repeat) = {
+            let settings = &self.state.borrow().settings;
+            (settings.shuffle, Repeat::from_index(settings.repeat))
+        };
+        if let Some(media) = self.media.borrow_mut().as_mut() {
+            media.set_modes(shuffle, repeat);
         }
     }
 
