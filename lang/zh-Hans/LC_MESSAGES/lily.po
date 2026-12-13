@@ -432,8 +432,8 @@ msgstr "添加文件夹"
 msgid "Block AI music"
 msgstr "屏蔽 AI 音乐"
 
-msgid "Experimental. Leaves out songs by artists on a community list."
-msgstr "实验性功能。略过社区列表中艺人的歌曲。"
+msgid "Experimental. Leaves out songs YouTube Music labels as AI, and songs by artists on a community list."
+msgstr "实验性功能。略过 YouTube Music 标记为 AI 的歌曲，以及社区列表中艺人的歌曲。"
 
 msgid "Blocked artists"
 msgstr "已屏蔽的艺人"
@@ -669,8 +669,8 @@ msgstr "打开文件夹"
 msgid "Shortcuts: Space play/pause • Ctrl+F search • Ctrl+B sidebar • Ctrl+←/→ previous/next"
 msgstr "快捷键：空格 播放/暂停 • Ctrl+F 搜索 • Ctrl+B 侧边栏 • Ctrl+←/→ 上一首/下一首"
 
-msgid "This is experimental. Songs by artists on a community list of AI-generated music are left out of queues, radios and shuffles, matched by name. The list comes from a third party, not from Lily, and Lily can't check it: it may name real artists, and anyone sharing a listed artist's name is left out too. A song you pick to play still plays."
-msgstr "这是一项实验性功能。社区整理的 AI 生成音乐列表中的艺人，其歌曲将按名称匹配，并从队列、电台和随机播放中略过。该列表来自第三方，而非 Lily，Lily 无法核实：其中可能包含真实艺人，与列表中艺人同名的人也会被略过。你亲自选择播放的歌曲仍会播放。"
+msgid "This is experimental. Songs YouTube Music labels as made with AI, and songs by artists on a community list of AI-generated music, are left out of queues, radios and shuffles. YouTube's label is checked as each song comes up, so a labelled song may start before it is skipped. The list is matched by name, comes from a third party, not from Lily, and Lily can't check it: it may name real artists, and anyone sharing a listed artist's name is left out too. A song you pick to play still plays."
+msgstr "这是一项实验性功能。YouTube Music 标记为 AI 制作的歌曲，以及社区整理的 AI 生成音乐列表中艺人的歌曲，将从队列、电台和随机播放中略过。YouTube 的标记会在每首歌曲即将播放时检查，因此带有标记的歌曲可能会先开始播放，然后才被跳过。该列表按名称匹配，来自第三方，而非 Lily，Lily 无法核实：其中可能包含真实艺人，与列表中艺人同名的人也会被略过。你亲自选择播放的歌曲仍会播放。"
 
 msgid "Turn on"
 msgstr "打开"
@@ -942,6 +942,9 @@ msgstr "探索"
 
 msgid "Downloads"
 msgstr "下载内容"
+
+msgid "Shuffle downloads"
+msgstr "随机播放下载内容"
 
 msgid "Bring your library"
 msgstr "带上你的资料库"
@@ -1372,6 +1375,12 @@ msgstr "已取消屏蔽“{}”"
 
 msgid "Couldn't get the AI music list. It will be tried again."
 msgstr "无法获取 AI 音乐列表。稍后会再次尝试。"
+
+msgid "Mark {} as not AI"
+msgstr "将 {} 标记为非 AI"
+
+msgid "Mark {} as AI"
+msgstr "将 {} 标记为 AI"
 
 msgid "Only the first {n} song, as many as a playlist holds, is here."
 msgid_plural "Only the first {n} songs, as many as a playlist holds, are here."
@@ -2852,6 +2861,21 @@ msgid "Removed {n} download"
 msgid_plural "Removed {n} downloads"
 msgstr[0] "已移除 {n} 项下载"
 
+msgid "Couldn't read your downloads list. Try again in a moment."
+msgstr "无法读取你的下载列表。请稍后重试。"
+
+msgid "Removed all downloads"
+msgstr "已移除所有下载内容"
+
+msgid "Couldn't remove every download"
+msgstr "部分下载内容无法移除"
+
+msgid "Remove all downloads"
+msgstr "移除所有下载内容"
+
+msgid "Remove every downloaded song from this PC? This can't be undone."
+msgstr "要从此电脑中移除所有已下载的歌曲吗？此操作无法撤销。"
+
 msgid "Removed {n} song from playlist"
 msgid_plural "Removed {n} songs from playlist"
 msgstr[0] "已从播放列表中移除 {n} 首歌曲"
@@ -2883,6 +2907,9 @@ msgstr "取消全选"
 
 msgid "Sign in to see your library."
 msgstr "登录后即可查看你的资料库。"
+
+msgid "Sign in to play your liked music."
+msgstr "登录后即可播放你赞过的音乐。"
 
 msgid "Song credits"
 msgstr "歌曲制作人员"

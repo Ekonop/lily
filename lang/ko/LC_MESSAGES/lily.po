@@ -432,8 +432,8 @@ msgstr "폴더 추가"
 msgid "Block AI music"
 msgstr "AI 음악 차단"
 
-msgid "Experimental. Leaves out songs by artists on a community list."
-msgstr "실험적 기능입니다. 커뮤니티 목록에 있는 아티스트의 노래를 제외합니다."
+msgid "Experimental. Leaves out songs YouTube Music labels as AI, and songs by artists on a community list."
+msgstr "실험적 기능입니다. YouTube Music에서 AI로 표시한 노래와 커뮤니티 목록에 있는 아티스트의 노래를 제외합니다."
 
 msgid "Blocked artists"
 msgstr "차단된 아티스트"
@@ -669,8 +669,8 @@ msgstr "폴더 열기"
 msgid "Shortcuts: Space play/pause • Ctrl+F search • Ctrl+B sidebar • Ctrl+←/→ previous/next"
 msgstr "단축키: Space 재생/일시 정지 • Ctrl+F 검색 • Ctrl+B 사이드바 • Ctrl+←/→ 이전/다음"
 
-msgid "This is experimental. Songs by artists on a community list of AI-generated music are left out of queues, radios and shuffles, matched by name. The list comes from a third party, not from Lily, and Lily can't check it: it may name real artists, and anyone sharing a listed artist's name is left out too. A song you pick to play still plays."
-msgstr "실험적 기능입니다. AI 생성 음악에 대한 커뮤니티 목록에 있는 아티스트의 노래를 이름으로 대조해 대기 목록, 라디오 및 임의 재생에서 제외합니다. 이 목록은 Lily가 아닌 제3자가 제공하며 Lily는 이를 확인할 수 없습니다. 실제 아티스트가 포함될 수 있으며, 목록에 있는 아티스트와 이름이 같은 아티스트도 제외됩니다. 직접 선택한 노래는 계속 재생됩니다."
+msgid "This is experimental. Songs YouTube Music labels as made with AI, and songs by artists on a community list of AI-generated music, are left out of queues, radios and shuffles. YouTube's label is checked as each song comes up, so a labelled song may start before it is skipped. The list is matched by name, comes from a third party, not from Lily, and Lily can't check it: it may name real artists, and anyone sharing a listed artist's name is left out too. A song you pick to play still plays."
+msgstr "실험적 기능입니다. YouTube Music에서 AI로 제작되었다고 표시한 노래와 AI 생성 음악에 대한 커뮤니티 목록에 있는 아티스트의 노래를 대기 목록, 라디오 및 임의 재생에서 제외합니다. YouTube의 표시는 각 노래의 차례가 될 때 확인하므로, 표시된 노래가 잠시 재생된 후 건너뛸 수 있습니다. 이 목록은 이름으로 대조하며, Lily가 아닌 제3자가 제공하고 Lily는 이를 확인할 수 없습니다. 실제 아티스트가 포함될 수 있으며, 목록에 있는 아티스트와 이름이 같은 아티스트도 제외됩니다. 직접 선택한 노래는 계속 재생됩니다."
 
 msgid "Turn on"
 msgstr "켜기"
@@ -945,6 +945,9 @@ msgstr "둘러보기"
 
 msgid "Downloads"
 msgstr "다운로드"
+
+msgid "Shuffle downloads"
+msgstr "다운로드한 노래 임의 재생"
 
 msgid "Bring your library"
 msgstr "보관함 가져오기"
@@ -1375,6 +1378,12 @@ msgstr "차단 해제됨: {}"
 
 msgid "Couldn't get the AI music list. It will be tried again."
 msgstr "AI 음악 목록을 가져올 수 없습니다. 나중에 다시 시도합니다."
+
+msgid "Mark {} as not AI"
+msgstr "{}을(를) AI 아님으로 표시"
+
+msgid "Mark {} as AI"
+msgstr "{}을(를) AI로 표시"
 
 msgid "Only the first {n} song, as many as a playlist holds, is here."
 msgid_plural "Only the first {n} songs, as many as a playlist holds, are here."
@@ -2869,6 +2878,21 @@ msgid "Removed {n} download"
 msgid_plural "Removed {n} downloads"
 msgstr[0] "다운로드 {n}개 제거됨"
 
+msgid "Couldn't read your downloads list. Try again in a moment."
+msgstr "다운로드 목록을 읽을 수 없습니다. 잠시 후 다시 시도하십시오."
+
+msgid "Removed all downloads"
+msgstr "모든 다운로드 제거됨"
+
+msgid "Couldn't remove every download"
+msgstr "일부 다운로드를 제거할 수 없습니다"
+
+msgid "Remove all downloads"
+msgstr "모든 다운로드 제거"
+
+msgid "Remove every downloaded song from this PC? This can't be undone."
+msgstr "다운로드한 모든 노래를 이 PC에서 제거하시겠습니까? 이 작업은 실행 취소할 수 없습니다."
+
 msgid "Removed {n} song from playlist"
 msgid_plural "Removed {n} songs from playlist"
 msgstr[0] "플레이리스트에서 {n}곡 제거됨"
@@ -2894,6 +2918,9 @@ msgstr "선택"
 
 msgid "Sign in to see your library."
 msgstr "보관함을 보려면 로그인하십시오."
+
+msgid "Sign in to play your liked music."
+msgstr "좋아요 표시한 음악을 재생하려면 로그인하십시오."
 
 msgid "Song credits"
 msgstr "노래 크레딧"

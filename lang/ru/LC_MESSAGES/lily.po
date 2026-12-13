@@ -436,8 +436,8 @@ msgstr "Добавить папку"
 msgid "Block AI music"
 msgstr "Блокировать ИИ-музыку"
 
-msgid "Experimental. Leaves out songs by artists on a community list."
-msgstr "Экспериментальная функция. Исключает песни артистов из списка, составленного сообществом."
+msgid "Experimental. Leaves out songs YouTube Music labels as AI, and songs by artists on a community list."
+msgstr "Экспериментальная функция. Исключает песни, которые YouTube Music помечает как ИИ, и песни артистов из списка, составленного сообществом."
 
 msgid "Blocked artists"
 msgstr "Заблокированные артисты"
@@ -673,8 +673,8 @@ msgstr "Открыть папку"
 msgid "Shortcuts: Space play/pause • Ctrl+F search • Ctrl+B sidebar • Ctrl+←/→ previous/next"
 msgstr "Сочетания клавиш: Пробел — воспроизведение/пауза • Ctrl+F — поиск • Ctrl+B — боковая панель • Ctrl+←/→ — предыдущая/следующая"
 
-msgid "This is experimental. Songs by artists on a community list of AI-generated music are left out of queues, radios and shuffles, matched by name. The list comes from a third party, not from Lily, and Lily can't check it: it may name real artists, and anyone sharing a listed artist's name is left out too. A song you pick to play still plays."
-msgstr "Это экспериментальная функция. Песни артистов из составленного сообществом списка ИИ-музыки исключаются из очередей, радио и перемешивания; совпадение определяется по имени. Список ведет третья сторона, а не Lily, и Lily не может его проверить: в нем могут оказаться реальные артисты, а любой артист с тем же именем, что и в списке, тоже будет исключен. Песня, выбранная вручную, все равно воспроизводится."
+msgid "This is experimental. Songs YouTube Music labels as made with AI, and songs by artists on a community list of AI-generated music, are left out of queues, radios and shuffles. YouTube's label is checked as each song comes up, so a labelled song may start before it is skipped. The list is matched by name, comes from a third party, not from Lily, and Lily can't check it: it may name real artists, and anyone sharing a listed artist's name is left out too. A song you pick to play still plays."
+msgstr "Это экспериментальная функция. Песни, которые YouTube Music помечает как созданные с помощью ИИ, и песни артистов из составленного сообществом списка ИИ-музыки исключаются из очередей, радио и перемешивания. Пометка YouTube проверяется, когда до песни доходит черед, поэтому помеченная песня может зазвучать, прежде чем будет пропущена. Список сверяется по имени, его ведет третья сторона, а не Lily, и Lily не может его проверить: в нем могут оказаться реальные артисты, а любой артист с тем же именем, что и в списке, тоже будет исключен. Песня, выбранная вручную, все равно воспроизводится."
 
 msgid "Turn on"
 msgstr "Включить"
@@ -714,6 +714,9 @@ msgstr "Скопировать ссылку"
 
 msgid "Shuffle"
 msgstr "Перемешать"
+
+msgid "Shuffle downloads"
+msgstr "Перемешать загрузки"
 
 msgid "Your story"
 msgstr "Ваши итоги"
@@ -1385,6 +1388,12 @@ msgstr "Разблокировать артиста «{}»"
 
 msgid "Block {}"
 msgstr "Заблокировать артиста «{}»"
+
+msgid "Mark {} as not AI"
+msgstr "Отметить артиста «{}» как не ИИ"
+
+msgid "Mark {} as AI"
+msgstr "Отметить артиста «{}» как ИИ"
 
 msgid "Blocked {}"
 msgstr "Артист «{}» заблокирован"
@@ -2909,6 +2918,21 @@ msgstr[0] "Удалена {n} загрузка"
 msgstr[1] "Удалены {n} загрузки"
 msgstr[2] "Удалено {n} загрузок"
 
+msgid "Couldn't read your downloads list. Try again in a moment."
+msgstr "Не удалось прочитать список загрузок. Повторите попытку чуть позже."
+
+msgid "Removed all downloads"
+msgstr "Все загрузки удалены"
+
+msgid "Couldn't remove every download"
+msgstr "Не удалось удалить все загрузки"
+
+msgid "Remove all downloads"
+msgstr "Удалить все загрузки"
+
+msgid "Remove every downloaded song from this PC? This can't be undone."
+msgstr "Удалить все загруженные песни с этого компьютера? Это действие нельзя отменить."
+
 msgid "Removed {n} song from playlist"
 msgid_plural "Removed {n} songs from playlist"
 msgstr[0] "Из плейлиста удалена {n} песня"
@@ -2938,6 +2962,9 @@ msgstr "Выбрать"
 
 msgid "Sign in to see your library."
 msgstr "Войдите, чтобы увидеть медиатеку."
+
+msgid "Sign in to play your liked music."
+msgstr "Войдите, чтобы слушать понравившуюся музыку."
 
 msgid "Song credits"
 msgstr "Авторы песни"

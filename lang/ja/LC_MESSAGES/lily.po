@@ -432,8 +432,8 @@ msgstr "フォルダを追加"
 msgid "Block AI music"
 msgstr "AI音楽をブロック"
 
-msgid "Experimental. Leaves out songs by artists on a community list."
-msgstr "試験的な機能です。コミュニティのリストに載っているアーティストの曲を除外します。"
+msgid "Experimental. Leaves out songs YouTube Music labels as AI, and songs by artists on a community list."
+msgstr "試験的な機能です。YouTube MusicがAIとラベル付けした曲と、コミュニティのリストに載っているアーティストの曲を除外します。"
 
 msgid "Blocked artists"
 msgstr "ブロックしたアーティスト"
@@ -669,8 +669,8 @@ msgstr "フォルダを開く"
 msgid "Shortcuts: Space play/pause • Ctrl+F search • Ctrl+B sidebar • Ctrl+←/→ previous/next"
 msgstr "ショートカット:Space 再生/一時停止 • Ctrl+F 検索 • Ctrl+B サイドバー • Ctrl+←/→ 前/次の曲"
 
-msgid "This is experimental. Songs by artists on a community list of AI-generated music are left out of queues, radios and shuffles, matched by name. The list comes from a third party, not from Lily, and Lily can't check it: it may name real artists, and anyone sharing a listed artist's name is left out too. A song you pick to play still plays."
-msgstr "これは試験的な機能です。AI生成音楽のコミュニティリストに載っているアーティストの曲を、名前で照合してキュー、ラジオ、シャッフルから除外します。リストはLilyではなく第三者が提供しているもので、Lilyでは内容を確認できません。実在のアーティストが含まれている可能性があり、リストのアーティストと同じ名前のアーティストも除外されます。自分で選んだ曲は再生されます。"
+msgid "This is experimental. Songs YouTube Music labels as made with AI, and songs by artists on a community list of AI-generated music, are left out of queues, radios and shuffles. YouTube's label is checked as each song comes up, so a labelled song may start before it is skipped. The list is matched by name, comes from a third party, not from Lily, and Lily can't check it: it may name real artists, and anyone sharing a listed artist's name is left out too. A song you pick to play still plays."
+msgstr "これは試験的な機能です。YouTube MusicがAIで作成されたとラベル付けした曲と、AI生成音楽のコミュニティリストに載っているアーティストの曲を、キュー、ラジオ、シャッフルから除外します。YouTubeのラベルは各曲の順番が来たときに確認されるため、ラベル付きの曲はスキップされる前に再生が始まることがあります。リストは名前で照合され、Lilyではなく第三者が提供しているもので、Lilyでは内容を確認できません。実在のアーティストが含まれている可能性があり、リストのアーティストと同じ名前のアーティストも除外されます。自分で選んだ曲は再生されます。"
 
 msgid "Turn on"
 msgstr "オンにする"
@@ -939,6 +939,9 @@ msgstr "探索"
 
 msgid "Downloads"
 msgstr "ダウンロード"
+
+msgid "Shuffle downloads"
+msgstr "ダウンロードした曲をシャッフル"
 
 msgid "Bring your library"
 msgstr "ライブラリを連携"
@@ -1369,6 +1372,12 @@ msgstr "「{}」のブロックを解除しました"
 
 msgid "Couldn't get the AI music list. It will be tried again."
 msgstr "AI音楽のリストを取得できませんでした。あとで再試行します。"
+
+msgid "Mark {} as not AI"
+msgstr "{}をAI扱いしない"
+
+msgid "Mark {} as AI"
+msgstr "{}をAI扱いにする"
 
 msgid "Only the first {n} song, as many as a playlist holds, is here."
 msgid_plural "Only the first {n} songs, as many as a playlist holds, are here."
@@ -2863,6 +2872,21 @@ msgid "Removed {n} download"
 msgid_plural "Removed {n} downloads"
 msgstr[0] "{n}件のダウンロードを削除しました"
 
+msgid "Couldn't read your downloads list. Try again in a moment."
+msgstr "ダウンロードのリストを読み込めませんでした。しばらくしてからもう一度お試しください。"
+
+msgid "Removed all downloads"
+msgstr "すべてのダウンロードを削除しました"
+
+msgid "Couldn't remove every download"
+msgstr "一部のダウンロードを削除できませんでした"
+
+msgid "Remove all downloads"
+msgstr "すべてのダウンロードを削除"
+
+msgid "Remove every downloaded song from this PC? This can't be undone."
+msgstr "ダウンロードしたすべての曲をこのPCから削除しますか？この操作は取り消せません。"
+
 msgid "Removed {n} song from playlist"
 msgid_plural "Removed {n} songs from playlist"
 msgstr[0] "プレイリストから{n}曲を削除しました"
@@ -2894,6 +2918,9 @@ msgstr "すべての選択を解除"
 
 msgid "Sign in to see your library."
 msgstr "ライブラリを表示するにはサインインしてください。"
+
+msgid "Sign in to play your liked music."
+msgstr "高く評価した音楽を再生するにはサインインしてください。"
 
 msgid "Song credits"
 msgstr "曲のクレジット"

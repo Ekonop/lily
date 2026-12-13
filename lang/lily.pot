@@ -94,7 +94,7 @@ msgstr ""
 msgid "Find your headphones below to correct their sound."
 msgstr ""
 
-#: ui/dialogs/equaliser.slint ui/panel/side-panel.slint
+#: ui/dialogs/equaliser.slint ui/panel/side-panel.slint ui/app.slint
 msgid "Remove"
 msgstr ""
 
@@ -579,7 +579,7 @@ msgid "Block AI music"
 msgstr ""
 
 #: ui/dialogs/settings.slint
-msgid "Experimental. Leaves out songs by artists on a community list."
+msgid "Experimental. Leaves out songs YouTube Music labels as AI, and songs by artists on a community list."
 msgstr ""
 
 #: ui/dialogs/settings.slint src/app/settings_search.rs
@@ -897,7 +897,7 @@ msgid "Shortcuts: Space play/pause • Ctrl+F search • Ctrl+B sidebar • Ctrl
 msgstr ""
 
 #: ui/dialogs/settings.slint
-msgid "This is experimental. Songs by artists on a community list of AI-generated music are left out of queues, radios and shuffles, matched by name. The list comes from a third party, not from Lily, and Lily can't check it: it may name real artists, and anyone sharing a listed artist's name is left out too. A song you pick to play still plays."
+msgid "This is experimental. Songs YouTube Music labels as made with AI, and songs by artists on a community list of AI-generated music, are left out of queues, radios and shuffles. YouTube's label is checked as each song comes up, so a labelled song may start before it is skipped. The list is matched by name, comes from a third party, not from Lily, and Lily can't check it: it may name real artists, and anyone sharing a listed artist's name is left out too. A song you pick to play still plays."
 msgstr ""
 
 #: ui/dialogs/settings.slint
@@ -1510,8 +1510,16 @@ msgstr ""
 msgid "Auto playlist"
 msgstr ""
 
-#: src/api/pages/playlist.rs
+#: src/api/pages/playlist.rs src/platform/jump_list.rs
 msgid "Liked music"
+msgstr ""
+
+#: src/platform/jump_list.rs
+msgid "Shuffle downloads"
+msgstr ""
+
+#: src/app/window.rs
+msgid "Sign in to play your liked music."
 msgstr ""
 
 #: src/api/pages/playlist.rs
@@ -1882,6 +1890,14 @@ msgstr ""
 
 #: src/app/library/blocked.rs
 msgid "Unblocked {}"
+msgstr ""
+
+#: src/app/library/blocked.rs
+msgid "Mark {} as not AI"
+msgstr ""
+
+#: src/app/library/blocked.rs
+msgid "Mark {} as AI"
 msgstr ""
 
 #: src/app/library/blocked.rs
@@ -3772,7 +3788,7 @@ msgstr ""
 msgid "Playlist name"
 msgstr ""
 
-#: ui/dialogs/settings.slint ui/shell/page-view.slint ui/shell/player-bar.slint
+#: ui/dialogs/settings.slint ui/shell/player-bar.slint
 #: src/app/palette.rs
 msgid "Queue"
 msgstr ""
@@ -3804,6 +3820,26 @@ msgid "Removed {n} download"
 msgid_plural "Removed {n} downloads"
 msgstr[0] ""
 msgstr[1] ""
+
+#: src/app/library/offline.rs
+msgid "Couldn't read your downloads list. Try again in a moment."
+msgstr ""
+
+#: src/app/library/offline.rs
+msgid "Removed all downloads"
+msgstr ""
+
+#: src/app/library/offline.rs
+msgid "Couldn't remove every download"
+msgstr ""
+
+#: ui/app.slint ui/page/header.slint
+msgid "Remove all downloads"
+msgstr ""
+
+#: ui/app.slint
+msgid "Remove every downloaded song from this PC? This can't be undone."
+msgstr ""
 
 #: src/app/browse/actions.rs src/app/library/playlist_edit.rs
 msgid "Removed {n} song from playlist"

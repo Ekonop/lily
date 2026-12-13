@@ -434,8 +434,8 @@ msgstr "Ordner hinzufügen"
 msgid "Block AI music"
 msgstr "KI-Musik blockieren"
 
-msgid "Experimental. Leaves out songs by artists on a community list."
-msgstr "Experimentell. Lässt Titel von Künstlern auf einer Community-Liste weg."
+msgid "Experimental. Leaves out songs YouTube Music labels as AI, and songs by artists on a community list."
+msgstr "Experimentell. Lässt Titel weg, die YouTube Music als KI kennzeichnet, sowie Titel von Künstlern auf einer Community-Liste."
 
 msgid "Blocked artists"
 msgstr "Blockierte Künstler"
@@ -671,8 +671,8 @@ msgstr "Ordner öffnen"
 msgid "Shortcuts: Space play/pause • Ctrl+F search • Ctrl+B sidebar • Ctrl+←/→ previous/next"
 msgstr "Tastenkombinationen: Leertaste Wiedergabe/Pause • Strg+F Suchen • Strg+B Seitenleiste • Strg+←/→ vorheriger/nächster Titel"
 
-msgid "This is experimental. Songs by artists on a community list of AI-generated music are left out of queues, radios and shuffles, matched by name. The list comes from a third party, not from Lily, and Lily can't check it: it may name real artists, and anyone sharing a listed artist's name is left out too. A song you pick to play still plays."
-msgstr "Diese Funktion ist experimentell. Titel von Künstlern auf einer Community-Liste KI-generierter Musik werden anhand des Namens aus Wartelisten, Radios und Zufallswiedergaben herausgelassen. Die Liste stammt von Dritten, nicht von Lily, und Lily kann sie nicht prüfen: Sie kann echte Künstler nennen, und wer denselben Namen wie ein gelisteter Künstler trägt, wird ebenfalls herausgelassen. Ein Titel, den du selbst auswählst, wird trotzdem gespielt."
+msgid "This is experimental. Songs YouTube Music labels as made with AI, and songs by artists on a community list of AI-generated music, are left out of queues, radios and shuffles. YouTube's label is checked as each song comes up, so a labelled song may start before it is skipped. The list is matched by name, comes from a third party, not from Lily, and Lily can't check it: it may name real artists, and anyone sharing a listed artist's name is left out too. A song you pick to play still plays."
+msgstr "Diese Funktion ist experimentell. Titel, die YouTube Music als mit KI erstellt kennzeichnet, und Titel von Künstlern auf einer Community-Liste KI-generierter Musik werden aus Wartelisten, Radios und Zufallswiedergaben herausgelassen. Die Kennzeichnung von YouTube wird geprüft, sobald ein Titel an der Reihe ist, daher kann ein gekennzeichneter Titel kurz anlaufen, bevor er übersprungen wird. Die Liste wird anhand des Namens abgeglichen, stammt von Dritten, nicht von Lily, und Lily kann sie nicht prüfen: Sie kann echte Künstler nennen, und wer denselben Namen wie ein gelisteter Künstler trägt, wird ebenfalls herausgelassen. Ein Titel, den du selbst auswählst, wird trotzdem gespielt."
 
 msgid "Turn on"
 msgstr "Einschalten"
@@ -1118,6 +1118,9 @@ msgstr "Automatische Playlist"
 msgid "Liked music"
 msgstr "Musik, die ich mag"
 
+msgid "Shuffle downloads"
+msgstr "Downloads zufällig abspielen"
+
 msgid "Other versions"
 msgstr "Andere Versionen"
 
@@ -1384,6 +1387,12 @@ msgstr "{} nicht mehr blockiert"
 msgid "Couldn't get the AI music list. It will be tried again."
 msgstr "Die Liste mit KI-Musik konnte nicht geladen werden. Es wird erneut versucht."
 
+msgid "Mark {} as not AI"
+msgstr "{} als „Keine KI“ markieren"
+
+msgid "Mark {} as AI"
+msgstr "{} als KI markieren"
+
 msgid "Only the first {n} song, as many as a playlist holds, is here."
 msgid_plural "Only the first {n} songs, as many as a playlist holds, are here."
 msgstr[0] "Hier ist nur der erste {n} Titel, so viele, wie eine Playlist fasst."
@@ -1560,6 +1569,9 @@ msgstr "Bewertung entfernt"
 
 msgid "Removed from your liked songs"
 msgstr "Aus „Musik, die ich mag“ entfernt"
+
+msgid "Sign in to play your liked music."
+msgstr "Melde dich an, um „Musik, die ich mag“ abzuspielen."
 
 msgid "Couldn't rate the song: {}"
 msgstr "Titel konnte nicht bewertet werden: {}"
@@ -2897,6 +2909,21 @@ msgid "Removed {n} download"
 msgid_plural "Removed {n} downloads"
 msgstr[0] "{n} Download entfernt"
 msgstr[1] "{n} Downloads entfernt"
+
+msgid "Couldn't read your downloads list. Try again in a moment."
+msgstr "Deine Downloadliste konnte nicht gelesen werden. Versuche es gleich noch einmal."
+
+msgid "Removed all downloads"
+msgstr "Alle Downloads entfernt"
+
+msgid "Couldn't remove every download"
+msgstr "Nicht alle Downloads konnten entfernt werden"
+
+msgid "Remove all downloads"
+msgstr "Alle Downloads entfernen"
+
+msgid "Remove every downloaded song from this PC? This can't be undone."
+msgstr "Alle heruntergeladenen Titel von diesem PC entfernen? Das kann nicht widerrufen werden."
 
 msgid "Removed {n} song from playlist"
 msgid_plural "Removed {n} songs from playlist"
