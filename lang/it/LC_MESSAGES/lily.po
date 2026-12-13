@@ -653,9 +653,6 @@ msgstr "Scarica una nuova versione in background e la installa quando esci da Li
 msgid "Settings backup"
 msgstr "Backup impostazioni"
 
-msgid "Saves your settings to a file, or restores them from one. Sign-ins and the proxy stay out of it."
-msgstr "Salva le impostazioni in un file o le ripristina da un file. Gli accessi e il proxy restano esclusi."
-
 msgid "Back up"
 msgstr "Esegui backup"
 
@@ -1178,6 +1175,9 @@ msgstr "Impossibile eseguire il backup delle impostazioni: {}"
 msgid "Settings restored"
 msgstr "Impostazioni ripristinate"
 
+msgid "Couldn't restore the backup"
+msgstr "Impossibile ripristinare il backup"
+
 msgid "{} GB"
 msgstr "{} GB"
 
@@ -1440,9 +1440,6 @@ msgstr "Descrizione"
 msgid "Couldn't change the playlist's description: {}"
 msgstr "Impossibile cambiare la descrizione della playlist: {}"
 
-msgid "Find in songs"
-msgstr "Cerca nei brani"
-
 msgid "Default"
 msgstr "Predefinito"
 
@@ -1587,9 +1584,6 @@ msgstr[1] "Download di {n} brani in corso"
 
 msgid "Downloads are ready to play offline"
 msgstr "I download sono pronti per la riproduzione offline"
-
-msgid "Couldn't download “{}”: {}"
-msgstr "Impossibile scaricare “{}”: {}"
 
 msgid "Offline"
 msgstr "Offline"
@@ -2986,3 +2980,372 @@ msgstr "Brano"
 
 msgid "Status display"
 msgstr "Visualizzazione dello stato"
+
+msgid "Stats for nerds"
+msgstr "Statistiche per nerd"
+
+msgid "Shows stats for nerds"
+msgstr "Mostra le statistiche per nerd"
+
+msgid "Stats copied"
+msgstr "Statistiche copiate"
+
+msgid "Codec"
+msgstr "Codec"
+
+msgid "Bitrate"
+msgstr "Bitrate"
+
+msgid "{} kbps"
+msgstr "{} kbps"
+
+msgid "Sample rate"
+msgstr "Frequenza di campionamento"
+
+msgid "Bit depth"
+msgstr "Profondità di bit"
+
+msgid "{}-bit"
+msgstr "{} bit"
+
+msgid "Channels"
+msgstr "Canali"
+
+msgid "File size"
+msgstr "Dimensione file"
+
+msgid "{} KB"
+msgstr "{} KB"
+
+msgid "Client"
+msgstr "Client"
+
+msgid "Premium"
+msgstr "Premium"
+
+msgid "Yes"
+msgstr "Sì"
+
+msgid "No"
+msgstr "No"
+
+msgid "Streaming"
+msgstr "Streaming"
+
+msgid "Cached copy"
+msgstr "Copia in cache"
+
+msgid "Your file"
+msgstr "Il tuo file"
+
+msgid "Loudness"
+msgstr "Intensità sonora"
+
+msgid "Normalisation"
+msgstr "Normalizzazione"
+
+msgid "Output"
+msgstr "Uscita"
+
+msgid "Output sample rate"
+msgstr "Frequenza di campionamento in uscita"
+
+msgid "Fill in censored words"
+msgstr "Completa le parole censurate"
+
+msgid "Fills in words shown with asterisks, such as f**k, from another lyrics site with the same lines."
+msgstr "Completa le parole nascoste da asterischi, come f**k, da un altro sito di testi con le stesse righe."
+
+msgid "Search for lyrics"
+msgstr "Cerca testo"
+
+msgid "No lyrics found"
+msgstr "Nessun testo trovato"
+
+msgid "Synced"
+msgstr "Sincronizzato"
+
+msgid "Plain"
+msgstr "Non sincronizzato"
+
+msgid "Couldn't search for lyrics: {}"
+msgstr "Impossibile cercare il testo: {}"
+
+msgid "Downloaded"
+msgstr "Scaricato"
+
+msgid "YouTube captions"
+msgstr "Sottotitoli di YouTube"
+
+msgid "the site is busy, so left alone a while"
+msgstr "il sito è occupato, verrà lasciato riposare un momento"
+
+msgid "the answer was far too large"
+msgstr "la risposta era troppo grande"
+
+msgid "Cast"
+msgstr "Cast"
+
+msgid "Stop casting to {}"
+msgstr "Interrompi la trasmissione a {}"
+
+msgid "Looking for Cast devices on this network…"
+msgstr "Ricerca di dispositivi Cast su questa rete…"
+
+msgid "Couldn't reach the Cast device."
+msgstr "Impossibile raggiungere il dispositivo Cast."
+
+msgid "The Cast device didn't open its player."
+msgstr "Il dispositivo Cast non ha aperto il player."
+
+msgid "Cast devices can't play this song's stream."
+msgstr "I dispositivi Cast non possono riprodurre lo stream di questo brano."
+
+msgid "Couldn't cast to {}: {}"
+msgstr "Impossibile trasmettere a {}: {}"
+
+msgid "Lost the Cast device, so the song is paused here."
+msgstr "Dispositivo Cast perso, quindi il brano è in pausa qui."
+
+msgid "The Cast device couldn't play it."
+msgstr "Il dispositivo Cast non è riuscito a riprodurlo."
+
+msgid "Skipped “{}” on the Cast device: {}"
+msgstr "“{}” saltato sul dispositivo Cast: {}"
+
+msgid "Switch to your own channel to upload songs."
+msgstr "Passa al tuo canale per caricare brani."
+
+msgid "That channel isn't available, so Lily went back to your main one."
+msgstr "Quel canale non è disponibile, quindi è stato ripristinato il tuo canale principale."
+
+msgid "YouTube doesn't take plays from here for a brand channel, so its history isn't changed."
+msgstr "YouTube non accetta da qui le riproduzioni per un canale del brand, quindi la sua cronologia non cambia."
+
+msgid "Channel"
+msgstr "Canale"
+
+msgid "Your library, playlists and likes are this channel's."
+msgstr "Libreria, playlist e Mi piace sono quelli di questo canale."
+
+msgid "Add account"
+msgstr "Aggiungi account"
+
+msgid "Sign in to another Google account to switch between them here."
+msgstr "Accedi a un altro account Google per passare dall’uno all’altro qui."
+
+msgid "another account"
+msgstr "un altro account"
+
+msgid "Switch"
+msgstr "Passa"
+
+msgid "Switch to {}"
+msgstr "Passa a {}"
+
+msgid "Today"
+msgstr "Oggi"
+
+msgid "Yesterday"
+msgstr "Ieri"
+
+msgid "This week"
+msgstr "Questa settimana"
+
+msgid "Last week"
+msgstr "La settimana scorsa"
+
+msgid "Top songs aren't kept this far back, so only time listened shows here."
+msgstr "I brani più ascoltati non vengono conservati così a lungo, quindi qui compare solo il tempo di ascolto."
+
+msgid "Choose dates"
+msgstr "Scegli le date"
+
+msgid "From"
+msgstr "Dal"
+
+msgid "To"
+msgstr "Al"
+
+msgid "Show"
+msgstr "Mostra"
+
+msgid "Previous month"
+msgstr "Mese precedente"
+
+msgid "Next month"
+msgstr "Mese successivo"
+
+msgid "You and this artist"
+msgstr "Tu e questo artista"
+
+msgid "#{} of your artists"
+msgstr "#{} tra i tuoi artisti"
+
+msgid "Your most played"
+msgstr "I tuoi brani più ascoltati"
+
+msgid "Avoid duplicates in the queue"
+msgstr "Evita duplicati in coda"
+
+msgid "Add to queue skips songs already waiting in the queue, and Play next moves them up rather than adding them twice."
+msgstr "“Aggiungi alla coda” salta i brani già in attesa nella coda, e “Riproduci come successivo” li sposta in cima invece di aggiungerli due volte."
+
+msgid "Clicking a song keeps the queue"
+msgstr "Fare clic su un brano mantiene la coda"
+
+msgid "A song you click in a list plays at once, put in after the one playing, and the rest of the queue stays as it was."
+msgstr "Il brano su cui fai clic in un elenco viene riprodotto subito, inserito dopo quello in corso, e il resto della coda rimane invariato."
+
+msgid "Already in the queue"
+msgstr "Già in coda"
+
+msgid "Start page"
+msgstr "Pagina iniziale"
+
+msgid "The page Lily opens on."
+msgstr "La pagina con cui si apre Lily."
+
+msgid "Keep screen on"
+msgstr "Tieni lo schermo acceso"
+
+msgid "While music plays with the full player or lyrics open. Not in Battery Saver."
+msgstr "Mentre la musica è in riproduzione con il player completo o il testo aperto. Non con il Risparmio batteria."
+
+msgid "Never"
+msgstr "Mai"
+
+msgid "Both"
+msgstr "Entrambi"
+
+msgid "Custom…"
+msgstr "Personalizzato…"
+
+msgid "Turn off ({} hr left)"
+msgstr "Disattiva (mancano {} h)"
+
+msgid "Turn off ({} hr {} min left)"
+msgstr "Disattiva (mancano {} h {} min)"
+
+msgid "Hours"
+msgstr "Ore"
+
+msgid "Minutes"
+msgstr "Minuti"
+
+msgid "Start"
+msgstr "Avvia"
+
+msgid "Up to 12 hours"
+msgstr "Fino a 12 ore"
+
+msgid "Search settings"
+msgstr "Cerca nelle impostazioni"
+
+msgid "Saves your settings, and anything you tick, to a file, or restores them from one. Sign-ins and the proxy stay out of it."
+msgstr "Salva le impostazioni e tutto ciò che selezioni in un file, oppure le ripristina da un file. Gli accessi e il proxy restano esclusi."
+
+msgid "Replay stats"
+msgstr "Statistiche di Replay"
+
+msgid "Lyrics picked by hand"
+msgstr "Testi scelti a mano"
+
+msgid "Versions picked by hand"
+msgstr "Versioni scelte a mano"
+
+msgid "Where episodes were left"
+msgstr "Punto in cui erano rimaste le puntate"
+
+msgid "Restore settings?"
+msgstr "Ripristinare le impostazioni?"
+
+msgid "Your settings will change to the backup's. Any it doesn't have stay as they are."
+msgstr "Le tue impostazioni cambieranno con quelle del backup. Quelle non presenti nel backup resteranno così come sono."
+
+msgid "Your settings will change to the backup's. Any it doesn't have stay as they are. Replaced with the backup's too: {}."
+msgstr "Le tue impostazioni cambieranno con quelle del backup. Quelle non presenti nel backup resteranno così come sono. Sostituiti anche dal backup: {}."
+
+msgid "This backup has no settings this version of Lily can use."
+msgstr "Questo backup non contiene impostazioni utilizzabili da questa versione di Lily."
+
+msgid "Love liked songs on Last.fm"
+msgstr "Aggiungi ai preferiti di Last.fm i brani con Mi piace"
+
+msgid "Liking a song loves it on Last.fm, and removing the like unloves it."
+msgstr "Mettere Mi piace a un brano lo aggiunge ai preferiti su Last.fm; togliere Mi piace lo rimuove."
+
+msgid "Scrobble after"
+msgstr "Scrobbling dopo"
+
+msgid "How much of a song must play before it's scrobbled. Four minutes is always enough."
+msgstr "Quanto di un brano deve essere riprodotto prima di inviare lo scrobble. Quattro minuti bastano sempre."
+
+msgid "Find on this page"
+msgstr "Cerca in questa pagina"
+
+msgid "Export as M3U8"
+msgstr "Esporta come M3U8"
+
+msgid "Playlist files"
+msgstr "File playlist"
+
+msgid "M3U8 playlist"
+msgstr "Playlist M3U8"
+
+msgid "Couldn't download"
+msgstr "Download non riuscito"
+
+msgid "Refused by YouTube"
+msgstr "Rifiutato da YouTube"
+
+msgid "YouTube sent no audio"
+msgstr "YouTube non ha inviato audio"
+
+msgid "Damaged file"
+msgstr "File danneggiato"
+
+msgid "Not available"
+msgstr "Non disponibile"
+
+msgid "Needs sign-in"
+msgstr "Accesso richiesto"
+
+msgid "Not enough space"
+msgstr "Spazio insufficiente"
+
+msgid "Something went wrong"
+msgstr "Qualcosa è andato storto"
+
+msgid "There's no room to download more songs. Free some space and try again."
+msgstr "Non c’è abbastanza spazio per scaricare altri brani. Libera un po’ di spazio e riprova."
+
+msgid "Retry all"
+msgstr "Riprova tutti"
+
+msgid "Retry download"
+msgstr "Riprova download"
+
+msgid "Clear, try again later"
+msgstr "Cancella, riprova più tardi"
+
+msgid "Remove from saved"
+msgstr "Rimuovi dai salvati"
+
+msgid "Remove from Listen again"
+msgstr "Rimuovi da Ascolta di nuovo"
+
+msgid "Removed from Listen again"
+msgstr "Rimosso da Ascolta di nuovo"
+
+msgid "Hidden from Listen again"
+msgstr "Nascosti da Ascolta di nuovo"
+
+msgid "Cards you remove from Listen again stay off Home until you restore them."
+msgstr "Le schede che rimuovi da Ascolta di nuovo restano fuori dalla Home finché non le ripristini."
+
+msgid "Cards you remove from Listen again stay off Home. Restore one here to bring it back."
+msgstr "Le schede che rimuovi da Ascolta di nuovo restano fuori dalla Home. Ripristinane una qui per farla tornare."
+
+msgid "Restore {}"
+msgstr "Ripristina {}"

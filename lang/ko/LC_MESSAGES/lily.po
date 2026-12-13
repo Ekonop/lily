@@ -651,9 +651,6 @@ msgstr "새 버전을 백그라운드에서 받아 Lily를 종료할 때 설치�
 msgid "Settings backup"
 msgstr "설정 백업"
 
-msgid "Saves your settings to a file, or restores them from one. Sign-ins and the proxy stay out of it."
-msgstr "설정을 파일로 저장하거나 파일에서 복원합니다. 로그인 정보와 프록시는 포함되지 않습니다."
-
 msgid "Back up"
 msgstr "백업"
 
@@ -1168,6 +1165,9 @@ msgstr "설정을 백업할 수 없습니다: {}"
 msgid "Settings restored"
 msgstr "설정 복원됨"
 
+msgid "Couldn't restore the backup"
+msgstr "백업을 복원할 수 없습니다"
+
 msgid "{} GB"
 msgstr "{}GB"
 
@@ -1425,9 +1425,6 @@ msgstr "설명"
 msgid "Couldn't change the playlist's description: {}"
 msgstr "플레이리스트 설명을 변경할 수 없습니다: {}"
 
-msgid "Find in songs"
-msgstr "노래에서 찾기"
-
 msgid "Default"
 msgstr "기본"
 
@@ -1570,9 +1567,6 @@ msgstr[0] "{n}곡 다운로드 중"
 
 msgid "Downloads are ready to play offline"
 msgstr "다운로드한 항목을 오프라인으로 재생할 수 있습니다"
-
-msgid "Couldn't download “{}”: {}"
-msgstr "‘{}’을(를) 다운로드할 수 없습니다: {}"
 
 msgid "Offline"
 msgstr "오프라인"
@@ -2947,3 +2941,372 @@ msgstr "곡"
 
 msgid "Status display"
 msgstr "상태 표시"
+
+msgid "Stats for nerds"
+msgstr "전문가용 통계"
+
+msgid "Shows stats for nerds"
+msgstr "전문가용 통계를 표시합니다"
+
+msgid "Stats copied"
+msgstr "통계 복사됨"
+
+msgid "Codec"
+msgstr "코덱"
+
+msgid "Bitrate"
+msgstr "비트레이트"
+
+msgid "{} kbps"
+msgstr "{} kbps"
+
+msgid "Sample rate"
+msgstr "샘플레이트"
+
+msgid "Bit depth"
+msgstr "비트 심도"
+
+msgid "{}-bit"
+msgstr "{}비트"
+
+msgid "Channels"
+msgstr "채널"
+
+msgid "File size"
+msgstr "파일 크기"
+
+msgid "{} KB"
+msgstr "{}KB"
+
+msgid "Client"
+msgstr "클라이언트"
+
+msgid "Premium"
+msgstr "Premium"
+
+msgid "Yes"
+msgstr "예"
+
+msgid "No"
+msgstr "아니요"
+
+msgid "Streaming"
+msgstr "스트리밍"
+
+msgid "Cached copy"
+msgstr "캐시된 사본"
+
+msgid "Your file"
+msgstr "내 파일"
+
+msgid "Loudness"
+msgstr "라우드니스"
+
+msgid "Normalisation"
+msgstr "정규화"
+
+msgid "Output"
+msgstr "출력"
+
+msgid "Output sample rate"
+msgstr "출력 샘플레이트"
+
+msgid "Fill in censored words"
+msgstr "검열된 단어 채우기"
+
+msgid "Fills in words shown with asterisks, such as f**k, from another lyrics site with the same lines."
+msgstr "f**k처럼 별표로 가려진 단어를 같은 가사가 있는 다른 가사 사이트에서 가져와 채웁니다."
+
+msgid "Search for lyrics"
+msgstr "가사 검색"
+
+msgid "No lyrics found"
+msgstr "가사를 찾을 수 없음"
+
+msgid "Synced"
+msgstr "싱크"
+
+msgid "Plain"
+msgstr "일반"
+
+msgid "Couldn't search for lyrics: {}"
+msgstr "가사를 검색할 수 없습니다: {}"
+
+msgid "Downloaded"
+msgstr "다운로드됨"
+
+msgid "YouTube captions"
+msgstr "YouTube 자막"
+
+msgid "the site is busy, so left alone a while"
+msgstr "사이트가 혼잡해 잠시 요청을 쉬고 있습니다"
+
+msgid "the answer was far too large"
+msgstr "응답이 너무 큽니다"
+
+msgid "Cast"
+msgstr "Cast"
+
+msgid "Stop casting to {}"
+msgstr "{}에 캐스트 중지"
+
+msgid "Looking for Cast devices on this network…"
+msgstr "이 네트워크에서 Cast 기기를 찾는 중…"
+
+msgid "Couldn't reach the Cast device."
+msgstr "Cast 기기에 연결할 수 없습니다."
+
+msgid "The Cast device didn't open its player."
+msgstr "Cast 기기에서 플레이어가 열리지 않았습니다."
+
+msgid "Cast devices can't play this song's stream."
+msgstr "Cast 기기에서는 이 노래의 스트림을 재생할 수 없습니다."
+
+msgid "Couldn't cast to {}: {}"
+msgstr "{}에 캐스트할 수 없습니다: {}"
+
+msgid "Lost the Cast device, so the song is paused here."
+msgstr "Cast 기기와 연결이 끊겨 이 기기에서 노래를 일시 정지했습니다."
+
+msgid "The Cast device couldn't play it."
+msgstr "Cast 기기에서 재생할 수 없었습니다."
+
+msgid "Skipped “{}” on the Cast device: {}"
+msgstr "Cast 기기에서 ‘{}’ 항목을 건너뛰었습니다: {}"
+
+msgid "Switch to your own channel to upload songs."
+msgstr "노래를 업로드하려면 본인 채널로 전환하십시오."
+
+msgid "That channel isn't available, so Lily went back to your main one."
+msgstr "해당 채널을 사용할 수 없어 본인 기본 채널로 돌아왔습니다."
+
+msgid "YouTube doesn't take plays from here for a brand channel, so its history isn't changed."
+msgstr "YouTube는 브랜드 채널의 재생을 여기에서 받지 않으므로 해당 기록은 변경되지 않습니다."
+
+msgid "Channel"
+msgstr "채널"
+
+msgid "Your library, playlists and likes are this channel's."
+msgstr "보관함, 플레이리스트, 좋아요는 이 채널의 것입니다."
+
+msgid "Add account"
+msgstr "계정 추가"
+
+msgid "Sign in to another Google account to switch between them here."
+msgstr "다른 Google 계정에 로그인하면 여기에서 계정을 전환할 수 있습니다."
+
+msgid "another account"
+msgstr "다른 계정"
+
+msgid "Switch"
+msgstr "전환"
+
+msgid "Switch to {}"
+msgstr "{}(으)로 전환"
+
+msgid "Today"
+msgstr "오늘"
+
+msgid "Yesterday"
+msgstr "어제"
+
+msgid "This week"
+msgstr "이번 주"
+
+msgid "Last week"
+msgstr "지난주"
+
+msgid "Top songs aren't kept this far back, so only time listened shows here."
+msgstr "인기곡은 이렇게 오래전까지 보관되지 않아 여기에는 감상 시간만 표시됩니다."
+
+msgid "Choose dates"
+msgstr "날짜 선택"
+
+msgid "From"
+msgstr "시작일"
+
+msgid "To"
+msgstr "종료일"
+
+msgid "Show"
+msgstr "보기"
+
+msgid "Previous month"
+msgstr "이전 달"
+
+msgid "Next month"
+msgstr "다음 달"
+
+msgid "You and this artist"
+msgstr "나와 이 아티스트"
+
+msgid "#{} of your artists"
+msgstr "내 아티스트 중 {}위"
+
+msgid "Your most played"
+msgstr "가장 많이 재생한 곡"
+
+msgid "Avoid duplicates in the queue"
+msgstr "대기 목록 중복 방지"
+
+msgid "Add to queue skips songs already waiting in the queue, and Play next moves them up rather than adding them twice."
+msgstr "‘대기 목록에 추가’는 대기 목록에 이미 있는 노래를 건너뛰며, ‘바로 다음에 재생’은 중복 추가하지 않고 앞으로 이동합니다."
+
+msgid "Clicking a song keeps the queue"
+msgstr "노래 클릭 시 대기 목록 유지"
+
+msgid "A song you click in a list plays at once, put in after the one playing, and the rest of the queue stays as it was."
+msgstr "목록에서 클릭한 노래가 현재 재생 중인 노래 바로 다음에 추가되어 즉시 재생되며, 나머지 대기 목록은 그대로 유지됩니다."
+
+msgid "Already in the queue"
+msgstr "이미 대기 목록에 있습니다"
+
+msgid "Start page"
+msgstr "시작 페이지"
+
+msgid "The page Lily opens on."
+msgstr "Lily를 열 때 표시되는 페이지입니다."
+
+msgid "Keep screen on"
+msgstr "화면 켜짐 유지"
+
+msgid "While music plays with the full player or lyrics open. Not in Battery Saver."
+msgstr "전체 플레이어나 가사가 열린 상태로 음악이 재생되는 동안 화면을 켠 상태로 유지합니다. 배터리 절약 모드에서는 작동하지 않습니다."
+
+msgid "Never"
+msgstr "안 함"
+
+msgid "Both"
+msgstr "둘 다"
+
+msgid "Custom…"
+msgstr "사용자 설정…"
+
+msgid "Turn off ({} hr left)"
+msgstr "끄기({}시간 남음)"
+
+msgid "Turn off ({} hr {} min left)"
+msgstr "끄기({}시간 {}분 남음)"
+
+msgid "Hours"
+msgstr "시간"
+
+msgid "Minutes"
+msgstr "분"
+
+msgid "Start"
+msgstr "시작"
+
+msgid "Up to 12 hours"
+msgstr "최대 12시간"
+
+msgid "Search settings"
+msgstr "설정 검색"
+
+msgid "Saves your settings, and anything you tick, to a file, or restores them from one. Sign-ins and the proxy stay out of it."
+msgstr "설정과 선택한 항목을 파일로 저장하거나 파일에서 복원합니다. 로그인 정보와 프록시는 포함되지 않습니다."
+
+msgid "Replay stats"
+msgstr "리플레이 통계"
+
+msgid "Lyrics picked by hand"
+msgstr "직접 선택한 가사"
+
+msgid "Versions picked by hand"
+msgstr "직접 선택한 버전"
+
+msgid "Where episodes were left"
+msgstr "에피소드 재생 위치"
+
+msgid "Restore settings?"
+msgstr "설정을 복원하시겠습니까?"
+
+msgid "Your settings will change to the backup's. Any it doesn't have stay as they are."
+msgstr "설정이 백업의 내용으로 바뀝니다. 백업에 없는 설정은 그대로 유지됩니다."
+
+msgid "Your settings will change to the backup's. Any it doesn't have stay as they are. Replaced with the backup's too: {}."
+msgstr "설정이 백업의 내용으로 바뀝니다. 백업에 없는 설정은 그대로 유지됩니다. 백업으로 함께 교체되는 항목: {}."
+
+msgid "This backup has no settings this version of Lily can use."
+msgstr "이 백업에는 현재 버전의 Lily에서 사용할 수 있는 설정이 없습니다."
+
+msgid "Love liked songs on Last.fm"
+msgstr "좋아요 표시한 노래를 Last.fm에서 즐겨찾기"
+
+msgid "Liking a song loves it on Last.fm, and removing the like unloves it."
+msgstr "노래에 좋아요를 표시하면 Last.fm에서도 즐겨찾기(Love)로 표시되며, 좋아요를 취소하면 해제됩니다."
+
+msgid "Scrobble after"
+msgstr "스크로블 기준"
+
+msgid "How much of a song must play before it's scrobbled. Four minutes is always enough."
+msgstr "스크로블되기 전에 재생해야 하는 노래 비율입니다. 4분 이상 재생되면 항상 스크로블됩니다."
+
+msgid "Find on this page"
+msgstr "이 페이지에서 찾기"
+
+msgid "Export as M3U8"
+msgstr "M3U8로 내보내기"
+
+msgid "Playlist files"
+msgstr "플레이리스트 파일"
+
+msgid "M3U8 playlist"
+msgstr "M3U8 플레이리스트"
+
+msgid "Couldn't download"
+msgstr "다운로드할 수 없음"
+
+msgid "Refused by YouTube"
+msgstr "YouTube에서 거부됨"
+
+msgid "YouTube sent no audio"
+msgstr "YouTube에서 오디오를 보내지 않음"
+
+msgid "Damaged file"
+msgstr "손상된 파일"
+
+msgid "Not available"
+msgstr "사용할 수 없음"
+
+msgid "Needs sign-in"
+msgstr "로그인 필요"
+
+msgid "Not enough space"
+msgstr "저장 공간 부족"
+
+msgid "Something went wrong"
+msgstr "문제가 발생했습니다"
+
+msgid "There's no room to download more songs. Free some space and try again."
+msgstr "노래를 더 다운로드할 저장 공간이 부족합니다. 공간을 확보한 후 다시 시도하십시오."
+
+msgid "Retry all"
+msgstr "모두 다시 시도"
+
+msgid "Retry download"
+msgstr "다운로드 다시 시도"
+
+msgid "Clear, try again later"
+msgstr "지우고 나중에 다시 시도"
+
+msgid "Remove from saved"
+msgstr "저장된 항목에서 제거"
+
+msgid "Remove from Listen again"
+msgstr "다시 듣기에서 제거"
+
+msgid "Removed from Listen again"
+msgstr "다시 듣기에서 제거됨"
+
+msgid "Hidden from Listen again"
+msgstr "다시 듣기에서 숨긴 항목"
+
+msgid "Cards you remove from Listen again stay off Home until you restore them."
+msgstr "다시 듣기에서 제거한 카드는 복원할 때까지 홈에 표시되지 않습니다."
+
+msgid "Cards you remove from Listen again stay off Home. Restore one here to bring it back."
+msgstr "다시 듣기에서 제거한 카드는 홈에 표시되지 않습니다. 여기에서 복원하면 다시 표시됩니다."
+
+msgid "Restore {}"
+msgstr "{} 복원"

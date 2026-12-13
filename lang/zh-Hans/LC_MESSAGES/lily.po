@@ -651,9 +651,6 @@ msgstr "在后台获取新版本，并在你退出 Lily 时安装。使用按流
 msgid "Settings backup"
 msgstr "设置备份"
 
-msgid "Saves your settings to a file, or restores them from one. Sign-ins and the proxy stay out of it."
-msgstr "将你的设置保存到文件，或从文件恢复。登录信息和代理不包含在内。"
-
 msgid "Back up"
 msgstr "备份"
 
@@ -1168,6 +1165,9 @@ msgstr "无法备份设置：{}"
 msgid "Settings restored"
 msgstr "设置已恢复"
 
+msgid "Couldn't restore the backup"
+msgstr "无法恢复备份"
+
 msgid "{} GB"
 msgstr "{} GB"
 
@@ -1425,9 +1425,6 @@ msgstr "简介"
 msgid "Couldn't change the playlist's description: {}"
 msgstr "无法更改播放列表简介：{}"
 
-msgid "Find in songs"
-msgstr "在歌曲中查找"
-
 msgid "Default"
 msgstr "默认"
 
@@ -1570,9 +1567,6 @@ msgstr[0] "正在下载 {n} 首歌曲"
 
 msgid "Downloads are ready to play offline"
 msgstr "下载内容已可离线播放"
-
-msgid "Couldn't download “{}”: {}"
-msgstr "无法下载“{}”：{}"
 
 msgid "Offline"
 msgstr "离线"
@@ -2947,3 +2941,372 @@ msgstr "歌曲"
 
 msgid "Status display"
 msgstr "状态显示"
+
+msgid "Stats for nerds"
+msgstr "详细统计信息"
+
+msgid "Shows stats for nerds"
+msgstr "显示详细统计信息"
+
+msgid "Stats copied"
+msgstr "统计信息已复制"
+
+msgid "Codec"
+msgstr "编解码器"
+
+msgid "Bitrate"
+msgstr "比特率"
+
+msgid "{} kbps"
+msgstr "{} kbps"
+
+msgid "Sample rate"
+msgstr "采样率"
+
+msgid "Bit depth"
+msgstr "位深度"
+
+msgid "{}-bit"
+msgstr "{} 位"
+
+msgid "Channels"
+msgstr "声道"
+
+msgid "File size"
+msgstr "文件大小"
+
+msgid "{} KB"
+msgstr "{} KB"
+
+msgid "Client"
+msgstr "客户端"
+
+msgid "Premium"
+msgstr "Premium"
+
+msgid "Yes"
+msgstr "是"
+
+msgid "No"
+msgstr "否"
+
+msgid "Streaming"
+msgstr "流式播放"
+
+msgid "Cached copy"
+msgstr "缓存副本"
+
+msgid "Your file"
+msgstr "你的文件"
+
+msgid "Loudness"
+msgstr "响度"
+
+msgid "Normalisation"
+msgstr "标准化"
+
+msgid "Output"
+msgstr "输出"
+
+msgid "Output sample rate"
+msgstr "输出采样率"
+
+msgid "Fill in censored words"
+msgstr "补全被屏蔽的词"
+
+msgid "Fills in words shown with asterisks, such as f**k, from another lyrics site with the same lines."
+msgstr "从歌词行相同的另一个歌词网站补全用星号显示的词，例如 f**k。"
+
+msgid "Search for lyrics"
+msgstr "搜索歌词"
+
+msgid "No lyrics found"
+msgstr "未找到歌词"
+
+msgid "Synced"
+msgstr "同步"
+
+msgid "Plain"
+msgstr "纯文本"
+
+msgid "Couldn't search for lyrics: {}"
+msgstr "无法搜索歌词：{}"
+
+msgid "Downloaded"
+msgstr "已下载"
+
+msgid "YouTube captions"
+msgstr "YouTube 字幕"
+
+msgid "the site is busy, so left alone a while"
+msgstr "站点繁忙，暂缓请求一段时间"
+
+msgid "the answer was far too large"
+msgstr "响应内容过大"
+
+msgid "Cast"
+msgstr "Cast"
+
+msgid "Stop casting to {}"
+msgstr "停止投放到 {}"
+
+msgid "Looking for Cast devices on this network…"
+msgstr "正在此网络中查找 Cast 设备…"
+
+msgid "Couldn't reach the Cast device."
+msgstr "无法连接 Cast 设备。"
+
+msgid "The Cast device didn't open its player."
+msgstr "Cast 设备未打开播放器。"
+
+msgid "Cast devices can't play this song's stream."
+msgstr "Cast 设备无法播放这首歌曲的音频流。"
+
+msgid "Couldn't cast to {}: {}"
+msgstr "无法投放到 {}：{}"
+
+msgid "Lost the Cast device, so the song is paused here."
+msgstr "与 Cast 设备的连接已断开，歌曲已在本机暂停。"
+
+msgid "The Cast device couldn't play it."
+msgstr "Cast 设备无法播放。"
+
+msgid "Skipped “{}” on the Cast device: {}"
+msgstr "已在 Cast 设备上跳过“{}”：{}"
+
+msgid "Switch to your own channel to upload songs."
+msgstr "切换到你自己的频道后即可上传歌曲。"
+
+msgid "That channel isn't available, so Lily went back to your main one."
+msgstr "该频道不可用，Lily 已切换回你的主频道。"
+
+msgid "YouTube doesn't take plays from here for a brand channel, so its history isn't changed."
+msgstr "YouTube 不接受从这里为品牌频道记录的播放，因此其历史记录不会改变。"
+
+msgid "Channel"
+msgstr "频道"
+
+msgid "Your library, playlists and likes are this channel's."
+msgstr "你的资料库、播放列表和喜爱的内容都属于此频道。"
+
+msgid "Add account"
+msgstr "添加账户"
+
+msgid "Sign in to another Google account to switch between them here."
+msgstr "登录另一个 Google 账户，即可在此切换。"
+
+msgid "another account"
+msgstr "另一个账户"
+
+msgid "Switch"
+msgstr "切换"
+
+msgid "Switch to {}"
+msgstr "切换到 {}"
+
+msgid "Today"
+msgstr "今天"
+
+msgid "Yesterday"
+msgstr "昨天"
+
+msgid "This week"
+msgstr "本周"
+
+msgid "Last week"
+msgstr "上周"
+
+msgid "Top songs aren't kept this far back, so only time listened shows here."
+msgstr "热门歌曲不会保留这么久，因此这里只显示收听时长。"
+
+msgid "Choose dates"
+msgstr "选择日期"
+
+msgid "From"
+msgstr "开始日期"
+
+msgid "To"
+msgstr "结束日期"
+
+msgid "Show"
+msgstr "显示"
+
+msgid "Previous month"
+msgstr "上个月"
+
+msgid "Next month"
+msgstr "下个月"
+
+msgid "You and this artist"
+msgstr "你与这位艺人"
+
+msgid "#{} of your artists"
+msgstr "在你的艺人中排名第 {}"
+
+msgid "Your most played"
+msgstr "你最常播放的歌曲"
+
+msgid "Avoid duplicates in the queue"
+msgstr "避免队列中出现重复歌曲"
+
+msgid "Add to queue skips songs already waiting in the queue, and Play next moves them up rather than adding them twice."
+msgstr "“添加到队列”会跳过已在队列中等待的歌曲，“插播”会将其提前，而不是重复添加。"
+
+msgid "Clicking a song keeps the queue"
+msgstr "点击歌曲时保留队列"
+
+msgid "A song you click in a list plays at once, put in after the one playing, and the rest of the queue stays as it was."
+msgstr "在列表中点击的歌曲会插入到当前播放歌曲之后并立即播放，队列中的其余歌曲保持不变。"
+
+msgid "Already in the queue"
+msgstr "已在队列中"
+
+msgid "Start page"
+msgstr "启动页"
+
+msgid "The page Lily opens on."
+msgstr "打开 Lily 时显示的页面。"
+
+msgid "Keep screen on"
+msgstr "保持屏幕常亮"
+
+msgid "While music plays with the full player or lyrics open. Not in Battery Saver."
+msgstr "打开完整播放器或歌词并播放音乐时保持屏幕常亮。开启节电模式时不会生效。"
+
+msgid "Never"
+msgstr "从不"
+
+msgid "Both"
+msgstr "两者均启用"
+
+msgid "Custom…"
+msgstr "自定义…"
+
+msgid "Turn off ({} hr left)"
+msgstr "关闭（剩余 {} 小时）"
+
+msgid "Turn off ({} hr {} min left)"
+msgstr "关闭（剩余 {} 小时 {} 分钟）"
+
+msgid "Hours"
+msgstr "小时"
+
+msgid "Minutes"
+msgstr "分钟"
+
+msgid "Start"
+msgstr "开始"
+
+msgid "Up to 12 hours"
+msgstr "最长 12 小时"
+
+msgid "Search settings"
+msgstr "搜索设置"
+
+msgid "Saves your settings, and anything you tick, to a file, or restores them from one. Sign-ins and the proxy stay out of it."
+msgstr "将你的设置以及勾选的内容保存到文件，或从文件恢复。登录信息和代理不包含在内。"
+
+msgid "Replay stats"
+msgstr "音乐回忆统计"
+
+msgid "Lyrics picked by hand"
+msgstr "手动选择的歌词"
+
+msgid "Versions picked by hand"
+msgstr "手动选择的版本"
+
+msgid "Where episodes were left"
+msgstr "单集播放进度"
+
+msgid "Restore settings?"
+msgstr "要恢复设置吗？"
+
+msgid "Your settings will change to the backup's. Any it doesn't have stay as they are."
+msgstr "你的设置将替换为备份中的设置，备份中未包含的设置将保持不变。"
+
+msgid "Your settings will change to the backup's. Any it doesn't have stay as they are. Replaced with the backup's too: {}."
+msgstr "你的设置将替换为备份中的设置，备份中未包含的设置将保持不变。以下内容也将替换为备份中的数据：{}。"
+
+msgid "This backup has no settings this version of Lily can use."
+msgstr "此备份中没有当前版本的 Lily 可以使用的设置。"
+
+msgid "Love liked songs on Last.fm"
+msgstr "将赞过的歌曲同步到 Last.fm 喜爱"
+
+msgid "Liking a song loves it on Last.fm, and removing the like unloves it."
+msgstr "给歌曲点赞时会在 Last.fm 上标为喜爱，取消点赞时也会一并取消。"
+
+msgid "Scrobble after"
+msgstr "记录播放阈值"
+
+msgid "How much of a song must play before it's scrobbled. Four minutes is always enough."
+msgstr "歌曲播放达到多少进度后才记录收听。播放满 4 分钟后始终会记录。"
+
+msgid "Find on this page"
+msgstr "在此页面中查找"
+
+msgid "Export as M3U8"
+msgstr "导出为 M3U8"
+
+msgid "Playlist files"
+msgstr "播放列表文件"
+
+msgid "M3U8 playlist"
+msgstr "M3U8 播放列表"
+
+msgid "Couldn't download"
+msgstr "无法下载"
+
+msgid "Refused by YouTube"
+msgstr "YouTube 已拒绝"
+
+msgid "YouTube sent no audio"
+msgstr "YouTube 未返回音频"
+
+msgid "Damaged file"
+msgstr "文件已损坏"
+
+msgid "Not available"
+msgstr "不可用"
+
+msgid "Needs sign-in"
+msgstr "需要登录"
+
+msgid "Not enough space"
+msgstr "储存空间不足"
+
+msgid "Something went wrong"
+msgstr "出了点问题"
+
+msgid "There's no room to download more songs. Free some space and try again."
+msgstr "储存空间不足，无法下载更多歌曲。请释放一些空间后重试。"
+
+msgid "Retry all"
+msgstr "全部重试"
+
+msgid "Retry download"
+msgstr "重试下载"
+
+msgid "Clear, try again later"
+msgstr "清除，稍后再试"
+
+msgid "Remove from saved"
+msgstr "从已保存中移除"
+
+msgid "Remove from Listen again"
+msgstr "从“再次收听”中移除"
+
+msgid "Removed from Listen again"
+msgstr "已从“再次收听”中移除"
+
+msgid "Hidden from Listen again"
+msgstr "已从“再次收听”中隐藏"
+
+msgid "Cards you remove from Listen again stay off Home until you restore them."
+msgstr "从“再次收听”中移除的卡片不会再显示在主页，直到你将其恢复。"
+
+msgid "Cards you remove from Listen again stay off Home. Restore one here to bring it back."
+msgstr "从“再次收听”中移除的卡片不会再显示在主页。可在此处恢复以重新显示。"
+
+msgid "Restore {}"
+msgstr "恢复“{}”"

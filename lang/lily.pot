@@ -40,11 +40,12 @@ msgstr ""
 
 #: ui/dialogs/dialog.slint ui/dialogs/playlist-edit.slint
 #: ui/dialogs/playlist-import.slint ui/dialogs/settings.slint
-#: ui/dialogs/sign-in.slint
+#: ui/dialogs/sign-in.slint ui/dialogs/sleep-timer.slint
 msgid "Cancel"
 msgstr ""
 
-#: ui/dialogs/equaliser.slint ui/dialogs/settings.slint
+#: ui/dialogs/equaliser.slint ui/dialogs/settings.slint src/app/dialogs.rs
+#: src/app/settings_search.rs
 msgid "Equaliser"
 msgstr ""
 
@@ -64,7 +65,7 @@ msgstr ""
 msgid "Delete {}"
 msgstr ""
 
-#: ui/dialogs/equaliser.slint
+#: ui/dialogs/equaliser.slint src/app/dialogs.rs src/app/settings_search.rs
 msgid "Headphone correction"
 msgstr ""
 
@@ -72,7 +73,8 @@ msgstr ""
 msgid "AutoEq's correction for the headphones playing, on top of the bands below."
 msgstr ""
 
-#: ui/dialogs/equaliser.slint ui/dialogs/settings.slint
+#: ui/dialogs/equaliser.slint ui/dialogs/settings.slint src/app/dialogs.rs
+#: src/app/headphones.rs src/app/preferences.rs
 msgid "Off"
 msgstr ""
 
@@ -287,23 +289,24 @@ msgstr ""
 msgid "Settings"
 msgstr ""
 
-#: ui/dialogs/settings.slint src/app/palette.rs
+#: ui/dialogs/settings.slint src/app/palette.rs src/app/settings_search.rs
 msgid "Playback"
 msgstr ""
 
-#: ui/dialogs/settings.slint src/app/palette.rs
+#: ui/dialogs/settings.slint src/app/palette.rs src/app/settings_search.rs
 msgid "Sound"
 msgstr ""
 
 #: ui/dialogs/settings.slint ui/shell/sidebar.slint src/api/pages/uploads.rs
+#: src/app/settings_search.rs
 msgid "Library"
 msgstr ""
 
-#: ui/dialogs/settings.slint src/app/palette.rs
+#: ui/dialogs/settings.slint src/app/palette.rs src/app/settings_search.rs
 msgid "Appearance"
 msgstr ""
 
-#: ui/dialogs/settings.slint src/app/palette.rs
+#: ui/dialogs/settings.slint src/app/palette.rs src/app/settings_search.rs
 msgid "Account"
 msgstr ""
 
@@ -311,7 +314,7 @@ msgstr ""
 msgid "About"
 msgstr ""
 
-#: ui/dialogs/settings.slint
+#: ui/dialogs/settings.slint src/app/settings_search.rs
 msgid "Audio quality"
 msgstr ""
 
@@ -343,7 +346,7 @@ msgstr ""
 msgid "Same as usual"
 msgstr ""
 
-#: ui/dialogs/settings.slint
+#: ui/dialogs/settings.slint src/app/dialogs.rs src/app/settings_search.rs
 msgid "Speed"
 msgstr ""
 
@@ -355,7 +358,7 @@ msgstr ""
 msgid "Custom"
 msgstr ""
 
-#: ui/dialogs/settings.slint
+#: ui/dialogs/settings.slint src/app/settings_search.rs
 msgid "Automix"
 msgstr ""
 
@@ -363,7 +366,7 @@ msgstr ""
 msgid "Blends each track into the next as a DJ would: over a fade-out or a quiet intro, on the beat when tempos agree, one bass at a time. Tracks of an album played in order still run straight on."
 msgstr ""
 
-#: ui/dialogs/settings.slint
+#: ui/dialogs/settings.slint src/app/settings_search.rs
 msgid "Crossfade"
 msgstr ""
 
@@ -371,7 +374,7 @@ msgstr ""
 msgid "Fades each track into the next. Tracks of an album played in order still run straight on."
 msgstr ""
 
-#: ui/dialogs/settings.slint
+#: ui/dialogs/settings.slint src/app/settings_search.rs
 msgid "Fade on skip"
 msgstr ""
 
@@ -379,7 +382,7 @@ msgstr ""
 msgid "Blends briefly into the next or previous song, rather than cutting."
 msgstr ""
 
-#: ui/dialogs/settings.slint
+#: ui/dialogs/settings.slint src/app/settings_search.rs
 msgid "Autoplay"
 msgstr ""
 
@@ -387,7 +390,7 @@ msgstr ""
 msgid "Keeps playing similar music when the queue ends."
 msgstr ""
 
-#: ui/dialogs/settings.slint
+#: ui/dialogs/settings.slint src/app/settings_search.rs
 msgid "Radios"
 msgstr ""
 
@@ -403,7 +406,7 @@ msgstr ""
 msgid "Songs only"
 msgstr ""
 
-#: ui/dialogs/settings.slint
+#: ui/dialogs/settings.slint src/app/settings_search.rs
 msgid "Output device"
 msgstr ""
 
@@ -411,7 +414,7 @@ msgstr ""
 msgid "Change"
 msgstr ""
 
-#: ui/dialogs/settings.slint
+#: ui/dialogs/settings.slint src/app/settings_search.rs
 msgid "Pause when unplugged"
 msgstr ""
 
@@ -419,7 +422,7 @@ msgstr ""
 msgid "Pauses when the device playing is unplugged."
 msgstr ""
 
-#: ui/dialogs/settings.slint
+#: ui/dialogs/settings.slint src/app/settings_search.rs
 msgid "Normalise volume"
 msgstr ""
 
@@ -447,7 +450,7 @@ msgstr ""
 msgid "Adjust"
 msgstr ""
 
-#: ui/dialogs/settings.slint
+#: ui/dialogs/settings.slint src/app/dialogs.rs src/app/settings_search.rs
 msgid "Crossfeed"
 msgstr ""
 
@@ -455,7 +458,7 @@ msgstr ""
 msgid "For headphones: blends a little of each side into the other, as speakers do."
 msgstr ""
 
-#: ui/dialogs/settings.slint
+#: ui/dialogs/settings.slint src/app/dialogs.rs src/app/settings_search.rs
 msgid "Mono"
 msgstr ""
 
@@ -463,7 +466,7 @@ msgstr ""
 msgid "Both sides in each ear, for listening with one earbud."
 msgstr ""
 
-#: ui/dialogs/settings.slint
+#: ui/dialogs/settings.slint src/app/settings_search.rs
 msgid "Balance"
 msgstr ""
 
@@ -471,15 +474,15 @@ msgstr ""
 msgid "Centre"
 msgstr ""
 
-#: ui/dialogs/settings.slint
+#: ui/dialogs/settings.slint src/app/dialogs.rs
 msgid "Left {}%"
 msgstr ""
 
-#: ui/dialogs/settings.slint
+#: ui/dialogs/settings.slint src/app/dialogs.rs
 msgid "Right {}%"
 msgstr ""
 
-#: ui/dialogs/settings.slint
+#: ui/dialogs/settings.slint src/app/dialogs.rs src/app/settings_search.rs
 msgid "Reverb"
 msgstr ""
 
@@ -487,19 +490,19 @@ msgstr ""
 msgid "Plays the music as if in a room, a hall or a cathedral."
 msgstr ""
 
-#: ui/dialogs/settings.slint
+#: ui/dialogs/settings.slint src/app/dialogs.rs
 msgid "Room"
 msgstr ""
 
-#: ui/dialogs/settings.slint
+#: ui/dialogs/settings.slint src/app/dialogs.rs
 msgid "Hall"
 msgstr ""
 
-#: ui/dialogs/settings.slint
+#: ui/dialogs/settings.slint src/app/dialogs.rs
 msgid "Cathedral"
 msgstr ""
 
-#: ui/dialogs/settings.slint
+#: ui/dialogs/settings.slint src/app/settings_search.rs
 msgid "Reverb mix"
 msgstr ""
 
@@ -522,7 +525,7 @@ msgctxt "crossfeed"
 msgid "Strong"
 msgstr ""
 
-#: ui/dialogs/settings.slint
+#: ui/dialogs/settings.slint src/app/settings_search.rs
 msgid "Crossfade curve"
 msgstr ""
 
@@ -542,7 +545,7 @@ msgstr ""
 msgid "Smooth"
 msgstr ""
 
-#: ui/dialogs/settings.slint
+#: ui/dialogs/settings.slint src/app/settings_search.rs
 msgid "All caches"
 msgstr ""
 
@@ -550,11 +553,12 @@ msgstr ""
 msgid "Clear all"
 msgstr ""
 
-#: ui/dialogs/settings.slint
+#: ui/dialogs/settings.slint src/app/settings_search.rs
 msgid "Audio cache"
 msgstr ""
 
 #: ui/dialogs/settings.slint ui/shell/sidebar.slint src/app/library/offline.rs
+#: src/app/settings_search.rs
 msgid "Local files"
 msgstr ""
 
@@ -570,7 +574,7 @@ msgstr ""
 msgid "Add folder"
 msgstr ""
 
-#: ui/dialogs/settings.slint
+#: ui/dialogs/settings.slint src/app/settings_search.rs
 msgid "Block AI music"
 msgstr ""
 
@@ -578,7 +582,7 @@ msgstr ""
 msgid "Experimental. Leaves out songs by artists on a community list."
 msgstr ""
 
-#: ui/dialogs/settings.slint
+#: ui/dialogs/settings.slint src/app/settings_search.rs
 msgid "Blocked artists"
 msgstr ""
 
@@ -586,7 +590,7 @@ msgstr ""
 msgid "Their songs are left out of what plays unless you pick one yourself. Block an artist from a song's or artist's menu."
 msgstr ""
 
-#: ui/dialogs/settings.slint
+#: ui/dialogs/settings.slint src/app/settings_search.rs
 msgid "Theme"
 msgstr ""
 
@@ -606,7 +610,7 @@ msgstr ""
 msgid "System"
 msgstr ""
 
-#: ui/dialogs/settings.slint
+#: ui/dialogs/settings.slint src/app/settings_search.rs
 msgid "Accent colour"
 msgstr ""
 
@@ -614,7 +618,7 @@ msgstr ""
 msgid "Follows the artwork of the song playing."
 msgstr ""
 
-#: ui/dialogs/settings.slint
+#: ui/dialogs/settings.slint src/app/settings_search.rs
 msgid "Language"
 msgstr ""
 
@@ -626,7 +630,7 @@ msgstr ""
 msgid "Applies from Lily's next start."
 msgstr ""
 
-#: ui/dialogs/settings.slint
+#: ui/dialogs/settings.slint src/app/settings_search.rs
 msgid "Close to the system tray"
 msgstr ""
 
@@ -634,7 +638,7 @@ msgstr ""
 msgid "Closing the window keeps the music playing, with Lily's icon in the system tray to bring it back or quit."
 msgstr ""
 
-#: ui/dialogs/settings.slint
+#: ui/dialogs/settings.slint src/app/settings_search.rs
 msgid "Open at sign-in"
 msgstr ""
 
@@ -650,7 +654,7 @@ msgstr ""
 msgid "Start in the tray"
 msgstr ""
 
-#: ui/dialogs/settings.slint
+#: ui/dialogs/settings.slint src/app/settings_search.rs
 msgid "Song notifications"
 msgstr ""
 
@@ -658,7 +662,7 @@ msgstr ""
 msgid "A silent notification names each new song while Lily is out of sight."
 msgstr ""
 
-#: ui/dialogs/settings.slint
+#: ui/dialogs/settings.slint src/app/settings_search.rs
 msgid "Resume on open"
 msgstr ""
 
@@ -666,7 +670,7 @@ msgstr ""
 msgid "Opening Lily plays the last song from where it stopped."
 msgstr ""
 
-#: ui/dialogs/settings.slint
+#: ui/dialogs/settings.slint src/app/settings_search.rs
 msgid "Skip disliked songs"
 msgstr ""
 
@@ -674,7 +678,7 @@ msgstr ""
 msgid "Songs you've disliked are skipped when they come up, unless you play one yourself."
 msgstr ""
 
-#: ui/dialogs/settings.slint
+#: ui/dialogs/settings.slint src/app/settings_search.rs
 msgid "Lyrics timing"
 msgstr ""
 
@@ -686,7 +690,7 @@ msgstr ""
 msgid "{} s for every song, on top of its own timing."
 msgstr ""
 
-#: ui/dialogs/settings.slint
+#: ui/dialogs/settings.slint src/app/settings_search.rs
 msgid "Global shortcuts"
 msgstr ""
 
@@ -706,7 +710,7 @@ msgstr ""
 msgid "Keys for {}"
 msgstr ""
 
-#: ui/dialogs/settings.slint src/app/preferences.rs
+#: ui/dialogs/settings.slint src/app/preferences.rs src/app/settings_search.rs
 msgid "Animated artwork"
 msgstr ""
 
@@ -752,7 +756,7 @@ msgid "Sign in to see your library and history."
 msgstr ""
 
 #: ui/dialogs/settings.slint ui/shell/sidebar.slint src/api/pages/mod.rs
-#: src/app/session.rs
+#: src/app/session.rs src/app/settings_search.rs
 msgid "History"
 msgstr ""
 
@@ -772,7 +776,7 @@ msgstr ""
 msgid "{} s"
 msgstr ""
 
-#: ui/dialogs/settings.slint
+#: ui/dialogs/settings.slint src/app/settings_search.rs
 msgid "YouTube history"
 msgstr ""
 
@@ -780,7 +784,7 @@ msgstr ""
 msgid "Adds songs played here to your YouTube Music history, so your recommendations and Listen again reflect them."
 msgstr ""
 
-#: ui/dialogs/settings.slint
+#: ui/dialogs/settings.slint src/app/settings_search.rs
 msgid "Like and dislike buttons"
 msgstr ""
 
@@ -828,19 +832,19 @@ msgstr ""
 msgid "ListenBrainz user token"
 msgstr ""
 
-#: ui/dialogs/settings.slint
+#: ui/dialogs/settings.slint src/app/settings_search.rs
 msgid "Discord Rich Presence"
 msgstr ""
 
-#: ui/dialogs/settings.slint
+#: ui/dialogs/settings.slint src/app/settings_search.rs
 msgid "Proxy"
 msgstr ""
 
-#: ui/dialogs/settings.slint
+#: ui/dialogs/settings.slint src/app/settings_search.rs
 msgid "Proxy address"
 msgstr ""
 
-#: ui/dialogs/settings.slint
+#: ui/dialogs/settings.slint src/app/settings_search.rs
 msgid "Updates"
 msgstr ""
 
@@ -856,7 +860,7 @@ msgstr ""
 msgid "What's new in Lily {}"
 msgstr ""
 
-#: ui/dialogs/settings.slint
+#: ui/dialogs/settings.slint src/app/settings_search.rs
 msgid "Download updates automatically"
 msgstr ""
 
@@ -864,12 +868,8 @@ msgstr ""
 msgid "Gets a new version in the background and installs it when you quit Lily. Not on a metered connection or in Battery Saver."
 msgstr ""
 
-#: ui/dialogs/settings.slint
+#: ui/dialogs/settings.slint src/app/settings_search.rs
 msgid "Settings backup"
-msgstr ""
-
-#: ui/dialogs/settings.slint
-msgid "Saves your settings to a file, or restores them from one. Sign-ins and the proxy stay out of it."
 msgstr ""
 
 #: ui/dialogs/settings.slint
@@ -880,7 +880,7 @@ msgstr ""
 msgid "Restore"
 msgstr ""
 
-#: ui/dialogs/settings.slint
+#: ui/dialogs/settings.slint src/app/settings_search.rs
 msgid "Log"
 msgstr ""
 
@@ -941,8 +941,8 @@ msgstr ""
 msgid "Start radio"
 msgstr ""
 
-#: ui/page/cards.slint ui/page/track-row.slint ui/panel/queue.slint
-#: ui/shell/player-bar.slint
+#: ui/page/cards.slint ui/page/header.slint ui/page/track-row.slint
+#: ui/panel/queue.slint ui/shell/player-bar.slint
 msgid "Download"
 msgstr ""
 
@@ -1044,7 +1044,7 @@ msgstr ""
 msgid "Lyrics options"
 msgstr ""
 
-#: ui/panel/lyrics.slint
+#: ui/panel/lyrics.slint src/app/dialogs.rs
 msgid "Source"
 msgstr ""
 
@@ -1090,8 +1090,8 @@ msgstr ""
 msgid "Up next"
 msgstr ""
 
-#: ui/panel/side-panel.slint ui/shell/player-bar.slint src/app/palette.rs
-#: src/app/preferences.rs
+#: ui/dialogs/settings.slint ui/panel/side-panel.slint
+#: ui/shell/player-bar.slint src/app/palette.rs src/app/preferences.rs
 msgid "Lyrics"
 msgstr ""
 
@@ -1197,7 +1197,7 @@ msgstr ""
 msgid "Repeat"
 msgstr ""
 
-#: ui/shell/player-bar.slint src/app/palette.rs
+#: ui/dialogs/sleep-timer.slint ui/shell/player-bar.slint src/app/palette.rs
 msgid "Sleep timer"
 msgstr ""
 
@@ -1205,7 +1205,7 @@ msgstr ""
 msgid "Turn off sleep timer"
 msgstr ""
 
-#: ui/shell/player-bar.slint src/app/palette.rs
+#: ui/dialogs/settings.slint ui/shell/player-bar.slint src/app/palette.rs
 msgid "Full player"
 msgstr ""
 
@@ -1239,15 +1239,17 @@ msgstr ""
 msgid "Your Library"
 msgstr ""
 
-#: ui/shell/sidebar.slint ui/shell/top-bar.slint src/app/palette.rs
+#: ui/dialogs/settings.slint ui/shell/sidebar.slint ui/shell/top-bar.slint
+#: src/app/palette.rs
 msgid "Home"
 msgstr ""
 
-#: ui/shell/sidebar.slint src/app/palette.rs
+#: ui/dialogs/settings.slint ui/shell/sidebar.slint src/app/palette.rs
 msgid "Explore"
 msgstr ""
 
-#: ui/shell/sidebar.slint src/app/library/offline.rs src/platform/jump_list.rs
+#: ui/dialogs/settings.slint ui/shell/sidebar.slint src/app/library/offline.rs
+#: src/platform/jump_list.rs
 msgid "Downloads"
 msgstr ""
 
@@ -1328,7 +1330,7 @@ msgid "No internet connection"
 msgstr ""
 
 #: src/api/convert.rs src/api/model.rs src/api/pages/artist.rs
-#: src/api/pages/search.rs
+#: src/api/pages/search.rs src/app/browse/find.rs
 msgid "Albums"
 msgstr ""
 
@@ -1386,7 +1388,7 @@ msgstr ""
 msgid "Fresh finds, old favorites"
 msgstr ""
 
-#: src/api/import.rs src/settings/mod.rs
+#: src/api/import.rs src/settings/backup.rs
 msgid "Couldn't read the file: {}"
 msgstr ""
 
@@ -1407,6 +1409,7 @@ msgid "Artists"
 msgstr ""
 
 #: src/api/model.rs src/api/pages/mod.rs src/api/pages/search.rs
+#: src/app/browse/find.rs
 msgid "Playlists"
 msgstr ""
 
@@ -1507,7 +1510,7 @@ msgstr ""
 msgid "Other versions"
 msgstr ""
 
-#: src/api/pages/search.rs
+#: src/api/pages/search.rs src/app/browse/find.rs ui/dialogs/settings.slint
 msgid "No results for “{}”"
 msgstr ""
 
@@ -1615,6 +1618,10 @@ msgstr ""
 
 #: src/app/preferences.rs
 msgid "Settings restored"
+msgstr ""
+
+#: src/app/preferences.rs
+msgid "Couldn't restore the backup"
 msgstr ""
 
 #: src/app/preferences.rs
@@ -1833,7 +1840,7 @@ msgstr ""
 msgid "Music you upload to YouTube Music shows up here."
 msgstr ""
 
-#: src/app/browse/page.rs
+#: src/app/browse/find.rs src/app/browse/page.rs
 msgid "Pinned"
 msgstr ""
 
@@ -1961,10 +1968,6 @@ msgstr ""
 
 #: src/app/library/playlist_edit.rs
 msgid "Couldn't change the playlist's description: {}"
-msgstr ""
-
-#: ui/page/header.slint ui/shell/page-view.slint
-msgid "Find in songs"
 msgstr ""
 
 #: src/app/browse/page.rs
@@ -2159,11 +2162,7 @@ msgstr[1] ""
 msgid "Downloads are ready to play offline"
 msgstr ""
 
-#: src/app/library/offline.rs
-msgid "Couldn't download “{}”: {}"
-msgstr ""
-
-#: src/app/library/offline.rs
+#: src/app/library/offline.rs src/downloads.rs
 msgid "Offline"
 msgstr ""
 
@@ -2638,15 +2637,15 @@ msgstr ""
 msgid "From the artwork"
 msgstr ""
 
-#: src/settings/mod.rs
+#: src/settings/backup.rs
 msgid "This file is too large to be a settings backup."
 msgstr ""
 
-#: src/settings/mod.rs
+#: src/settings/backup.rs
 msgid "This file isn't a Lily settings backup."
 msgstr ""
 
-#: src/settings/mod.rs
+#: src/settings/backup.rs src/settings/mod.rs
 msgid "This backup is from a newer version of Lily."
 msgstr ""
 
@@ -2816,7 +2815,7 @@ msgstr ""
 msgid "Wrong lyrics"
 msgstr ""
 
-#: ui/dialogs/equaliser.slint
+#: ui/dialogs/equaliser.slint src/app/dialogs.rs
 msgid "+{} dB"
 msgstr ""
 
@@ -2832,7 +2831,7 @@ msgstr ""
 msgid "Adding…"
 msgstr ""
 
-#: ui/dialogs/settings.slint
+#: ui/dialogs/settings.slint src/app/settings_search.rs
 msgid "Albums first on artist pages"
 msgstr ""
 
@@ -2868,11 +2867,11 @@ msgstr ""
 msgid "Backup"
 msgstr ""
 
-#: ui/dialogs/settings.slint
+#: ui/dialogs/settings.slint src/app/settings_search.rs
 msgid "Beat detection"
 msgstr ""
 
-#: ui/dialogs/settings.slint
+#: ui/dialogs/settings.slint src/app/settings_search.rs
 msgid "Blocked songs"
 msgstr ""
 
@@ -2972,7 +2971,7 @@ msgstr ""
 msgid "Enter a Last.fm username"
 msgstr ""
 
-#: ui/dialogs/settings.slint
+#: ui/dialogs/settings.slint src/app/settings_search.rs
 msgid "Explicit songs"
 msgstr ""
 
@@ -3017,7 +3016,7 @@ msgstr ""
 msgid "Hide"
 msgstr ""
 
-#: ui/dialogs/settings.slint
+#: ui/dialogs/settings.slint src/app/settings_search.rs
 msgid "Hide podcasts"
 msgstr ""
 
@@ -3039,15 +3038,15 @@ msgstr[1] ""
 msgid "In a row so far"
 msgstr ""
 
-#: ui/dialogs/settings.slint
+#: ui/dialogs/settings.slint src/app/settings_search.rs
 msgid "Interaction reminders"
 msgstr ""
 
-#: ui/dialogs/settings.slint
+#: ui/dialogs/settings.slint src/app/settings_search.rs
 msgid "Intros"
 msgstr ""
 
-#: ui/dialogs/self-test.slint ui/dialogs/settings.slint
+#: ui/dialogs/self-test.slint ui/dialogs/settings.slint src/app/settings_search.rs
 msgid "Is playback working?"
 msgstr ""
 
@@ -3071,7 +3070,7 @@ msgstr ""
 msgid "Last.fm username"
 msgstr ""
 
-#: ui/dialogs/settings.slint
+#: ui/dialogs/settings.slint src/app/settings_search.rs
 msgid "Library layout"
 msgstr ""
 
@@ -3108,11 +3107,11 @@ msgstr ""
 msgid "Most around {}"
 msgstr ""
 
-#: src/app/preferences.rs ui/dialogs/settings.slint
+#: src/app/preferences.rs src/app/settings_search.rs ui/dialogs/settings.slint
 msgid "Music language"
 msgstr ""
 
-#: src/app/preferences.rs ui/dialogs/settings.slint
+#: src/app/preferences.rs src/app/settings_search.rs ui/dialogs/settings.slint
 msgid "Music region"
 msgstr ""
 
@@ -3136,7 +3135,7 @@ msgstr ""
 msgid "No regions match “{}”."
 msgstr ""
 
-#: ui/dialogs/settings.slint
+#: ui/dialogs/settings.slint src/app/settings_search.rs
 msgid "Non-music parts"
 msgstr ""
 
@@ -3160,7 +3159,7 @@ msgstr ""
 msgid "Opening animations and title cards in episodes."
 msgstr ""
 
-#: ui/dialogs/settings.slint
+#: ui/dialogs/settings.slint src/app/settings_search.rs
 msgid "Outros"
 msgstr ""
 
@@ -3168,7 +3167,7 @@ msgstr ""
 msgid "Paid promotions in podcast episodes."
 msgstr ""
 
-#: ui/dialogs/settings.slint
+#: ui/dialogs/settings.slint src/app/settings_search.rs
 msgid "Parts from SponsorBlock"
 msgstr ""
 
@@ -3184,7 +3183,8 @@ msgstr ""
 msgid "Player"
 msgstr ""
 
-#: src/app/library/local_library.rs
+#: src/app/browse/find.rs src/app/browse/page.rs src/app/library/local_library.rs
+#: src/settings/backup.rs ui/dialogs/settings.slint
 msgid "Playlists on this PC"
 msgstr ""
 
@@ -3253,6 +3253,7 @@ msgid_plural "Saved to {n} playlists"
 msgstr[0] ""
 msgstr[1] ""
 
+#: src/app/browse/actions.rs src/app/browse/find.rs src/app/browse/page.rs
 #: src/app/library/offline.rs
 msgid "Saved while playing"
 msgstr ""
@@ -3269,7 +3270,7 @@ msgstr ""
 msgid "Search regions"
 msgstr ""
 
-#: ui/dialogs/settings.slint
+#: ui/dialogs/settings.slint src/app/settings_search.rs
 msgid "Self-promotion"
 msgstr ""
 
@@ -3289,7 +3290,7 @@ msgstr ""
 msgid "Skip leaves songs YouTube marks explicit out of what plays unless you pick one yourself. Hide takes them off pages too."
 msgstr ""
 
-#: ui/dialogs/settings.slint
+#: ui/dialogs/settings.slint src/app/settings_search.rs
 msgid "Skip silence"
 msgstr ""
 
@@ -3301,7 +3302,7 @@ msgstr ""
 msgid "Song titles, artist names and descriptions from YouTube Music."
 msgstr ""
 
-#: ui/dialogs/settings.slint
+#: ui/dialogs/settings.slint src/app/settings_search.rs
 msgid "Sponsors"
 msgstr ""
 
@@ -3309,7 +3310,7 @@ msgstr ""
 msgid "Spotify or Google Takeout"
 msgstr ""
 
-#: ui/dialogs/settings.slint
+#: ui/dialogs/settings.slint src/app/dialogs.rs
 msgid "Stereo"
 msgstr ""
 
@@ -3517,7 +3518,7 @@ msgstr[1] ""
 msgid "{} Hz"
 msgstr ""
 
-#: ui/dialogs/equaliser.slint
+#: ui/dialogs/equaliser.slint src/app/dialogs.rs
 msgid "{} dB"
 msgstr ""
 
@@ -3611,7 +3612,7 @@ msgstr ""
 msgid "Everyone"
 msgstr ""
 
-#: ui/dialogs/folder-dialog.slint
+#: ui/dialogs/folder-dialog.slint ui/dialogs/playlist-picker.slint
 msgid "Filter playlists"
 msgstr ""
 
@@ -3623,7 +3624,7 @@ msgstr ""
 msgid "Folder name"
 msgstr ""
 
-#: src/app/browse/page.rs
+#: src/app/browse/find.rs src/app/browse/page.rs
 msgid "Folders"
 msgstr ""
 
@@ -3707,7 +3708,7 @@ msgstr ""
 msgid "No folders yet."
 msgstr ""
 
-#: ui/dialogs/folder-dialog.slint
+#: ui/dialogs/folder-dialog.slint ui/dialogs/playlist-picker.slint
 msgid "No matching playlists."
 msgstr ""
 
@@ -3739,7 +3740,8 @@ msgstr ""
 msgid "Playlist name"
 msgstr ""
 
-#: ui/shell/page-view.slint ui/shell/player-bar.slint src/app/palette.rs
+#: ui/dialogs/settings.slint ui/shell/page-view.slint ui/shell/player-bar.slint
+#: src/app/palette.rs
 msgid "Queue"
 msgstr ""
 
@@ -3895,7 +3897,7 @@ msgstr ""
 msgid "Couldn't upload the songs"
 msgstr ""
 
-#: ui/dialogs/settings.slint
+#: ui/dialogs/settings.slint src/app/settings_search.rs
 msgid "Play your own audio files"
 msgstr ""
 
@@ -3915,7 +3917,7 @@ msgstr ""
 msgid "Adds a button to open the song on YouTube Music."
 msgstr ""
 
-#: ui/dialogs/settings.slint
+#: ui/dialogs/settings.slint src/app/settings_search.rs
 msgid "Hide podcast episodes"
 msgstr ""
 
@@ -3927,11 +3929,11 @@ msgstr ""
 msgid "Keeps the track on your Discord status while paused for up to 10 minutes."
 msgstr ""
 
-#: ui/dialogs/settings.slint
+#: ui/dialogs/settings.slint src/app/settings_search.rs
 msgid "Show YouTube Music button"
 msgstr ""
 
-#: ui/dialogs/settings.slint
+#: ui/dialogs/settings.slint src/app/settings_search.rs
 msgid "Show when paused"
 msgstr ""
 
@@ -3955,6 +3957,499 @@ msgstr ""
 msgid "Song"
 msgstr ""
 
-#: ui/dialogs/settings.slint
+#: ui/dialogs/settings.slint src/app/settings_search.rs
 msgid "Status display"
+msgstr ""
+
+#: ui/dialogs/stats-for-nerds.slint src/app/palette.rs
+msgid "Stats for nerds"
+msgstr ""
+
+#: ui/shell/player-bar.slint
+msgid "Shows stats for nerds"
+msgstr ""
+
+#: src/app/dialogs.rs
+msgid "Stats copied"
+msgstr ""
+
+#: src/app/dialogs.rs
+msgid "Codec"
+msgstr ""
+
+#: src/app/dialogs.rs
+msgid "Bitrate"
+msgstr ""
+
+#: src/app/dialogs.rs
+msgid "{} kbps"
+msgstr ""
+
+#: src/app/dialogs.rs
+msgid "Sample rate"
+msgstr ""
+
+#: src/app/dialogs.rs
+msgid "Bit depth"
+msgstr ""
+
+#: src/app/dialogs.rs
+msgid "{}-bit"
+msgstr ""
+
+#: src/app/dialogs.rs
+msgid "Channels"
+msgstr ""
+
+#: src/app/dialogs.rs
+msgid "File size"
+msgstr ""
+
+#: src/app/preferences.rs
+msgid "{} KB"
+msgstr ""
+
+#: src/app/dialogs.rs
+msgid "Client"
+msgstr ""
+
+#: src/app/dialogs.rs
+msgid "Premium"
+msgstr ""
+
+#: src/app/dialogs.rs
+msgid "Yes"
+msgstr ""
+
+#: src/app/dialogs.rs
+msgid "No"
+msgstr ""
+
+#: src/app/dialogs.rs
+msgid "Streaming"
+msgstr ""
+
+#: src/app/dialogs.rs
+msgid "Cached copy"
+msgstr ""
+
+#: src/app/dialogs.rs
+msgid "Your file"
+msgstr ""
+
+#: src/app/dialogs.rs
+msgid "Loudness"
+msgstr ""
+
+#: src/app/dialogs.rs
+msgid "Normalisation"
+msgstr ""
+
+#: src/app/dialogs.rs
+msgid "Output"
+msgstr ""
+
+#: src/app/dialogs.rs
+msgid "Output sample rate"
+msgstr ""
+
+#: ui/dialogs/settings.slint src/app/settings_search.rs
+msgid "Fill in censored words"
+msgstr ""
+
+#: ui/dialogs/settings.slint
+msgid "Fills in words shown with asterisks, such as f**k, from another lyrics site with the same lines."
+msgstr ""
+
+#: ui/dialogs/lyrics-search.slint ui/panel/lyrics.slint
+msgid "Search for lyrics"
+msgstr ""
+
+#: ui/dialogs/lyrics-search.slint
+msgid "No lyrics found"
+msgstr ""
+
+#: src/app/dialogs.rs
+msgid "Synced"
+msgstr ""
+
+#: src/app/dialogs.rs
+msgid "Plain"
+msgstr ""
+
+#: src/app/dialogs.rs
+msgid "Couldn't search for lyrics: {}"
+msgstr ""
+
+#: src/app/dialogs.rs
+msgid "Downloaded"
+msgstr ""
+
+#: src/app/now_playing/lyrics.rs
+msgid "YouTube captions"
+msgstr ""
+
+#: src/http.rs
+msgid "the site is busy, so left alone a while"
+msgstr ""
+
+#: src/http.rs
+msgid "the answer was far too large"
+msgstr ""
+
+#: src/app/palette.rs ui/shell/player-bar.slint
+msgid "Cast"
+msgstr ""
+
+#: src/app/palette.rs ui/shell/cast-picker.slint
+msgid "Stop casting to {}"
+msgstr ""
+
+#: ui/shell/cast-picker.slint
+msgid "Looking for Cast devices on this network…"
+msgstr ""
+
+#: src/cast/session.rs
+msgid "Couldn't reach the Cast device."
+msgstr ""
+
+#: src/cast/session.rs
+msgid "The Cast device didn't open its player."
+msgstr ""
+
+#: src/app/playback/cast.rs
+msgid "Cast devices can't play this song's stream."
+msgstr ""
+
+#: src/app/playback/cast.rs
+msgid "Couldn't cast to {}: {}"
+msgstr ""
+
+#: src/app/playback/cast.rs
+msgid "Lost the Cast device, so the song is paused here."
+msgstr ""
+
+#: src/app/playback/cast.rs
+msgid "The Cast device couldn't play it."
+msgstr ""
+
+#: src/app/playback/cast.rs
+msgid "Skipped “{}” on the Cast device: {}"
+msgstr ""
+
+#: src/api/upload_file.rs src/app/library/uploads.rs
+msgid "Switch to your own channel to upload songs."
+msgstr ""
+
+#: src/app/account/mod.rs
+msgid "That channel isn't available, so Lily went back to your main one."
+msgstr ""
+
+#: ui/dialogs/settings.slint
+msgid "YouTube doesn't take plays from here for a brand channel, so its history isn't changed."
+msgstr ""
+
+#: ui/dialogs/settings.slint src/app/settings_search.rs
+msgid "Channel"
+msgstr ""
+
+#: ui/dialogs/settings.slint
+msgid "Your library, playlists and likes are this channel's."
+msgstr ""
+
+#: ui/dialogs/settings.slint src/app/settings_search.rs
+msgid "Add account"
+msgstr ""
+
+#: ui/dialogs/settings.slint
+msgid "Sign in to another Google account to switch between them here."
+msgstr ""
+
+#: ui/dialogs/settings.slint
+msgid "another account"
+msgstr ""
+
+#: ui/dialogs/settings.slint
+msgid "Switch"
+msgstr ""
+
+#: ui/dialogs/settings.slint
+msgid "Switch to {}"
+msgstr ""
+
+#: src/app/library/replay.rs
+msgid "Today"
+msgstr ""
+
+#: src/app/library/replay.rs
+msgid "Yesterday"
+msgstr ""
+
+#: src/app/library/replay.rs
+msgid "This week"
+msgstr ""
+
+#: src/app/library/replay.rs
+msgid "Last week"
+msgstr ""
+
+#: src/app/library/replay.rs
+msgid "Top songs aren't kept this far back, so only time listened shows here."
+msgstr ""
+
+#: ui/dialogs/replay-range.slint ui/page/header.slint
+msgid "Choose dates"
+msgstr ""
+
+#: ui/dialogs/replay-range.slint
+msgid "From"
+msgstr ""
+
+#: ui/dialogs/replay-range.slint
+msgid "To"
+msgstr ""
+
+#: ui/dialogs/replay-range.slint
+msgid "Show"
+msgstr ""
+
+#: ui/dialogs/replay-range.slint
+msgid "Previous month"
+msgstr ""
+
+#: ui/dialogs/replay-range.slint
+msgid "Next month"
+msgstr ""
+
+#: src/app/library/replay.rs
+msgid "You and this artist"
+msgstr ""
+
+#: src/app/library/replay.rs
+msgid "#{} of your artists"
+msgstr ""
+
+#: src/app/library/replay.rs
+msgid "Your most played"
+msgstr ""
+
+#: ui/dialogs/settings.slint src/app/settings_search.rs
+msgid "Avoid duplicates in the queue"
+msgstr ""
+
+#: ui/dialogs/settings.slint
+msgid "Add to queue skips songs already waiting in the queue, and Play next moves them up rather than adding them twice."
+msgstr ""
+
+#: ui/dialogs/settings.slint src/app/settings_search.rs
+msgid "Clicking a song keeps the queue"
+msgstr ""
+
+#: ui/dialogs/settings.slint
+msgid "A song you click in a list plays at once, put in after the one playing, and the rest of the queue stays as it was."
+msgstr ""
+
+#: src/app/browse/actions.rs
+msgid "Already in the queue"
+msgstr ""
+
+#: ui/dialogs/settings.slint src/app/settings_search.rs
+msgid "Start page"
+msgstr ""
+
+#: ui/dialogs/settings.slint
+msgid "The page Lily opens on."
+msgstr ""
+
+#: ui/dialogs/settings.slint src/app/settings_search.rs
+msgid "Keep screen on"
+msgstr ""
+
+#: ui/dialogs/settings.slint
+msgid "While music plays with the full player or lyrics open. Not in Battery Saver."
+msgstr ""
+
+#: ui/dialogs/settings.slint
+msgid "Never"
+msgstr ""
+
+#: ui/dialogs/settings.slint
+msgid "Both"
+msgstr ""
+
+#: ui/shell/player-bar.slint src/app/palette.rs
+msgid "Custom…"
+msgstr ""
+
+#: ui/shell/player-bar.slint
+msgid "Turn off ({} hr left)"
+msgstr ""
+
+#: ui/shell/player-bar.slint
+msgid "Turn off ({} hr {} min left)"
+msgstr ""
+
+#: ui/dialogs/sleep-timer.slint
+msgid "Hours"
+msgstr ""
+
+#: ui/dialogs/sleep-timer.slint
+msgid "Minutes"
+msgstr ""
+
+#: ui/dialogs/sleep-timer.slint
+msgid "Start"
+msgstr ""
+
+#: ui/dialogs/sleep-timer.slint
+msgid "Up to 12 hours"
+msgstr ""
+
+#: ui/dialogs/settings.slint
+msgid "Search settings"
+msgstr ""
+
+#: ui/dialogs/settings.slint
+msgid "Saves your settings, and anything you tick, to a file, or restores them from one. Sign-ins and the proxy stay out of it."
+msgstr ""
+
+#: ui/dialogs/settings.slint src/settings/backup.rs
+msgid "Replay stats"
+msgstr ""
+
+#: ui/dialogs/settings.slint src/settings/backup.rs
+msgid "Lyrics picked by hand"
+msgstr ""
+
+#: ui/dialogs/settings.slint src/settings/backup.rs
+msgid "Versions picked by hand"
+msgstr ""
+
+#: ui/dialogs/settings.slint src/settings/backup.rs
+msgid "Where episodes were left"
+msgstr ""
+
+#: ui/dialogs/settings.slint
+msgid "Restore settings?"
+msgstr ""
+
+#: src/app/preferences.rs
+msgid "Your settings will change to the backup's. Any it doesn't have stay as they are."
+msgstr ""
+
+#: src/app/preferences.rs
+msgid "Your settings will change to the backup's. Any it doesn't have stay as they are. Replaced with the backup's too: {}."
+msgstr ""
+
+#: src/settings/backup.rs src/settings/mod.rs
+msgid "This backup has no settings this version of Lily can use."
+msgstr ""
+
+#: ui/dialogs/settings.slint src/app/settings_search.rs
+msgid "Love liked songs on Last.fm"
+msgstr ""
+
+#: ui/dialogs/settings.slint
+msgid "Liking a song loves it on Last.fm, and removing the like unloves it."
+msgstr ""
+
+#: ui/dialogs/settings.slint src/app/settings_search.rs
+msgid "Scrobble after"
+msgstr ""
+
+#: ui/dialogs/settings.slint
+msgid "How much of a song must play before it's scrobbled. Four minutes is always enough."
+msgstr ""
+
+#: ui/page/header.slint ui/page/page-row.slint ui/shell/page-view.slint
+msgid "Find on this page"
+msgstr ""
+
+#: ui/page/header.slint
+msgid "Export as M3U8"
+msgstr ""
+
+#: src/platform/file_dialog.rs
+msgid "Playlist files"
+msgstr ""
+
+#: src/platform/file_dialog.rs
+msgid "M3U8 playlist"
+msgstr ""
+
+#: src/app/browse/actions.rs src/app/browse/find.rs src/app/browse/page.rs
+#: src/app/library/offline.rs
+msgid "Couldn't download"
+msgstr ""
+
+#: src/downloads.rs
+msgid "Refused by YouTube"
+msgstr ""
+
+#: src/downloads.rs
+msgid "YouTube sent no audio"
+msgstr ""
+
+#: src/downloads.rs
+msgid "Damaged file"
+msgstr ""
+
+#: src/downloads.rs
+msgid "Not available"
+msgstr ""
+
+#: src/downloads.rs
+msgid "Needs sign-in"
+msgstr ""
+
+#: src/downloads.rs
+msgid "Not enough space"
+msgstr ""
+
+#: src/downloads.rs
+msgid "Something went wrong"
+msgstr ""
+
+#: src/app/library/offline.rs
+msgid "There's no room to download more songs. Free some space and try again."
+msgstr ""
+
+#: ui/page/page-row.slint
+msgid "Retry all"
+msgstr ""
+
+#: ui/page/header.slint ui/page/track-row.slint
+msgid "Retry download"
+msgstr ""
+
+#: ui/page/track-row.slint
+msgid "Clear, try again later"
+msgstr ""
+
+#: ui/page/track-row.slint
+msgid "Remove from saved"
+msgstr ""
+
+#: ui/page/cards.slint
+msgid "Remove from Listen again"
+msgstr ""
+
+#: src/app/library/blocked.rs
+msgid "Removed from Listen again"
+msgstr ""
+
+#: ui/dialogs/settings.slint src/app/settings_search.rs
+msgid "Hidden from Listen again"
+msgstr ""
+
+#: ui/dialogs/settings.slint
+msgid "Cards you remove from Listen again stay off Home until you restore them."
+msgstr ""
+
+#: ui/dialogs/settings.slint
+msgid "Cards you remove from Listen again stay off Home. Restore one here to bring it back."
+msgstr ""
+
+#: ui/dialogs/settings.slint
+msgid "Restore {}"
 msgstr ""

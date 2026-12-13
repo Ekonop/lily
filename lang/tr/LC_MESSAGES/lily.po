@@ -653,9 +653,6 @@ msgstr "Yeni sürümü arka planda indirir ve Lily'den çıktığınızda yükle
 msgid "Settings backup"
 msgstr "Ayar yedeği"
 
-msgid "Saves your settings to a file, or restores them from one. Sign-ins and the proxy stay out of it."
-msgstr "Ayarlarınızı bir dosyaya kaydeder veya bir dosyadan geri yükler. Oturum bilgileri ve proxy buna dahil edilmez."
-
 msgid "Back up"
 msgstr "Yedekle"
 
@@ -1178,6 +1175,9 @@ msgstr "Ayarlar yedeklenemedi: {}"
 msgid "Settings restored"
 msgstr "Ayarlar geri yüklendi"
 
+msgid "Couldn't restore the backup"
+msgstr "Yedek geri yüklenemedi"
+
 msgid "{} GB"
 msgstr "{} GB"
 
@@ -1440,9 +1440,6 @@ msgstr "Açıklama"
 msgid "Couldn't change the playlist's description: {}"
 msgstr "Oynatma listesinin açıklaması değiştirilemedi: {}"
 
-msgid "Find in songs"
-msgstr "Şarkılarda bul"
-
 msgid "Default"
 msgstr "Varsayılan"
 
@@ -1587,9 +1584,6 @@ msgstr[1] "{n} şarkı indiriliyor"
 
 msgid "Downloads are ready to play offline"
 msgstr "İndirilenler çevrimdışı çalınmaya hazır"
-
-msgid "Couldn't download “{}”: {}"
-msgstr "“{}” indirilemedi: {}"
 
 msgid "Offline"
 msgstr "Çevrimdışı"
@@ -2986,3 +2980,372 @@ msgstr "Şarkı"
 
 msgid "Status display"
 msgstr "Durum gösterimi"
+
+msgid "Stats for nerds"
+msgstr "Meraklısı için istatistikler"
+
+msgid "Shows stats for nerds"
+msgstr "Meraklısı için istatistikleri gösterir"
+
+msgid "Stats copied"
+msgstr "İstatistikler kopyalandı"
+
+msgid "Codec"
+msgstr "Kodek"
+
+msgid "Bitrate"
+msgstr "Bit hızı"
+
+msgid "{} kbps"
+msgstr "{} kbps"
+
+msgid "Sample rate"
+msgstr "Örnekleme hızı"
+
+msgid "Bit depth"
+msgstr "Bit derinliği"
+
+msgid "{}-bit"
+msgstr "{} bit"
+
+msgid "Channels"
+msgstr "Kanallar"
+
+msgid "File size"
+msgstr "Dosya boyutu"
+
+msgid "{} KB"
+msgstr "{} KB"
+
+msgid "Client"
+msgstr "İstemci"
+
+msgid "Premium"
+msgstr "Premium"
+
+msgid "Yes"
+msgstr "Evet"
+
+msgid "No"
+msgstr "Hayır"
+
+msgid "Streaming"
+msgstr "Akış"
+
+msgid "Cached copy"
+msgstr "Önbellekteki kopya"
+
+msgid "Your file"
+msgstr "Dosyanız"
+
+msgid "Loudness"
+msgstr "Ses yüksekliği"
+
+msgid "Normalisation"
+msgstr "Normalleştirme"
+
+msgid "Output"
+msgstr "Çıkış"
+
+msgid "Output sample rate"
+msgstr "Çıkış örnekleme hızı"
+
+msgid "Fill in censored words"
+msgstr "Sansürlü sözcükleri tamamla"
+
+msgid "Fills in words shown with asterisks, such as f**k, from another lyrics site with the same lines."
+msgstr "f**k gibi yıldızlarla gösterilen sözcükleri, aynı satırları içeren başka bir şarkı sözü sitesinden tamamlar."
+
+msgid "Search for lyrics"
+msgstr "Şarkı sözü ara"
+
+msgid "No lyrics found"
+msgstr "Şarkı sözü bulunamadı"
+
+msgid "Synced"
+msgstr "Zamanlı"
+
+msgid "Plain"
+msgstr "Düz metin"
+
+msgid "Couldn't search for lyrics: {}"
+msgstr "Şarkı sözleri aranamadı: {}"
+
+msgid "Downloaded"
+msgstr "İndirilen"
+
+msgid "YouTube captions"
+msgstr "YouTube altyazıları"
+
+msgid "the site is busy, so left alone a while"
+msgstr "site meşgul, bir süre bekleniyor"
+
+msgid "the answer was far too large"
+msgstr "yanıt çok büyüktü"
+
+msgid "Cast"
+msgstr "Cast"
+
+msgid "Stop casting to {}"
+msgstr "Yayını durdur: {}"
+
+msgid "Looking for Cast devices on this network…"
+msgstr "Bu ağda Cast cihazları aranıyor…"
+
+msgid "Couldn't reach the Cast device."
+msgstr "Cast cihazına ulaşılamadı."
+
+msgid "The Cast device didn't open its player."
+msgstr "Cast cihazı oynatıcısını açmadı."
+
+msgid "Cast devices can't play this song's stream."
+msgstr "Cast cihazları bu şarkının akışını çalamıyor."
+
+msgid "Couldn't cast to {}: {}"
+msgstr "Yayın başlatılamadı ({}): {}"
+
+msgid "Lost the Cast device, so the song is paused here."
+msgstr "Cast cihazıyla bağlantı kesildi, bu yüzden şarkı burada duraklatıldı."
+
+msgid "The Cast device couldn't play it."
+msgstr "Cast cihazı bunu çalamadı."
+
+msgid "Skipped “{}” on the Cast device: {}"
+msgstr "“{}” Cast cihazında atlandı: {}"
+
+msgid "Switch to your own channel to upload songs."
+msgstr "Şarkı yüklemek için kendi kanalınıza geçin."
+
+msgid "That channel isn't available, so Lily went back to your main one."
+msgstr "Bu kanal kullanılamıyor, bu yüzden Lily ana kanalınıza döndü."
+
+msgid "YouTube doesn't take plays from here for a brand channel, so its history isn't changed."
+msgstr "YouTube buradan marka kanalı için dinleme kabul etmez, bu yüzden kanalın geçmişi değişmez."
+
+msgid "Channel"
+msgstr "Kanal"
+
+msgid "Your library, playlists and likes are this channel's."
+msgstr "Kitaplığınız, oynatma listeleriniz ve beğenileriniz bu kanala aittir."
+
+msgid "Add account"
+msgstr "Hesap ekle"
+
+msgid "Sign in to another Google account to switch between them here."
+msgstr "Burada aralarında geçiş yapmak için başka bir Google hesabıyla giriş yapın."
+
+msgid "another account"
+msgstr "başka bir hesap"
+
+msgid "Switch"
+msgstr "Geç"
+
+msgid "Switch to {}"
+msgstr "Şuna geç: {}"
+
+msgid "Today"
+msgstr "Bugün"
+
+msgid "Yesterday"
+msgstr "Dün"
+
+msgid "This week"
+msgstr "Bu hafta"
+
+msgid "Last week"
+msgstr "Geçen hafta"
+
+msgid "Top songs aren't kept this far back, so only time listened shows here."
+msgstr "En çok dinlenen şarkılar bu kadar geriye saklanmaz, bu yüzden burada yalnızca dinleme süresi görünür."
+
+msgid "Choose dates"
+msgstr "Tarih seç"
+
+msgid "From"
+msgstr "Başlangıç"
+
+msgid "To"
+msgstr "Bitiş"
+
+msgid "Show"
+msgstr "Göster"
+
+msgid "Previous month"
+msgstr "Önceki ay"
+
+msgid "Next month"
+msgstr "Sonraki ay"
+
+msgid "You and this artist"
+msgstr "Siz ve bu sanatçı"
+
+msgid "#{} of your artists"
+msgstr "Sanatçılarınız arasında {}."
+
+msgid "Your most played"
+msgstr "En çok çaldığınız şarkılar"
+
+msgid "Avoid duplicates in the queue"
+msgstr "Sırada yinelemeleri önle"
+
+msgid "Add to queue skips songs already waiting in the queue, and Play next moves them up rather than adding them twice."
+msgstr "“Sıraya ekle” zaten sırada bekleyen şarkıları atlar; “Sonraki olarak çal” ise iki kez eklemek yerine şarkıyı öne taşır."
+
+msgid "Clicking a song keeps the queue"
+msgstr "Bir şarkıya tıklamak sırayı korur"
+
+msgid "A song you click in a list plays at once, put in after the one playing, and the rest of the queue stays as it was."
+msgstr "Listede tıkladığınız şarkı, çalan şarkının hemen sonrasına eklenir ve hemen başlar; sıranın geri kalanı olduğu gibi kalır."
+
+msgid "Already in the queue"
+msgstr "Zaten sırada"
+
+msgid "Start page"
+msgstr "Başlangıç sayfası"
+
+msgid "The page Lily opens on."
+msgstr "Lily'nin açıldığı sayfa."
+
+msgid "Keep screen on"
+msgstr "Ekranı açık tut"
+
+msgid "While music plays with the full player or lyrics open. Not in Battery Saver."
+msgstr "Tam oynatıcı veya şarkı sözleri açıkken müzik çalarken. Pil tasarrufu açıkken çalışmaz."
+
+msgid "Never"
+msgstr "Hiçbir zaman"
+
+msgid "Both"
+msgstr "Her ikisi"
+
+msgid "Custom…"
+msgstr "Özel…"
+
+msgid "Turn off ({} hr left)"
+msgstr "Kapat ({} sa kaldı)"
+
+msgid "Turn off ({} hr {} min left)"
+msgstr "Kapat ({} sa {} dk kaldı)"
+
+msgid "Hours"
+msgstr "Saat"
+
+msgid "Minutes"
+msgstr "Dakika"
+
+msgid "Start"
+msgstr "Başlat"
+
+msgid "Up to 12 hours"
+msgstr "En fazla 12 saat"
+
+msgid "Search settings"
+msgstr "Ayarlarda ara"
+
+msgid "Saves your settings, and anything you tick, to a file, or restores them from one. Sign-ins and the proxy stay out of it."
+msgstr "Ayarlarınızı ve işaretlediğiniz öğeleri bir dosyaya kaydeder veya bir dosyadan geri yükler. Oturum bilgileri ve proxy buna dahil edilmez."
+
+msgid "Replay stats"
+msgstr "Dinlediklerin istatistikleri"
+
+msgid "Lyrics picked by hand"
+msgstr "Elle seçilen şarkı sözleri"
+
+msgid "Versions picked by hand"
+msgstr "Elle seçilen sürümler"
+
+msgid "Where episodes were left"
+msgstr "Bölümlerde kalınan yerler"
+
+msgid "Restore settings?"
+msgstr "Ayarlar geri yüklensin mi?"
+
+msgid "Your settings will change to the backup's. Any it doesn't have stay as they are."
+msgstr "Ayarlarınız yedekteki ayarlarla değiştirilir. Yedekte olmayanlar olduğu gibi kalır."
+
+msgid "Your settings will change to the backup's. Any it doesn't have stay as they are. Replaced with the backup's too: {}."
+msgstr "Ayarlarınız yedekteki ayarlarla değiştirilir. Yedekte olmayanlar olduğu gibi kalır. Yedektekiyle değiştirilecek diğer öğeler: {}."
+
+msgid "This backup has no settings this version of Lily can use."
+msgstr "Bu yedekte Lily'nin bu sürümünün kullanabileceği bir ayar yok."
+
+msgid "Love liked songs on Last.fm"
+msgstr "Beğenilen şarkıları Last.fm'de favorile"
+
+msgid "Liking a song loves it on Last.fm, and removing the like unloves it."
+msgstr "Bir şarkıyı beğenmek onu Last.fm'de favorilere ekler; beğeniyi kaldırmak favorilerden çıkarır."
+
+msgid "Scrobble after"
+msgstr "Skroplama eşiği"
+
+msgid "How much of a song must play before it's scrobbled. Four minutes is always enough."
+msgstr "Bir şarkının skroplanmadan önce ne kadarının çalması gerektiği. Dört dakika her zaman yeterlidir."
+
+msgid "Find on this page"
+msgstr "Bu sayfada bul"
+
+msgid "Export as M3U8"
+msgstr "M3U8 olarak dışa aktar"
+
+msgid "Playlist files"
+msgstr "Oynatma listesi dosyaları"
+
+msgid "M3U8 playlist"
+msgstr "M3U8 oynatma listesi"
+
+msgid "Couldn't download"
+msgstr "İndirilemedi"
+
+msgid "Refused by YouTube"
+msgstr "YouTube reddetti"
+
+msgid "YouTube sent no audio"
+msgstr "YouTube ses göndermedi"
+
+msgid "Damaged file"
+msgstr "Bozuk dosya"
+
+msgid "Not available"
+msgstr "Kullanılamıyor"
+
+msgid "Needs sign-in"
+msgstr "Giriş gerekiyor"
+
+msgid "Not enough space"
+msgstr "Yeterli yer yok"
+
+msgid "Something went wrong"
+msgstr "Bir sorun oluştu"
+
+msgid "There's no room to download more songs. Free some space and try again."
+msgstr "Daha fazla şarkı indirmek için yer yok. Biraz alan açıp tekrar deneyin."
+
+msgid "Retry all"
+msgstr "Tümünü tekrar dene"
+
+msgid "Retry download"
+msgstr "İndirmeyi tekrar dene"
+
+msgid "Clear, try again later"
+msgstr "Temizle, sonra tekrar dene"
+
+msgid "Remove from saved"
+msgstr "Kaydedilenlerden kaldır"
+
+msgid "Remove from Listen again"
+msgstr "Yeniden dinle'den kaldır"
+
+msgid "Removed from Listen again"
+msgstr "Yeniden dinle'den kaldırıldı"
+
+msgid "Hidden from Listen again"
+msgstr "Yeniden dinle'den gizlenenler"
+
+msgid "Cards you remove from Listen again stay off Home until you restore them."
+msgstr "Yeniden dinle'den kaldırdığınız kartlar, geri yükleyene kadar Ana sayfada görünmez."
+
+msgid "Cards you remove from Listen again stay off Home. Restore one here to bring it back."
+msgstr "Yeniden dinle'den kaldırdığınız kartlar Ana sayfada görünmez. Geri getirmek için buradan birini geri yükleyin."
+
+msgid "Restore {}"
+msgstr "Geri yükle: {}"

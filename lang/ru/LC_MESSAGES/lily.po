@@ -655,9 +655,6 @@ msgstr "Загружает новую версию в фоне и устанав
 msgid "Settings backup"
 msgstr "Резервная копия настроек"
 
-msgid "Saves your settings to a file, or restores them from one. Sign-ins and the proxy stay out of it."
-msgstr "Сохраняет настройки в файл или восстанавливает их из файла. Данные входа и прокси в него не попадают."
-
 msgid "Back up"
 msgstr "Создать копию"
 
@@ -1188,6 +1185,9 @@ msgstr "Не удалось создать резервную копию нас�
 msgid "Settings restored"
 msgstr "Настройки восстановлены"
 
+msgid "Couldn't restore the backup"
+msgstr "Не удалось восстановить резервную копию"
+
 msgid "{} GB"
 msgstr "{} ГБ"
 
@@ -1455,9 +1455,6 @@ msgstr "Описание"
 msgid "Couldn't change the playlist's description: {}"
 msgstr "Не удалось изменить описание плейлиста: {}"
 
-msgid "Find in songs"
-msgstr "Найти в песнях"
-
 msgid "Default"
 msgstr "По умолчанию"
 
@@ -1604,9 +1601,6 @@ msgstr[2] "Загрузка: {n} песен"
 
 msgid "Downloads are ready to play offline"
 msgstr "Загрузки готовы к воспроизведению офлайн"
-
-msgid "Couldn't download “{}”: {}"
-msgstr "Не удалось загрузить «{}»: {}"
 
 msgid "Offline"
 msgstr "Офлайн"
@@ -3025,3 +3019,372 @@ msgstr "Трек"
 
 msgid "Status display"
 msgstr "Отображение статуса"
+
+msgid "Stats for nerds"
+msgstr "Статистика для сисадминов"
+
+msgid "Shows stats for nerds"
+msgstr "Показывает статистику для сисадминов"
+
+msgid "Stats copied"
+msgstr "Статистика скопирована"
+
+msgid "Codec"
+msgstr "Кодек"
+
+msgid "Bitrate"
+msgstr "Битрейт"
+
+msgid "{} kbps"
+msgstr "{} кбит/с"
+
+msgid "Sample rate"
+msgstr "Частота дискретизации"
+
+msgid "Bit depth"
+msgstr "Разрядность"
+
+msgid "{}-bit"
+msgstr "{} бит"
+
+msgid "Channels"
+msgstr "Каналы"
+
+msgid "File size"
+msgstr "Размер файла"
+
+msgid "{} KB"
+msgstr "{} КБ"
+
+msgid "Client"
+msgstr "Клиент"
+
+msgid "Premium"
+msgstr "Premium"
+
+msgid "Yes"
+msgstr "Да"
+
+msgid "No"
+msgstr "Нет"
+
+msgid "Streaming"
+msgstr "Стриминг"
+
+msgid "Cached copy"
+msgstr "Копия из кэша"
+
+msgid "Your file"
+msgstr "Ваш файл"
+
+msgid "Loudness"
+msgstr "Громкость"
+
+msgid "Normalisation"
+msgstr "Нормализация"
+
+msgid "Output"
+msgstr "Выход"
+
+msgid "Output sample rate"
+msgstr "Частота дискретизации на выходе"
+
+msgid "Fill in censored words"
+msgstr "Восстанавливать скрытые слова"
+
+msgid "Fills in words shown with asterisks, such as f**k, from another lyrics site with the same lines."
+msgstr "Восстанавливает слова, скрытые звездочками, например f**k, по другому сайту с текстами, где те же строки."
+
+msgid "Search for lyrics"
+msgstr "Найти текст"
+
+msgid "No lyrics found"
+msgstr "Текст не найден"
+
+msgid "Synced"
+msgstr "Синхронизированный"
+
+msgid "Plain"
+msgstr "Без синхронизации"
+
+msgid "Couldn't search for lyrics: {}"
+msgstr "Не удалось найти текст: {}"
+
+msgid "Downloaded"
+msgstr "Загружено"
+
+msgid "YouTube captions"
+msgstr "Субтитры YouTube"
+
+msgid "the site is busy, so left alone a while"
+msgstr "сайт перегружен, повторная попытка позже"
+
+msgid "the answer was far too large"
+msgstr "ответ оказался слишком большим"
+
+msgid "Cast"
+msgstr "Cast"
+
+msgid "Stop casting to {}"
+msgstr "Остановить трансляцию на {}"
+
+msgid "Looking for Cast devices on this network…"
+msgstr "Поиск устройств Cast в этой сети…"
+
+msgid "Couldn't reach the Cast device."
+msgstr "Не удалось связаться с устройством Cast."
+
+msgid "The Cast device didn't open its player."
+msgstr "Устройство Cast не открыло плеер."
+
+msgid "Cast devices can't play this song's stream."
+msgstr "Устройства Cast не могут воспроизвести поток этой песни."
+
+msgid "Couldn't cast to {}: {}"
+msgstr "Не удалось начать трансляцию на {}: {}"
+
+msgid "Lost the Cast device, so the song is paused here."
+msgstr "Связь с устройством Cast потеряна, поэтому песня поставлена на паузу здесь."
+
+msgid "The Cast device couldn't play it."
+msgstr "Устройство Cast не смогло это воспроизвести."
+
+msgid "Skipped “{}” on the Cast device: {}"
+msgstr "«{}» пропущено на устройстве Cast: {}"
+
+msgid "Switch to your own channel to upload songs."
+msgstr "Переключитесь на свой канал, чтобы загружать песни в YouTube Music."
+
+msgid "That channel isn't available, so Lily went back to your main one."
+msgstr "Этот канал недоступен, поэтому снова выбран ваш основной канал."
+
+msgid "YouTube doesn't take plays from here for a brand channel, so its history isn't changed."
+msgstr "YouTube не принимает отсюда прослушивания для канала бренда, поэтому его история не меняется."
+
+msgid "Channel"
+msgstr "Канал"
+
+msgid "Your library, playlists and likes are this channel's."
+msgstr "Медиатека, плейлисты и отметки «Нравится» принадлежат этому каналу."
+
+msgid "Add account"
+msgstr "Добавить учетную запись"
+
+msgid "Sign in to another Google account to switch between them here."
+msgstr "Войдите в другую учетную запись Google, чтобы переключаться между ними здесь."
+
+msgid "another account"
+msgstr "другая учетная запись"
+
+msgid "Switch"
+msgstr "Сменить"
+
+msgid "Switch to {}"
+msgstr "Сменить учетную запись: {}"
+
+msgid "Today"
+msgstr "Сегодня"
+
+msgid "Yesterday"
+msgstr "Вчера"
+
+msgid "This week"
+msgstr "Эта неделя"
+
+msgid "Last week"
+msgstr "Прошлая неделя"
+
+msgid "Top songs aren't kept this far back, so only time listened shows here."
+msgstr "Топ-песни так долго не хранятся, поэтому здесь показано только время прослушивания."
+
+msgid "Choose dates"
+msgstr "Выбрать даты"
+
+msgid "From"
+msgstr "С"
+
+msgid "To"
+msgstr "По"
+
+msgid "Show"
+msgstr "Показать"
+
+msgid "Previous month"
+msgstr "Предыдущий месяц"
+
+msgid "Next month"
+msgstr "Следующий месяц"
+
+msgid "You and this artist"
+msgstr "Вы и этот артист"
+
+msgid "#{} of your artists"
+msgstr "№ {} среди ваших артистов"
+
+msgid "Your most played"
+msgstr "Чаще всего вы слушаете"
+
+msgid "Avoid duplicates in the queue"
+msgstr "Без дубликатов в очереди"
+
+msgid "Add to queue skips songs already waiting in the queue, and Play next moves them up rather than adding them twice."
+msgstr "«Добавить в очередь» пропускает песни, которые уже ждут в очереди, а «Воспроизвести далее» поднимает их выше вместо повторного добавления."
+
+msgid "Clicking a song keeps the queue"
+msgstr "Клик по песне сохраняет очередь"
+
+msgid "A song you click in a list plays at once, put in after the one playing, and the rest of the queue stays as it was."
+msgstr "Песня, на которую вы нажали в списке, сразу включается после текущей, а остальная очередь остается прежней."
+
+msgid "Already in the queue"
+msgstr "Уже в очереди"
+
+msgid "Start page"
+msgstr "Начальная страница"
+
+msgid "The page Lily opens on."
+msgstr "Страница, которая открывается при запуске Lily."
+
+msgid "Keep screen on"
+msgstr "Не выключать экран"
+
+msgid "While music plays with the full player or lyrics open. Not in Battery Saver."
+msgstr "Пока играет музыка с открытым полноэкранным плеером или текстом. Не работает в режиме экономии заряда."
+
+msgid "Never"
+msgstr "Никогда"
+
+msgid "Both"
+msgstr "Оба"
+
+msgid "Custom…"
+msgstr "Свое время…"
+
+msgid "Turn off ({} hr left)"
+msgstr "Выключить (осталось {} ч)"
+
+msgid "Turn off ({} hr {} min left)"
+msgstr "Выключить (осталось {} ч {} мин)"
+
+msgid "Hours"
+msgstr "Часы"
+
+msgid "Minutes"
+msgstr "Минуты"
+
+msgid "Start"
+msgstr "Запустить"
+
+msgid "Up to 12 hours"
+msgstr "До 12 часов"
+
+msgid "Search settings"
+msgstr "Поиск по настройкам"
+
+msgid "Saves your settings, and anything you tick, to a file, or restores them from one. Sign-ins and the proxy stay out of it."
+msgstr "Сохраняет настройки и все отмеченные пункты в файл или восстанавливает их из файла. Данные входа и прокси в него не попадают."
+
+msgid "Replay stats"
+msgstr "Статистика Replay"
+
+msgid "Lyrics picked by hand"
+msgstr "Тексты, выбранные вручную"
+
+msgid "Versions picked by hand"
+msgstr "Версии, выбранные вручную"
+
+msgid "Where episodes were left"
+msgstr "Позиции в выпусках"
+
+msgid "Restore settings?"
+msgstr "Восстановить настройки?"
+
+msgid "Your settings will change to the backup's. Any it doesn't have stay as they are."
+msgstr "Ваши настройки будут заменены настройками из резервной копии. Те, которых в ней нет, останутся без изменений."
+
+msgid "Your settings will change to the backup's. Any it doesn't have stay as they are. Replaced with the backup's too: {}."
+msgstr "Ваши настройки будут заменены настройками из резервной копии. Те, которых в ней нет, останутся без изменений. Также будет заменено из копии: {}."
+
+msgid "This backup has no settings this version of Lily can use."
+msgstr "В этой резервной копии нет настроек, подходящих для этой версии Lily."
+
+msgid "Love liked songs on Last.fm"
+msgstr "Отмечать понравившиеся на Last.fm"
+
+msgid "Liking a song loves it on Last.fm, and removing the like unloves it."
+msgstr "Отметка «Нравится» добавляет песню в любимые на Last.fm, а снятие отметки убирает ее оттуда."
+
+msgid "Scrobble after"
+msgstr "Скробблить после"
+
+msgid "How much of a song must play before it's scrobbled. Four minutes is always enough."
+msgstr "Какая часть песни должна проиграть перед скробблингом. Четырех минут всегда достаточно."
+
+msgid "Find on this page"
+msgstr "Найти на этой странице"
+
+msgid "Export as M3U8"
+msgstr "Экспортировать в M3U8"
+
+msgid "Playlist files"
+msgstr "Файлы плейлистов"
+
+msgid "M3U8 playlist"
+msgstr "Плейлист M3U8"
+
+msgid "Couldn't download"
+msgstr "Не удалось загрузить"
+
+msgid "Refused by YouTube"
+msgstr "Отклонено YouTube"
+
+msgid "YouTube sent no audio"
+msgstr "YouTube не прислал аудио"
+
+msgid "Damaged file"
+msgstr "Поврежденный файл"
+
+msgid "Not available"
+msgstr "Недоступно"
+
+msgid "Needs sign-in"
+msgstr "Нужен вход в аккаунт"
+
+msgid "Not enough space"
+msgstr "Недостаточно места"
+
+msgid "Something went wrong"
+msgstr "Что-то пошло не так"
+
+msgid "There's no room to download more songs. Free some space and try again."
+msgstr "Недостаточно места для загрузки новых песен. Освободите место и попробуйте снова."
+
+msgid "Retry all"
+msgstr "Повторить все"
+
+msgid "Retry download"
+msgstr "Повторить загрузку"
+
+msgid "Clear, try again later"
+msgstr "Убрать, попробовать позже"
+
+msgid "Remove from saved"
+msgstr "Удалить из сохраненных"
+
+msgid "Remove from Listen again"
+msgstr "Убрать из «Слушать снова»"
+
+msgid "Removed from Listen again"
+msgstr "Убрано из «Слушать снова»"
+
+msgid "Hidden from Listen again"
+msgstr "Скрытые из «Слушать снова»"
+
+msgid "Cards you remove from Listen again stay off Home until you restore them."
+msgstr "Карточки, убранные из «Слушать снова», не показываются на Главной, пока вы их не восстановите."
+
+msgid "Cards you remove from Listen again stay off Home. Restore one here to bring it back."
+msgstr "Карточки, убранные из «Слушать снова», не показываются на Главной. Восстановите любую здесь, чтобы вернуть ее."
+
+msgid "Restore {}"
+msgstr "Восстановить: {}"

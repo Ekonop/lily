@@ -651,9 +651,6 @@ msgstr "新しいバージョンをバックグラウンドで取得し、Lily�
 msgid "Settings backup"
 msgstr "設定のバックアップ"
 
-msgid "Saves your settings to a file, or restores them from one. Sign-ins and the proxy stay out of it."
-msgstr "設定をファイルに保存したり、ファイルから復元したりします。サインイン情報とプロキシは含まれません。"
-
 msgid "Back up"
 msgstr "バックアップ"
 
@@ -1168,6 +1165,9 @@ msgstr "設定をバックアップできませんでした:{}"
 msgid "Settings restored"
 msgstr "設定を復元しました"
 
+msgid "Couldn't restore the backup"
+msgstr "バックアップを復元できませんでした"
+
 msgid "{} GB"
 msgstr "{} GB"
 
@@ -1425,9 +1425,6 @@ msgstr "説明"
 msgid "Couldn't change the playlist's description: {}"
 msgstr "プレイリストの説明を変更できませんでした:{}"
 
-msgid "Find in songs"
-msgstr "曲の中から検索"
-
 msgid "Default"
 msgstr "デフォルト"
 
@@ -1570,9 +1567,6 @@ msgstr[0] "{n}曲をダウンロード中"
 
 msgid "Downloads are ready to play offline"
 msgstr "ダウンロードした曲をオフラインで再生できます"
-
-msgid "Couldn't download “{}”: {}"
-msgstr "「{}」をダウンロードできませんでした:{}"
 
 msgid "Offline"
 msgstr "オフライン"
@@ -2947,3 +2941,372 @@ msgstr "曲"
 
 msgid "Status display"
 msgstr "ステータス表示"
+
+msgid "Stats for nerds"
+msgstr "詳細統計情報"
+
+msgid "Shows stats for nerds"
+msgstr "詳細統計情報を表示します"
+
+msgid "Stats copied"
+msgstr "統計情報をコピーしました"
+
+msgid "Codec"
+msgstr "コーデック"
+
+msgid "Bitrate"
+msgstr "ビットレート"
+
+msgid "{} kbps"
+msgstr "{} kbps"
+
+msgid "Sample rate"
+msgstr "サンプルレート"
+
+msgid "Bit depth"
+msgstr "ビット深度"
+
+msgid "{}-bit"
+msgstr "{}ビット"
+
+msgid "Channels"
+msgstr "チャンネル数"
+
+msgid "File size"
+msgstr "ファイルサイズ"
+
+msgid "{} KB"
+msgstr "{} KB"
+
+msgid "Client"
+msgstr "クライアント"
+
+msgid "Premium"
+msgstr "Premium"
+
+msgid "Yes"
+msgstr "はい"
+
+msgid "No"
+msgstr "いいえ"
+
+msgid "Streaming"
+msgstr "ストリーミング"
+
+msgid "Cached copy"
+msgstr "キャッシュ済みのコピー"
+
+msgid "Your file"
+msgstr "自分のファイル"
+
+msgid "Loudness"
+msgstr "ラウドネス"
+
+msgid "Normalisation"
+msgstr "ノーマライズ"
+
+msgid "Output"
+msgstr "出力"
+
+msgid "Output sample rate"
+msgstr "出力サンプルレート"
+
+msgid "Fill in censored words"
+msgstr "伏せ字を補完"
+
+msgid "Fills in words shown with asterisks, such as f**k, from another lyrics site with the same lines."
+msgstr "f**kのようにアスタリスクで伏せられた語を、同じ行がある別の歌詞サイトから補完します。"
+
+msgid "Search for lyrics"
+msgstr "歌詞を検索"
+
+msgid "No lyrics found"
+msgstr "歌詞が見つかりません"
+
+msgid "Synced"
+msgstr "同期"
+
+msgid "Plain"
+msgstr "同期なし"
+
+msgid "Couldn't search for lyrics: {}"
+msgstr "歌詞を検索できませんでした:{}"
+
+msgid "Downloaded"
+msgstr "ダウンロード済み"
+
+msgid "YouTube captions"
+msgstr "YouTube字幕"
+
+msgid "the site is busy, so left alone a while"
+msgstr "サイトが混雑しているためしばらく待機しています"
+
+msgid "the answer was far too large"
+msgstr "応答が大きすぎます"
+
+msgid "Cast"
+msgstr "Cast"
+
+msgid "Stop casting to {}"
+msgstr "{}へのキャストを停止"
+
+msgid "Looking for Cast devices on this network…"
+msgstr "このネットワーク上のCastデバイスを探しています…"
+
+msgid "Couldn't reach the Cast device."
+msgstr "Castデバイスに接続できませんでした。"
+
+msgid "The Cast device didn't open its player."
+msgstr "Castデバイスでプレーヤーが開きませんでした。"
+
+msgid "Cast devices can't play this song's stream."
+msgstr "Castデバイスではこの曲のストリームを再生できません。"
+
+msgid "Couldn't cast to {}: {}"
+msgstr "{}にキャストできませんでした:{}"
+
+msgid "Lost the Cast device, so the song is paused here."
+msgstr "Castデバイスとの接続が切れたため、この端末で一時停止しています。"
+
+msgid "The Cast device couldn't play it."
+msgstr "Castデバイスで再生できませんでした。"
+
+msgid "Skipped “{}” on the Cast device: {}"
+msgstr "Castデバイスで「{}」をスキップしました:{}"
+
+msgid "Switch to your own channel to upload songs."
+msgstr "曲をアップロードするには自分のチャンネルに切り替えてください。"
+
+msgid "That channel isn't available, so Lily went back to your main one."
+msgstr "そのチャンネルは利用できないため、自分のメインチャンネルに戻しました。"
+
+msgid "YouTube doesn't take plays from here for a brand channel, so its history isn't changed."
+msgstr "YouTubeはブランドチャンネルの再生をここから受け付けないため、その履歴は変わりません。"
+
+msgid "Channel"
+msgstr "チャンネル"
+
+msgid "Your library, playlists and likes are this channel's."
+msgstr "ライブラリ、プレイリスト、高く評価した曲はこのチャンネルのものです。"
+
+msgid "Add account"
+msgstr "アカウントを追加"
+
+msgid "Sign in to another Google account to switch between them here."
+msgstr "別のGoogleアカウントにサインインすると、ここで切り替えられます。"
+
+msgid "another account"
+msgstr "別のアカウント"
+
+msgid "Switch"
+msgstr "切り替え"
+
+msgid "Switch to {}"
+msgstr "{}に切り替える"
+
+msgid "Today"
+msgstr "今日"
+
+msgid "Yesterday"
+msgstr "昨日"
+
+msgid "This week"
+msgstr "今週"
+
+msgid "Last week"
+msgstr "先週"
+
+msgid "Top songs aren't kept this far back, so only time listened shows here."
+msgstr "トップソングはこれほど前までは保存されないため、ここには再生時間だけが表示されます。"
+
+msgid "Choose dates"
+msgstr "期間を選択"
+
+msgid "From"
+msgstr "開始日"
+
+msgid "To"
+msgstr "終了日"
+
+msgid "Show"
+msgstr "表示"
+
+msgid "Previous month"
+msgstr "前の月"
+
+msgid "Next month"
+msgstr "次の月"
+
+msgid "You and this artist"
+msgstr "あなたとこのアーティスト"
+
+msgid "#{} of your artists"
+msgstr "あなたのアーティストで{}位"
+
+msgid "Your most played"
+msgstr "よく再生した曲"
+
+msgid "Avoid duplicates in the queue"
+msgstr "キューの重複を防ぐ"
+
+msgid "Add to queue skips songs already waiting in the queue, and Play next moves them up rather than adding them twice."
+msgstr "すでにキューにある曲は「キューに追加」ではスキップされ、「次に再生」では重複して追加する代わりに先頭へ移動します。"
+
+msgid "Clicking a song keeps the queue"
+msgstr "曲をクリックしてもキューを維持"
+
+msgid "A song you click in a list plays at once, put in after the one playing, and the rest of the queue stays as it was."
+msgstr "リスト内の曲をクリックすると、再生中の曲の直後に挿入されてすぐ再生され、残りのキューはそのまま維持されます。"
+
+msgid "Already in the queue"
+msgstr "すでにキューに入っています"
+
+msgid "Start page"
+msgstr "起動ページ"
+
+msgid "The page Lily opens on."
+msgstr "Lilyを起動したときに開くページです。"
+
+msgid "Keep screen on"
+msgstr "画面をオンのままにする"
+
+msgid "While music plays with the full player or lyrics open. Not in Battery Saver."
+msgstr "フルプレーヤーまたは歌詞を開いて音楽を再生している間、画面をオンのままにします。バッテリー節約機能の使用中は無効です。"
+
+msgid "Never"
+msgstr "しない"
+
+msgid "Both"
+msgstr "両方"
+
+msgid "Custom…"
+msgstr "カスタム…"
+
+msgid "Turn off ({} hr left)"
+msgstr "オフにする（残り{}時間）"
+
+msgid "Turn off ({} hr {} min left)"
+msgstr "オフにする（残り{}時間{}分）"
+
+msgid "Hours"
+msgstr "時間"
+
+msgid "Minutes"
+msgstr "分"
+
+msgid "Start"
+msgstr "開始"
+
+msgid "Up to 12 hours"
+msgstr "最大12時間"
+
+msgid "Search settings"
+msgstr "設定を検索"
+
+msgid "Saves your settings, and anything you tick, to a file, or restores them from one. Sign-ins and the proxy stay out of it."
+msgstr "設定とチェックを入れた項目をファイルに保存したり、ファイルから復元したりします。サインイン情報とプロキシは含まれません。"
+
+msgid "Replay stats"
+msgstr "Replayの統計"
+
+msgid "Lyrics picked by hand"
+msgstr "手動で選んだ歌詞"
+
+msgid "Versions picked by hand"
+msgstr "手動で選んだバージョン"
+
+msgid "Where episodes were left"
+msgstr "エピソードの再生位置"
+
+msgid "Restore settings?"
+msgstr "設定を復元しますか？"
+
+msgid "Your settings will change to the backup's. Any it doesn't have stay as they are."
+msgstr "設定がバックアップの内容に置き換わります。バックアップに含まれない設定はそのまま残ります。"
+
+msgid "Your settings will change to the backup's. Any it doesn't have stay as they are. Replaced with the backup's too: {}."
+msgstr "設定がバックアップの内容に置き換わります。バックアップに含まれない設定はそのまま残ります。バックアップで置き換わる項目:{}。"
+
+msgid "This backup has no settings this version of Lily can use."
+msgstr "このバックアップには、このバージョンのLilyで使用できる設定がありません。"
+
+msgid "Love liked songs on Last.fm"
+msgstr "高く評価した曲をLast.fmでLoveにする"
+
+msgid "Liking a song loves it on Last.fm, and removing the like unloves it."
+msgstr "曲を高く評価するとLast.fmでLoveになり、高く評価を取り消すとLoveも解除されます。"
+
+msgid "Scrobble after"
+msgstr "Scrobbleするタイミング"
+
+msgid "How much of a song must play before it's scrobbled. Four minutes is always enough."
+msgstr "Scrobbleされるまでに必要な再生割合です。4分再生すると常にScrobbleされます。"
+
+msgid "Find on this page"
+msgstr "このページ内を検索"
+
+msgid "Export as M3U8"
+msgstr "M3U8として書き出す"
+
+msgid "Playlist files"
+msgstr "プレイリストファイル"
+
+msgid "M3U8 playlist"
+msgstr "M3U8プレイリスト"
+
+msgid "Couldn't download"
+msgstr "ダウンロードできませんでした"
+
+msgid "Refused by YouTube"
+msgstr "YouTubeに拒否されました"
+
+msgid "YouTube sent no audio"
+msgstr "YouTubeから音声が返されませんでした"
+
+msgid "Damaged file"
+msgstr "ファイルが破損しています"
+
+msgid "Not available"
+msgstr "利用できません"
+
+msgid "Needs sign-in"
+msgstr "サインインが必要です"
+
+msgid "Not enough space"
+msgstr "空き容量が不足しています"
+
+msgid "Something went wrong"
+msgstr "エラーが発生しました"
+
+msgid "There's no room to download more songs. Free some space and try again."
+msgstr "これ以上曲をダウンロードする空き容量がありません。容量を確保してからもう一度お試しください。"
+
+msgid "Retry all"
+msgstr "すべて再試行"
+
+msgid "Retry download"
+msgstr "ダウンロードを再試行"
+
+msgid "Clear, try again later"
+msgstr "消去して後で再試行"
+
+msgid "Remove from saved"
+msgstr "保存済みから削除"
+
+msgid "Remove from Listen again"
+msgstr "「もう一度聴く」から削除"
+
+msgid "Removed from Listen again"
+msgstr "「もう一度聴く」から削除しました"
+
+msgid "Hidden from Listen again"
+msgstr "「もう一度聴く」から非表示"
+
+msgid "Cards you remove from Listen again stay off Home until you restore them."
+msgstr "「もう一度聴く」から削除したカードは、復元するまでホームに表示されません。"
+
+msgid "Cards you remove from Listen again stay off Home. Restore one here to bring it back."
+msgstr "「もう一度聴く」から削除したカードはホームに表示されません。元に戻すにはここで復元してください。"
+
+msgid "Restore {}"
+msgstr "「{}」を復元"
