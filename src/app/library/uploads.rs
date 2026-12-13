@@ -198,9 +198,21 @@ impl App {
         apply_upload_banner(&self.ui(), &progress);
     }
 
+    /// Whether an upload may start, saying so should a brand channel be why not.
+    fn allow_upload(self: &Rc<Self>) -> bool {
+        if !self.state.borrow().signed_in || UPLOAD.with_borrow(|state| state.progress.running) {
+            return false;
+        }
+        if self.api.is_brand_channel() {
+            self.toast(tr!("Switch to your own channel to upload songs."));
+            return false;
+        }
+        true
+    }
+
     /// Opens a multi-file audio picker and uploads the chosen songs.
     pub(in crate::app) fn pick_and_upload_songs(self: &Rc<Self>) {
-        if !self.state.borrow().signed_in || UPLOAD.with_borrow(|state| state.progress.running) {
+        if !self.allow_upload() {
             return;
         }
         self.pick_many(Pick::AudioFiles, std::convert::identity, Self::upload_files);
@@ -223,16 +235,10 @@ impl App {
 
     /// Validates and uploads song files sequentially off Tokio, then schedules a delayed refresh.
     pub(in crate::app) fn upload_files(self: &Rc<Self>, paths: Vec<PathBuf>) {
-        if paths.is_empty() {
+        if paths.is_empty() || !self.allow_upload() {
             return;
         }
-        let account = {
-            let state = self.state.borrow();
-            if !state.signed_in {
-                return;
-            }
-            state.account
-        };
+        let account = self.state.borrow().account;
         let cancel = Arc::new(AtomicBool::new(false));
         let notify = Arc::new(Notify::new());
         let first_name = file_display_name(&paths[0]);
@@ -482,7 +488,7 @@ impl App {
                 let (held, shown) = app.forget_uploads(gone, None);
                 if let Some((at, _)) = &shown {
                     app.take_row(*at);
-                    app.refresh_header();
+                    app.header_changed();
                 }
                 if let Some(song) = shown.map(|(_, song)| song).or(held) {
                     app.unpin(CardKind::Song, &song.id);

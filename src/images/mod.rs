@@ -81,6 +81,20 @@ pub fn trim_idle() {
     CACHE.with(|c| c.borrow_mut().trim_idle(Instant::now()));
 }
 
+/// Drops `url` at every size, as a removed login's picture won't be asked for again.
+pub fn evict(url: &str) {
+    if url.is_empty() {
+        return;
+    }
+    let canon = crate::api::canonical_key(url);
+    CACHE.with(|c| {
+        let mut cache = c.borrow_mut();
+        for tier in crate::api::ARTWORK_TIERS {
+            cache.remove(&square_key(&canon, tier));
+        }
+    });
+}
+
 fn image_bytes(image: &Image) -> usize {
     let size = image.size();
     size.width as usize * size.height as usize * 4
@@ -214,6 +228,16 @@ impl Cache {
         self.shrink();
     }
 
+    fn remove(&mut self, key: &str) {
+        if let Some(old) = self.images.remove(key) {
+            self.bytes = self.bytes.saturating_sub(old.bytes);
+        }
+        self.accents.remove(key);
+        if let Some(old) = self.backdrops.remove(key) {
+            self.bytes = self.bytes.saturating_sub(old.bytes());
+        }
+    }
+
     /// Drops LRU images down to 7/8 of budget once over, sorting only when eviction runs.
     fn shrink(&mut self) {
         self.shrink_to(self.budget, self.budget / 8 * 7);
@@ -277,17 +301,6 @@ impl Cache {
             }
             false
         });
-    }
-
-    #[cfg(test)]
-    fn remove(&mut self, key: &str) {
-        if let Some(old) = self.images.remove(key) {
-            self.bytes = self.bytes.saturating_sub(old.bytes);
-        }
-        self.accents.remove(key);
-        if let Some(removed) = self.backdrops.remove(key) {
-            self.bytes = self.bytes.saturating_sub(removed.bytes());
-        }
     }
 }
 
@@ -1176,5 +1189,33 @@ mod tests {
         assert_eq!(cached_bytes_in("https://i.ytimg.com/empty.jpg"), None);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn evict_drops_all_cached_square_tiers_for_url() {
+        use crate::api::{CARD_TIER, SMALL_TIER};
+
+        let target = "https://yt3.ggpht.com/evict-me=s88-c-k-no-rj";
+        let other = "https://yt3.ggpht.com/keep-me=s88-c-k-no-rj";
+        let canon = crate::api::canonical_key(target);
+        let other_canon = crate::api::canonical_key(other);
+        let now = Instant::now();
+        CACHE.with(|c| {
+            let mut cache = c.borrow_mut();
+            cache.insert(square_key(&canon, SMALL_TIER), blank(32), now);
+            cache.insert(square_key(&canon, CARD_TIER), blank(64), now);
+            cache.insert(square_key(&other_canon, SMALL_TIER), blank(32), now);
+        });
+        assert!(cached(target, AVATAR).is_some());
+        assert!(cached(other, AVATAR).is_some());
+
+        evict("");
+        evict(target);
+        assert!(cached(target, AVATAR).is_none());
+        assert!(cached(target, CARD).is_none());
+        assert!(cached(other, AVATAR).is_some());
+
+        evict(other);
+        assert!(cached(other, AVATAR).is_none());
     }
 }

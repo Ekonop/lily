@@ -34,35 +34,35 @@ struct SavedHome {
     region: Option<String>,
 }
 
+impl SavedHome {
+    fn matches_locale(&self, language: &str, region: Option<&str>) -> bool {
+        self.language.as_deref() == Some(language) && self.region.as_deref() == region
+    }
+}
+
 /// The saved feed's shelves and mood chips.
 pub type SavedFeed = (Vec<Section>, Vec<HomeChip>);
 
 fn load_saved_home_from(path: &Path) -> Option<SavedHome> {
-    let bytes = std::fs::read(path).ok()?;
-    if let Ok(saved) = serde_json::from_slice::<SavedHome>(&bytes) {
-        return (!saved.sections.is_empty()).then_some(saved);
-    }
-    // Legacy home.json stored a bare section list with no timestamp or locale.
-    let sections = serde_json::from_slice::<Vec<Section>>(&bytes).ok()?;
-    (!sections.is_empty()).then_some(SavedHome {
-        sections,
-        chips: Vec::new(),
-        fetched_at: 0,
-        language: None,
-        region: None,
-    })
+    read_json::<SavedHome>(path).filter(|saved| !saved.sections.is_empty())
 }
 
-/// The signed-in home feed as it last loaded in full. YouTube refuses some
-/// requests for the feed while the rest of the account works, so Home shows
-/// this when a fresh copy cannot be had.
-pub fn load_home() -> Option<SavedFeed> {
-    load_saved_home_from(&home_path()).map(|saved| (saved.sections, saved.chips))
+/// The signed-in feed as it last loaded in full, in this locale only, for
+/// when YouTube refuses a fresh one while the rest of the account works.
+pub fn load_home_for(language: &str, region: Option<&str>) -> Option<SavedFeed> {
+    load_home_from(&home_path(), language, region)
 }
 
-/// Returns the saved signed-in Home if it matches the active content locale and is within `ttl`.
+fn load_home_from(path: &Path, language: &str, region: Option<&str>) -> Option<SavedFeed> {
+    let saved = load_saved_home_from(path)?;
+    saved
+        .matches_locale(language, region)
+        .then_some((saved.sections, saved.chips))
+}
+
+/// The saved signed-in Home, should it match the locale and be within `ttl`.
 pub fn fresh_saved_home(
-    language: Option<&str>,
+    language: &str,
     region: Option<&str>,
     ttl: Duration,
 ) -> Option<(SavedFeed, u64)> {
@@ -71,13 +71,13 @@ pub fn fresh_saved_home(
 
 fn fresh_saved_home_at(
     path: &Path,
-    language: Option<&str>,
+    language: &str,
     region: Option<&str>,
     ttl: Duration,
     now: u64,
 ) -> Option<(SavedFeed, u64)> {
     let saved = load_saved_home_from(path)?;
-    let same_locale = saved.language.as_deref() == language && saved.region.as_deref() == region;
+    let same_locale = saved.matches_locale(language, region);
     let fresh = !ttl.is_zero()
         && saved.fetched_at > 0
         && now >= saved.fetched_at
@@ -85,29 +85,39 @@ fn fresh_saved_home_at(
     (same_locale && fresh).then_some(((saved.sections, saved.chips), saved.fetched_at))
 }
 
-pub fn save_home_for((sections, chips): SavedFeed, language: Option<&str>, region: Option<&str>) {
+pub fn save_home_for((sections, chips): SavedFeed, language: &str, region: Option<&str>) {
     let saved = SavedHome {
         sections,
         chips,
         fetched_at: unix_now(),
-        language: language.map(str::to_owned),
+        language: Some(language.to_owned()),
         region: region.map(str::to_owned),
     };
     save_json(&home_path(), &saved, "the home feed");
 }
 
-/// Drops the saved feed, sidebar, pages, release radar, visitor ID and renewal time, which
-/// belong to the account signed in when they were saved.
+/// Drops the saved feed alone, leaving `pages-locale.txt`.
+pub fn remove_home() {
+    let _ = std::fs::remove_file(home_path());
+}
+
+/// Drops what belongs to the account signed in when it was saved. The visitor
+/// ID goes with the switch itself, guarded against a newer one.
 pub fn remove_account_data() {
     super::pages::remove_pages();
     super::radar::remove_radar();
     super::library_artists::LibraryArtistsDisk::remove();
-    let _ = std::fs::remove_file(home_path());
-    let _ = std::fs::remove_file(library_path());
-    let _ = std::fs::remove_file(account_checked_path());
-    let _ = std::fs::remove_file(data_dir().join("premium-check.json"));
-    remove_visitor();
-    let _ = std::fs::remove_file(renewed_path());
+    let dir = data_dir();
+    // `sign-in-renewed` only seeds an old single-login file's renewal time.
+    for path in [
+        home_path(),
+        library_path(),
+        account_checked_path(),
+        dir.join("premium-check.json"),
+        dir.join("sign-in-renewed"),
+    ] {
+        let _ = std::fs::remove_file(path);
+    }
 }
 
 /// Empty marker file whose mtime records when the account photo was last checked.
@@ -126,17 +136,6 @@ pub fn save_account_checked() {
     }
 }
 
-/// Empty: its time is when the sign-in was last renewed.
-fn renewed_path() -> PathBuf {
-    data_dir().join("sign-in-renewed")
-}
-
-/// How long until the sign-in is due a renewal, `every` after the last one
-/// of any run.
-pub fn renewal_due(every: Duration) -> Duration {
-    time_left(&renewed_path(), every)
-}
-
 /// How long until the file at `path` was modified `every` ago; none once it
 /// was, or should it be missing.
 pub fn time_left(path: &Path, every: Duration) -> Duration {
@@ -149,12 +148,6 @@ fn due_after(modified: Option<SystemTime>, now: SystemTime, every: Duration) -> 
     modified
         .and_then(|at| now.duration_since(at).ok())
         .map_or(Duration::ZERO, |since| every.saturating_sub(since))
-}
-
-pub fn save_renewal() {
-    if let Err(e) = write_atomic(&renewed_path(), &[]) {
-        log::warn!("could not save when the sign-in was renewed: {e}");
-    }
 }
 
 fn library_path() -> PathBuf {
@@ -336,15 +329,54 @@ mod tests {
             region: Some("GB".into()),
         };
         save_json(&file, &saved, "test home");
-        let ((_, chips), _) = fresh_saved_home_at(&file, Some("en"), Some("GB"), ttl, now).unwrap();
-        assert_eq!(chips, [chip], "the mood chips come back with the feed");
-        assert!(fresh_saved_home_at(&file, Some("ja"), Some("GB"), ttl, now).is_none());
-        assert!(fresh_saved_home_at(&file, Some("en"), Some("GB"), ttl, now + 30 * 60).is_none());
+        let ((_, chips), fetched_at) =
+            fresh_saved_home_at(&file, "en", Some("GB"), ttl, now).unwrap();
+        assert_eq!(fetched_at, now - 60);
+        assert_eq!(
+            chips,
+            std::slice::from_ref(&chip),
+            "the mood chips come back with the feed"
+        );
+        assert!(fresh_saved_home_at(&file, "ja", Some("GB"), ttl, now).is_none());
+        assert!(fresh_saved_home_at(&file, "en", Some("US"), ttl, now).is_none());
+        assert!(fresh_saved_home_at(&file, "en", None, ttl, now).is_none());
+        assert!(fresh_saved_home_at(&file, "en", Some("GB"), ttl, now + 30 * 60).is_none());
 
-        // Legacy bare Vec<Section> still decodes for fallback but is never fresh.
-        save_json(&file, &sections, "legacy home");
-        assert!(load_saved_home_from(&file).is_some());
-        assert!(fresh_saved_home_at(&file, None, None, ttl, now).is_none());
+        // fallback load_home_for requires an exact locale match too
+        let (_, fallback_chips) = load_home_from(&file, "en", Some("GB")).unwrap();
+        assert_eq!(fallback_chips, [chip]);
+        assert!(load_home_from(&file, "ja", Some("GB")).is_none());
+        assert!(load_home_from(&file, "en", None).is_none());
+
+        // expired matching-locale feed still works as a fallback when YouTube refuses home
+        let expired = SavedHome {
+            sections: sections.clone(),
+            chips: Vec::new(),
+            fetched_at: now - 60 * 60,
+            language: Some("en".into()),
+            region: None,
+        };
+        save_json(&file, &expired, "expired home");
+        assert!(fresh_saved_home_at(&file, "en", None, ttl, now).is_none());
+        assert!(load_home_from(&file, "en", None).is_some());
+        assert!(load_home_from(&file, "ja", None).is_none());
+
+        // legacy home files without an effective hl never match either loader
+        let legacy_no_lang = SavedHome {
+            sections: sections.clone(),
+            chips: Vec::new(),
+            fetched_at: now - 60,
+            language: None,
+            region: None,
+        };
+        save_json(&file, &legacy_no_lang, "legacy home without language");
+        assert!(fresh_saved_home_at(&file, "en", None, ttl, now).is_none());
+        assert!(load_home_from(&file, "en", None).is_none());
+
+        // legacy bare Vec<Section> files are rejected by both loaders
+        save_json(&file, &sections, "legacy bare home");
+        assert!(fresh_saved_home_at(&file, "en", None, ttl, now).is_none());
+        assert!(load_home_from(&file, "en", None).is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

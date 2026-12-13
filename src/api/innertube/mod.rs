@@ -16,11 +16,12 @@ use std::{
 use reqwest::header::{CONTENT_ENCODING, CONTENT_TYPE, COOKIE, HeaderMap, SET_COOKIE, USER_AGENT};
 use serde_json::{Value, json};
 
-pub(in crate::api) use auth::Login;
 use auth::Store;
-pub use auth::{answered_signed_out, logged_in, prune_cookies};
+pub use auth::{ActiveSnapshot, answered_signed_out, logged_in, prune_cookies};
+pub(in crate::api) use auth::{Login, is_page_id};
 pub(in crate::api) use version::seed as seed_version;
 
+use super::{Account, SignedInAccount};
 use crate::{http::FetchError, i18n, streams::premium::WEB_USER_AGENT};
 
 /// Language and region sent in InnerTube's client context.
@@ -282,20 +283,107 @@ impl InnerTube {
         self.0.store.is_primary()
     }
 
-    /// Signs in with a `Cookie` header's value or a Netscape cookie file.
+    pub fn is_brand_channel(&self) -> bool {
+        self.0.store.is_brand_channel()
+    }
+
+    pub fn store_revision(&self) -> u64 {
+        self.0.store.revision()
+    }
+
+    pub fn active_id(&self) -> Option<u64> {
+        self.0.store.active_id()
+    }
+
+    pub fn active_account(&self) -> Option<Account> {
+        self.0.store.active_account()
+    }
+
+    pub fn active_identity(&self) -> Option<(u64, Option<String>)> {
+        self.0.store.active_identity()
+    }
+
+    pub(in crate::api) fn active_snapshot(&self) -> Option<auth::ActiveSnapshot<Pin>> {
+        let (id, page, account, login) = self.0.store.active_snapshot()?;
+        Some((id, page, account, Pin(Some(login))))
+    }
+
+    pub fn accounts(&self) -> Vec<SignedInAccount> {
+        self.0.store.accounts()
+    }
+
+    /// Signs in with a `Cookie` header's value or a Netscape cookie file,
+    /// saving it on the blocking pool.
     pub async fn sign_in(&self, cookie: &str) -> Result<(), Error> {
         let cookie = auth::cookie_header(cookie)?;
         let login = auth::session(cookie)
             .await?
             .ok_or_else(|| Error::Failed("the cookies don't sign in to YouTube".into()))?;
-        self.0.store.set(Some(login));
-        self.clear_visitor();
-        Ok(())
+        let tube = self.clone();
+        tokio::task::spawn_blocking(move || {
+            tube.0.store.add(login);
+            tube.clear_visitor_blocking();
+        })
+        .await
+        .map_err(|_| Error::Failed("could not keep the sign-in".into()))
     }
 
-    pub fn sign_out(&self) {
-        self.0.store.set(None);
-        self.clear_visitor();
+    /// Signs out of `id` should it still be active, returning the new revision.
+    pub async fn sign_out_id(&self, id: u64) -> Option<u64> {
+        let tube = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let rev = tube.0.store.remove_matching(id)?;
+            tube.clear_visitor_blocking();
+            Some(rev)
+        })
+        .await
+        .ok()
+        .flatten()
+    }
+
+    pub async fn activate(&self, id: u64) -> bool {
+        let tube = self.clone();
+        tokio::task::spawn_blocking(move || {
+            if !tube.0.store.activate(id) {
+                return false;
+            }
+            tube.clear_visitor_blocking();
+            true
+        })
+        .await
+        .unwrap_or(false)
+    }
+
+    pub async fn remove_inactive(&self, id: u64) -> bool {
+        let tube = self.clone();
+        tokio::task::spawn_blocking(move || tube.0.store.remove_inactive(id))
+            .await
+            .unwrap_or(false)
+    }
+
+    pub async fn choose_page(&self, for_id: u64, page: Option<String>) -> bool {
+        let tube = self.clone();
+        tokio::task::spawn_blocking(move || {
+            if !tube.0.store.choose_page(for_id, page) {
+                return false;
+            }
+            tube.clear_visitor_blocking();
+            true
+        })
+        .await
+        .unwrap_or(false)
+    }
+
+    pub fn remember_account(&self, account: Account, for_id: u64, for_page: Option<&str>) {
+        self.0.store.remember(account, for_id, for_page);
+    }
+
+    pub fn note_renewal(&self, sent: &str) -> bool {
+        self.0.store.note_renewal(sent)
+    }
+
+    pub fn renewal_due(&self, every: Duration) -> Duration {
+        self.0.store.renewal_due(every)
     }
 
     /// Takes in the `Set-Cookie`s of `headers`, answered to a request that sent `sent`.
@@ -335,7 +423,7 @@ impl InnerTube {
     }
 
     /// Drops the kept visitor ID and bumps its generation on account switches.
-    pub fn clear_visitor(&self) {
+    fn clear_visitor_memory(&self) {
         let mut state = self
             .0
             .visitor
@@ -343,8 +431,12 @@ impl InnerTube {
             .unwrap_or_else(PoisonError::into_inner);
         state.id = None;
         state.generation = state.generation.wrapping_add(1);
-        drop(state);
-        self.remove_visitor_async();
+    }
+
+    /// Also removes `visitor.txt`, so call it on the blocking pool.
+    fn clear_visitor_blocking(&self) {
+        self.clear_visitor_memory();
+        self.remove_visitor_if_empty(crate::settings::remove_visitor);
     }
 
     /// Current cached visitor ID and its generation, without hitting the network.
@@ -559,6 +651,12 @@ pub struct Query {
 #[derive(Clone)]
 pub(in crate::api) struct Pin(Option<Arc<Login>>);
 
+impl Pin {
+    pub(in crate::api) fn login(&self) -> Option<&Arc<Login>> {
+        self.0.as_ref()
+    }
+}
+
 impl Query {
     /// Sends the sign-in cookie, should there be one.
     pub fn signed_in(mut self) -> Self {
@@ -687,6 +785,22 @@ impl Query {
         self.post_as(REMIX, endpoint, body).await
     }
 
+    fn client_context(&self, client: Client, visitor: Option<&str>) -> Value {
+        let locale = self.resolved_locale();
+        let mut client_ctx = json!({
+            "clientName": client.name,
+            "clientVersion": client.version(),
+            "hl": locale.hl(),
+        });
+        if let Some(gl) = locale.gl() {
+            client_ctx["gl"] = gl.into();
+        }
+        if let Some(visitor) = visitor {
+            client_ctx["visitorData"] = visitor.into();
+        }
+        client_ctx
+    }
+
     pub async fn post_as(
         &self,
         client: Client,
@@ -703,38 +817,36 @@ impl Query {
             // Another account's now, so neither sends nor takes its visitor.
             (None, None)
         };
-        let locale = self.resolved_locale();
-        let mut client_ctx = json!({
-            "clientName": client.name,
-            "clientVersion": client.version(),
-            "hl": locale.hl(),
-        });
-        if let Some(gl) = locale.gl() {
-            client_ctx["gl"] = gl.into();
-        }
-        if let Some(ref visitor) = visitor {
-            client_ctx["visitorData"] = visitor.as_str().into();
-        }
-        body["context"] = json!({ "client": client_ctx });
-        let raw = body.to_string();
-        let (payload, gzipped) = match crate::http::gzip_body(raw.as_bytes()) {
-            Some(gz) => (gz, true),
-            None => (raw.into_bytes(), false),
-        };
+        let client_ctx = self.client_context(client, visitor.as_deref());
+        let mut built: Option<EncodedBody> = None;
         let mut attempt = 0;
         loop {
             // A pinned login no longer stored leaves the current account's watch alone.
             let watched = self.watches_session && self.login().is_some_and(|(_, stored)| stored);
             let paused = watched && self.tube.wait_for_turn().await;
-            // Signed each attempt, as the hash carries the time.
+            // Signed each attempt, as the hash carries the time; the body follows its channel.
             let login = self.login().map(|(login, _)| login);
+            let page = effective_page(endpoint, login.as_deref());
+            if built
+                .as_ref()
+                .is_none_or(|encoded| encoded.page.as_deref() != page)
+            {
+                build_request_body(&mut body, &client_ctx, endpoint, login.as_deref());
+                let (payload, gzipped) = encode_payload(&body);
+                built = Some(EncodedBody {
+                    page: page.map(str::to_owned),
+                    payload,
+                    gzipped,
+                });
+            }
+            let encoded = built.as_ref().expect("payload built before send");
             let result = self
                 .send(
                     client,
                     endpoint,
                     visitor.as_deref(),
-                    &payload,
-                    gzipped,
+                    &encoded.payload,
+                    encoded.gzipped,
                     login.as_deref(),
                 )
                 .await;
@@ -809,6 +921,37 @@ impl Query {
         } else {
             Err(Error::Status(status.as_u16(), error_message(&text)))
         }
+    }
+}
+
+struct EncodedBody {
+    page: Option<String>,
+    payload: Vec<u8>,
+    gzipped: bool,
+}
+
+/// The channel a request asks as: never the player, which refuses brand
+/// channels with a 401, nor the list of channels to switch to.
+fn effective_page<'a>(endpoint: &str, login: Option<&'a Login>) -> Option<&'a str> {
+    if matches!(endpoint, "player" | "account/accounts_list") {
+        return None;
+    }
+    login.and_then(|login| login.page.as_deref())
+}
+
+fn build_request_body(body: &mut Value, client_ctx: &Value, endpoint: &str, login: Option<&Login>) {
+    let mut context = json!({ "client": client_ctx });
+    if let Some(page) = effective_page(endpoint, login) {
+        context["user"] = json!({ "onBehalfOfUser": page });
+    }
+    body["context"] = context;
+}
+
+fn encode_payload(body: &Value) -> (Vec<u8>, bool) {
+    let raw = body.to_string();
+    match crate::http::gzip_body(raw.as_bytes()) {
+        Some(gz) => (gz, true),
+        None => (raw.into_bytes(), false),
     }
 }
 
@@ -969,7 +1112,7 @@ mod tests {
             "keeps the first valid ID"
         );
 
-        tube.clear_visitor();
+        tube.clear_visitor_memory();
         let (after_clear, gen1) = tube.cached_visitor();
         assert_eq!(after_clear, None);
         assert_ne!(gen0, gen1);
@@ -1002,7 +1145,7 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "visitor_a");
 
         // Signing out / clearing bumps the generation so a late write can't resurrect it.
-        tube.clear_visitor();
+        tube.clear_visitor_memory();
         tube.remove_visitor_if_empty(remove);
         assert!(!file.exists());
         tube.write_visitor_if_current("visitor_a", gen0, write);
@@ -1083,38 +1226,153 @@ mod tests {
         assert!(!unwatched.needs_visitor && !unwatched.signed_in);
     }
 
-    #[test]
-    fn a_pinned_query_keeps_its_account_through_a_switch() {
+    #[tokio::test]
+    async fn a_pinned_query_keeps_its_account_through_a_switch() {
         let dir = std::env::temp_dir().join(format!("lily-pin-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
         let tube = InnerTube::new(&dir);
-        let login = |cookie: &str| serde_json::from_str::<Login>(cookie).unwrap();
-        tube.0
+        let login = |raw: &str| serde_json::from_str::<Login>(raw).unwrap();
+        let first = tube
+            .0
             .store
-            .set(Some(login(r#"{"cookie":"SID=a; SAPISID=one"}"#)));
+            .add(login(r#"{"cookie":"SID=a; SAPISID=one","page":"111"}"#));
         let pin = tube.pin(None);
         let signed = |pin: &Pin| {
             let q = tube.query().signing_in_as(Some(pin.clone())).signed_in();
             q.login()
-                .map(|(login, stored)| (login.cookie.clone(), stored))
+                .map(|(login, stored)| (login.cookie.clone(), login.page.clone(), stored))
         };
 
-        // Renewed cookies of the same account are taken up.
-        tube.0
-            .store
-            .set(Some(login(r#"{"cookie":"SID=b; SAPISID=one"}"#)));
-        assert_eq!(signed(&pin), Some(("SID=b; SAPISID=one".into(), true)));
+        // renewed cookies of the same account and channel are picked up
+        assert!(
+            tube.0
+                .store
+                .take_cookies("SID=a; SAPISID=one", ["SID=b; Domain=.youtube.com"])
+        );
+        assert_eq!(
+            signed(&pin),
+            Some(("SID=b; SAPISID=one".into(), Some("111".into()), true))
+        );
         let pin = tube.pin(Some(&pin));
 
-        // Signed out or in as another, it keeps its own and isn't watched.
-        tube.0.store.set(None);
-        assert_eq!(signed(&pin), Some(("SID=b; SAPISID=one".into(), false)));
-        tube.0.store.set(Some(login(r#"{"cookie":"SAPISID=two"}"#)));
-        assert_eq!(signed(&pin), Some(("SID=b; SAPISID=one".into(), false)));
+        // switching channel on the same login keeps the pinned brand channel
+        assert!(tube.choose_page(first, None).await);
         assert_eq!(
-            signed(&tube.pin(Some(&pin))).unwrap().0,
-            "SID=b; SAPISID=one"
+            signed(&pin),
+            Some(("SID=b; SAPISID=one".into(), Some("111".into()), false))
+        );
+        let mut edit_body = json!({ "playlistId": "PL1" });
+        let pinned_query = tube.query().signing_in_as(Some(pin.clone())).signed_in();
+        let pinned_login = pinned_query.login().map(|(l, _)| l);
+        let ctx = pinned_query.client_context(REMIX, None);
+        build_request_body(
+            &mut edit_body,
+            &ctx,
+            "browse/edit_playlist",
+            pinned_login.as_deref(),
+        );
+        assert_eq!(edit_body["context"]["user"]["onBehalfOfUser"], "111");
+
+        // switching to another login or signing out still keeps the pinned login and page
+        let second = tube
+            .0
+            .store
+            .add(login(r#"{"cookie":"SAPISID=two","page":"222"}"#));
+        assert_eq!(
+            signed(&pin),
+            Some(("SID=b; SAPISID=one".into(), Some("111".into()), false))
+        );
+        assert!(tube.activate(first).await);
+        let (snap_id, snap_page, _, snap_pin) = tube.active_snapshot().unwrap();
+        assert_eq!((snap_id, snap_page), (first, None));
+        assert_eq!(snap_pin.login().unwrap().cookie, "SID=b; SAPISID=one");
+        assert_eq!(
+            tube.sign_out_id(second).await,
+            None,
+            "non-active sign-out ignored"
+        );
+        let rev_first = tube.sign_out_id(first).await.expect("signed out first");
+        assert_eq!(rev_first, tube.store_revision());
+        assert_eq!(tube.active_id(), Some(second));
+        let rev_second = tube.sign_out_id(second).await.expect("signed out second");
+        assert_eq!(rev_second, tube.store_revision());
+        assert!(rev_second > rev_first);
+        assert!(tube.active_snapshot().is_none());
+        assert_eq!(
+            signed(&tube.pin(Some(&pin))),
+            Some(("SID=b; SAPISID=one".into(), Some("111".into()), false))
         );
         assert_eq!(signed(&Pin(None)), None, "pinned signed out");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn on_behalf_of_user_respects_endpoints_and_channel_switches() {
+        let dir = std::env::temp_dir().join(format!("lily-obou-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let tube = InnerTube::new(&dir);
+        let login = |raw: &str| serde_json::from_str::<Login>(raw).unwrap();
+        let first = tube
+            .0
+            .store
+            .add(login(r#"{"cookie":"SAPISID=one","page":"98765"}"#));
+        let query = tube.query().signed_in();
+        let ctx = query.client_context(REMIX, None);
+        let active = query.login().map(|(l, _)| l);
+
+        for endpoint in ["browse", "account/account_menu", "guide"] {
+            let mut body = json!({});
+            build_request_body(&mut body, &ctx, endpoint, active.as_deref());
+            assert_eq!(
+                body["context"]["user"]["onBehalfOfUser"], "98765",
+                "{endpoint} sends onBehalfOfUser"
+            );
+        }
+        for endpoint in ["player", "account/accounts_list"] {
+            let mut body = json!({});
+            build_request_body(&mut body, &ctx, endpoint, active.as_deref());
+            assert!(
+                body["context"].get("user").is_none(),
+                "{endpoint} omits onBehalfOfUser"
+            );
+        }
+
+        // rebuilding after switching back to own channel drops context.user completely
+        assert!(tube.choose_page(first, None).await);
+        let own = tube.query().signed_in().login().map(|(l, _)| l);
+        let mut body = json!({ "browseId": "FEmusic_home" });
+        build_request_body(&mut body, &ctx, "browse", active.as_deref());
+        assert_eq!(body["context"]["user"]["onBehalfOfUser"], "98765");
+        build_request_body(&mut body, &ctx, "browse", own.as_deref());
+        assert!(body["context"].get("user").is_none());
+
+        // signed-out queries never include onBehalfOfUser
+        let mut anon = json!({});
+        build_request_body(&mut anon, &ctx, "browse", None);
+        assert!(anon["context"].get("user").is_none());
+
+        // removing an inactive account keeps visitor, while signing out active clears it
+        let second = tube.0.store.add(login(r#"{"cookie":"SAPISID=two"}"#));
+        let (_, gen0) = tube.cached_visitor();
+        assert!(tube.adopt_visitor("visitor_active", gen0));
+        assert!(
+            !tube.remove_inactive(second).await,
+            "refuses to remove active"
+        );
+        assert!(tube.remove_inactive(first).await);
+        assert_eq!(
+            tube.cached_visitor().0.as_deref(),
+            Some("visitor_active"),
+            "inactive removal keeps visitor"
+        );
+        assert!(tube.sign_out_id(second).await.is_some());
+        assert_eq!(
+            tube.cached_visitor().0,
+            None,
+            "active removal clears visitor"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

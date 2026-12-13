@@ -7,6 +7,7 @@ use std::{
         Arc, Mutex, PoisonError, RwLock,
         atomic::{AtomicBool, Ordering},
     },
+    time::{Duration, UNIX_EPOCH},
 };
 
 use reqwest::header::{COOKIE, USER_AGENT};
@@ -14,6 +15,7 @@ use serde::{Deserialize, Serialize};
 
 use super::Error;
 use crate::{
+    api::{Account, SignedInAccount},
     platform::secret,
     streams::premium::{WEB_USER_AGENT, authorization, sapisid, unix_secs},
 };
@@ -21,6 +23,8 @@ use crate::{
 const FILE: &str = "sign-in.bin";
 /// Before 0.2.1, as `{"auth_cookie": Login}`.
 const OLD_FILE: &str = "rustypipe_cache.bin";
+/// Its time is when a single-login file was last renewed, before each login kept its own.
+const LEGACY_RENEWED_FILE: &str = "sign-in-renewed";
 
 /// Essential YouTube and Google auth/consent cookies; drops tracking and preference bloat.
 const ESSENTIAL_COOKIES: &[&str] = &[
@@ -63,27 +67,51 @@ pub fn prune_cookies(cookie: &str) -> String {
         .join("; ")
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+/// Digits only, as it goes straight into InnerTube's JSON bodies.
+pub fn is_page_id(value: &str) -> bool {
+    !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit())
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(in crate::api) struct Login {
     pub cookie: String,
-    /// A brand channel's page ID.
-    #[serde(alias = "account_syncid", skip_serializing_if = "Option::is_none")]
-    channel_syncid: Option<String>,
+    /// A brand channel's page ID; `None` for the login's own channel.
+    #[serde(
+        default,
+        alias = "channel_syncid",
+        alias = "account_syncid",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub page: Option<String>,
     /// Which of the browser's logins it is.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    session_index: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_index: Option<String>,
+}
+
+// Never prints the cookie.
+impl std::fmt::Debug for Login {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Login")
+            .field("page", &self.page)
+            .field("session_index", &self.session_index)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Login {
+    pub fn is_brand_channel(&self) -> bool {
+        self.page.is_some()
+    }
+
     /// The first session's own identity, not a brand channel.
     pub fn is_primary(&self) -> bool {
-        self.channel_syncid.is_none() && self.session_index.as_deref().is_none_or(|i| i == "0")
+        self.page.is_none() && self.session_index.as_deref().is_none_or(|i| i == "0")
     }
 
     /// The same Google login and channel, whatever cookies were renewed since.
     pub fn same_account(&self, other: &Login) -> bool {
         sapisid(&self.cookie).is_some_and(|id| sapisid(&other.cookie) == Some(id))
-            && self.channel_syncid == other.channel_syncid
+            && self.page == other.page
             && self.session_index == other.session_index
     }
 
@@ -92,14 +120,13 @@ impl Login {
         self.session_index.as_deref().unwrap_or("0")
     }
 
-    // Builds the account headers attached to signed YouTube requests.
+    // The channel goes in the body's `onBehalfOfUser`, never as `X-Goog-PageId`.
     fn auth_headers(&self, origin: &str) -> impl Iterator<Item = (&'static str, Cow<'_, str>)> {
         let auth = authorization(&self.cookie, origin, unix_secs());
         [
             Some((COOKIE.as_str(), Cow::Borrowed(self.cookie.as_str()))),
             auth.map(|a| ("Authorization", Cow::Owned(a))),
             Some(("X-Goog-AuthUser", Cow::Borrowed(self.auth_user()))),
-            (self.channel_syncid.as_deref()).map(|p| ("X-Goog-PageId", Cow::Borrowed(p))),
         ]
         .into_iter()
         .flatten()
@@ -110,78 +137,463 @@ impl Login {
     }
 }
 
-/// The login, kept encrypted in the data folder.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct Session {
+    id: u64,
+    #[serde(flatten)]
+    login: Login,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    account: Option<Account>,
+    /// Unix seconds when this login's cookies were last rotated.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    renewed_at: Option<u64>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct Sessions {
+    list: Vec<Session>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    active: Option<u64>,
+    /// Kept, so a removed login's ID never comes back to name another one.
+    #[serde(default)]
+    next: u64,
+}
+
+impl Sessions {
+    fn from_legacy(login: Login, renewed_at: Option<u64>) -> Self {
+        let mut sessions = Self {
+            list: vec![Session {
+                id: 1,
+                login,
+                account: None,
+                renewed_at,
+            }],
+            active: Some(1),
+            next: 2,
+        };
+        sessions.sanitize();
+        sessions
+    }
+
+    /// Prunes cookies, drops page IDs that aren't, and repairs a dangling active ID.
+    fn sanitize(&mut self) {
+        for session in &mut self.list {
+            session.login.cookie = prune_cookies(&session.login.cookie);
+            if session
+                .login
+                .page
+                .as_deref()
+                .is_some_and(|p| !is_page_id(p))
+            {
+                session.login.page = None;
+            }
+        }
+        if self.current().is_none() {
+            self.active = self.list.first().map(|s| s.id);
+        }
+    }
+
+    fn current(&self) -> Option<&Session> {
+        let active = self.active?;
+        self.list.iter().find(|s| s.id == active)
+    }
+
+    fn current_index(&self) -> Option<usize> {
+        let active = self.active?;
+        self.list.iter().position(|s| s.id == active)
+    }
+
+    /// Above every ID handed out, even to logins since removed; a file
+    /// without `next` starts above its highest ID.
+    fn take_id(&mut self) -> u64 {
+        let id = self
+            .list
+            .iter()
+            .map(|s| s.id.saturating_add(1))
+            .fold(self.next.max(1), u64::max);
+        self.next = id.saturating_add(1);
+        id
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Stored {
+    Multi(Sessions),
+    Legacy(Login),
+}
+
+fn parse_stored(text: &str, legacy_renewed: impl FnOnce() -> Option<u64>) -> Option<Sessions> {
+    Some(match serde_json::from_str::<Stored>(text).ok()? {
+        Stored::Multi(mut sessions) => {
+            sessions.sanitize();
+            sessions
+        }
+        Stored::Legacy(login) => Sessions::from_legacy(login, legacy_renewed()),
+    })
+}
+
+fn legacy_renewed_at(dir: &Path) -> Option<u64> {
+    std::fs::metadata(dir.join(LEGACY_RENEWED_FILE))
+        .and_then(|m| m.modified())
+        .ok()?
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .map(|d| d.as_secs())
+}
+
+/// How long until the next cookie rotation; none if overdue or the clock moved back.
+fn renewal_left(renewed_at: Option<u64>, now: u64, every: Duration) -> Duration {
+    renewed_at
+        .and_then(|at| now.checked_sub(at))
+        .map_or(Duration::ZERO, |since| {
+            every.saturating_sub(Duration::from_secs(since))
+        })
+}
+
+struct StoreState {
+    sessions: Sessions,
+    /// The active login, shared, so each signed-in request takes it without copying the cookie.
+    current: Option<Arc<Login>>,
+    /// Bumped whenever the active login or channel changes.
+    revision: u64,
+}
+
+impl StoreState {
+    fn new(sessions: Sessions) -> Self {
+        let current = sessions.current().map(|s| Arc::new(s.login.clone()));
+        Self {
+            sessions,
+            current,
+            revision: 0,
+        }
+    }
+
+    fn sync_current(&mut self) {
+        self.current = self.sessions.current().map(|s| Arc::new(s.login.clone()));
+    }
+
+    fn bump_revision(&mut self) -> u64 {
+        self.revision = self.revision.wrapping_add(1);
+        self.revision
+    }
+}
+
+#[derive(Clone, Copy)]
+enum RemoveMode {
+    OnlyActive,
+    OnlyInactive,
+}
+
+/// The logins, kept encrypted in the data folder.
 pub(super) struct Store {
     path: PathBuf,
-    /// Shared, so each signed-in request takes it without copying the cookie.
-    login: RwLock<Option<Arc<Login>>>,
-    /// One save at a time, so an older login never overwrites a newer one.
+    state: RwLock<StoreState>,
+    /// One save at a time, so an older copy never overwrites a newer one.
     saving: Mutex<()>,
     /// Since read or saved, so a file that failed to read is never written over.
     changed: AtomicBool,
 }
 
+pub type ActiveSnapshot<T> = (u64, Option<String>, Option<Account>, T);
+
 impl Store {
     pub fn load(dir: &Path) -> Self {
         let path = dir.join(FILE);
-        let login = match secret::read(&path) {
-            Some(text) => serde_json::from_str::<Login>(&text).ok(),
+        let sessions = match secret::read(&path) {
+            Some(text) => parse_stored(&text, || legacy_renewed_at(dir)).unwrap_or_default(),
             // Not over one that failed to read.
-            None if !path.exists() => migrate(dir, &path),
-            None => None,
-        }
-        .map(|mut login| {
-            login.cookie = prune_cookies(&login.cookie);
-            login
-        });
+            None if matches!(std::fs::metadata(&path), Err(e) if e.kind() == std::io::ErrorKind::NotFound) => {
+                migrate(dir, &path).unwrap_or_default()
+            }
+            None => Sessions::default(),
+        };
         Self {
             path,
-            login: RwLock::new(login.map(Arc::new)),
+            state: RwLock::new(StoreState::new(sessions)),
             saving: Mutex::default(),
             changed: AtomicBool::default(),
         }
     }
 
     pub fn get(&self) -> Option<Arc<Login>> {
-        self.read().clone()
+        self.read().current.clone()
     }
 
-    pub fn set(&self, login: Option<Login>) {
-        let login = login.map(|mut login| {
-            login.cookie = prune_cookies(&login.cookie);
-            Arc::new(login)
-        });
-        *self.login.write().unwrap_or_else(PoisonError::into_inner) = login;
-        self.changed.store(true, Ordering::Relaxed);
+    /// Makes `login` the active one and saves it. The same login and channel
+    /// signed in again takes over its old entry and ID rather than adding one.
+    pub fn add(&self, mut login: Login) -> u64 {
+        login.cookie = prune_cookies(&login.cookie);
+        if login.page.as_deref().is_some_and(|p| !is_page_id(p)) {
+            login.page = None;
+        }
+        let renewed_at = Some(unix_secs());
+        let id = {
+            let mut state = self.write();
+            let sessions = &mut state.sessions;
+            let id = match sessions
+                .list
+                .iter()
+                .position(|s| s.login.same_account(&login))
+            {
+                Some(at) => {
+                    let session = &mut sessions.list[at];
+                    session.login = login;
+                    session.renewed_at = renewed_at;
+                    session.id
+                }
+                None => {
+                    let id = sessions.take_id();
+                    sessions.list.push(Session {
+                        id,
+                        login,
+                        account: None,
+                        renewed_at,
+                    });
+                    id
+                }
+            };
+            sessions.active = Some(id);
+            state.sync_current();
+            state.bump_revision();
+            self.changed.store(true, Ordering::Relaxed);
+            id
+        };
         self.save();
+        id
     }
 
-    /// Writes the login, should it have changed.
+    fn remove_locked(&self, id: u64, mode: RemoveMode) -> (bool, u64) {
+        let mut state = self.write();
+        let is_active = state.sessions.active == Some(id);
+        match mode {
+            RemoveMode::OnlyActive if !is_active => return (false, state.revision),
+            RemoveMode::OnlyInactive if is_active => return (false, state.revision),
+            _ => {}
+        }
+        let before = state.sessions.list.len();
+        state.sessions.list.retain(|s| s.id != id);
+        if state.sessions.list.len() == before {
+            return (false, state.revision);
+        }
+        let revision = if is_active {
+            state.sessions.active = state.sessions.list.first().map(|s| s.id);
+            state.sync_current();
+            state.bump_revision()
+        } else {
+            state.revision
+        };
+        self.changed.store(true, Ordering::Relaxed);
+        (true, revision)
+    }
+
+    /// Only while inactive, so a switch meanwhile never loses its active login.
+    pub fn remove_inactive(&self, id: u64) -> bool {
+        let (removed, _) = self.remove_locked(id, RemoveMode::OnlyInactive);
+        if removed {
+            self.save();
+        }
+        removed
+    }
+
+    /// Signs out of `id` should it still be active, returning the new revision.
+    pub fn remove_matching(&self, id: u64) -> Option<u64> {
+        let (removed, revision) = self.remove_locked(id, RemoveMode::OnlyActive);
+        if removed {
+            self.save();
+            Some(revision)
+        } else {
+            None
+        }
+    }
+
+    #[cfg(test)]
+    pub fn sign_out(&self) -> bool {
+        self.active_id()
+            .is_some_and(|id| self.remove_matching(id).is_some())
+    }
+
+    pub fn activate(&self, id: u64) -> bool {
+        let changed = {
+            let mut state = self.write();
+            if state.sessions.active == Some(id) || !state.sessions.list.iter().any(|s| s.id == id)
+            {
+                return false;
+            }
+            state.sessions.active = Some(id);
+            state.sync_current();
+            state.bump_revision();
+            self.changed.store(true, Ordering::Relaxed);
+            true
+        };
+        if changed {
+            self.save();
+        }
+        changed
+    }
+
+    /// Changes the channel only while `for_id` is still the active login.
+    pub fn choose_page(&self, for_id: u64, page: Option<String>) -> bool {
+        if page.as_deref().is_some_and(|p| !is_page_id(p)) {
+            return false;
+        }
+        let changed = {
+            let mut state = self.write();
+            if state.sessions.active != Some(for_id) {
+                return false;
+            }
+            let Some(index) = state.sessions.current_index() else {
+                return false;
+            };
+            if state.sessions.list[index].login.page == page {
+                return false;
+            }
+            state.sessions.list[index].login.page = page;
+            state.sessions.list[index].account = None;
+            state.sync_current();
+            state.bump_revision();
+            self.changed.store(true, Ordering::Relaxed);
+            true
+        };
+        if changed {
+            self.save();
+        }
+        changed
+    }
+
+    /// Keeps `account` only while the login and channel it was asked for are still active.
+    pub fn remember(&self, account: Account, for_id: u64, for_page: Option<&str>) {
+        let mutated = {
+            let mut state = self.write();
+            if state.sessions.active != Some(for_id) {
+                return;
+            }
+            let Some(index) = state.sessions.current_index() else {
+                return;
+            };
+            if state.sessions.list[index].login.page.as_deref() != for_page {
+                return;
+            }
+            let before = state.sessions.clone();
+            let handle = account.handle.clone();
+            state.sessions.list[index].account = Some(account);
+            // Not brand channels, which different Google logins can share.
+            if let Some(handle) = handle
+                && state.sessions.list[index].login.page.is_none()
+            {
+                state.sessions.list.retain(|s| {
+                    s.id == for_id
+                        || s.login.page.is_some()
+                        || s.account.as_ref().and_then(|a| a.handle.as_deref())
+                            != Some(handle.as_str())
+                });
+            }
+            if state.sessions != before {
+                self.changed.store(true, Ordering::Relaxed);
+                true
+            } else {
+                false
+            }
+        };
+        if mutated {
+            self.save();
+        }
+    }
+
+    /// Writes the logins, should they have changed.
     pub fn save(&self) {
         let _one = self.saving.lock().unwrap_or_else(PoisonError::into_inner);
         if !self.changed.swap(false, Ordering::Relaxed) {
             return;
         }
-        if let Err(e) = save(&self.path, self.get().as_deref()) {
+        let sessions = self.read().sessions.clone();
+        if let Err(e) = save_sessions(&self.path, &sessions) {
             log::warn!("could not save the sign-in: {e}");
             self.changed.store(true, Ordering::Relaxed);
         }
     }
 
-    fn read(&self) -> std::sync::RwLockReadGuard<'_, Option<Arc<Login>>> {
-        self.login.read().unwrap_or_else(PoisonError::into_inner)
+    fn read(&self) -> std::sync::RwLockReadGuard<'_, StoreState> {
+        self.state.read().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn write(&self) -> std::sync::RwLockWriteGuard<'_, StoreState> {
+        self.state.write().unwrap_or_else(PoisonError::into_inner)
     }
 
     pub fn has_login(&self) -> bool {
-        self.read().is_some()
+        self.read().current.is_some()
     }
 
     pub fn is_primary(&self) -> bool {
-        self.read().as_deref().is_some_and(Login::is_primary)
+        self.read()
+            .current
+            .as_deref()
+            .is_some_and(Login::is_primary)
+    }
+
+    pub fn is_brand_channel(&self) -> bool {
+        self.read()
+            .current
+            .as_deref()
+            .is_some_and(Login::is_brand_channel)
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.read().revision
+    }
+
+    pub fn active_id(&self) -> Option<u64> {
+        self.read().sessions.current().map(|s| s.id)
+    }
+
+    #[cfg(test)]
+    fn active_page(&self) -> Option<String> {
+        self.read().current.as_deref().and_then(|l| l.page.clone())
+    }
+
+    pub fn active_account(&self) -> Option<Account> {
+        self.read().sessions.current()?.account.clone()
+    }
+
+    /// The active login's ID and channel, read together.
+    pub fn active_identity(&self) -> Option<(u64, Option<String>)> {
+        let state = self.read();
+        let session = state.sessions.current()?;
+        Some((session.id, session.login.page.clone()))
+    }
+
+    /// The active login's ID, channel, details and login, read together.
+    pub fn active_snapshot(&self) -> Option<ActiveSnapshot<Arc<Login>>> {
+        let state = self.read();
+        let session = state.sessions.current()?;
+        let login = Arc::clone(state.current.as_ref()?);
+        Some((
+            session.id,
+            session.login.page.clone(),
+            session.account.clone(),
+            login,
+        ))
+    }
+
+    pub fn accounts(&self) -> Vec<SignedInAccount> {
+        let state = self.read();
+        let active = state.sessions.active;
+        state
+            .sessions
+            .list
+            .iter()
+            .map(|s| SignedInAccount {
+                id: s.id,
+                account: s.account.clone(),
+                page: s.login.page.clone(),
+                is_active: Some(s.id) == active,
+            })
+            .collect()
     }
 
     /// Takes in `Set-Cookie` values answered to a request that sent `sent`,
-    /// unless the login has changed since.
+    /// into every login sharing its cookie jar, active or not.
     pub fn take_cookies<'a>(
         &self,
         sent: &str,
@@ -190,40 +602,78 @@ impl Store {
         let Some(login) = sapisid(sent) else {
             return false;
         };
-        let mut stored = self.login.write().unwrap_or_else(PoisonError::into_inner);
-        let Some(stored) = stored
-            .as_mut()
-            .filter(|s| sapisid(&s.cookie) == Some(login))
-        else {
+        let set_cookie: Vec<&str> = set_cookie.into_iter().collect();
+        let mut state = self.write();
+        let mut changed = false;
+        for session in &mut state.sessions.list {
+            if sapisid(&session.login.cookie) != Some(login) {
+                continue;
+            }
+            if let Some(cookie) =
+                merge_set_cookies(&session.login.cookie, set_cookie.iter().copied())
+            {
+                session.login.cookie = cookie;
+                changed = true;
+            }
+        }
+        if changed {
+            state.sync_current();
+            self.changed.store(true, Ordering::Relaxed);
+        }
+        changed
+    }
+
+    /// Notes a renewal of `sent`'s cookie jar on every login sharing it, and saves.
+    pub fn note_renewal(&self, sent: &str) -> bool {
+        let Some(login) = sapisid(sent) else {
             return false;
         };
-        match merge_set_cookies(&stored.cookie, set_cookie) {
-            Some(cookie) => {
-                Arc::make_mut(stored).cookie = cookie;
-                self.changed.store(true, Ordering::Relaxed);
-                true
+        let now = Some(unix_secs());
+        let matched = {
+            let mut state = self.write();
+            let mut matched = false;
+            for session in &mut state.sessions.list {
+                if sapisid(&session.login.cookie) == Some(login) {
+                    session.renewed_at = now;
+                    matched = true;
+                }
             }
-            None => false,
+            if matched {
+                self.changed.store(true, Ordering::Relaxed);
+            }
+            matched
+        };
+        if matched {
+            self.save();
+        }
+        matched
+    }
+
+    /// Time left until the active login is due a renewal; the full interval signed out.
+    pub fn renewal_due(&self, every: Duration) -> Duration {
+        let state = self.read();
+        match state.sessions.current() {
+            Some(session) => renewal_left(session.renewed_at, unix_secs(), every),
+            None => every,
         }
     }
 }
 
-fn save(path: &Path, login: Option<&Login>) -> std::io::Result<()> {
-    match login {
-        Some(login) => secret::write(path, &serde_json::to_string(login)?),
-        None => {
-            // An older version's copy would sign back in.
-            let _ = std::fs::remove_file(path.with_file_name(OLD_FILE));
-            match std::fs::remove_file(path) {
-                Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
-                _ => Ok(()),
-            }
+fn save_sessions(path: &Path, sessions: &Sessions) -> std::io::Result<()> {
+    if sessions.list.is_empty() {
+        // An older version's copy would sign back in.
+        let _ = std::fs::remove_file(path.with_file_name(OLD_FILE));
+        match std::fs::remove_file(path) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
         }
+    } else {
+        secret::write(path, &serde_json::to_string(sessions)?)
     }
 }
 
 /// Moves an older version's sign-in to `path`, leaving it should that fail.
-fn migrate(dir: &Path, path: &Path) -> Option<Login> {
+fn migrate(dir: &Path, path: &Path) -> Option<Sessions> {
     #[derive(Deserialize)]
     struct Old {
         auth_cookie: Option<Login>,
@@ -232,10 +682,15 @@ fn migrate(dir: &Path, path: &Path) -> Option<Login> {
     let login = serde_json::from_str::<Old>(&secret::read(&old)?)
         .ok()?
         .auth_cookie;
-    if save(path, login.as_ref()).is_ok() {
+    let Some(login) = login else {
+        let _ = std::fs::remove_file(old);
+        return None;
+    };
+    let sessions = Sessions::from_legacy(login, legacy_renewed_at(dir));
+    if save_sessions(path, &sessions).is_ok() {
         let _ = std::fs::remove_file(old);
     }
-    login
+    Some(sessions)
 }
 
 /// The text between `key` and the next quote.
@@ -278,15 +733,15 @@ pub(super) async fn session(cookie: String) -> Result<Option<Login>, Error> {
     let session_index = quoted(&html, "\"SESSION_INDEX\":\"")
         .filter(|i| !i.is_empty() && i.bytes().all(|b| b.is_ascii_digit()))
         .ok_or_else(unexpected)?;
-    let channel_syncid = match second {
+    let page = match second {
         "" => None,
-        _ if !first.is_empty() && crate::api::id_chars(first) => Some(first.to_owned()),
-        // Never the login's own in place of its channel.
+        _ if is_page_id(first) => Some(first.to_owned()),
+        // Not the login's own channel in its place, which the user didn't pick.
         _ => return Err(unexpected()),
     };
     Ok(Some(Login {
         cookie,
-        channel_syncid,
+        page,
         session_index: Some(session_index.to_owned()),
     }))
 }
@@ -518,9 +973,9 @@ mod tests {
 
     #[test]
     fn tells_the_primary_identity_from_others() {
-        let login = |channel: Option<&str>, index: Option<&str>| Login {
+        let login = |page: Option<&str>, index: Option<&str>| Login {
             cookie: String::new(),
-            channel_syncid: channel.map(str::to_owned),
+            page: page.map(str::to_owned),
             session_index: index.map(str::to_owned),
         };
         assert!(login(None, None).is_primary());
@@ -529,11 +984,16 @@ mod tests {
             !login(None, Some("1")).is_primary(),
             "another login in the jar"
         );
-        assert!(!login(Some("x"), Some("0")).is_primary(), "a brand channel");
+        assert!(
+            !login(Some("12345"), Some("0")).is_primary(),
+            "a brand channel"
+        );
+        assert!(login(Some("12345"), Some("0")).is_brand_channel());
+        assert!(!login(None, Some("0")).is_brand_channel());
 
-        let signed = |cookie: &str, channel: Option<&str>| Login {
+        let signed = |cookie: &str, page: Option<&str>| Login {
             cookie: cookie.into(),
-            ..login(channel, Some("0"))
+            ..login(page, Some("0"))
         };
         let first = signed("SID=a; SAPISID=one", None);
         assert!(
@@ -542,7 +1002,7 @@ mod tests {
         );
         assert!(!first.same_account(&signed("SAPISID=two", None)));
         assert!(
-            !first.same_account(&signed("SAPISID=one", Some("x"))),
+            !first.same_account(&signed("SAPISID=one", Some("12345"))),
             "a brand channel"
         );
         assert!(
@@ -551,27 +1011,462 @@ mod tests {
         );
     }
 
+    fn test_dir(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("lily-auth-{label}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
     #[test]
     fn keeps_an_older_versions_sign_in() {
-        let dir = std::env::temp_dir().join(format!("lily-sign-in-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = test_dir("old-cache");
+        std::fs::write(dir.join(LEGACY_RENEWED_FILE), b"").unwrap();
         secret::write(
             &dir.join(OLD_FILE),
-            r#"{"clients":{},"auth_cookie":{"cookie":"SAPISID=a","account_syncid":"page","session_index":"0"}}"#,
+            r#"{"clients":{},"auth_cookie":{"cookie":"SAPISID=a; PREF=bloat","account_syncid":"12345","session_index":"0"}}"#,
         )
         .unwrap();
         let store = Store::load(&dir);
         let login = store.get().expect("moved across");
         assert_eq!(login.cookie, "SAPISID=a");
+        assert_eq!(login.page.as_deref(), Some("12345"));
         assert!(!login.is_primary(), "the channel kept");
+        assert!(store.is_brand_channel());
+        assert!(
+            store.renewal_due(Duration::from_secs(3600)) > Duration::from_secs(3590),
+            "legacy renewal timestamp seeded"
+        );
         assert!(!dir.join(OLD_FILE).exists() && dir.join(FILE).exists());
         assert!(Store::load(&dir).get().is_some(), "read from the new file");
-        store.set(None);
+        store.sign_out();
         assert!(!dir.join(FILE).exists(), "signing out removes it");
         std::fs::write(dir.join(FILE), "unreadable").unwrap();
         Store::load(&dir).save();
         assert!(dir.join(FILE).exists(), "one that won't read is kept");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn migrates_legacy_single_login_file_and_protects_corrupt_json() {
+        let dir = test_dir("legacy-single");
+        std::fs::write(dir.join(LEGACY_RENEWED_FILE), b"").unwrap();
+        secret::write(
+            &dir.join(FILE),
+            r#"{"cookie":"SAPISID=a; PREF=bloat","channel_syncid":"98765","session_index":"1"}"#,
+        )
+        .unwrap();
+        let store = Store::load(&dir);
+        assert_eq!(store.active_id(), Some(1));
+        let login = store.get().expect("migrated legacy Login");
+        assert_eq!(login.cookie, "SAPISID=a");
+        assert_eq!(login.page.as_deref(), Some("98765"));
+        assert_eq!(login.auth_user(), "1");
+        assert!(store.renewal_due(Duration::from_secs(3600)) > Duration::from_secs(3590));
+
+        // corrupt JSON inside valid DPAPI stays untouched when nothing mutates it
+        secret::write(&dir.join(FILE), "not valid json").unwrap();
+        let before = std::fs::read(dir.join(FILE)).unwrap();
+        let corrupt = Store::load(&dir);
+        assert!(!corrupt.has_login());
+        corrupt.save();
+        assert_eq!(std::fs::read(dir.join(FILE)).unwrap(), before);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn moves_the_one_old_cookie_into_the_list() {
+        let legacy = Login {
+            cookie: "SAPISID=abc; PREF=bloat".into(),
+            page: None,
+            session_index: None,
+        };
+        let migrated = Sessions::from_legacy(legacy, None);
+        let session = migrated.list.first().expect("single migrated session");
+        assert_eq!(migrated.list.len(), 1);
+        assert_eq!(migrated.active, Some(session.id));
+        assert_eq!(session.login.cookie, "SAPISID=abc");
+        assert_eq!(session.login.page, None);
+        assert_eq!(session.account, None);
+        let encoded = serde_json::to_string(&migrated).unwrap();
+        assert_eq!(
+            parse_stored(&encoded, || None),
+            Some(migrated),
+            "reads back as saved"
+        );
+    }
+
+    #[test]
+    fn reads_saved_sessions_safely() {
+        let saved = Sessions {
+            list: vec![
+                Session {
+                    id: 1,
+                    login: Login {
+                        cookie: "SAPISID=a; NID=big".into(),
+                        page: Some("1234".into()),
+                        session_index: None,
+                    },
+                    account: None,
+                    renewed_at: None,
+                },
+                Session {
+                    id: 2,
+                    login: Login {
+                        cookie: "SAPISID=b".into(),
+                        page: Some("12\"}".into()),
+                        session_index: None,
+                    },
+                    account: None,
+                    renewed_at: None,
+                },
+            ],
+            active: Some(99),
+            next: 0,
+        };
+        let encoded = serde_json::to_string(&saved).unwrap();
+        let read = parse_stored(&encoded, || None).unwrap();
+        assert_eq!(read.active, Some(1), "dangling active falls back to first");
+        let cookies: Vec<&str> = read.list.iter().map(|s| s.login.cookie.as_str()).collect();
+        let pages: Vec<Option<&str>> = read.list.iter().map(|s| s.login.page.as_deref()).collect();
+        assert_eq!(cookies, ["SAPISID=a", "SAPISID=b"]);
+        assert_eq!(pages, [Some("1234"), None], "non-digit page IDs dropped");
+        assert_eq!(parse_stored("not json", || None), None);
+        assert_eq!(parse_stored("{}", || None), None);
+        assert!(is_page_id("12345") && !is_page_id("") && !is_page_id("12a"));
+    }
+
+    #[test]
+    fn switches_between_logins_and_channels() {
+        let dir = test_dir("switch-channels");
+        let store = Store::load(&dir);
+        let first = store.add(Login {
+            cookie: "SAPISID=one".into(),
+            page: None,
+            session_index: None,
+        });
+        assert_eq!(store.active_id(), Some(first));
+        let second = store.add(Login {
+            cookie: "SAPISID=two".into(),
+            page: None,
+            session_index: None,
+        });
+        assert_eq!(store.get().unwrap().cookie, "SAPISID=two");
+        assert!(!store.choose_page(first, Some("98765".into())), "wrong id");
+        assert!(store.choose_page(second, Some("98765".into())));
+        assert!(store.has_login());
+        assert_eq!(store.active_page().as_deref(), Some("98765"));
+        assert!(
+            !store.choose_page(second, Some("98765".into())),
+            "unchanged"
+        );
+        assert!(
+            !store.choose_page(second, Some("x1".into())),
+            "not a page ID"
+        );
+        assert!(store.activate(first));
+        assert!(!store.activate(first), "already active");
+        assert!(!store.activate(999), "missing session");
+        assert_eq!(store.get().unwrap().cookie, "SAPISID=one");
+        assert!(store.has_login());
+        assert_eq!(store.active_page(), None);
+        assert!(
+            store.take_cookies("SAPISID=two", ["SIDCC=late; Domain=.youtube.com"]),
+            "a renewal answered after switching away goes to its own login"
+        );
+        assert_eq!(store.get().unwrap().cookie, "SAPISID=one");
+        assert!(!store.take_cookies("SAPISID=nobody", ["SIDCC=x; Domain=.youtube.com"]));
+        assert!(store.take_cookies("SAPISID=one", ["SIDCC=new; Domain=.youtube.com"]));
+        assert_eq!(store.get().unwrap().cookie, "SAPISID=one; SIDCC=new");
+        let one = Account {
+            name: "One".into(),
+            handle: Some("@one".into()),
+            photo: None,
+        };
+        store.remember(one.clone(), first, None);
+        assert_eq!(store.active_account(), Some(one));
+        assert_eq!(
+            store
+                .accounts()
+                .into_iter()
+                .find(|a| a.id == first)
+                .and_then(|a| a.account)
+                .map(|a| a.name),
+            Some("One".into())
+        );
+
+        // switching channel clears stale cached account metadata
+        assert!(store.choose_page(first, Some("555".into())));
+        assert_eq!(store.active_account(), None);
+        assert!(store.choose_page(first, None));
+
+        // targeted sign-out ignores non-active ids and returns the new active revision
+        let rev_before = store.revision();
+        assert_eq!(store.remove_matching(second), None);
+        assert_eq!(store.revision(), rev_before);
+        assert_eq!(store.active_id(), Some(first));
+        assert_eq!(store.accounts().len(), 2);
+
+        // signing out hands over to the remaining login with its brand channel intact
+        let rev_after = store.remove_matching(first).expect("removed active");
+        assert_eq!(rev_after, rev_before + 1);
+        assert_eq!(store.revision(), rev_after);
+        assert_eq!(store.active_id(), Some(second));
+        assert_eq!(store.get().unwrap().cookie, "SAPISID=two; SIDCC=late");
+        assert!(store.has_login());
+        assert_eq!(store.active_page().as_deref(), Some("98765"));
+        let (snap_id, snap_page, snap_acct, snap_login) = store.active_snapshot().unwrap();
+        assert_eq!(snap_id, second);
+        assert_eq!(snap_page.as_deref(), Some("98765"));
+        assert_eq!(snap_acct, None);
+        assert_eq!(snap_login.cookie, "SAPISID=two; SIDCC=late");
+        assert_eq!(snap_login.page, snap_page);
+
+        // signing out the last login removes sign-in.bin
+        assert!(store.sign_out());
+        assert!(store.accounts().is_empty());
+        assert!(!store.has_login());
+        assert!(store.active_snapshot().is_none());
+        assert!(!dir.join(FILE).exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_never_migrates_legacy_cache_over_existing_unreadable_sign_in_file() {
+        let dir = test_dir("no-clobber-migrate");
+        std::fs::write(dir.join(FILE), b"locked-or-corrupt").unwrap();
+        secret::write(
+            &dir.join(OLD_FILE),
+            r#"{"clients":{},"auth_cookie":{"cookie":"SAPISID=legacy"}}"#,
+        )
+        .unwrap();
+        let store = Store::load(&dir);
+        assert!(!store.has_login());
+        store.save();
+        assert_eq!(std::fs::read(dir.join(FILE)).unwrap(), b"locked-or-corrupt");
+        assert!(dir.join(OLD_FILE).exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn remember_deduplicates_only_own_channels_with_matching_handles() {
+        let dir = test_dir("remember-dedup");
+        let store = Store::load(&dir);
+        let a = store.add(Login {
+            cookie: "SAPISID=a".into(),
+            page: None,
+            session_index: None,
+        });
+        let me = Account {
+            name: "Alex".into(),
+            handle: Some("@alex".into()),
+            photo: None,
+        };
+        store.remember(me.clone(), a, None);
+
+        // another login on a shared brand channel with the same handle must stay
+        let shared = store.add(Login {
+            cookie: "SAPISID=b".into(),
+            page: Some("111".into()),
+            session_index: None,
+        });
+        let brand = Account {
+            name: "Band".into(),
+            handle: Some("@band".into()),
+            photo: None,
+        };
+        store.remember(brand.clone(), shared, Some("111"));
+        let shared_second = store.add(Login {
+            cookie: "SAPISID=c".into(),
+            page: Some("111".into()),
+            session_index: None,
+        });
+        store.remember(brand.clone(), shared_second, Some("111"));
+        assert_eq!(store.accounts().len(), 3, "shared brand channel kept");
+
+        // stale remember for a non-active login is ignored
+        store.remember(
+            Account {
+                name: "Wrong".into(),
+                handle: Some("@wrong".into()),
+                photo: None,
+            },
+            a,
+            None,
+        );
+        assert_eq!(
+            store
+                .accounts()
+                .into_iter()
+                .find(|s| s.id == a)
+                .and_then(|s| s.account),
+            Some(me.clone())
+        );
+
+        // stale brand-channel refresh finishing after switching back to own channel must not overwrite or dedup
+        assert!(store.choose_page(shared_second, None));
+        store.remember(
+            Account {
+                name: "Stale Brand".into(),
+                handle: Some("@alex".into()),
+                photo: None,
+            },
+            shared_second,
+            Some("111"),
+        );
+        assert_eq!(store.active_account(), None);
+        assert!(store.accounts().iter().any(|s| s.id == a));
+        assert!(store.choose_page(shared_second, Some("111".into())));
+        // stale own-channel or different brand-channel refresh must not overwrite the new channel either
+        store.remember(
+            Account {
+                name: "Stale Own".into(),
+                handle: Some("@own".into()),
+                photo: None,
+            },
+            shared_second,
+            None,
+        );
+        store.remember(
+            Account {
+                name: "Other Brand".into(),
+                handle: Some("@other".into()),
+                photo: None,
+            },
+            shared_second,
+            Some("222"),
+        );
+        assert_eq!(store.active_account(), None);
+        store.remember(brand, shared_second, Some("111"));
+
+        // signing in again to the same own channel collapses the earlier duplicate
+        let a_again = store.add(Login {
+            cookie: "SAPISID=a2".into(),
+            page: None,
+            session_index: None,
+        });
+        store.remember(me, a_again, None);
+        let ids: Vec<u64> = store.accounts().into_iter().map(|s| s.id).collect();
+        assert_eq!(ids, [shared, shared_second, a_again]);
+
+        // removing an inactive login keeps active intact and leaves active revision unchanged
+        let rev_before = store.revision();
+        assert!(!store.remove_inactive(a_again), "refuses to drop active");
+        assert_eq!(store.revision(), rev_before);
+        assert!(store.remove_inactive(shared));
+        assert_eq!(store.revision(), rev_before);
+        assert_eq!(store.active_id(), Some(a_again));
+        assert!(!store.remove_inactive(9999));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tracks_renewal_due_independently_per_session() {
+        let hour = Duration::from_secs(3600);
+        assert_eq!(renewal_left(None, 10_000, hour), Duration::ZERO);
+        assert_eq!(
+            renewal_left(Some(9_400), 10_000, hour),
+            Duration::from_secs(3_000)
+        );
+        assert_eq!(renewal_left(Some(2_000), 10_000, hour), Duration::ZERO);
+        assert_eq!(renewal_left(Some(99_000), 10_000, hour), Duration::ZERO);
+
+        let dir = test_dir("renewal-per-session");
+        let store = Store::load(&dir);
+        assert_eq!(
+            store.renewal_due(hour),
+            hour,
+            "signed out waits full interval"
+        );
+
+        let first = store.add(Login {
+            cookie: "SAPISID=one".into(),
+            page: None,
+            session_index: None,
+        });
+        assert!(store.renewal_due(hour) > Duration::from_secs(3590));
+        // switching brand channels on the same login keeps its renewal timestamp
+        assert!(store.choose_page(first, Some("42".into())));
+        assert!(store.renewal_due(hour) > Duration::from_secs(3590));
+
+        // a second session loaded without a renewal timestamp is due immediately
+        let second = store.add(Login {
+            cookie: "SAPISID=two".into(),
+            page: None,
+            session_index: None,
+        });
+        {
+            let mut state = store.write();
+            state.sessions.list[1].renewed_at = None;
+        }
+        assert_eq!(store.renewal_due(hour), Duration::ZERO);
+        assert!(
+            !store.note_renewal("SAPISID=nobody"),
+            "unknown login ignored"
+        );
+        assert!(store.note_renewal("SAPISID=two"));
+        assert!(store.renewal_due(hour) > Duration::from_secs(3590));
+
+        // a renewal landing after switching away still counts for its own login
+        store.write().sessions.list[0].renewed_at = None;
+        assert!(store.note_renewal("SAPISID=one"));
+        assert!(store.activate(first));
+        assert!(store.renewal_due(hour) > Duration::from_secs(3590));
+        assert!(store.remove_inactive(second));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn never_reuses_a_removed_logins_id() {
+        let dir = test_dir("ids");
+        let login = |cookie: &str| Login {
+            cookie: cookie.into(),
+            page: None,
+            session_index: None,
+        };
+        let store = Store::load(&dir);
+        let first = store.add(login("SAPISID=one"));
+        let newest = store.add(login("SAPISID=two"));
+        assert!(store.remove_matching(newest).is_some());
+        let after = store.add(login("SAPISID=three"));
+        assert!(after > newest, "not reused in this run");
+        assert!(store.activate(first) && store.remove_inactive(after));
+        let reloaded = Store::load(&dir);
+        assert!(
+            reloaded.add(login("SAPISID=four")) > after,
+            "nor after a restart"
+        );
+        assert_eq!(
+            reloaded.add(login("SAPISID=one")),
+            first,
+            "the same login signed in again keeps its entry"
+        );
+        assert_eq!(reloaded.accounts().len(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reads_multi_session_files_saved_before_next_was_kept() {
+        let saved = r#"{"list":[{"id":3,"cookie":"SAPISID=a"},{"id":7,"cookie":"SAPISID=b","page":"111"}],"active":7}"#;
+        let mut sessions = parse_stored(saved, || None).unwrap();
+        assert_eq!(sessions.active, Some(7));
+        assert_eq!(
+            sessions.current().unwrap().login.page.as_deref(),
+            Some("111")
+        );
+        assert_eq!(sessions.take_id(), 8);
+    }
+
+    #[test]
+    fn debug_output_never_shows_the_cookie() {
+        let login = Login {
+            cookie: "SAPISID=secret-value".into(),
+            page: Some("12345".into()),
+            session_index: None,
+        };
+        let sessions = Sessions::from_legacy(login, None);
+        let shown = format!("{sessions:?}");
+        assert!(shown.contains("12345") && !shown.contains("secret-value"));
     }
 
     #[test]
@@ -586,7 +1481,7 @@ mod tests {
     fn auth_headers_match_across_clients() {
         let login = Login {
             cookie: "SAPISID=secret".into(),
-            channel_syncid: Some("page42".into()),
+            page: Some("12345".into()),
             session_index: None,
         };
         let origin = "https://music.youtube.com";
@@ -594,11 +1489,16 @@ mod tests {
             .auth_headers(origin)
             .map(|(k, v)| (k, v.into_owned()))
             .collect();
+        assert_eq!(headers.len(), 3);
         assert_eq!(headers[0], ("cookie", "SAPISID=secret".into()));
         assert_eq!(headers[1].0, "Authorization");
         assert!(headers[1].1.starts_with("SAPISIDHASH "));
         assert_eq!(headers[2], ("X-Goog-AuthUser", "0".into()));
-        assert_eq!(headers[3], ("X-Goog-PageId", "page42".into()));
+        assert!(
+            !headers
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case("x-goog-pageid"))
+        );
 
         let api_req = login
             .sign(crate::http::client().get(origin), origin)
@@ -608,9 +1508,11 @@ mod tests {
             .sign(crate::http::upload_client().get(origin), origin)
             .build()
             .unwrap();
-        for name in ["cookie", "x-goog-authuser", "x-goog-pageid"] {
+        for name in ["cookie", "x-goog-authuser"] {
             assert_eq!(api_req.headers().get(name), upload_req.headers().get(name));
         }
+        assert!(!api_req.headers().contains_key("x-goog-pageid"));
+        assert!(!upload_req.headers().contains_key("x-goog-pageid"));
         assert!(api_req.headers().contains_key("authorization"));
         assert!(upload_req.headers().contains_key("authorization"));
     }

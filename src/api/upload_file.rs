@@ -277,6 +277,9 @@ impl Api {
             .ok_or(tr!("That file has no usable name."))?
             .to_owned();
         let login = self.tube.login().ok_or(tr!("Sign in to upload songs."))?;
+        if login.is_brand_channel() {
+            return Err(tr!("Switch to your own channel to upload songs.").to_owned());
+        }
         if cancel.load(Ordering::Relaxed) {
             return Err("upload cancelled".into());
         }
@@ -501,7 +504,40 @@ mod tests {
         assert_eq!(headers["x-goog-visitor-id"], "CgtTest%3D");
         assert_eq!(headers["x-goog-upload-protocol"], "resumable");
         assert_eq!(headers["x-goog-authuser"], "2");
+        assert!(!headers.contains_key("x-goog-pageid"));
         assert!(headers.contains_key("authorization"));
+    }
+
+    #[tokio::test]
+    async fn refuses_uploads_on_brand_channels() {
+        let dir = std::env::temp_dir().join(format!("lily-upload-brand-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+
+        let signed_out = Api::in_dir(&dir, None);
+        assert_eq!(
+            signed_out
+                .upload_file(PathBuf::from("song.mp3"), Arc::clone(&cancel), |_| {})
+                .await
+                .unwrap_err(),
+            "Sign in to upload songs."
+        );
+
+        crate::platform::secret::write(
+            &dir.join("sign-in.bin"),
+            r#"{"list":[{"id":1,"cookie":"SAPISID=secret","page":"12345"}],"active":1}"#,
+        )
+        .unwrap();
+        let brand = Api::in_dir(&dir, None);
+        assert_eq!(
+            brand
+                .upload_file(PathBuf::from("song.mp3"), cancel, |_| {})
+                .await
+                .unwrap_err(),
+            "Switch to your own channel to upload songs."
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

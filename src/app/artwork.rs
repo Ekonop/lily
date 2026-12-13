@@ -8,12 +8,12 @@ use std::{
     time::Duration,
 };
 
-use slint::{ComponentHandle, Image, Model, Timer};
+use slint::{ComponentHandle, Image, Model, ModelRc, Timer, VecModel};
 use tokio::task::AbortHandle;
 
 use super::App;
 use crate::{
-    AppWindow, LyricShare, PageHeaderState,
+    AppWindow, LyricShare, PageHeaderState, ReplayStory, RowItem, StoryRow,
     api::{self, Page, Section, Track},
     images,
 };
@@ -37,6 +37,39 @@ thread_local! {
 
 fn should_prefetch_home(skips_prefetch: bool, art_hidden: bool) -> bool {
     !skips_prefetch && !art_hidden
+}
+
+fn clear_story_row_art(rows: &ModelRc<StoryRow>) {
+    for i in 0..rows.row_count() {
+        if let Some(mut row) = rows.row_data(i).filter(|r| has(&r.art)) {
+            row.art = Image::default();
+            rows.set_row_data(i, row);
+        }
+    }
+}
+
+fn clear_rows_art(rows: &VecModel<RowItem>) {
+    for i in 0..rows.row_count() {
+        let Some(mut row) = rows.row_data(i) else {
+            continue;
+        };
+        for c in 0..row.cards.row_count() {
+            if let Some(mut card) = row.cards.row_data(c).filter(|c| has(&c.art)) {
+                card.art = Image::default();
+                row.cards.set_row_data(c, card);
+            }
+        }
+        for t in 0..row.tracks.row_count() {
+            if let Some(mut track) = row.tracks.row_data(t).filter(|t| has(&t.art)) {
+                track.art = Image::default();
+                row.tracks.set_row_data(t, track);
+            }
+        }
+        if has(&row.track.art) {
+            row.track.art = Image::default();
+            rows.set_row_data(i, row);
+        }
+    }
 }
 
 /// Collects bounded first-viewport artwork URLs and logical edges from Home sections.
@@ -284,27 +317,10 @@ impl App {
             self.row_art.reset();
             self.queue_art.reset();
             self.hide_sidebar_art();
-            let rows = self.rows();
-            for i in 0..rows.row_count() {
-                let Some(mut row) = rows.row_data(i) else {
-                    continue;
-                };
-                for c in 0..row.cards.row_count() {
-                    if let Some(mut card) = row.cards.row_data(c).filter(|c| has(&c.art)) {
-                        card.art = Image::default();
-                        row.cards.set_row_data(c, card);
-                    }
-                }
-                for t in 0..row.tracks.row_count() {
-                    if let Some(mut track) = row.tracks.row_data(t).filter(|t| has(&t.art)) {
-                        track.art = Image::default();
-                        row.tracks.set_row_data(t, track);
-                    }
-                }
-                if has(&row.track.art) {
-                    row.track.art = Image::default();
-                    rows.set_row_data(i, row);
-                }
+            // A find in progress shows its own rows.
+            clear_rows_art(&self.rows());
+            if let Some(find_rows) = self.find_rows.borrow().clone() {
+                clear_rows_art(&find_rows);
             }
             for i in 0..self.queue_model.row_count() {
                 if let Some(mut item) = self.queue_model.row_data(i).filter(|q| has(&q.art)) {
@@ -335,10 +351,20 @@ impl App {
             ui.set_np_motion(Image::default());
             ui.set_np_backdrop(Image::default());
             ui.set_account_photo(Image::default());
+            self.hide_accounts();
             let share = ui.global::<LyricShare>();
             if has(&share.get_cover()) {
                 share.set_cover(Image::default());
             }
+            let story = ui.global::<ReplayStory>();
+            if has(&story.get_cover()) {
+                story.set_cover(Image::default());
+            }
+            if has(&story.get_backdrop()) {
+                story.set_backdrop(Image::default());
+            }
+            clear_story_row_art(&story.get_songs());
+            clear_story_row_art(&story.get_albums());
             images::set_hidden(true);
         } else {
             images::set_hidden(false);
@@ -353,18 +379,17 @@ impl App {
             }
             self.load_page_art();
             self.restore_sidebar_art();
-            let (photo, current) = {
-                let state = self.state.borrow();
-                let photo = state
-                    .signed_in
-                    .then(|| state.settings.account_photo.clone())
-                    .flatten();
-                (photo, state.queue.current().cloned())
-            };
-            if let Some(url) = photo {
+            let current = self.state.borrow().queue.current().cloned();
+            if let Some(url) = self.active_account_photo_url() {
                 self.show_account_photo(url);
             }
+            if self.accounts_tab_shown() {
+                self.show_accounts();
+            }
             let ui = self.ui();
+            if ui.global::<ReplayStory>().get_open() {
+                self.load_replay_story_art();
+            }
             if ui.get_full_player() {
                 self.load_cover();
                 self.refresh_motion();
@@ -600,5 +625,80 @@ mod tests {
         assert_eq!(track_urls.len(), HOME_TRACKS_LIMIT);
         assert!(!card_urls.iter().any(|u| u.contains("skip_card")));
         assert!(!track_urls.iter().any(|u| u.contains("skip_track")));
+    }
+
+    #[test]
+    fn clear_story_row_art_drops_bitmaps_and_keeps_labels() {
+        use slint::{Rgba8Pixel, SharedPixelBuffer};
+
+        let bitmap = Image::from_rgba8(SharedPixelBuffer::<Rgba8Pixel>::new(2, 2));
+        let model = ModelRc::new(VecModel::from(vec![
+            StoryRow {
+                title: "Song A".into(),
+                subtitle: "Artist A".into(),
+                art: bitmap,
+            },
+            StoryRow {
+                title: "Song B".into(),
+                subtitle: "Artist B".into(),
+                art: Image::default(),
+            },
+        ]));
+        assert!(has(&model.row_data(0).unwrap().art));
+        clear_story_row_art(&model);
+        let first = model.row_data(0).unwrap();
+        let second = model.row_data(1).unwrap();
+        assert!(!has(&first.art));
+        assert_eq!(first.title, "Song A");
+        assert_eq!(first.subtitle, "Artist A");
+        assert!(!has(&second.art));
+        assert_eq!(second.title, "Song B");
+    }
+
+    #[test]
+    fn clear_rows_art_drops_card_track_and_row_bitmaps() {
+        use slint::{Rgba8Pixel, SharedPixelBuffer};
+
+        use crate::{CardItem, TrackItem};
+
+        let bitmap = || Image::from_rgba8(SharedPixelBuffer::<Rgba8Pixel>::new(2, 2));
+        let cards = ModelRc::new(VecModel::from(vec![
+            CardItem {
+                title: "Album A".into(),
+                art: bitmap(),
+                ..Default::default()
+            },
+            CardItem {
+                title: "Album B".into(),
+                art: Image::default(),
+                ..Default::default()
+            },
+        ]));
+        let tracks = ModelRc::new(VecModel::from(vec![TrackItem {
+            title: "Shelf Track".into(),
+            art: bitmap(),
+            ..Default::default()
+        }]));
+        let rows = VecModel::from(vec![RowItem {
+            cards: cards.clone(),
+            tracks: tracks.clone(),
+            track: TrackItem {
+                title: "Row Track".into(),
+                art: bitmap(),
+                ..Default::default()
+            },
+            ..Default::default()
+        }]);
+
+        clear_rows_art(&rows);
+
+        assert!(!has(&cards.row_data(0).unwrap().art));
+        assert_eq!(cards.row_data(0).unwrap().title, "Album A");
+        assert!(!has(&cards.row_data(1).unwrap().art));
+        assert!(!has(&tracks.row_data(0).unwrap().art));
+        assert_eq!(tracks.row_data(0).unwrap().title, "Shelf Track");
+        let row = rows.row_data(0).unwrap();
+        assert!(!has(&row.track.art));
+        assert_eq!(row.track.title, "Row Track");
     }
 }

@@ -163,9 +163,15 @@ pub struct Watchtime {
     url: Url,
     scheduled: Vec<u32>,
     every: u32,
+    /// The login that reported the play, so its pings never go as another's.
+    login: u64,
 }
 
 impl Watchtime {
+    pub fn login(&self) -> u64 {
+        self.login
+    }
+
     /// When ping `n` is due, since the play started, with ping `n - 1`
     /// sent at `sent`.
     pub fn due(&self, n: usize, sent: Duration) -> Duration {
@@ -217,6 +223,9 @@ pub struct Watched {
 }
 
 async fn ping(url: Url, cookie: &str) -> Result<()> {
+    if !crate::http::within(&url, &["youtube.com"]) {
+        return Err("the stats URL is not on youtube.com".into());
+    }
     crate::http::client()
         .get(url)
         .header(
@@ -239,13 +248,26 @@ impl Api {
     /// cookie. Returns where the play's watch time goes, should it say. A
     /// play the Premium path just resolved for this login reuses its answer's.
     pub async fn report_play(&self, video_id: &str) -> Result<Option<Watchtime>> {
-        let cookie = self.cookie().ok_or("signed out")?;
-        let kept = KEPT.lock().unwrap().take(video_id, &cookie, Instant::now());
+        let pinned = self.pinned();
+        let login_info = pinned
+            .pin
+            .as_ref()
+            .and_then(|pin| pin.login())
+            .ok_or("signed out")?;
+        // A ping can't name the channel, so it would land in the login's own history.
+        if login_info.is_brand_channel() {
+            return Ok(None);
+        }
+        let cookie = login_info.cookie.as_str();
+        let Some(login_hash) = login(cookie) else {
+            return Ok(None);
+        };
+        let kept = KEPT.lock().unwrap().take(video_id, cookie, Instant::now());
         let tracking = match kept {
             Some(tracking) => tracking,
             None => {
                 let body = serde_json::json!({ "videoId": super::video_id(video_id)? });
-                let json = self
+                let json = pinned
                     .user_query()
                     .field_mask(masks::PLAYBACK_TRACKING)
                     .locale(ContentLocale::ENGLISH)
@@ -256,12 +278,13 @@ impl Api {
                     tracking(&json).ok_or("the player response has no playback tracking")?;
                 if let Some(kept_entry) = entry(
                     video_id,
-                    &cookie,
+                    cookie,
                     &json,
                     Some(parsed.clone()),
                     Instant::now(),
-                ) && self.cookie().as_deref().and_then(login) == Some(kept_entry.login)
-                {
+                ) && self.tube.login().is_some_and(|cur| {
+                    !cur.is_brand_channel() && login(&cur.cookie) == Some(kept_entry.login)
+                }) {
                     KEPT.lock().unwrap().keep(kept_entry);
                 }
                 parsed
@@ -270,9 +293,14 @@ impl Api {
         let playback = tracking
             .videostats_playback_url
             .ok_or("the player response has no playback stats URL")?;
+        // Switched meanwhile, so the ping would go as another account.
+        let current = self.tube.login().ok_or("signed out")?;
+        if current.is_brand_channel() || login(&current.cookie) != Some(login_hash) {
+            return Ok(None);
+        }
         // Both pings carry the same nonce, which ties the watch time to the play.
         let cpn = cpn();
-        ping(stats_url(&playback.base_url, &cpn)?, &cookie).await?;
+        ping(stats_url(&playback.base_url, &cpn)?, &current.cookie).await?;
         let Some(url) = tracking
             .videostats_watchtime_url
             .and_then(|u| stats_url(&u.base_url, &cpn).ok())
@@ -289,13 +317,21 @@ impl Api {
             every: tracking
                 .videostats_default_flush_interval_seconds
                 .unwrap_or(40),
+            login: login_hash,
         }))
     }
 
-    /// Sends a watch-time ping from `Watchtime::url`.
-    pub async fn report_watchtime(&self, url: Url) -> Result<()> {
-        let cookie = self.cookie().ok_or("signed out")?;
-        ping(url, &cookie).await
+    /// Sends a watch-time ping from `Watchtime::url`, while `expected_login`
+    /// is still the one signed in on its own channel.
+    pub async fn report_watchtime(&self, url: Url, expected_login: u64) -> Result<()> {
+        let cur = self.tube.login().ok_or("signed out")?;
+        if cur.is_brand_channel() {
+            return Err("brand channel".into());
+        }
+        if login(&cur.cookie) != Some(expected_login) {
+            return Err("another account is signed in".into());
+        }
+        ping(url, &cur.cookie).await
     }
 }
 
@@ -418,6 +454,7 @@ mod tests {
             url: Url::parse("https://s.youtube.com/api/stats/watchtime").unwrap(),
             scheduled: vec![10, 20, 30],
             every: 40,
+            login: 0,
         };
         let secs = Duration::from_secs;
         assert_eq!(watch.due(0, Duration::ZERO), secs(10));
@@ -435,6 +472,7 @@ mod tests {
             url: stats_url("https://s.youtube.com/api/stats/watchtime?ns=yt", "nonce").unwrap(),
             scheduled: Vec::new(),
             every: 40,
+            login: 0,
         };
         let watched = |segments, last| Watched {
             segments,
@@ -473,5 +511,90 @@ mod tests {
                 .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
         );
         assert_ne!(a, b, "random each time");
+    }
+
+    struct TempApiDir(std::path::PathBuf);
+
+    impl TempApiDir {
+        fn new(tag: &str, sign_in_json: Option<&str>) -> (Self, Api) {
+            let dir =
+                std::env::temp_dir().join(format!("lily-history-{tag}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            if let Some(json) = sign_in_json {
+                crate::platform::secret::write(&dir.join("sign-in.bin"), json).unwrap();
+            }
+            let api = Api::in_dir(&dir, None);
+            (Self(dir), api)
+        }
+    }
+
+    impl Drop for TempApiDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[tokio::test]
+    async fn report_play_skips_brand_channel_and_requires_sign_in() {
+        let (_out_dir, signed_out) = TempApiDir::new("play-out", None);
+        assert!(signed_out.report_play("dQw4w9WgXcQ").await.is_err());
+
+        let (_brand_dir, brand) = TempApiDir::new(
+            "play-brand",
+            Some(r#"{"list":[{"id":1,"cookie":"SID=a; SAPISID=one","page":"111"}],"active":1}"#),
+        );
+        assert!(brand.report_play("dQw4w9WgXcQ").await.unwrap().is_none());
+
+        // switching an own-channel session onto a brand channel skips reporting too
+        let (_switch_dir, switched) = TempApiDir::new(
+            "play-switch",
+            Some(r#"{"list":[{"id":1,"cookie":"SID=a; SAPISID=one"}],"active":1}"#),
+        );
+        assert!(switched.choose_channel(1, Some("222".into())).await);
+        assert!(switched.report_play("dQw4w9WgXcQ").await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn report_watchtime_rejects_brand_channel_and_mismatched_login() {
+        let url = Url::parse("https://s.youtube.com/api/stats/watchtime?ns=yt").unwrap();
+        let one = login("SID=a; SAPISID=one").unwrap();
+        let two = login("SID=b; SAPISID=two").unwrap();
+        assert_ne!(one, two);
+
+        let (_out_dir, signed_out) = TempApiDir::new("watch-out", None);
+        assert!(signed_out.report_watchtime(url.clone(), one).await.is_err());
+
+        // brand channels are rejected even when the underlying login hash matches
+        let (_brand_dir, brand) = TempApiDir::new(
+            "watch-brand",
+            Some(r#"{"list":[{"id":1,"cookie":"SID=a; SAPISID=one","page":"111"}],"active":1}"#),
+        );
+        assert!(brand.report_watchtime(url.clone(), one).await.is_err());
+
+        // own channel rejects pings carrying another account's login
+        let (_own_dir, own) = TempApiDir::new(
+            "watch-own",
+            Some(
+                r#"{"list":[{"id":1,"cookie":"SID=a; SAPISID=one"},{"id":2,"cookie":"SID=b; SAPISID=two"}],"active":1}"#,
+            ),
+        );
+        assert!(own.report_watchtime(url.clone(), two).await.is_err());
+
+        // switching to account 2 rejects an in-flight ping created for account 1
+        assert!(own.switch_account(2).await);
+        assert!(own.report_watchtime(url.clone(), one).await.is_err());
+
+        // a cookie without SAPISID reports nothing
+        let (_nosapi_dir, nosapi) = TempApiDir::new(
+            "watch-nosapi",
+            Some(r#"{"list":[{"id":1,"cookie":"SID=only"}],"active":1}"#),
+        );
+        assert!(nosapi.report_play("dQw4w9WgXcQ").await.unwrap().is_none());
+        assert!(nosapi.report_watchtime(url, one).await.is_err());
+
+        // ping refuses any URL outside youtube.com before sending cookies
+        let off_host = Url::parse("https://evil.example/api/stats/watchtime").unwrap();
+        assert!(ping(off_host, "SID=a; SAPISID=one").await.is_err());
     }
 }
