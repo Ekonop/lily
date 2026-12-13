@@ -37,18 +37,20 @@ impl SongVersionsCache {
     }
 
     fn load_in(dir: &Path) -> Self {
-        let file = dir.join(FILE);
-        if file.exists() {
+        let (file, old) = (dir.join(FILE), dir.join("song-versions.json"));
+        if file.is_file() {
+            // Left over should removing it have failed once carried.
+            let _ = std::fs::remove_file(old);
             return Self::load_from(&file, MAX_ENTRIES);
         }
         // Its "no song version" answers came from a stricter match, so only songs carry over.
-        let old = dir.join("song-versions.json");
         let mut loaded = Self::load_from(&old, MAX_ENTRIES);
         if old.exists() {
             loaded.cache.retain(|_, song| song.is_some());
             // Written before the old file goes, so a session with no lookup keeps them.
-            save_json(&file, &loaded.snapshot(), "song versions");
-            let _ = std::fs::remove_file(old);
+            if save_json(&file, &loaded.snapshot(), "song versions") {
+                let _ = std::fs::remove_file(old);
+            }
         }
         loaded
     }
@@ -141,12 +143,21 @@ mod tests {
         let entries = [("v1".to_owned(), Some(track("s1"))), ("v2".to_owned(), None)];
         crate::settings::save_json(&old, &entries, "test song versions");
 
+        // A folder in the new file's place fails the save, so the old file stays.
+        std::fs::create_dir(dir.join(FILE)).unwrap();
+        let unsaved = SongVersionsCache::load_in(&dir);
+        assert!(unsaved.peek("v1").is_some());
+        assert!(old.exists(), "kept until carried");
+        std::fs::remove_dir(dir.join(FILE)).unwrap();
+
         let loaded = SongVersionsCache::load_in(&dir);
         assert_eq!(loaded.peek("v1").unwrap().unwrap().id, "s1");
         assert!(loaded.peek("v2").is_none(), "asked again with today's match");
         assert!(!old.exists());
+        crate::settings::save_json(&old, &entries, "test song versions");
         let carried = SongVersionsCache::load_in(&dir);
         assert!(carried.peek("v1").is_some(), "saved as it went");
+        assert!(!old.exists(), "a left-over old file goes too");
 
         crate::settings::save_json(&dir.join(FILE), &entries, "test song versions");
         let reloaded = SongVersionsCache::load_in(&dir);

@@ -13,7 +13,7 @@ use crate::api::{
     err,
     innertube::{Query, masks},
     is_song_version,
-    lyrics::matching::{bare_title, same_album, song_title},
+    lyrics::matching::{Recording, bare_title, same_album, song_title},
     parse::{
         ContinuationContents, Item, List, ListItem, Navigation, Runs, Tabs, ThumbnailRenderer,
         browse_card_in, each,
@@ -300,7 +300,8 @@ pub(super) async fn song_version(q: &Query, video: &Track) -> Result<Option<Trac
     let lang = q.hl();
     let query = format!("{} {}", video.title, video.artist_names());
     let shelf = first_page(&q, &query, SearchKind::Songs).await?;
-    Ok(tracks_in(&shelf, &lang).find(|song| !song.video && is_song_version(video, song)))
+    let wanted = Recording::new(video);
+    Ok(tracks_in(&shelf, &lang).find(|song| !song.video && is_song_version(video, &wanted, song)))
 }
 
 /// Other takes of `track` (songs first, then videos as live versions often are).

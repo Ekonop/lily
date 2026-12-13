@@ -219,7 +219,9 @@ impl App {
     /// Undone: back as it was, unless the queue changed meanwhile.
     pub(in crate::app) fn put_back_queue(self: &Rc<Self>, taken: Taken<Track>) {
         if !self.state.borrow_mut().queue.put_back(taken) {
-            return self.toast(tr!("The queue has changed, so that can't be undone"));
+            self.toast(tr!("The queue has changed, so that can't be undone"));
+            // The Smart Shuffle top-ups held back while Undo was on offer.
+            return self.prefetch_next();
         }
         self.refresh_queue();
         self.queue_edited();

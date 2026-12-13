@@ -267,7 +267,9 @@ impl Episodes {
     /// second at `END_SECS` or less) forgets its place and, for an episode, marks it listened.
     pub fn leave(&mut self, id: &str, position: f64, length: f64, episode: bool) -> bool {
         let tail = if length > END_SECS { END_SECS } else { 1.0 };
-        let ended = length > 0.0 && position >= START_SECS && position > length - tail;
+        // One shorter than `START_SECS` still ends, in its last second.
+        let ended =
+            length > 1.0 && position >= START_SECS.min(length - 1.0) && position > length - tail;
         let marked = if episode && ended && !self.is_listened(id) {
             set_listened_entry(&mut self.listened, id, true)
         } else {
@@ -393,6 +395,13 @@ mod tests {
         assert!(episodes.leave("brief", 24.5, 25.0, true));
         assert_eq!(episodes.place("brief"), None);
         assert!(episodes.is_listened("brief"));
+
+        // One shorter than `START_SECS` ends in its last second too.
+        assert!(!episodes.leave("clip", 0.5, 6.0, true));
+        assert!(!episodes.is_listened("clip"));
+        assert!(episodes.leave("clip", 5.5, 6.0, true));
+        assert!(episodes.is_listened("clip"));
+        assert!(!episodes.leave("blip", 0.0, 0.5, true), "not on its first tick");
     }
 
     #[test]

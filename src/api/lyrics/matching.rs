@@ -50,7 +50,7 @@ const VERSION_WORDS: [&str; 19] = [
     "rework",
 ];
 /// Words that set a recording apart though its lyrics match, which only
-/// `parts`' callers matching audio tell apart.
+/// callers matching audio tell apart.
 const EDITION_WORDS: [&str; 8] = [
     "8d",
     "clean",
@@ -77,7 +77,11 @@ const CREDIT_JOINS: [&str; 8] = [
 /// The title as a lyrics site files it: without credits or upload labels, but
 /// keeping a version such as "(Live)", lest another recording's lyrics be taken.
 pub(in crate::api) fn title(title: &str) -> String {
-    let (kept, _) = cut(title);
+    tidy(title, &cut(title).0)
+}
+
+/// `kept`, as `cut` leaves `title`, in single spaces, or `title` should nothing be left.
+fn tidy(title: &str, kept: &str) -> String {
     let mut name = String::with_capacity(kept.len());
     for word in kept.split_whitespace() {
         if !name.is_empty() {
@@ -96,14 +100,20 @@ pub(in crate::api) fn title(title: &str) -> String {
     }
 }
 
-/// The title without credits or labels, and what a bare credit cut from a
-/// spaced dash, bar or slash on, with any unbracketed text after it.
-fn cut(title: &str) -> (String, String) {
-    let (mut kept, mut tail) = (String::new(), String::new());
+/// The title without credits or labels, what a bare credit cut from a dash,
+/// bar or slash on with any unbracketed text after it, and the credited names.
+fn cut(title: &str) -> (String, String, String) {
+    let (mut kept, mut tail, mut names) = (String::new(), String::new(), String::new());
     let mut credited = false;
     scan(title, |part, bracketed| {
         if bracketed {
-            if !is_credit(part) && !is_packaging(part) {
+            if let Some(credit) = credit_names(part) {
+                // "(with Lyrics)" is a label, not a name.
+                if !is_packaging(&key(credit)) {
+                    names.push(',');
+                    names.push_str(credit);
+                }
+            } else if !is_packaging(&key(part)) {
                 kept.push_str(part);
             }
         } else if credited {
@@ -118,33 +128,71 @@ fn cut(title: &str) -> (String, String) {
                 Some(credit) => {
                     kept.push_str(&part[..at(credit)]);
                     credited = true;
-                    // A lone dash ends the names, unlike the hyphen in "Jay-Z".
-                    if let Some(dash) = words.find(|w| w.chars().all(|c| "-–—|/".contains(c))) {
-                        tail.push_str(&part[at(dash)..]);
-                    }
+                    // A word opening with a dash ends the names, unlike the hyphen in "Jay-Z".
+                    let end = match words.find(|w| w.starts_with(['-', '–', '—', '|', '/'])) {
+                        Some(dash) => {
+                            tail.push_str(&part[at(dash)..]);
+                            at(dash)
+                        }
+                        None => part.len(),
+                    };
+                    names.push(',');
+                    names.push_str(&part[at(credit) + credit.len()..end]);
                 }
                 None => kept.push_str(part),
             }
         }
     });
-    (kept, tail)
+    (kept, tail, names)
 }
 
-/// What `title` drops with a bare credit past the names, as "Stripped" in
-/// "Song ft. X - Stripped", as a `key`; empty for a label such as "- Official Video".
-pub(in crate::api) fn credit_tail(title: &str) -> String {
-    let (_, tail) = cut(title);
-    if is_packaging(&tail) {
-        String::new()
-    } else {
-        key(&tail)
+/// A track's title as a song-version match compares it, taken apart in one pass.
+pub(in crate::api) struct Recording {
+    name: String,
+    /// Every version and edition word, even those `title` cuts after a bare credit.
+    versions: u32,
+    /// What a bare credit cut past the names, as "Stripped" in "Song ft. X -
+    /// Stripped", as a `key`; empty for a label such as "- Official Video".
+    tail: String,
+    /// The names the title credits.
+    credits: Vec<String>,
+    artists: Vec<String>,
+}
+
+impl Recording {
+    pub(in crate::api) fn new(track: &Track) -> Self {
+        let title = song_title(track);
+        let (kept, tail, names) = cut(title);
+        let tail = key(&tail);
+        Self {
+            name: tidy(title, &kept).to_lowercase(),
+            versions: version_bits(title),
+            tail: if is_packaging(&tail) {
+                String::new()
+            } else {
+                tail
+            },
+            credits: credits(&names),
+            artists: track
+                .artists
+                .iter()
+                .flat_map(|a| credits(&a.name))
+                .collect(),
+        }
     }
-}
 
-/// Every version word anywhere in the title, as bits of `VERSION_WORDS`, as
-/// `title` drops what follows a bare credit.
-pub(in crate::api) fn versions(title: &str) -> u32 {
-    version_bits(title) & LYRIC_VERSIONS
+    /// The same name, versions and tail, with every name either title credits
+    /// also credited by the other track, in its title or artists.
+    pub(in crate::api) fn same_as(&self, other: &Self) -> bool {
+        let covered = |a: &Self, b: &Self| {
+            (a.credits.iter()).all(|name| b.credits.contains(name) || b.artists.contains(name))
+        };
+        self.name == other.name
+            && self.versions == other.versions
+            && self.tail == other.tail
+            && covered(self, other)
+            && covered(other, self)
+    }
 }
 
 /// The first artist's name left once YouTube's " - Topic" is cut.
@@ -313,8 +361,8 @@ pub(super) fn simplified(text: &str) -> Cow<'_, str> {
     if out.is_empty() {
         return Cow::Borrowed(text);
     }
-    // Windows leaves these common ones be, where ICU, which the iOS app uses,
-    // simplifies them.
+    // Windows leaves these common ones be, though their Simplified forms are
+    // what the sites file names under.
     for unit in &mut out {
         *unit = match *unit {
             0x5F8C => 0x540E, // 後 to 后
@@ -347,19 +395,18 @@ fn is_bare_credit(word: &str) -> bool {
         .any(|credit| word.eq_ignore_ascii_case(credit))
 }
 
-/// "(feat. X)", "[ft. X]" or "(with X)".
-fn is_credit(group: &str) -> bool {
-    let inside = group[1..].trim_start();
+/// The names in "(feat. X)", "[ft. X]" or "(with X)", or none for another group.
+fn credit_names(group: &str) -> Option<&str> {
+    let inside = group[1..group.len() - 1].trim_start();
     let first = &inside[..inside
         .find(|c: char| !c.is_alphabetic())
         .unwrap_or(inside.len())];
-    first.eq_ignore_ascii_case("with") || is_bare_credit(first)
+    (first.eq_ignore_ascii_case("with") || is_bare_credit(first)).then(|| &inside[first.len()..])
 }
 
-/// "(Official Music Video)", "[Lyrics]" and the like.
-fn is_packaging(group: &str) -> bool {
-    let key = key(group);
-    let mut label = key.as_str();
+/// "(Official Music Video)", "[Lyrics]" and the like, as a `key`.
+fn is_packaging(key: &str) -> bool {
+    let mut label = key;
     for prefix in ["official", "music"] {
         label = label.strip_prefix(prefix).unwrap_or(label);
     }
@@ -705,6 +752,15 @@ mod tests {
     }
 
     #[test]
+    fn recordings_keep_every_version_and_edition_word() {
+        let bits = |title: &str| Recording::new(&track(title, &["Artist"], 200)).versions;
+        assert_ne!(bits("Song ft. X acapella"), bits("Song"));
+        assert_ne!(bits("Song ft. X Clean"), bits("Song"));
+        assert_ne!(bits("Song (8D)"), bits("Song"));
+        assert_eq!(bits("Song ft. X"), bits("Song"));
+    }
+
+    #[test]
     fn artist_is_the_first_without_topic() {
         assert_eq!(
             artist(&track("Song", &["Daft Punk - Topic", "Someone"], 200)).as_deref(),
@@ -982,7 +1038,7 @@ mod tests {
     }
 
     #[test]
-    fn case_folds_as_swift_does() {
+    fn case_folds_fully() {
         assert_eq!(folded("STRASSE"), folded("Straße"));
         assert_eq!(folded("ΣΟΦΟΣ"), folded("σοφος"));
         assert_eq!(folded("ＲＯＳÉ"), "rose");

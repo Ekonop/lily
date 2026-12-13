@@ -15,6 +15,7 @@ mod pages;
 mod parse;
 mod upload_file;
 
+use lyrics::matching::Recording;
 use std::sync::{Arc, Mutex, PoisonError};
 
 pub use convert::{
@@ -90,19 +91,10 @@ fn video_id(id: &str) -> Result<&str> {
     }
 }
 
-/// Only the same title by one of the same artists counts, so an edit is
-/// never swapped for the original or a namesake by someone else. Labels such
-/// as "(Official Video)" and the artist a video leads with don't count.
-fn is_song_version(video: &Track, song: &Track) -> bool {
-    use lyrics::matching::{credit_tail, song_title, title, versions};
-    if !song.is_by_any(&video.artists) {
-        return false;
-    }
-    let (video, song) = (song_title(video), song_title(song));
-    // The raw titles' versions too, as `title` cuts one after a bare "ft." credit.
-    model::folded(&title(video)).eq(model::folded(&title(song)))
-        && versions(video) == versions(song)
-        && credit_tail(video) == credit_tail(song)
+/// Only the same recording by one of the same artists counts, never an edit or
+/// a namesake; labels such as "(Official Video)" and a video's leading artist don't.
+fn is_song_version(video: &Track, recording: &Recording, song: &Track) -> bool {
+    song.is_by_any(&video.artists) && recording.same_as(&Recording::new(song))
 }
 
 type CachedGenres = Option<(ContentLocale, Arc<Vec<pages::Genre>>)>;
@@ -214,6 +206,10 @@ mod tests {
         }
     }
 
+    fn swaps(video: &Track, song: &Track) -> bool {
+        is_song_version(video, &Recording::new(video), song)
+    }
+
     #[test]
     fn matches_a_music_video_to_its_song() {
         let video = track(
@@ -226,18 +222,18 @@ mod tests {
             "Fever",
             &[("UCbuck", "Buckshot"), ("UCfake", "fakemink")],
         );
-        assert!(is_song_version(&video, &song));
+        assert!(swaps(&video, &song));
         let by_name = track("x", "fever ", &[("", "FAKEMINK")]);
-        assert!(is_song_version(&video, &by_name));
+        assert!(swaps(&video, &by_name));
     }
 
     #[test]
     fn keeps_edits_and_namesakes() {
         let video = track("mqEZcXdtAUA", "Fever", &[("UCbuck", "Buckshot")]);
         let solo = track("f61jlvSDYRc", "Fever (Solo)", &[("UCbuck", "Buckshot")]);
-        assert!(!is_song_version(&video, &solo));
+        assert!(!swaps(&video, &solo));
         let namesake = track("x", "Fever", &[("UCpeggy", "Peggy Lee")]);
-        assert!(!is_song_version(&video, &namesake));
+        assert!(!swaps(&video, &namesake));
 
         let upload = track(
             "STX02ldQjJ4",
@@ -249,7 +245,7 @@ mod tests {
             "U Weren't Here I Really Miss You",
             &[("UCcult", "Cult Member")],
         );
-        assert!(!is_song_version(&upload, &original));
+        assert!(!swaps(&upload, &original));
     }
 
     fn video(title: &str) -> Track {
@@ -263,6 +259,12 @@ mod tests {
         track("s", title, &[("UCart", "Artist")])
     }
 
+    /// A song listing the artists the videos below feature.
+    fn featured(title: &str) -> Track {
+        let artists = [("UCart", "Artist"), ("", "X"), ("", "Jay-Z")];
+        track("s", title, &artists)
+    }
+
     #[test]
     fn drops_a_videos_labels_and_leading_artist() {
         for title in [
@@ -271,7 +273,7 @@ mod tests {
             "Song (Lyric Video)",
             "Song [HD]",
         ] {
-            assert!(is_song_version(&video(title), &song("Song")), "{title}");
+            assert!(swaps(&video(title), &song("Song")), "{title}");
         }
     }
 
@@ -288,10 +290,10 @@ mod tests {
             "Song ft. X - Remastered",
             "Artist - Song (Live)",
         ] {
-            assert!(!is_song_version(&video(title), &song("Song")), "{title}");
+            assert!(!swaps(&video(title), &featured("Song")), "{title}");
         }
-        assert!(is_song_version(&video("Song (Live)"), &song("Song (Live)")));
-        assert!(!is_song_version(
+        assert!(swaps(&video("Song (Live)"), &song("Song (Live)")));
+        assert!(!swaps(
             &video("Artist - Song (Slowed) (Visualizer)"),
             &song("Song (Sped Up)")
         ));
@@ -308,13 +310,15 @@ mod tests {
             "Part II",
         ] {
             let title = format!("Song ft. X - {tail}");
-            assert!(!is_song_version(&video(&title), &song("Song")), "{title}");
+            assert!(!swaps(&video(&title), &featured("Song")), "{title}");
         }
-        assert!(!is_song_version(
-            &video("Song ft. X (Official Video) Stripped"),
-            &song("Song")
-        ));
-        assert!(is_song_version(
+        for title in [
+            "Song ft. X (Official Video) Stripped",
+            "Song ft. X -Stripped",
+        ] {
+            assert!(!swaps(&video(title), &featured("Song")), "{title}");
+        }
+        assert!(swaps(
             &video("Song ft. X - Stripped"),
             &song("Song ft. X - Stripped")
         ));
@@ -323,8 +327,36 @@ mod tests {
             "Song (feat. X)",
             "Song ft. Jay-Z",
             "Song ft. X - Official Video",
+            "Song ft. X",
         ] {
-            assert!(is_song_version(&video(title), &song("Song")), "{title}");
+            assert!(swaps(&video(title), &featured("Song")), "{title}");
         }
+    }
+
+    #[test]
+    fn keeps_credited_artists_to_the_same_recording() {
+        let solo = Track {
+            video: true,
+            ..track(
+                "v",
+                "Ed Sheeran - Bad Habits [Official Video]",
+                &[("UCed", "Ed Sheeran")],
+            )
+        };
+        let duet = track(
+            "s",
+            "Bad Habits (feat. Bring Me The Horizon)",
+            &[("UCed", "Ed Sheeran"), ("UCbmth", "Bring Me The Horizon")],
+        );
+        assert!(!swaps(&solo, &duet), "a feature the video lacks");
+        assert!(
+            !swaps(&video("Song (feat. Y)"), &featured("Song")),
+            "a feature the song lacks"
+        );
+        assert!(!swaps(&video("Song (With Strings)"), &song("Song")));
+        assert!(!swaps(&video("Song"), &song("Song (With Strings)")));
+        assert!(swaps(&video("Song (With Strings)"), &song("Song (With Strings)")));
+        assert!(swaps(&video("Song (with X)"), &featured("Song")));
+        assert!(swaps(&video("Song (with Lyrics)"), &song("Song")));
     }
 }

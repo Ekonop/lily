@@ -883,7 +883,7 @@ impl App {
             let state = self.state.borrow();
             tracks.iter().all(|t| state.settings.blocked_artists.has(t))
         };
-        let tapped = start.is_some();
+        let by_hand = start.is_some();
         let start = self.state.borrow().filter_queue_tracks(&mut tracks, start);
         if tracks.is_empty() {
             let message = if all_artist {
@@ -904,7 +904,7 @@ impl App {
             };
             state.set_queue(tracks, start, shuffle);
             // Play or Shuffle's first song wasn't picked, so a dislike found late still skips it.
-            if !tapped {
+            if !by_hand {
                 state.playback.picked.clear();
             }
         }
