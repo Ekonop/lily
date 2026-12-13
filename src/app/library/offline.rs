@@ -1075,6 +1075,8 @@ impl App {
         let ids = {
             let mut state = self.state.borrow_mut();
             let ids = state.downloads.take_all();
+            // Till the sweep says otherwise, so a failed save or sweep leaves Remove all offered.
+            state.downloads.set_leftovers(true);
             for id in &ids {
                 state.playback.prefetched.remove(id.as_str());
             }
@@ -1095,9 +1097,7 @@ impl App {
             {
                 let mut state = app.state.borrow_mut();
                 state.removing_downloads -= 1;
-                if swept.is_ok() {
-                    state.downloads.freed_aside();
-                }
+                state.downloads.set_leftovers(swept.is_err());
             }
             match swept {
                 Ok(()) => app.toast(tr!("Removed all downloads")),

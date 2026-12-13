@@ -306,40 +306,34 @@ impl Saved {
 }
 
 fn remove_file(path: &Path) {
-    if let Err(e) = std::fs::remove_file(path)
-        && e.kind() != std::io::ErrorKind::NotFound
-    {
+    if let Err(e) = delete(path) {
         log::warn!("could not delete a download: {e}");
     }
 }
 
+/// One already gone is fine, as another removal may have got there first.
+fn delete(path: &Path) -> io::Result<()> {
+    match std::fs::remove_file(path) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
+}
+
 /// Deletes every song's files in the downloads folder but `keep`'s, then any set-aside
-/// index once nothing failed, so Remove all is offered again to retry. Blocking.
+/// index once nothing failed, as a failure leaves Remove all offered to retry. Blocking.
 pub fn sweep(keep: &HashSet<String>) -> io::Result<()> {
     sweep_in(&dir(), &index_path(), keep)
 }
 
 fn sweep_in(base: &Path, index: &Path, keep: &HashSet<String>) -> io::Result<()> {
-    let mut failed = None;
+    let mut failed = Ok(());
     for path in sweep_targets(base, keep)? {
-        if let Err(e) = std::fs::remove_file(&path)
-            && e.kind() != io::ErrorKind::NotFound
-        {
-            failed = Some(e);
+        if let Err(e) = delete(&path) {
+            failed = Err(e);
         }
     }
-    if let Some(e) = failed {
-        return Err(e);
-    }
-    for path in set_aside_indexes(index) {
-        // Another Remove all may have got there first.
-        if let Err(e) = std::fs::remove_file(path)
-            && e.kind() != io::ErrorKind::NotFound
-        {
-            return Err(e);
-        }
-    }
-    Ok(())
+    failed?;
+    set_aside_indexes(index).iter().try_for_each(|p| delete(p))
 }
 
 /// Files right in `base` named for a song not in `keep`. Never follows a link, nor
@@ -427,9 +421,9 @@ static KEEP_INDEX: settings::SaveHold = settings::SaveHold::new();
 #[derive(Default, Serialize, Deserialize)]
 pub struct Downloads {
     songs: HashMap<String, Saved>,
-    /// A set-aside index sits beside this one, its songs' files still in the folder.
+    /// Files no song names may be in the folder, from a set-aside index or a failed Remove all.
     #[serde(skip)]
-    aside: bool,
+    leftovers: bool,
 }
 
 /// Whether the index was there at launch but wouldn't open, so nothing may download
@@ -459,7 +453,7 @@ impl Downloads {
     fn read(path: &Path) -> io::Result<Self> {
         let read = settings::read_or_set_aside(path, INDEX_MAX, "the downloads index")?;
         let mut downloads: Self = read.unwrap_or_default();
-        downloads.aside = !set_aside_indexes(path).is_empty();
+        downloads.leftovers = !set_aside_indexes(path).is_empty();
         Ok(downloads)
     }
 
@@ -483,14 +477,14 @@ impl Downloads {
         self.songs.values().for_each(|s| s.show_cover(true));
     }
 
-    /// Whether Remove all has anything to free, a set-aside index's files included.
+    /// Whether Remove all has anything to free, leftovers included.
     pub fn removable(&self) -> bool {
-        self.aside || !self.songs.is_empty()
+        self.leftovers || !self.songs.is_empty()
     }
 
-    /// The set-aside index is gone, after a sweep freed its files.
-    pub fn freed_aside(&mut self) {
-        self.aside = false;
+    /// After a Remove all, so a failed one is offered again to retry.
+    pub fn set_leftovers(&mut self, left: bool) {
+        self.leftovers = left;
     }
 
     /// Forgets every song, for `sweep` to delete their files off the UI thread.
@@ -759,7 +753,7 @@ mod tests {
             "folders are never swept"
         );
         assert!(
-            !Downloads::read(&index).is_ok_and(|d| d.aside),
+            !Downloads::read(&index).is_ok_and(|d| d.leftovers),
             "nothing set aside now"
         );
 
