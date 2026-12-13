@@ -67,15 +67,16 @@ impl App {
     pub(in crate::app) fn extend_sleep(self: &Rc<Self>) {
         let at = {
             let mut state = self.state.borrow_mut();
-            let Some(Sleep::At(at)) = extended(state.sleep, Instant::now()) else {
+            let Some(Sleep::At(at)) = state.sleep else {
                 return;
             };
+            let at = extended(at, Instant::now());
             state.sleep = Some(Sleep::At(at));
             at
         };
         // Moves the fade too, lifting it if it had started.
         self.player.set_sleep_fade(Some(at));
-        self.sleep_timer.stop();
+        // Restarts the timer for the new end.
         self.check_sleep();
     }
 
@@ -189,14 +190,9 @@ fn sleep_from_code(code: i32, now: Instant) -> Option<Sleep> {
 }
 
 /// A timed sleep moved `EXTRA_MINUTES` on, capped at the longest timer from now.
-fn extended(sleep: Option<Sleep>, now: Instant) -> Option<Sleep> {
-    match sleep {
-        Some(Sleep::At(at)) => Some(Sleep::At(
-            (at + Duration::from_mins(EXTRA_MINUTES))
-                .min(now + Duration::from_mins(MAX_SLEEP_MINUTES as u64)),
-        )),
-        other => other,
-    }
+fn extended(at: Instant, now: Instant) -> Instant {
+    (at + Duration::from_mins(EXTRA_MINUTES))
+        .min(now + Duration::from_mins(MAX_SLEEP_MINUTES as u64))
 }
 
 fn is_sleep_fading(sleep: Option<Sleep>, now: Instant) -> bool {
@@ -280,21 +276,15 @@ mod tests {
     }
 
     #[test]
-    fn extends_only_a_clock_timer() {
+    fn extends_a_clock_timer() {
         let now = Instant::now();
         let mins = Duration::from_mins;
+        assert_eq!(extended(now + mins(5), now), now + mins(15));
         assert_eq!(
-            extended(Some(Sleep::At(now + mins(5))), now),
-            Some(Sleep::At(now + mins(15)))
-        );
-        assert_eq!(
-            extended(Some(Sleep::At(now + mins(715))), now),
-            Some(Sleep::At(now + mins(720))),
+            extended(now + mins(715), now),
+            now + mins(720),
             "capped at 12 hours from now"
         );
-        for other in [Some(Sleep::EndOfSong), Some(Sleep::Songs(3)), None] {
-            assert_eq!(extended(other, now), other);
-        }
     }
 
     #[test]

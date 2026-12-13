@@ -2052,8 +2052,9 @@ impl App {
         ui.set_page_scroll(restore.unwrap_or(0.0));
         *self.rows_route.borrow_mut() = Some(route.clone());
         self.mark_pins();
-        if !self.state.borrow().page_selected.is_empty() {
-            self.refresh_page_selection_ui();
+        // A find's rows are the old page's until it runs again, and refreshes then.
+        if !self.finding() {
+            self.refresh_selection_on_show();
         }
         // A new model's first layout measures only its first row, the header,
         // and seeks by it; once real rows are measured, the same seek lands.
@@ -3361,6 +3362,7 @@ impl App {
         let more_sections = page.sections.len() > shown_sections;
         let more = page.more.is_some();
         self.state.borrow_mut().page = page;
+        self.refresh_selection_on_show();
         let finding = self.finding();
         // Once the page holds their cards' artwork; a find shows other rows meanwhile.
         if !finding {

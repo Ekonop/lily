@@ -75,10 +75,11 @@ export component FullPlayer inherits Rectangle {
         animate opacity { duration: 500ms; }
     }
 
-    // Beneath the controls, which take the hover from it.
-    TouchArea {
-        changed has-hover => { root.cursor-rests = self.has-hover; }
-    }
+    // Beneath the controls, which take the hover from it; the art's double-click
+    // area counts as backdrop, read as one so the two never fight.
+    property <bool> resting: backdrop.has-hover || art-touch.has-hover;
+    changed resting => { root.cursor-rests = root.resting; }
+    backdrop := TouchArea { }
 
     // Two halves, each centring its part, so space shares out at any width.
     HorizontalLayout {
@@ -106,7 +107,7 @@ export component FullPlayer inherits Rectangle {
                     }
 
                     // Double-click only ever likes, so a second one never takes it back.
-                    TouchArea {
+                    art-touch := TouchArea {
                         enabled: root.can-rate;
                         double-clicked => {
                             if root.rating != 1 {

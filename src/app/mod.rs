@@ -356,10 +356,10 @@ pub struct App {
     download_online_wait: Cell<Option<AbortHandle>>,
     /// Bumped as that wait is dropped, so a late wake does nothing.
     download_online_gen: Cell<u64>,
-    /// The wait to reload a page that failed, dropped as the user moves on.
-    page_online_wait: Cell<Option<AbortHandle>>,
     /// Timed retries since the user or Windows last said go, which back off then stop.
     download_online_tries: Cell<u32>,
+    /// The wait to reload a page that failed, dropped as the user moves on.
+    page_online_wait: Cell<Option<AbortHandle>>,
     // clears the highlighted Settings row after picking a search result
     settings_focus_timer: Timer,
     // bumped on every Settings search edit or close to drop stale matches

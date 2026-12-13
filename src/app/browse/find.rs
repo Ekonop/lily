@@ -10,6 +10,7 @@ use std::{
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 
 use super::{
+    actions::keep_shown,
     items::{apply_download_status, folder_card_item, local_playlist_card_item, track_row_with},
     page::{
         FOLDERS, LOCAL_PLAYLISTS, card_model, card_row_layout, is_failed_downloads, is_lazy,
@@ -594,10 +595,17 @@ impl App {
     }
 
     /// The songs on show changed, so Select all's label and the rows' ticks may have too.
-    fn refresh_selection_on_show(&self) {
-        if !self.state.borrow().page_selected.is_empty() {
-            self.refresh_page_selection_ui();
+    /// A find keeps the selection to its matches, so no action takes a hidden song.
+    pub(in crate::app) fn refresh_selection_on_show(&self) {
+        if self.state.borrow().page_selected.is_empty() {
+            return;
         }
+        if self.finding() {
+            let rows = self.displayed_rows();
+            let state = &mut *self.state.borrow_mut();
+            keep_shown(&mut state.page_selected, &state.page.sections, &*rows);
+        }
+        self.refresh_page_selection_ui();
     }
 
     pub(in crate::app) fn finding(&self) -> bool {

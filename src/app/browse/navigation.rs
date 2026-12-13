@@ -1009,11 +1009,12 @@ impl App {
             return;
         };
         let wait = self.spawn(online.back(), move |app, ()| {
-            app.page_online_wait.take();
             // Still the failed page, not one the user reloaded or left for.
-            if app.state.borrow().page_generation == generation
-                && !app.ui().get_page_error().is_empty()
-            {
+            if app.state.borrow().page_generation != generation {
+                return;
+            }
+            app.page_online_wait.take();
+            if !app.ui().get_page_error().is_empty() {
                 app.reload();
             }
         });
@@ -1667,8 +1668,6 @@ fn picked_chip(shown: &Route, chips: &[HomeChip]) -> i32 {
         .map_or(0, |i| i as i32 + 1)
 }
 
-/// Where Home's pill `index` leads from `shown`: All first, then each chip,
-/// and a chip picked again goes back to Home. `None` stays put.
 /// A list of the account's own saves or uploads, which a Library or Uploads search reads.
 fn is_library_list(route: &Route) -> bool {
     matches!(
@@ -1694,6 +1693,8 @@ fn forget_library_searches<V>(cache: &mut HashMap<Route, V>, edits: &mut HashMap
     });
 }
 
+/// Where Home's pill `index` leads from `shown`: All first, then each chip,
+/// and a chip picked again goes back to Home. `None` stays put.
 fn chip_route(shown: &Route, chips: &[HomeChip], index: i32) -> Option<Route> {
     let chip = match usize::try_from(index).ok()? {
         0 => None,

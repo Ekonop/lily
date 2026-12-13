@@ -251,6 +251,16 @@ fn shown_select_keys(
     keys
 }
 
+/// Drops picked songs `rows` don't show, so the count and actions match what's ticked.
+pub(super) fn keep_shown(
+    selected: &mut HashSet<String>,
+    sections: &[Section],
+    rows: &impl Model<Data = crate::RowItem>,
+) {
+    let shown = shown_select_keys(sections, rows);
+    selected.retain(|key| shown.contains(key));
+}
+
 /// Picks every song on show, or clears the lot once they're all picked.
 fn toggle_all(selected: &mut HashSet<String>, shown: HashSet<String>) {
     if shown.is_empty() {
@@ -2270,5 +2280,31 @@ mod tests {
         assert!(selected.is_empty());
         toggle_all(&mut selected, HashSet::new());
         assert!(selected.is_empty(), "nothing on show changes nothing");
+    }
+
+    #[test]
+    fn a_find_keeps_only_the_picked_songs_it_shows() {
+        use crate::RowItem;
+        use slint::VecModel;
+
+        let sections = [Section::Tracks {
+            title: Default::default(),
+            tracks: ["a", "b", "c", "d"].map(track).to_vec(),
+            mode: QueueMode::Section,
+            numbered: false,
+        }];
+        let found = VecModel::from(
+            [1, 3]
+                .map(|index| RowItem {
+                    kind: RowKind::Track,
+                    index,
+                    ..Default::default()
+                })
+                .to_vec(),
+        );
+        let set = |keys: &[&str]| keys.iter().map(|&k| k.to_owned()).collect::<HashSet<_>>();
+        let mut selected = set(&["a", "b", "c"]);
+        keep_shown(&mut selected, &sections, &found);
+        assert_eq!(selected, set(&["b"]));
     }
 }
