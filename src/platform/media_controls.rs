@@ -70,9 +70,10 @@ pub struct Controls {
     pos: TimeSpan,
     button_token: i64,
     position_token: i64,
-    shuffle_token: i64,
-    repeat_token: i64,
-    // What Windows was last told, so unchanged modes cost no COM calls.
+    // None when Windows refused the handler, which only hides that control.
+    shuffle_token: Option<i64>,
+    repeat_token: Option<i64>,
+    // What Windows was last told, even if it failed, so unchanged modes cost no COM calls.
     modes: Option<(bool, Repeat)>,
 }
 
@@ -146,8 +147,8 @@ impl Controls {
             pos: TimeSpan::default(),
             button_token,
             position_token: 0,
-            shuffle_token: 0,
-            repeat_token: 0,
+            shuffle_token: None,
+            repeat_token: None,
             modes: None,
         };
 
@@ -183,9 +184,9 @@ impl Controls {
                 Ok(())
             }
         });
-        this.shuffle_token = this
-            .controls
-            .ShuffleEnabledChangeRequested(&shuffle_handler)?;
+        this.shuffle_token = (this.controls.ShuffleEnabledChangeRequested(&shuffle_handler))
+            .inspect_err(|e| log::warn!("media shuffle control unavailable: {e:?}"))
+            .ok();
 
         let repeat_handler: TypedEventHandler<
             SystemMediaTransportControls,
@@ -202,20 +203,19 @@ impl Controls {
                 Ok(())
             },
         );
-        this.repeat_token = this
-            .controls
-            .AutoRepeatModeChangeRequested(&repeat_handler)?;
+        this.repeat_token = (this.controls.AutoRepeatModeChangeRequested(&repeat_handler))
+            .inspect_err(|e| log::warn!("media repeat control unavailable: {e:?}"))
+            .ok();
         Ok(this)
     }
 
     /// Shows Lily's shuffle and repeat, telling Windows only when they changed.
     pub fn set_modes(&mut self, shuffle: bool, repeat: Repeat) {
-        if self.modes == Some((shuffle, repeat)) {
+        if self.modes.replace((shuffle, repeat)) == Some((shuffle, repeat)) {
             return;
         }
-        match self.update_modes(shuffle, repeat) {
-            Ok(()) => self.modes = Some((shuffle, repeat)),
-            Err(e) => log::debug!("could not update media modes: {e:?}"),
+        if let Err(e) = self.update_modes(shuffle, repeat) {
+            log::debug!("could not update media modes: {e:?}");
         }
     }
 
@@ -320,12 +320,12 @@ impl Drop for Controls {
         let _ = self
             .controls
             .RemovePlaybackPositionChangeRequested(self.position_token);
-        let _ = self
-            .controls
-            .RemoveShuffleEnabledChangeRequested(self.shuffle_token);
-        let _ = self
-            .controls
-            .RemoveAutoRepeatModeChangeRequested(self.repeat_token);
+        if let Some(token) = self.shuffle_token {
+            let _ = self.controls.RemoveShuffleEnabledChangeRequested(token);
+        }
+        if let Some(token) = self.repeat_token {
+            let _ = self.controls.RemoveAutoRepeatModeChangeRequested(token);
+        }
         let _ = self.controls.SetIsEnabled(false);
     }
 }

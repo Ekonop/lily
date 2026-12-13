@@ -466,7 +466,7 @@ impl App {
                     app.set_rating(&id, Some(rating));
                 }
                 if skip {
-                    app.leave_out_found(std::slice::from_ref(&id));
+                    app.leave_out_found(std::slice::from_ref(&id), true);
                 }
             },
         );

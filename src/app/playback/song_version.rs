@@ -227,7 +227,7 @@ impl App {
     /// Until the song's stream resolves, the queue keeps the video and its stream.
     fn prefetch_song_version(self: &Rc<Self>, video: Track, song: Track) {
         // Asks about the song with the video attached, so a yes takes both out.
-        if self.check_ai_label(&video) {
+        if !self.skips_prefetch() && self.check_ai_label(&video, false) {
             return;
         }
         let local_ready = self.has_own_flac(&song) || self.held_stream(&song.id).is_some();

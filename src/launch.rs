@@ -19,8 +19,8 @@ const SEPARATOR: char = '\0';
 const MAX_QUERY: usize = 200;
 /// Far past any playlist or channel ID.
 const MAX_ID: usize = 64;
-/// The longest sleep timer, 12 hours, as the player's own custom timer.
-const MAX_SLEEP_MINUTES: u32 = 12 * 60;
+/// The longest sleep timer, 12 hours, from a launch or the player's own.
+pub const MAX_SLEEP_MINUTES: u32 = 12 * 60;
 /// Uploaded albums' and artists' browse IDs grow with their title.
 const MAX_UPLOAD_ID: usize = 1024;
 /// Hosts whose watch links name a video.

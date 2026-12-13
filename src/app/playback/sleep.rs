@@ -7,12 +7,10 @@ use std::{
 
 use slint::SharedString;
 
-use crate::{app::App, i18n::tr};
+use crate::{app::App, i18n::tr, launch::MAX_SLEEP_MINUTES};
 
 /// What the player bar sends for "End of song"; `-n` is `n` songs, 0 is off.
 const END_OF_SONG: i32 = -1;
-/// The longest custom timer, 12 hours.
-const MAX_SLEEP_MINUTES: i32 = 12 * 60;
 /// What the sleep menu's "Add 10 minutes" adds; the menu text says 10 too.
 const EXTRA_MINUTES: u64 = 10;
 
@@ -30,7 +28,7 @@ pub(in crate::app) enum Sleep {
 
 impl App {
     pub(in crate::app) fn set_sleep(self: &Rc<Self>, minutes: i32) {
-        let minutes = minutes.min(MAX_SLEEP_MINUTES);
+        let minutes = minutes.min(MAX_SLEEP_MINUTES as i32);
         let sleep = sleep_from_code(minutes, Instant::now());
         let was_end = {
             let mut state = self.state.borrow_mut();
@@ -192,7 +190,7 @@ fn sleep_from_code(code: i32, now: Instant) -> Option<Sleep> {
 /// A timed sleep moved `EXTRA_MINUTES` on, capped at the longest timer from now.
 fn extended(at: Instant, now: Instant) -> Instant {
     (at + Duration::from_mins(EXTRA_MINUTES))
-        .min(now + Duration::from_mins(MAX_SLEEP_MINUTES as u64))
+        .min(now + Duration::from_mins(MAX_SLEEP_MINUTES.into()))
 }
 
 fn is_sleep_fading(sleep: Option<Sleep>, now: Instant) -> bool {

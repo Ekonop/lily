@@ -13,7 +13,6 @@ use crate::{
     app::{
         App,
         browse::actions::{card_kind, find_song, row_track},
-        playback::take_matching_handle,
         undo::Edit,
     },
     i18n::tr,
@@ -31,10 +30,8 @@ fn ai_purge_decision(owed: bool, due: Option<Duration>) -> (bool, bool) {
     (purge, still_owed)
 }
 
-/// The song YouTube is asked about for `entry`: itself, or for a video that
-/// `may_swap`, its `known` song version. None for what plays whatever its
-/// label: an upload, episode or local file, a video staying itself, a spared
-/// artist's song or one `picked` by hand.
+/// The song asked about for `entry`: itself, or a swappable video's `known` song version.
+/// None for what plays whatever its label: uploads, episodes, files, spared or `picked` songs.
 fn ai_label_song<'a>(
     entry: &'a Track,
     known: Option<&'a Track>,
@@ -336,8 +333,7 @@ impl App {
                 load.abort();
             }
             let state = &mut *self.state.borrow_mut();
-            state.ai_label_looking.drain().for_each(|(_, handle)| handle.abort());
-            state.ai_label_ids.clear();
+            state.ai_label_looking.drain().for_each(|(_, (handle, _))| handle.abort());
             state.ai_unlabelled.clear();
         }
     }
@@ -353,25 +349,26 @@ impl App {
         if let Some(next) = next.filter(|_| !self.skips_prefetch()) {
             // The version picked by hand plays, so it's the one judged.
             let next = self.with_picked_version(next);
-            self.check_ai_label(&next);
+            self.check_ai_label(&next, false);
         }
     }
 
-    /// Asks once a session whether YouTube labels a song AI, a video by the
-    /// known song version that would play in its place. True when it took
-    /// `entry` out at once, so nothing more need be fetched for it.
-    pub(in crate::app) fn check_ai_label(self: &Rc<Self>, entry: &Track) -> bool {
+    /// Asks once a session whether YouTube labels a song AI (a video by its song version);
+    /// a failure is retried once as it starts. True when it took `entry` out at once.
+    pub(in crate::app) fn check_ai_label(self: &Rc<Self>, entry: &Track, starting: bool) -> bool {
         if !self.state.borrow().settings.block_ai {
             return false;
         }
         let may_swap = self.may_swap(entry);
-        let (song_id, ids, found) = {
+        let (song_id, ids, found, retrying) = {
             let mut guard = self.state.borrow_mut();
             let state = &mut *guard;
-            let known = (entry.video).then(|| state.song_versions.peek(&entry.id));
+            let known = (entry.video)
+                .then(|| state.song_versions.peek(&entry.id))
+                .flatten()
+                .flatten();
             let picked = |id: &str| id == state.playback.picked || state.versions.is_picked(id);
             let spared = &state.settings.spared_artists;
-            let known = known.flatten().flatten();
             let Some(song) = ai_label_song(entry, known, may_swap, spared, picked) else {
                 return false;
             };
@@ -384,11 +381,13 @@ impl App {
             if !found && entry.video && state.leaves_out(song) {
                 return false;
             }
-            if state.ai_unlabelled.get(&song_id).is_some() {
-                return false;
-            }
+            let retrying = match state.ai_unlabelled.get(&song_id) {
+                Some(&true) if starting => true,
+                Some(_) => return false,
+                None => false,
+            };
             // One lookup a song, which a video standing in for it joins.
-            if let Some(joined) = state.ai_label_ids.get_mut(&song_id) {
+            if let Some((_, joined)) = state.ai_label_looking.get_mut(&song_id) {
                 if !joined.contains(&entry.id) {
                     joined.push(entry.id.clone());
                 }
@@ -402,10 +401,10 @@ impl App {
                 // A video coming up after its song was found AI goes without asking.
                 state.settings.blocked_artists.tag(&ids);
             }
-            (song_id, ids, found)
+            (song_id, ids, found, retrying)
         };
         if found {
-            self.leave_out_found(&ids);
+            self.leave_out_found(&ids, false);
             return true;
         }
         if crate::platform::network::offline() {
@@ -422,10 +421,15 @@ impl App {
                     let state = &mut *app.state.borrow_mut();
                     // An abort misses an answer already waiting its turn.
                     let looking = &mut state.ai_label_looking;
-                    if !take_matching_handle(looking, &asked_id, my_id.get()) {
+                    if !looking
+                        .get(&asked_id)
+                        .is_some_and(|(h, _)| Some(h.id()) == my_id.get())
+                    {
                         return;
                     }
-                    let ids = state.ai_label_ids.remove(&asked_id).unwrap_or_default();
+                    let Some((_, ids)) = looking.remove(&asked_id) else {
+                        return;
+                    };
                     match labelled {
                         // A version picked by hand meanwhile plays whatever it is.
                         Ok(true) if !state.versions.is_picked(&asked_id) => {
@@ -434,22 +438,22 @@ impl App {
                         }
                         Ok(true) => return,
                         Ok(false) => {
-                            state.ai_unlabelled.set(asked_id, ());
+                            state.ai_unlabelled.set(asked_id, false);
                             return;
                         }
+                        // Kept so it isn't asked on every prefetch; `true` allows one retry.
                         Err(e) => {
                             log::debug!("could not ask whether the song is AI: {e}");
+                            state.ai_unlabelled.set(asked_id, !retrying);
                             return;
                         }
                     }
                 };
-                app.leave_out_found(&ids);
+                app.leave_out_found(&ids, false);
             },
         );
         task_id.set(Some(handle.id()));
-        let state = &mut *self.state.borrow_mut();
-        state.ai_label_looking.insert(song_id.clone(), handle);
-        state.ai_label_ids.insert(song_id, ids);
+        (self.state.borrow_mut().ai_label_looking).insert(song_id, (handle, ids));
         false
     }
 
@@ -580,13 +584,13 @@ impl App {
         self.queue_remove_with(rows, undo);
     }
 
-    /// A block found late, a dislike or YouTube's AI label, takes `ids` out
-    /// quietly and skips the one playing, but never the song picked by hand.
-    pub(in crate::app) fn leave_out_found(self: &Rc<Self>, ids: &[String]) {
+    /// A block found late, a dislike or YouTube's AI label, takes `ids` out and skips
+    /// the one playing, but never the song picked by hand; `undo` offers them back.
+    pub(in crate::app) fn leave_out_found(self: &Rc<Self>, ids: &[String], undo: bool) {
         if ids.contains(&self.state.borrow().playback.picked) {
             return;
         }
-        self.leave_out_and_skip(|t| ids.contains(&t.id), false);
+        self.leave_out_and_skip(|t| ids.contains(&t.id), undo);
     }
 
     /// Removes queued tracks matching `matches` and skips the current one if

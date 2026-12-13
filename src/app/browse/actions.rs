@@ -1314,7 +1314,7 @@ impl App {
         find_song(&self.state.borrow(), id).cloned()
     }
 
-    /// Runs a song menu action (`credits`, `versions`, `block-song`, `listened`) by track ID.
+    /// Runs a song menu action (`credits`, `versions`, `block-song`, `spare`, `listened`) by ID.
     pub(in crate::app) fn song_action(self: &Rc<Self>, action: &str, id: &str) {
         if id.is_empty() {
             return;

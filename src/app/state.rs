@@ -368,10 +368,9 @@ pub(super) struct State {
     pub(super) song_versions_looking: HashMap<String, AbortHandle>,
     /// AI label lookups in flight by song, and the IDs a yes leaves out: the
     /// song and any video it would play in place of.
-    pub(super) ai_label_looking: HashMap<String, AbortHandle>,
-    pub(super) ai_label_ids: HashMap<String, Vec<String>>,
-    /// Songs YouTube doesn't label AI; failures are never kept, so they're asked again.
-    pub(super) ai_unlabelled: LruCache<String, ()>,
+    pub(super) ai_label_looking: HashMap<String, (AbortHandle, Vec<String>)>,
+    /// Songs YouTube doesn't label AI, or failed on: `true` once, retried as it starts.
+    pub(super) ai_unlabelled: LruCache<String, bool>,
     pub(super) history: settings::History,
     pub(super) episodes: settings::Episodes,
     /// While History shows: the generation it was opened at, which reshowing
@@ -506,7 +505,6 @@ impl State {
             song_versions_dirty: false,
             song_versions_looking: HashMap::new(),
             ai_label_looking: HashMap::new(),
-            ai_label_ids: HashMap::new(),
             ai_unlabelled: LruCache::new(AI_UNLABELLED_LIMIT),
             history: settings::History::default(),
             episodes: settings::Episodes::default(),

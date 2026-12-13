@@ -10,8 +10,11 @@ use std::{
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 
 use super::{
-    actions::keep_shown,
-    items::{apply_download_status, folder_card_item, local_playlist_card_item, track_row_with},
+    actions::{keep_shown, row_track},
+    items::{
+        apply_download_status, folder_card_item, local_playlist_card_item, track_row_with,
+        track_select_key,
+    },
     page::{
         FOLDERS, LOCAL_PLAYLISTS, card_model, card_row_layout, is_failed_downloads, is_lazy,
         is_local_playlists, is_saved_while_playing, row_card_edge, uses_library_card_layout,
@@ -604,6 +607,11 @@ impl App {
             let rows = self.displayed_rows();
             let state = &mut *self.state.borrow_mut();
             keep_shown(&mut state.page_selected, &state.page.sections, &*rows);
+            // A hidden anchor would send a shift-click's range by page order, past the find.
+            let anchor = (state.page_select_anchor).and_then(|(s, i)| row_track(state, s, i));
+            if !anchor.is_some_and(|t| state.page_selected.contains(track_select_key(t))) {
+                state.page_select_anchor = None;
+            }
         }
         self.refresh_page_selection_ui();
     }

@@ -175,7 +175,7 @@ impl App {
             // Even when metered, as the user asked for the block. Not a video,
             // whose song found AI would skip it mid-start.
             if !track.video {
-                self.check_ai_label(track);
+                self.check_ai_label(track, true);
             }
             self.set_loop(-1.0, -1.0);
             self.close_lyrics_search();

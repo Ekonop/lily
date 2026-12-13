@@ -190,13 +190,9 @@ impl Blocked {
         if let Some(held) = open().find(|a| listed(a) && !spared(a)) {
             return Some((held, false));
         }
-        // YouTube's label is spared by any one artist, so a spared one is offered back first.
-        if hold.tagged.contains(&track.id) {
-            let first = || open().next().map(|a| (a, false));
-            return open().find(spared).map(|a| (a, true)).or_else(first);
-        }
-        // Only one the list names now, or unsparing would claim a block that never comes.
-        open().find(|a| listed(a) && spared(a)).map(|a| (a, true))
+        // Any spared artist is offered back, as their songs' labels are never asked about.
+        let tagged = || open().next().filter(|_| hold.tagged.contains(&track.id));
+        open().find(spared).map(|a| (a, true)).or_else(|| tagged().map(|a| (a, false)))
     }
 
     fn blocks_none(&self) -> bool {
@@ -682,6 +678,12 @@ mod tests {
         let mut held = holding(&[], &[], &[]);
         held.tag(&["s".into()]);
         assert_eq!(pick(&held, &both), Some(("Mine".to_owned(), false)), "the first");
+        let held = holding(&[], &[], &["Listed"]);
+        assert_eq!(
+            pick(&held, &both),
+            Some(("Listed".to_owned(), true)),
+            "spared, though neither listed nor labelled now"
+        );
     }
 
     #[test]

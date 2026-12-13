@@ -76,7 +76,12 @@ pub(in crate::api) async fn ai_labelled(video_id: &str) -> Result<bool, String> 
 }
 
 /// One masked, signed-out request as the Android app, with `key` set to `id`.
-async fn post(url: &str, mask: &str, key: &str, id: &str) -> Result<String, String> {
+async fn post(
+    url: &str,
+    mask: &str,
+    key: &str,
+    id: &str,
+) -> Result<String, crate::http::FetchError> {
     let mut body = json!({
         "context": { "client": {
             "clientName": "ANDROID_MUSIC",
