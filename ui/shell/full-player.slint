@@ -1,8 +1,9 @@
-import { Theme } from "../theme.slint";
-import { ChapterItem } from "../types.slint";
+import { Icons, Theme } from "../theme.slint";
+import { Api, ChapterItem } from "../types.slint";
 import { LyricLine, Lyrics, LyricsToggles } from "../panel/lyrics.slint";
 import { ChapterList } from "../panel/side-panel.slint";
 import { Art } from "../widgets/art.slint";
+import { Icon } from "../widgets/buttons.slint";
 import { LyricsPlaceholder } from "../widgets/skeleton.slint";
 
 export component FullPlayer inherits Rectangle {
@@ -26,10 +27,14 @@ export component FullPlayer inherits Rectangle {
     in property <length> drawer-width;
     /// The pointer is on the backdrop, off every control and menu.
     in-out property <bool> cursor-rests;
+    in property <bool> can-rate;
+    /// `Api.rating-of`'s for the playing song.
+    in property <int> rating;
     callback lyric-clicked(index: int);
     callback chapter-clicked(index: int);
     property <bool> show-chapters: root.podcast || root.chapters.length > 0;
     property <bool> moving: root.motion.width > 0;
+    property <bool> liked-flash;
     property <length> margin: 64px;
     // Keep the smaller open art-size while closing so the cover never overlaps lyrics mid-slide.
     property <length> target-drawer: root.drawer-open || root.drawer-width > 1px ? Theme.right-panel : 0px;
@@ -89,12 +94,42 @@ export component FullPlayer inherits Rectangle {
                 height: 100%;
                 alignment: center;
                 spacing: 6px;
-                Art {
+                Rectangle {
                     height: root.art-size;
-                    radius: 8px;
-                    source: root.art;
-                    drop-shadow-blur: 32px;
-                    drop-shadow-color: #00000080;
+                    Art {
+                        width: 100%;
+                        height: 100%;
+                        radius: 8px;
+                        source: root.art;
+                        drop-shadow-blur: 32px;
+                        drop-shadow-color: #00000080;
+                    }
+
+                    // Double-click only ever likes, so a second one never takes it back.
+                    TouchArea {
+                        enabled: root.can-rate;
+                        double-clicked => {
+                            if root.rating != 1 {
+                                Api.rate(Api.playing-id, 1, root.rating);
+                            }
+                            root.liked-flash = true;
+                        }
+                    }
+
+                    Icon {
+                        path: Icons.thumb-up-filled;
+                        size: root.art-size * 0.3;
+                        color: Theme.on-colour;
+                        opacity: root.liked-flash ? 1 : 0;
+                        transform-scale: root.liked-flash ? 1 : 0.5;
+                        animate opacity, transform-scale { duration: Theme.normal; }
+                    }
+
+                    Timer {
+                        interval: 450ms;
+                        running: root.liked-flash;
+                        triggered => { root.liked-flash = false; }
+                    }
                 }
 
                 Rectangle {

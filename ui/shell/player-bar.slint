@@ -44,6 +44,7 @@ export component PlayerBar inherits Rectangle {
     /// The A-B loop's ends in seconds, below zero when unset.
     in property <float> loop-start: -1;
     in property <float> loop-end: -1;
+    in property <bool> show-time-left;
     in-out property <bool> full-player;
 
     callback toggle-play();
@@ -61,6 +62,8 @@ export component PlayerBar inherits Rectangle {
     callback toggle-mini-player();
     callback set-sleep(minutes: int);
     callback custom-sleep();
+    callback extend-sleep();
+    callback set-show-time-left(on: bool);
     callback set-show-speed(index: int);
     callback set-loop(start: float, end: float);
     callback open-stats();
@@ -92,6 +95,10 @@ export component PlayerBar inherits Rectangle {
     // Too narrow for the centre to clear everything on the right, so the
     // quality badge goes and the volume slider shortens.
     property <bool> narrow: root.width < 1302px;
+    // Fits "-1:02:03"; both sides match so the seek bar stays centred.
+    property <length> time-width: 50px;
+    // the drag's value while seeking, so both times follow the thumb
+    property <float> shown-position: seek-bar.pending ? seek-bar.shown * root.np-duration : root.np-position;
 
     property <string> block-label;
     property <string> song-block-label;
@@ -261,6 +268,12 @@ export component PlayerBar inherits Rectangle {
                             : @tr("Turn off ({} hr {} min left)", floor(root.sleep-minutes / 60), mod(root.sleep-minutes, 60));
             icon: Icons.close;
             activated => { root.set-sleep(0); }
+        }
+        // only a clock timer; song counts are negative
+        if root.sleep-minutes > 0: MenuEntry {
+            text: @tr("Add {n} minute" | "Add {n} minutes" % 10);
+            icon: Icons.add;
+            activated => { root.extend-sleep(); }
         }
         if root.sleep-minutes != 0: MenuDivider { }
         for minutes in [5, 15, 30, 45, 60, 90]: MenuEntry {
@@ -440,8 +453,8 @@ export component PlayerBar inherits Rectangle {
         HorizontalLayout {
             spacing: 8px;
             Text {
-                width: 40px;
-                text: root.fmt(seek-bar.pending ? seek-bar.shown * root.np-duration : root.np-position);
+                width: root.time-width;
+                text: root.fmt(root.shown-position);
                 horizontal-alignment: right;
                 vertical-alignment: center;
                 font-size: 12px;
@@ -490,12 +503,25 @@ export component PlayerBar inherits Rectangle {
                 }
             }
 
-            Text {
-                width: 40px;
-                text: root.fmt(root.np-duration);
-                vertical-alignment: center;
-                font-size: 12px;
-                color: Theme.text-secondary;
+            Rectangle {
+                width: root.time-width;
+                accessible-role: button;
+                accessible-label: end-time.text;
+                accessible-description: root.show-time-left ? @tr("Shows the length") : @tr("Shows the time left");
+                accessible-action-default => { root.set-show-time-left(!root.show-time-left); }
+                end-time := Text {
+                    width: 100%;
+                    // floored apart so played and left add up to the length
+                    text: root.show-time-left && root.np-duration > 0 ? "-" + root.fmt(floor(root.np-duration) - floor(root.shown-position)) : root.fmt(root.np-duration);
+                    vertical-alignment: center;
+                    font-size: 12px;
+                    color: end-time-ta.has-hover ? Theme.text : Theme.text-secondary;
+                    accessible-role: none;
+                }
+                end-time-ta := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { root.set-show-time-left(!root.show-time-left); }
+                }
             }
         }
 

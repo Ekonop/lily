@@ -16,6 +16,7 @@ use crate::{
     },
     i18n::{self, tr, trn},
     launch::Link,
+    platform::network::Online,
     settings,
 };
 
@@ -294,6 +295,10 @@ impl App {
         }
         self.close_cast_picker();
         self.forget_guess();
+        // The failed page it waited to reload is gone, so stop listening.
+        if let Some(wait) = self.page_online_wait.take() {
+            wait.abort();
+        }
         if route != Route::Home {
             self.cancel_home_art_prefetch();
         }
@@ -991,9 +996,29 @@ impl App {
                 );
                 if !empty {
                     log::warn!("page failed: {e}");
+                    self.reload_when_online(generation);
                 }
                 self.show_error(i18n::text(&e).into());
             }
+        }
+    }
+
+    /// Tries a failed page again once Windows says the internet is back.
+    fn reload_when_online(self: &Rc<Self>, generation: u64) {
+        let Some(online) = Online::watch() else {
+            return;
+        };
+        let wait = self.spawn(online.back(), move |app, ()| {
+            app.page_online_wait.take();
+            // Still the failed page, not one the user reloaded or left for.
+            if app.state.borrow().page_generation == generation
+                && !app.ui().get_page_error().is_empty()
+            {
+                app.reload();
+            }
+        });
+        if let Some(old) = self.page_online_wait.replace(Some(wait)) {
+            old.abort();
         }
     }
 
@@ -1312,11 +1337,15 @@ impl App {
 
     /// Out of the cache and off the disk, so it next loads afresh.
     pub(in crate::app) fn forget_page(&self, route: &Route) {
-        let mut state = self.state.borrow_mut();
+        let mut guard = self.state.borrow_mut();
+        let state = &mut *guard;
         state.page_cache.remove(route);
         // So a copy on its way from the disk, or a step from YouTube, is dropped.
         *state.page_edits.entry(route.clone()).or_default() += 1;
-        drop(state);
+        if is_library_list(route) {
+            forget_library_searches(&mut state.page_cache, &mut state.page_edits);
+        }
+        drop(guard);
         self.keep_on_disk(route);
     }
 
@@ -1640,6 +1669,31 @@ fn picked_chip(shown: &Route, chips: &[HomeChip]) -> i32 {
 
 /// Where Home's pill `index` leads from `shown`: All first, then each chip,
 /// and a chip picked again goes back to Home. `None` stays put.
+/// A list of the account's own saves or uploads, which a Library or Uploads search reads.
+fn is_library_list(route: &Route) -> bool {
+    matches!(
+        route,
+        Route::Library
+            | Route::LibraryPlaylists
+            | Route::LibraryAlbums
+            | Route::LibraryArtists
+            | Route::LibrarySongs
+            | Route::LibraryPodcasts
+    ) || route.is_upload()
+}
+
+/// Library-scoped searches hold the old membership, so they go (they're never on disk),
+/// bumping their edits so a copy in flight is dropped too.
+fn forget_library_searches<V>(cache: &mut HashMap<Route, V>, edits: &mut HashMap<Route, u64>) {
+    cache.retain(|route, _| {
+        let scoped = matches!(route, Route::Search(_, Some(k)) if k.scoped());
+        if scoped {
+            *edits.entry(route.clone()).or_default() += 1;
+        }
+        !scoped
+    });
+}
+
 fn chip_route(shown: &Route, chips: &[HomeChip], index: i32) -> Option<Route> {
     let chip = match usize::try_from(index).ok()? {
         0 => None,
@@ -1655,6 +1709,42 @@ fn chip_route(shown: &Route, chips: &[HomeChip], index: i32) -> Option<Route> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn library_lists_drop_library_searches() {
+        for route in [
+            Route::Library,
+            Route::LibraryAlbums,
+            Route::LibraryArtists,
+            Route::LibrarySongs,
+            Route::Uploads(UploadList::Songs),
+            Route::Album("FEmusic_library_privately_owned_release_detailx".into()),
+        ] {
+            assert!(is_library_list(&route), "{route:?}");
+        }
+        for route in [
+            Route::Search("q".into(), Some(api::SearchKind::Library)),
+            Route::Playlist("PLx".into()),
+            Route::Album("MPREbx".into()),
+        ] {
+            assert!(!is_library_list(&route), "{route:?}");
+        }
+
+        let library = Route::Search("q".into(), Some(api::SearchKind::Library));
+        let uploads = Route::Search("q".into(), Some(api::SearchKind::Uploads));
+        let songs = Route::Search("q".into(), Some(api::SearchKind::Songs));
+        let mut cache: HashMap<Route, ()> = [&library, &uploads, &songs, &Route::Library]
+            .into_iter()
+            .map(|r| (r.clone(), ()))
+            .collect();
+        let mut edits = HashMap::from([(library.clone(), 1)]);
+        forget_library_searches(&mut cache, &mut edits);
+        assert_eq!(cache.len(), 2);
+        assert!(cache.contains_key(&songs) && cache.contains_key(&Route::Library));
+        assert_eq!(edits.get(&library), Some(&2));
+        assert_eq!(edits.get(&uploads), Some(&1));
+        assert_eq!(edits.get(&songs), None);
+    }
 
     #[test]
     fn home_pills_pick_and_lead_to_the_right_feed() {

@@ -682,15 +682,9 @@ impl App {
                             *at = Instant::now();
                         }
                         state.songs_revision += 1;
-                        // Library-scoped searches hold the old membership.
-                        let stale: Vec<Route> = (state.page_cache.keys())
-                            .filter(|r| matches!(r, Route::Search(_, Some(k)) if k.scoped()))
-                            .cloned()
-                            .collect();
                         drop(state);
-                        for route in stale.iter().chain([&Route::LibrarySongs, &Route::Library]) {
-                            app.forget_page(route);
-                        }
+                        app.forget_page(&Route::LibrarySongs);
+                        app.forget_page(&Route::Library);
                         app.drop_library_artists_disk();
                         app.toast(if saved {
                             tr!("Removed from your library")

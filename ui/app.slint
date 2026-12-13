@@ -272,6 +272,8 @@ export component AppWindow inherits Window {
     /// The index of how long a play must be heard to count: 10, 30 or 60 s.
     in property <int> play-counts-after;
     in property <bool> rating-buttons;
+    /// The scrubber's end shows the time left rather than the length.
+    in property <bool> show-time-left;
     /// The player bar's and mini player's rating buttons show.
     out property <bool> can-rate: root.rating-buttons && Api.signed-in && !Api.playing-local;
     /// 0 low, 1 normal, 2 high.
@@ -419,6 +421,8 @@ export component AppWindow inherits Window {
     /// Quits even when closing goes to the tray.
     callback quit();
     callback set-sleep(minutes: int);
+    callback extend-sleep();
+    callback set-show-time-left(on: bool);
     callback sidebar-changed(collapsed: bool);
     callback np-go-artist();
     callback np-go-album();
@@ -1066,6 +1070,8 @@ export component AppWindow inherits Window {
             drawer-open: root.queue-drawer;
             drawer-width: side-panel.width;
             cursor-rests <=> root.cursor-rests;
+            can-rate: root.has-track && root.can-rate;
+            rating: Api.rating-of(Api.playing-id, Api.playing-rating);
         }
 
         // The full player hides the top bar, sidebar and page, keeping their
@@ -1202,6 +1208,9 @@ export component AppWindow inherits Window {
                 sleep-minutes: root.sleep-minutes;
                 set-sleep(minutes) => { root.set-sleep(minutes); }
                 custom-sleep => { root.sleep-timer-open = true; }
+                extend-sleep => { root.extend-sleep(); }
+                show-time-left: root.show-time-left;
+                set-show-time-left(on) => { root.set-show-time-left(on); }
                 queue-active: root.queue-shown;
                 lyrics-active: root.full-player ? !root.queue-drawer : root.lyrics-shown;
                 toggle-play => { root.toggle-play(); }

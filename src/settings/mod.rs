@@ -753,6 +753,8 @@ pub struct Settings {
     /// Likes and unlikes go to Last.fm too when it's connected.
     pub lastfm_love: bool,
     pub rating_buttons: bool,
+    /// The scrubber's end shows the time left rather than the length.
+    pub show_time_left: bool,
     /// Songs the account disliked are left out of the queue unless picked.
     pub skip_disliked: bool,
     pub shuffle: bool,
@@ -1219,6 +1221,7 @@ impl Default for Settings {
             scrobble_percent: DEFAULT_SCROBBLE_PERCENT,
             lastfm_love: false,
             rating_buttons: true,
+            show_time_left: false,
             skip_disliked: true,
             shuffle: false,
             smart_shuffle: false,
@@ -1998,6 +2001,14 @@ mod tests {
         assert_eq!(after(r#"{"play_counts_after":45}"#), 30);
         assert!(!Settings::parse(b"{}").history_paused);
         assert!(Settings::parse(br#"{"history_paused":true}"#).history_paused);
+    }
+
+    #[test]
+    fn shows_the_length_until_time_left_is_chosen() {
+        assert!(!Settings::parse(b"{}").show_time_left);
+        let on = Settings::parse(br#"{"show_time_left":true}"#);
+        assert!(on.show_time_left);
+        assert!(Settings::parse(&serde_json::to_vec(&on).unwrap()).show_time_left);
     }
 
     #[test]

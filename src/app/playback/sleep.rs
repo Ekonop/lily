@@ -13,6 +13,8 @@ use crate::{app::App, i18n::tr};
 const END_OF_SONG: i32 = -1;
 /// The longest custom timer, 12 hours.
 const MAX_SLEEP_MINUTES: i32 = 12 * 60;
+/// What the sleep menu's "Add 10 minutes" adds; the menu text says 10 too.
+const EXTRA_MINUTES: u64 = 10;
 
 fn paused() -> &'static str {
     tr!("Paused by the sleep timer")
@@ -59,6 +61,22 @@ impl App {
             self.prefetch_next();
         }
         self.show_sleep(if sleep.is_some() { minutes } else { 0 });
+    }
+
+    /// Pushes a running timed sleep back a few minutes, from its exact end.
+    pub(in crate::app) fn extend_sleep(self: &Rc<Self>) {
+        let at = {
+            let mut state = self.state.borrow_mut();
+            let Some(Sleep::At(at)) = extended(state.sleep, Instant::now()) else {
+                return;
+            };
+            state.sleep = Some(Sleep::At(at));
+            at
+        };
+        // Moves the fade too, lifting it if it had started.
+        self.player.set_sleep_fade(Some(at));
+        self.sleep_timer.stop();
+        self.check_sleep();
     }
 
     // user transport or pick mid-fade means they're awake, so drop the timer and lift the fade
@@ -170,6 +188,17 @@ fn sleep_from_code(code: i32, now: Instant) -> Option<Sleep> {
     }
 }
 
+/// A timed sleep moved `EXTRA_MINUTES` on, capped at the longest timer from now.
+fn extended(sleep: Option<Sleep>, now: Instant) -> Option<Sleep> {
+    match sleep {
+        Some(Sleep::At(at)) => Some(Sleep::At(
+            (at + Duration::from_mins(EXTRA_MINUTES))
+                .min(now + Duration::from_mins(MAX_SLEEP_MINUTES as u64)),
+        )),
+        other => other,
+    }
+}
+
 fn is_sleep_fading(sleep: Option<Sleep>, now: Instant) -> bool {
     matches!(
         sleep,
@@ -248,6 +277,24 @@ mod tests {
         let at = Some(Sleep::At(Instant::now()));
         assert_eq!(count_down_song(at), at);
         assert_eq!(count_down_song(None), None);
+    }
+
+    #[test]
+    fn extends_only_a_clock_timer() {
+        let now = Instant::now();
+        let mins = Duration::from_mins;
+        assert_eq!(
+            extended(Some(Sleep::At(now + mins(5))), now),
+            Some(Sleep::At(now + mins(15)))
+        );
+        assert_eq!(
+            extended(Some(Sleep::At(now + mins(715))), now),
+            Some(Sleep::At(now + mins(720))),
+            "capped at 12 hours from now"
+        );
+        for other in [Some(Sleep::EndOfSong), Some(Sleep::Songs(3)), None] {
+            assert_eq!(extended(other, now), other);
+        }
     }
 
     #[test]

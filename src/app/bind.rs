@@ -58,6 +58,7 @@ impl App {
         on!(on_toggle_shuffle, |app| app.toggle_shuffle());
         on!(on_cycle_repeat, |app| app.cycle_repeat());
         on!(on_set_sleep, |app, minutes| app.set_sleep(minutes));
+        on!(on_extend_sleep, |app| app.extend_sleep());
         on!(on_queue_clicked, |app, index, control, shift| app
             .queue_clicked(index as usize, control, shift));
         on!(on_queue_move, |app, from, to| app
@@ -305,6 +306,10 @@ impl App {
         on!(on_toast_hovered, |app, on| app.toast_hovered(on));
         on!(on_set_rating_buttons, |app, value| app
             .update_settings(|s| s.rating_buttons = value));
+        on!(on_set_show_time_left, |app, on| {
+            app.update_settings(|s| s.show_time_left = on);
+            app.ui().set_show_time_left(on);
+        });
         on!(prefs.on_set_skip_disliked, |app, value| app
             .set_skip_disliked(value));
         on!(on_retry_library, |app| app.load_library());
