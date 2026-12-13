@@ -910,6 +910,7 @@ mod tests {
         let public = CastDevice {
             id: "pub".into(),
             name: "Public".into(),
+            model: None,
             addr: IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)),
             port: 8009,
         };
@@ -921,6 +922,7 @@ mod tests {
         let port_zero = CastDevice {
             id: "zero".into(),
             name: "Zero".into(),
+            model: None,
             addr: IpAddr::V4(Ipv4Addr::new(192, 168, 1, 20)),
             port: 0,
         };
@@ -932,6 +934,7 @@ mod tests {
         let link_local = CastDevice {
             id: "ll".into(),
             name: "Link-local".into(),
+            model: None,
             addr: IpAddr::V6(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1)),
             port: 8009,
         };

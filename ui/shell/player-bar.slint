@@ -482,7 +482,10 @@ export component PlayerBar inherits Rectangle {
                     menu(f, x, y) => {
                         root.loop-at = f * root.np-duration;
                         root.menu-at = { x: x, y: y };
-                        loop-menu.show();
+                        // the receiver can't lap a loop
+                        if !CastState.active {
+                            loop-menu.show();
+                        }
                     }
                 }
             }

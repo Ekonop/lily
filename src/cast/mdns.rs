@@ -68,6 +68,8 @@ const TTL_GRACE: Duration = Duration::from_secs(20);
 pub struct CastDevice {
     pub id: String,
     pub name: String,
+    /// The TXT `md`, left out when it only repeats the name.
+    pub model: Option<String>,
     pub addr: IpAddr,
     pub port: u16,
 }
@@ -540,6 +542,7 @@ enum RecordData {
     Txt {
         id: Option<String>,
         name: Option<String>,
+        model: Option<String>,
     },
     Addr(IpAddr),
 }
@@ -718,6 +721,7 @@ fn parse_txt(rdata: &[u8]) -> RecordData {
     let mut pos = 0usize;
     let mut id = None;
     let mut name = None;
+    let mut model = None;
     while pos < rdata.len() {
         let len = usize::from(rdata[pos]);
         pos += 1;
@@ -734,11 +738,13 @@ fn parse_txt(rdata: &[u8]) -> RecordData {
                     id = Some(String::from_utf8_lossy(val).into_owned());
                 } else if key.eq_ignore_ascii_case(b"fn") {
                     name = Some(String::from_utf8_lossy(val).into_owned());
+                } else if key.eq_ignore_ascii_case(b"md") {
+                    model = Some(String::from_utf8_lossy(val).into_owned());
                 }
             }
         }
     }
-    RecordData::Txt { id, name }
+    RecordData::Txt { id, name, model }
 }
 
 fn strip_service_suffix(name: &str) -> Option<&str> {
@@ -771,6 +777,7 @@ struct ServiceEntry {
     expires: Instant,
     id: Option<String>,
     friendly_name: Option<String>,
+    model: Option<String>,
     /// Lowercased, matching the `hosts` keys.
     target: Option<String>,
     port: Option<u16>,
@@ -847,6 +854,7 @@ impl DiscoveryCache {
                 expires,
                 id: None,
                 friendly_name: None,
+                model: None,
                 target: None,
                 port: None,
                 has_txt: false,
@@ -940,7 +948,7 @@ impl DiscoveryCache {
                         touched_services.push(key);
                     }
                 }
-                RecordData::Txt { id, name } if is_cast_service(&rec.name) => {
+                RecordData::Txt { id, name, model } if is_cast_service(&rec.name) => {
                     let key = rec.name.trim_end_matches('.').to_ascii_lowercase();
                     if rec.ttl == 0 {
                         if let Some(svc) = self.services.get_mut(&key)
@@ -948,15 +956,21 @@ impl DiscoveryCache {
                         {
                             svc.id = None;
                             svc.friendly_name = None;
+                            svc.model = None;
                             svc.has_txt = false;
                             changed = true;
                         }
                     } else if let Some((svc, created)) =
                         self.ensure_service(&rec.name, expiry(now, rec.ttl))
-                        && (created || svc.id != *id || svc.friendly_name != *name || !svc.has_txt)
+                        && (created
+                            || svc.id != *id
+                            || svc.friendly_name != *name
+                            || svc.model != *model
+                            || !svc.has_txt)
                     {
                         svc.id = id.clone();
                         svc.friendly_name = name.clone();
+                        svc.model = model.clone();
                         svc.has_txt = true;
                         changed = true;
                     }
@@ -1059,9 +1073,11 @@ impl DiscoveryCache {
                 .friendly_name
                 .clone()
                 .unwrap_or_else(|| entry.instance_display.clone());
+            let model = entry.model.clone().filter(|m| *m != name);
             devices.push(CastDevice {
                 id,
                 name,
+                model,
                 addr,
                 port,
             });
@@ -1140,16 +1156,15 @@ mod tests {
         let host_offset = pkt.len() as u16;
         pkt.extend_from_slice(&srv_target);
 
-        // TXT additional with id and fn keys
+        // TXT additional with id, fn and md keys
         push_ptr(&mut pkt, instance_offset);
-        let txt_id = b"id=dev-abc";
-        let txt_fn = b"fn=Living Room";
-        let txt_len = (1 + txt_id.len() + 1 + txt_fn.len()) as u16;
+        let txt: [&[u8]; 3] = [b"id=dev-abc", b"fn=Living Room", b"md=Google Nest Mini"];
+        let txt_len = txt.iter().map(|e| 1 + e.len()).sum::<usize>() as u16;
         push_rr_header(&mut pkt, TYPE_TXT, CLASS_QU, 120, txt_len);
-        pkt.push(txt_id.len() as u8);
-        pkt.extend_from_slice(txt_id);
-        pkt.push(txt_fn.len() as u8);
-        pkt.extend_from_slice(txt_fn);
+        for entry in txt {
+            pkt.push(entry.len() as u8);
+            pkt.extend_from_slice(entry);
+        }
 
         // A additional using pointer to host_offset
         push_ptr(&mut pkt, host_offset);
@@ -1167,9 +1182,30 @@ mod tests {
             vec![CastDevice {
                 id: "dev-abc".into(),
                 name: "Living Room".into(),
+                model: Some("Google Nest Mini".into()),
                 addr: IpAddr::V4(Ipv4Addr::new(192, 168, 1, 42)),
                 port: 32010,
             }]
+        );
+    }
+
+    #[test]
+    fn txt_reads_model_and_skips_an_empty_one() {
+        assert_eq!(
+            parse_txt(b"\x0dMD=Chromecast\x06fn=Den"),
+            RecordData::Txt {
+                id: None,
+                name: Some("Den".into()),
+                model: Some("Chromecast".into()),
+            }
+        );
+        assert_eq!(
+            parse_txt(b"\x03md=\x06fn=Den"),
+            RecordData::Txt {
+                id: None,
+                name: Some("Den".into()),
+                model: None,
+            }
         );
     }
 
@@ -1232,6 +1268,7 @@ mod tests {
                 data: RecordData::Txt {
                     id: Some("id-1".into()),
                     name: Some("Kitchen".into()),
+                    model: Some("Kitchen".into()),
                 },
             },
             DnsRecord {
@@ -1241,7 +1278,10 @@ mod tests {
             },
         ];
         cache.apply(&records);
-        assert_eq!(cache.snapshot().len(), 1);
+        let devices = cache.snapshot();
+        assert_eq!(devices.len(), 1);
+        // a model that only repeats the name is left out
+        assert_eq!(devices[0].model, None);
 
         // PTR goodbye evicts the service immediately
         cache.apply(&[DnsRecord {
@@ -1353,6 +1393,7 @@ mod tests {
                     data: RecordData::Txt {
                         id: Some(id.into()),
                         name: Some(name.into()),
+                        model: None,
                     },
                 },
                 DnsRecord {
@@ -1431,6 +1472,7 @@ mod tests {
                 data: RecordData::Txt {
                     id: Some("mini-id".into()),
                     name: Some("Mini".into()),
+                    model: None,
                 },
             },
         ]);
@@ -1549,6 +1591,7 @@ mod tests {
                 data: RecordData::Txt {
                     id: Some("early-id".into()),
                     name: Some("Early".into()),
+                    model: None,
                 },
             },
         ];

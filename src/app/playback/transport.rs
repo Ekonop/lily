@@ -379,6 +379,10 @@ impl App {
     /// Loops the song from `start` to `end` seconds, either below zero when unset;
     /// the engine loops once there's an end, from the song's start without a start.
     pub(in crate::app) fn set_loop(&self, start: f32, end: f32) {
+        // a receiver can't lap, so a menu left open across a cast can't set one
+        if (start >= 0.0 || end >= 0.0) && self.is_casting() {
+            return;
+        }
         let ui = self.ui();
         ui.set_loop_start(start);
         ui.set_loop_end(end);

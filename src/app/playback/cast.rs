@@ -32,6 +32,9 @@ const CAST_AHEAD: usize = 3;
 const CAST_BEHIND: usize = 2;
 // ignore receiver volume echoes straight after a local drag so the slider stays put
 const VOLUME_SETTLE: Duration = Duration::from_secs(1);
+// how long the bar waits on a seek, and how near a reported position counts as having taken it
+const SEEK_SETTLE: Duration = Duration::from_secs(2);
+const SEEK_NEAR: f64 = 1.0;
 // a receiver that never names the item it was told to play shouldn't spin forever
 const EXPECT_WAIT: Duration = Duration::from_secs(20);
 
@@ -87,6 +90,11 @@ pub(super) fn clamped_position(pos: f64, duration: f64) -> f64 {
     }
 }
 
+// a status from before the receiver took the seek would drag the bar back
+fn holds_seek(target: f64, since: Duration, position: f64) -> bool {
+    since < SEEK_SETTLE && (position - target).abs() > SEEK_NEAR
+}
+
 fn clock_position(state: CastMediaState, position: f64, reported_at: Instant, at: Instant) -> f64 {
     if state == CastMediaState::Playing {
         position + at.saturating_duration_since(reported_at).as_secs_f64()
@@ -118,7 +126,10 @@ fn cast_device_items(devices: &[CastDevice], active_id: Option<&str>) -> Vec<Cas
         .iter()
         .map(|device| CastDeviceItem {
             id: SharedString::from(device.id.as_str()),
-            name: SharedString::from(device.name.as_str()),
+            name: match &device.model {
+                Some(model) => SharedString::from(format!("{} · {model}", device.name)),
+                None => SharedString::from(device.name.as_str()),
+            },
             active: active_id == Some(device.id.as_str()),
         })
         .collect()
@@ -250,6 +261,8 @@ pub(in crate::app) struct CastLink {
     expect_timer: slint::Timer,
     // a seek made while a load was in flight, sent once the receiver confirms the song
     seek: Option<f64>,
+    // a seek sent to the receiver and when, held on the bar until a status reports it
+    seeked: Option<(Instant, f64)>,
     confirmed: Option<u64>,
     volume_set_at: Option<Instant>,
     wanted: Option<bool>,
@@ -272,6 +285,7 @@ impl CastLink {
             expecting: None,
             expect_timer: slint::Timer::default(),
             seek: None,
+            seeked: None,
             confirmed: None,
             volume_set_at: None,
             wanted: None,
@@ -554,6 +568,8 @@ impl App {
         // switching receivers hands back paused, so carry the playing state across
         let was_playing = self.is_casting() && !self.is_paused();
         self.stop_casting();
+        // the loop goes with the sound as it leaves the PC
+        self.set_loop(-1.0, -1.0);
         *self.casting.borrow_mut() = Some(Casting {
             device: device.clone(),
             connected: false,
@@ -789,6 +805,7 @@ impl App {
             link.rejoin_restart = false;
             link.expecting = Some(entry);
             link.seek = None;
+            link.seeked = None;
             let was_idle = link.state == CastMediaState::Idle;
             let confirmed = link.confirmed;
             link.hold(position, CastMediaState::Idle);
@@ -1014,6 +1031,8 @@ impl App {
             let parked = link.state == CastMediaState::Idle && !in_flight;
             if in_flight {
                 link.seek = Some(target);
+            } else if !parked {
+                link.seeked = Some((Instant::now(), target));
             }
             link.hold(target, link.state);
             (link.session.clone(), parked, in_flight)
@@ -1053,6 +1072,7 @@ impl App {
             link.resync = false;
             link.expecting = None;
             link.seek = None;
+            link.seeked = None;
             // a rejoin that lands later must not carry on playing
             link.wanted = (!connected).then_some(false);
             link.hold(pos, CastMediaState::Idle);
@@ -1073,6 +1093,7 @@ impl App {
         link.resync = false;
         link.expecting = None;
         link.seek = None;
+        link.seeked = None;
         link.confirmed = None;
         link.wanted = None;
         let old = std::mem::take(&mut link.sent);
@@ -1242,7 +1263,7 @@ impl App {
 
     fn cast_media_changed(self: &Rc<Self>, status: CastMediaStatus) {
         let current_entry = self.state.borrow().queue.current_uid();
-        let (playing_entry, prev_pos, prev_state, seek) = {
+        let (playing_entry, prev_pos, prev_state, seek, position) = {
             let mut link = self.cast_link.borrow_mut();
             let Some(link) = link.as_mut() else {
                 return;
@@ -1268,12 +1289,25 @@ impl App {
             }
             let prev_state = link.state;
             let prev_pos = link.now();
-            link.hold(seek.unwrap_or(status.position), status.state);
+            let mut position = status.position;
+            if let Some(at) = seek {
+                link.seeked = Some((Instant::now(), at));
+                position = at;
+            } else if let Some((at, target)) = link.seeked {
+                // a status naming no item counts as this song
+                let this_song = playing.is_none_or(|e| Some(e) == current_entry);
+                if this_song && holds_seek(target, at.elapsed(), position) {
+                    position = prev_pos;
+                } else {
+                    link.seeked = None;
+                }
+            }
+            link.hold(position, status.state);
             if let Some(entry) = playing {
                 link.confirmed = Some(entry);
             }
             let seek = seek.map(|at| (link.session.clone(), at));
-            (playing, prev_pos, prev_state, seek)
+            (playing, prev_pos, prev_state, seek, position)
         };
         if let Some((session, at)) = seek {
             session.seek(at);
@@ -1339,7 +1373,7 @@ impl App {
                 }
             }
             CastMediaState::Paused => {
-                let pos = clamped_position(status.position, self.state.borrow().playback.duration);
+                let pos = clamped_position(position, self.state.borrow().playback.duration);
                 ui.set_np_position(pos as f32);
                 self.show_lyric_line(pos);
                 self.update_active_chapter(pos);
@@ -1393,7 +1427,7 @@ impl App {
                 Some(CastIdleReason::Finished) => {}
             },
         }
-        self.report_playback_at(status.position);
+        self.report_playback_at(position);
         self.cast_sync();
     }
 
@@ -2024,9 +2058,21 @@ mod tests {
         CastDevice {
             id: id.into(),
             name: name.into(),
+            model: None,
             addr: std::net::IpAddr::V4(std::net::Ipv4Addr::new(192, 168, 1, 20)),
             port: 8009,
         }
+    }
+
+    #[test]
+    fn holds_seek_until_the_receiver_takes_it() {
+        let soon = Duration::from_millis(500);
+        // a stale status far from the target holds
+        assert!(holds_seek(90.0, soon, 12.0));
+        // one within a second of the target lets go
+        assert!(!holds_seek(90.0, soon, 89.4));
+        // so does any status once the wait is over
+        assert!(!holds_seek(90.0, SEEK_SETTLE, 12.0));
     }
 
     #[test]
@@ -2080,6 +2126,13 @@ mod tests {
 
         let unmatched = cast_device_items(&devices, Some("other"));
         assert!(unmatched.iter().all(|item| !item.active));
+
+        let mini = CastDevice {
+            model: Some("Google Nest Mini".into()),
+            ..sample_device("m-1", "Hall")
+        };
+        let items = cast_device_items(&[mini], None);
+        assert_eq!(items[0].name.as_str(), "Hall · Google Nest Mini");
     }
 
     #[test]
