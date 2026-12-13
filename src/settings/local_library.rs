@@ -5,14 +5,14 @@ use std::{collections::HashSet, path::PathBuf};
 use serde::{Deserialize, Serialize};
 
 use super::{
-    LOCAL_LIBRARY_SAVES, data_dir, deserialize_each_vec,
-    files::{SaveHold, read_or_set_aside},
+    LOCAL_LIBRARY_SAVES, data_dir, deserialize_each_vec, deserialize_object,
+    files::{SaveHold, Store},
     new_id, trimmed_name,
 };
 use crate::api::{Card, CardKind, PlaylistOption, Track};
 
 /// Far past any realistic local library file.
-const MOST_BYTES: u64 = 16 << 20;
+pub(super) const MOST_BYTES: u64 = 16 << 20;
 
 static KEEP_FILE: SaveHold = SaveHold::new();
 
@@ -67,7 +67,7 @@ impl<'de> Deserialize<'de> for LocalLibrary {
             #[serde(deserialize_with = "deserialize_each_vec")]
             saved: Vec<Card>,
         }
-        let raw = Raw::deserialize(deserializer)?;
+        let raw: Raw = deserialize_object(deserializer)?;
         let mut seen_playlists = HashSet::new();
         let playlists = raw
             .playlists
@@ -88,27 +88,36 @@ fn path() -> PathBuf {
     data_dir().join("locals.json")
 }
 
+fn store() -> Store<'static> {
+    Store::new(
+        &KEEP_FILE,
+        &LOCAL_LIBRARY_SAVES,
+        MOST_BYTES,
+        "locals.json",
+        "the local library",
+    )
+}
+
 impl LocalLibrary {
     /// Reads `locals.json`, setting aside a corrupt file rather than overwriting it later.
     pub fn load() -> Self {
-        Self::load_from(&path())
+        store().load(&path())
     }
 
-    fn load_from(file: &std::path::Path) -> Self {
-        let read = read_or_set_aside(file, MOST_BYTES, "locals.json");
-        // A later good read (sign-out loads again) lifts the hold.
-        KEEP_FILE.set(read.is_err());
-        read.unwrap_or_else(|e| {
-            log::warn!("locals.json could not be read ({e}); not saving over it");
-            None
-        })
-        .unwrap_or_default()
+    /// Whether the file found at load wouldn't read, so this holds none of it.
+    pub fn is_held() -> bool {
+        KEEP_FILE.is_held()
     }
 
     /// Saves atomically in ticket order; returns whether the write succeeded.
     pub fn save(&self, ticket: u64) -> bool {
-        KEEP_FILE.allows::<Self>(&path(), MOST_BYTES, "locals.json")
-            && LOCAL_LIBRARY_SAVES.save(ticket, &path(), self, "the local library")
+        store().save(ticket, &path(), self)
+    }
+
+    /// `save` for a backup the user chose to restore, which may replace a
+    /// file the load couldn't read.
+    pub fn save_restored(&self, ticket: u64) -> bool {
+        store().save_restored(ticket, &path(), self)
     }
 
     pub fn playlists(&self) -> &[LocalPlaylist] {
@@ -317,12 +326,23 @@ mod tests {
 
     #[test]
     fn unreadable_file_is_set_aside_instead_of_lost() {
-        let dir = std::env::temp_dir().join(format!("lily-locals-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("lily-locals-aside-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("locals.json");
         std::fs::write(&file, "{broken").unwrap();
-        let lib = LocalLibrary::load_from(&file);
+        let hold = SaveHold::new();
+        let saves = crate::settings::Saves::new();
+        let test_store = Store::new(
+            &hold,
+            &saves,
+            MOST_BYTES,
+            "locals.json",
+            "the local library",
+        );
+        let lib: LocalLibrary = test_store.load(&file);
         assert!(lib.is_empty());
+        assert!(!hold.is_held());
         assert!(!file.exists());
         let set_aside = std::fs::read_dir(&dir).unwrap().flatten().any(|e| {
             e.file_name()
@@ -330,6 +350,55 @@ mod tests {
                 .starts_with("locals.unreadable-")
         });
         assert!(set_aside);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hold_blocks_saves_until_save_restored_and_rejects_non_objects() {
+        assert!(serde_json::from_str::<LocalLibrary>(r#""nope""#).is_err());
+        assert!(serde_json::from_str::<LocalLibrary>("[]").is_err());
+        assert!(serde_json::from_str::<LocalLibrary>("123").is_err());
+        assert!(serde_json::from_str::<LocalLibrary>(r#"{"playlists":"nope"}"#).is_err());
+
+        let dir = std::env::temp_dir().join(format!("lily-locals-hold-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let file = dir.join("locals.json");
+        std::fs::create_dir_all(&file).unwrap();
+        let hold = SaveHold::new();
+        let saves = crate::settings::Saves::new();
+        let test_store = Store::new(
+            &hold,
+            &saves,
+            MOST_BYTES,
+            "locals.json",
+            "the local library",
+        );
+
+        let loaded: LocalLibrary = test_store.load(&file);
+        assert!(loaded.is_empty());
+        assert!(hold.is_held());
+
+        // swap in a real file to simulate an initially locked file unlocking later
+        std::fs::remove_dir(&file).unwrap();
+        let mut on_disk = LocalLibrary::default();
+        on_disk.create("Original", vec![song("orig")]);
+        std::fs::write(&file, serde_json::to_vec(&on_disk).unwrap()).unwrap();
+
+        assert!(!test_store.save(saves.ticket(), &file, &LocalLibrary::default()));
+        assert!(hold.is_held());
+        assert_eq!(
+            crate::settings::read_json::<LocalLibrary>(&file).as_ref(),
+            Some(&on_disk)
+        );
+
+        let mut restored = LocalLibrary::default();
+        restored.create("Restored", vec![song("new")]);
+        assert!(test_store.save_restored(saves.ticket(), &file, &restored));
+        assert!(!hold.is_held());
+        assert_eq!(
+            crate::settings::read_json::<LocalLibrary>(&file).as_ref(),
+            Some(&restored)
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

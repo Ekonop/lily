@@ -8,11 +8,15 @@ use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 
 use super::pins::find_card;
 use crate::{
-    BlockedSongItem, SettingsExtras,
-    api::{ArtistRef, CardKind, Track},
-    app::{App, browse::actions::find_song},
+    BlockedSongItem, HiddenCardItem, SettingsExtras,
+    api::{ArtistRef, CardKind, Route, Track},
+    app::{
+        App,
+        browse::actions::{card_kind, find_song},
+        undo::Edit,
+    },
     i18n::tr,
-    settings::{Blocked, BlockedSongs, ExplicitFilter},
+    settings::{Blocked, BlockedSongs, ExplicitFilter, HiddenCard, HiddenListenAgain},
 };
 
 /// The AI music list is asked for again this long after a failure, doubling
@@ -24,6 +28,17 @@ fn ai_purge_decision(owed: bool, due: Option<Duration>) -> (bool, bool) {
     let purge = owed && due.is_some();
     let still_owed = owed && due.is_none_or(|d| d.is_zero());
     (purge, still_owed)
+}
+
+fn hidden_card_items(hidden: &HiddenListenAgain) -> Vec<HiddenCardItem> {
+    hidden
+        .cards()
+        .iter()
+        .map(|card| HiddenCardItem {
+            title: card.title.as_str().into(),
+            subtitle: card.subtitle.as_str().into(),
+        })
+        .collect()
 }
 
 impl App {
@@ -112,8 +127,89 @@ impl App {
         }
     }
 
+    /// From a Listen again card's menu, with Undo.
+    pub(in crate::app) fn hide_from_listen_again(self: &Rc<Self>, kind: &str, id: &str) {
+        let Some(kind) = card_kind(kind) else { return };
+        let card = {
+            let state = self.state.borrow();
+            find_card(&state, kind, id)
+                .filter(|c| {
+                    !c.id.is_empty()
+                        && !state
+                            .settings
+                            .hidden_from_listen_again
+                            .contains(c.kind, &c.id)
+                })
+                .cloned()
+        };
+        let Some(card) = card else { return };
+        let mut hidden = None;
+        self.update_settings(|s| {
+            hidden = s.hidden_from_listen_again.hide(&card);
+        });
+        let Some(hidden) = hidden else { return };
+        self.show_blocked();
+        self.reshow_home();
+        self.offer_undo(
+            tr!("Removed from Listen again").into(),
+            Edit::HideListenAgain(hidden),
+        );
+    }
+
+    /// From the Undo toast.
+    pub(in crate::app) fn restore_listen_again(self: &Rc<Self>, card: &HiddenCard) {
+        if !self
+            .state
+            .borrow()
+            .settings
+            .hidden_from_listen_again
+            .contains(card.kind, &card.id)
+        {
+            return;
+        }
+        let mut restored = false;
+        self.update_settings(|s| {
+            restored = s.hidden_from_listen_again.restore(card.kind, &card.id);
+        });
+        if restored {
+            self.show_blocked();
+            self.reshow_home();
+        }
+    }
+
+    /// From Settings, without a toast, as the row going says as much.
+    pub(in crate::app) fn restore_listen_again_at(self: &Rc<Self>, index: usize) {
+        if index
+            >= self
+                .state
+                .borrow()
+                .settings
+                .hidden_from_listen_again
+                .cards()
+                .len()
+        {
+            return;
+        }
+        let mut restored = false;
+        self.update_settings(|s| {
+            restored = s.hidden_from_listen_again.restore_at(index);
+        });
+        if restored {
+            self.show_blocked();
+            self.reshow_home();
+        }
+    }
+
+    /// Redrawn from the cached page, so Listen again changes without a fetch.
+    fn reshow_home(self: &Rc<Self>) {
+        let on_home = self.state.borrow().route == Route::Home;
+        if on_home {
+            self.reshow_page();
+        }
+    }
+
     pub(in crate::app) fn show_blocked(&self) {
-        let (artists, songs) = {
+        let (artists, songs, hidden) = {
             let settings = &self.state.borrow().settings;
             let artists: Vec<SharedString> = settings
                 .blocked_artists
@@ -130,12 +226,14 @@ impl App {
                     artists: song.artists.as_str().into(),
                 })
                 .collect();
-            (artists, songs)
+            let hidden = hidden_card_items(&settings.hidden_from_listen_again);
+            (artists, songs, hidden)
         };
         let ui = self.ui();
         ui.set_blocked_artists(ModelRc::new(VecModel::from(artists)));
-        ui.global::<SettingsExtras>()
-            .set_blocked_songs(ModelRc::new(VecModel::from(songs)));
+        let prefs = ui.global::<SettingsExtras>();
+        prefs.set_blocked_songs(ModelRc::new(VecModel::from(songs)));
+        prefs.set_hidden_listen_again(ModelRc::new(VecModel::from(hidden)));
     }
 
     /// Updates how explicit songs are handled, purging queued copies and reloading if Hide changes.
@@ -285,7 +383,7 @@ impl App {
                 .map(|(t, uid)| (t.id.clone(), uid))
         };
         let Some((id, uid)) = playing else { return };
-        if self.player.is_paused() || self.stopped() {
+        if self.is_paused() || self.stopped() {
             // So its autoplay radio doesn't follow it; a later one leaves it out.
             self.drop_autoplay_radio(&id);
             return;
@@ -342,5 +440,26 @@ mod tests {
             (false, false)
         );
         assert_eq!(ai_purge_decision(false, None), (false, false));
+    }
+
+    #[test]
+    fn hidden_card_items_projects_titles_and_subtitles() {
+        use crate::api::Card;
+
+        let mut hidden = HiddenListenAgain::default();
+        assert!(hidden_card_items(&hidden).is_empty());
+
+        let mut song = Card::bare(CardKind::Song, "v1", "Midnight City");
+        song.subtitle = "M83".into();
+        let album = Card::bare(CardKind::Album, "MPRE1", "Hurry Up");
+        assert!(hidden.hide(&song).is_some());
+        assert!(hidden.hide(&album).is_some());
+
+        let items = hidden_card_items(&hidden);
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].title.as_str(), "Midnight City");
+        assert_eq!(items[0].subtitle.as_str(), "M83");
+        assert_eq!(items[1].title.as_str(), "Hurry Up");
+        assert_eq!(items[1].subtitle.as_str(), "");
     }
 }

@@ -26,8 +26,9 @@ use crate::{
         network,
     },
     settings::{
-        self, AUDIO_CACHE_MB, Accent, Blocked, CROSSFADE_SECS, DiscordDisplay, LibraryLayout, Look,
-        LyricsTranslation, PLAY_COUNT_SECS, Quality, RADIO_MINUTES, Settings,
+        self, AUDIO_CACHE_MB, Accent, BackupSection, Blocked, CROSSFADE_SECS, DiscordDisplay,
+        LibraryLayout, Look, LyricsTranslation, PLAY_COUNT_SECS, Quality, RADIO_MINUTES,
+        SCROBBLE_PERCENTS, Settings,
     },
     sponsorblock::{self, SegmentCategory},
 };
@@ -97,14 +98,9 @@ impl App {
         ui.set_sidebar_collapsed(settings.sidebar_collapsed);
         ui.set_check_updates(settings.check_updates);
         ui.set_equaliser(settings.equaliser);
-        // The user's own first, so one saved from a built-in one can be deleted.
-        let preset = (settings.eq_presets().enumerate())
-            .filter(|(_, (_, gains))| **gains == settings.equaliser_gains)
-            .min_by_key(|(i, _)| *i < crate::audio::eq::PRESETS.len());
-        ui.set_eq_preset(preset.map_or(-1, |(i, _)| i as i32));
-        ui.set_eq_preset_name(s(preset.map_or(tr!("Custom"), |(i, (name, _))| {
-            crate::audio::eq::preset_label(i, name)
-        })));
+        let (preset, preset_name) = matching_eq_preset(settings);
+        ui.set_eq_preset(preset.map_or(-1, |i| i as i32));
+        ui.set_eq_preset_name(s(preset_name));
         for (band, &db) in settings.equaliser_gains.iter().enumerate() {
             self.eq_gains.set_row_data(band, db);
         }
@@ -122,6 +118,18 @@ impl App {
         prefs.set_reverb_mix(settings.reverb_mix);
         prefs.set_lyrics_offset(settings.lyrics_offset.into());
         prefs.set_max_lyrics_offset(crate::settings::MAX_LYRICS_OFFSET.into());
+        prefs.set_fill_censored_lyrics(settings.fill_censored_lyrics);
+        prefs.set_avoid_queue_duplicates(settings.avoid_queue_duplicates);
+        prefs.set_tap_keeps_queue(settings.tap_keeps_queue);
+        prefs.set_start_page(settings.start_page.index());
+        prefs.set_keep_screen_on(settings.keep_screen_on.index());
+        prefs.set_lastfm_love(settings.lastfm_love);
+        prefs.set_scrobble_percent(
+            SCROBBLE_PERCENTS
+                .iter()
+                .position(|&p| p == settings.scrobble_percent)
+                .unwrap_or(0) as i32,
+        );
         prefs.set_auto_download_updates(settings.auto_download_updates);
         prefs.set_resume_on_open(settings.resume_on_open);
         prefs.set_sponsor_music_offtopic(
@@ -160,6 +168,8 @@ impl App {
         prefs.set_crossfade_curve(settings.crossfade_curve.index());
         prefs.set_song_notifications(settings.song_notifications);
         prefs.set_portable(crate::update::kind() == crate::update::Kind::Portable);
+        drop(state);
+        self.refresh_stats();
     }
 
     /// Lists the music folders, and lets their files be read; run as they change.
@@ -253,9 +263,18 @@ impl App {
     pub(super) fn update_settings(&self, change: impl FnOnce(&mut Settings)) {
         change(&mut self.state.borrow_mut().settings);
         if !self.restoring.get() {
-            self.state.borrow().settings.save();
+            self.save_settings_async();
         }
         self.apply_settings_to_ui(&self.ui());
+    }
+
+    /// A copy taken here, written off the UI thread in ticket order.
+    pub(super) fn save_settings_async(&self) {
+        let snapshot = self.state.borrow().settings.clone();
+        let ticket = settings::SETTINGS_SAVES.ticket();
+        self.rt.spawn_blocking(move || {
+            snapshot.save_ticket(ticket);
+        });
     }
 
     /// Changes settings shown at once, saving only once `save`, as a slider
@@ -638,25 +657,38 @@ impl App {
         picker.set_empty_note(SharedString::new());
     }
 
-    /// Pushes content language/region into `Api`, clears cached pages and refreshes the open page.
+    /// Reloads only once the old locale's caches are off the disk, so none come back.
     pub(super) fn apply_content_locale(self: &Rc<Self>) {
-        let (language, region) = {
+        let (language, region, hl, gl, generation) = {
             let mut state = self.state.borrow_mut();
             state.page_cache.clear();
             state.page_generation += 1;
+            let (hl, gl) = state.settings.effective_locale();
             (
                 state.settings.content_language.clone(),
                 state.settings.content_region.clone(),
+                hl,
+                gl,
+                state.page_generation,
             )
         };
         self.invalidate_explore_artists();
         if let Some(ahead) = self.home_ahead.take() {
             ahead.abort();
         }
-        self.rt.spawn_blocking(settings::remove_pages);
         self.api
             .set_content_locale(ContentLocale::new(language, region));
-        self.reload();
+        self.ui().set_page_loading(true);
+        let locale_ticket = settings::LOCALE_SAVES.ticket();
+        let artists_ticket = settings::LIBRARY_ARTISTS_SAVES.ticket();
+        let drop_caches = self.rt.spawn_blocking(move || {
+            settings::drop_caches_for_locale(locale_ticket, artists_ticket, &hl, gl.as_deref())
+        });
+        self.spawn(drop_caches, move |app, _| {
+            if app.state.borrow().page_generation == generation {
+                app.reload();
+            }
+        });
     }
 
     pub(super) fn set_library_layout(self: &Rc<Self>, index: i32) {
@@ -720,11 +752,93 @@ impl App {
         }
     }
 
+    /// Each opening of Settings starts on a settings-only backup.
+    pub(super) fn reset_backup_ticks(&self) {
+        self.bump_restore_generation();
+        let ui = self.ui();
+        let prefs = ui.global::<SettingsExtras>();
+        prefs.set_backup_locals(false);
+        prefs.set_backup_replay(false);
+        prefs.set_backup_lyrics(false);
+        prefs.set_backup_versions(false);
+        prefs.set_backup_episodes(false);
+    }
+
+    /// So a backup read that lands after the user moved on is dropped.
+    pub(super) fn bump_restore_generation(&self) -> u64 {
+        let next = self.restore_generation.get().wrapping_add(1);
+        self.restore_generation.set(next);
+        next
+    }
+
+    /// The settings and any ticked stores, written off the UI thread; a store
+    /// whose file didn't load fails the backup rather than going in empty.
     pub(super) fn back_up_settings(self: &Rc<Self>) {
-        let backup = self.state.borrow().settings.backup();
+        let (want_locals, want_replay, want_lyrics, want_versions, want_episodes) = {
+            let ui = self.ui();
+            let prefs = ui.global::<SettingsExtras>();
+            (
+                prefs.get_backup_locals(),
+                prefs.get_backup_replay(),
+                prefs.get_backup_lyrics(),
+                prefs.get_backup_versions(),
+                prefs.get_backup_episodes(),
+            )
+        };
+        let unloaded = [
+            (
+                want_locals && settings::LocalLibrary::is_held(),
+                BackupSection::Locals,
+            ),
+            (
+                want_lyrics && settings::LyricsPicks::is_held(),
+                BackupSection::Lyrics,
+            ),
+            (
+                want_versions && settings::Versions::is_held(),
+                BackupSection::Versions,
+            ),
+            (
+                want_episodes && settings::Episodes::is_held(),
+                BackupSection::Episodes,
+            ),
+        ]
+        .into_iter()
+        .find_map(|(held, section)| held.then_some(section));
+        if let Some(section) = unloaded {
+            self.toast(tr!("Couldn't back up the settings: {}", section.title()));
+            return;
+        }
+        if want_episodes {
+            self.keep_place();
+        }
+        if want_replay {
+            self.flush_unsaved_replay();
+        }
+        let (snapshot, mut data) = {
+            let state = self.state.borrow();
+            let data = settings::BackupData {
+                locals: want_locals.then(|| state.local_library.clone()),
+                replay: None,
+                lyrics: want_lyrics.then(|| state.lyrics.picks.clone()),
+                versions: want_versions.then(|| state.versions.clone()),
+                episodes: want_episodes.then(|| state.episodes.clone()),
+            };
+            (state.settings.clone(), data)
+        };
+        let file = format!(
+            "{} {}.json",
+            tr!("Lily settings"),
+            super::local_now().date()
+        );
         self.pick(
-            Pick::Save(format!("{}.json", tr!("Lily settings"))),
-            move |path| settings::write_atomic(&path, &backup?),
+            Pick::Save(file),
+            move |path| {
+                if want_replay {
+                    data.replay = Some(settings::Replay::load_strict()?);
+                }
+                snapshot.write_backup(&path, Some(&data))
+            },
             |app, written| match written {
                 Ok(()) => app.toast(tr!("Settings backed up")),
                 Err(e) => app.toast(tr!("Couldn't back up the settings: {}", e)),
@@ -732,26 +846,70 @@ impl App {
         );
     }
 
+    /// Reads and checks a backup whole off the UI thread, then asks first.
     pub(super) fn restore_settings(self: &Rc<Self>) {
+        let expected = self.bump_restore_generation();
         self.pick(
             Pick::Open,
             |path| Settings::read_backup(&path),
-            |app, backup| match backup {
-                Ok(backup) => app.apply_backup(backup),
-                Err(e) => app.toast(e),
+            move |app, backup| {
+                if app.restore_generation.get() != expected || !app.ui().get_settings_open() {
+                    return;
+                }
+                match backup {
+                    Ok(parsed) => {
+                        let sections = parsed
+                            .data
+                            .as_ref()
+                            .map(settings::BackupData::sections)
+                            .unwrap_or_default();
+                        let message = restore_confirm_message(&sections);
+                        *app.pending_restore.borrow_mut() = Some(parsed);
+                        let ui = app.ui();
+                        let prefs = ui.global::<SettingsExtras>();
+                        prefs.set_restore_backup_message(message.into());
+                        prefs.set_restore_backup_open(true);
+                    }
+                    Err(e) => app.toast(e),
+                }
             },
         );
     }
 
+    /// Out of memory at once, as Replay alone can be many MB.
+    fn take_pending_restore(&self) -> Option<settings::ParsedBackup> {
+        self.bump_restore_generation();
+        let parsed = self.pending_restore.borrow_mut().take();
+        self.ui()
+            .global::<SettingsExtras>()
+            .set_restore_backup_open(false);
+        parsed
+    }
+
+    pub(super) fn confirm_restore_backup(self: &Rc<Self>) {
+        if let Some(parsed) = self.take_pending_restore() {
+            self.apply_backup(parsed);
+        }
+    }
+
+    pub(super) fn cancel_restore_backup(&self) {
+        self.take_pending_restore();
+    }
+
     /// Merged as it lands, so nothing changed meanwhile is lost; each change
-    /// is followed as its control would.
-    fn apply_backup(self: &Rc<Self>, backup: settings::Fields) {
+    /// is followed as its control would, and the stores it carries replace ours.
+    fn apply_backup(self: &Rc<Self>, parsed: settings::ParsedBackup) {
+        let settings::ParsedBackup {
+            settings: backup,
+            data,
+        } = parsed;
+        let has_lyrics_backup = data.as_ref().is_some_and(|d| d.lyrics.is_some());
         let new = self.state.borrow().settings.with_backup(backup);
         let mut old = new.clone();
         self.restoring.set(true);
         self.update_settings(|s| std::mem::swap(s, &mut old));
         let ui = self.ui();
-        // Set once, as their switches hold them.
+        // set once since the switches hold them while their confirm dialogs ask
         ui.set_block_ai(new.block_ai);
         ui.set_animated_art(new.animated_art);
         if new.look != old.look {
@@ -761,7 +919,7 @@ impl App {
         }
         if new.blocked_artists != old.blocked_artists {
             self.show_blocked();
-            // Only the newly blocked, as a menu's block does.
+            // only the newly blocked, as a menu's block does
             let added: Blocked = (new.blocked_artists.artists().iter())
                 .filter(|a| !old.blocked_artists.matches(a))
                 .cloned()
@@ -778,6 +936,10 @@ impl App {
                 .cloned()
                 .collect();
             self.leave_out_blocked_songs(&added);
+        }
+        let hidden_changed = new.hidden_from_listen_again != old.hidden_from_listen_again;
+        if hidden_changed {
+            self.show_blocked();
         }
         let explicit_reload = new.explicit_filter != old.explicit_filter
             && self.follow_explicit_filter(old.explicit_filter, new.explicit_filter);
@@ -800,18 +962,55 @@ impl App {
         player.set_skip_silence(new.skip_silence);
         player.set_pause_on_unplug(new.pause_on_unplug);
         if new.sponsor_block != old.sponsor_block {
-            // load or drop the segment cache when sponsorblock turns on or off
+            // load or drop the segment cache off the UI thread when sponsorblock turns on or off
             if old.sponsor_block.is_empty() && !new.sponsor_block.is_empty() {
-                self.state.borrow_mut().segments = crate::sponsorblock::SegmentMemory::load();
-            } else if new.sponsor_block.is_empty() {
-                self.state.borrow_mut().segments = crate::sponsorblock::SegmentMemory::default();
+                let load = self
+                    .rt
+                    .spawn_blocking(crate::sponsorblock::SegmentMemory::load);
+                self.spawn(load, |app, loaded| {
+                    let Ok(loaded) = loaded else {
+                        return;
+                    };
+                    let still_on = {
+                        let mut state = app.state.borrow_mut();
+                        if state.settings.sponsor_block.is_empty() {
+                            false
+                        } else {
+                            if state.segments.entries.is_empty() {
+                                state.segments = loaded;
+                                state.sponsor.dirty = false;
+                            } else {
+                                for (id, entry) in loaded.entries {
+                                    state.segments.entries.entry(id).or_insert(entry);
+                                }
+                            }
+                            state.sponsor.reset(None);
+                            true
+                        }
+                    };
+                    if still_on {
+                        app.refresh_sponsor_bands();
+                        app.load_sponsorblock();
+                    }
+                });
+            } else {
+                if new.sponsor_block.is_empty() {
+                    self.segments_timer.stop();
+                    self.sponsor_timer.stop();
+                    let mut state = self.state.borrow_mut();
+                    state.segments = crate::sponsorblock::SegmentMemory::default();
+                    state.sponsor.dirty = false;
+                    state.sponsor.reset(None);
+                }
+                self.refresh_sponsor_bands();
+                if !new.sponsor_block.is_empty() {
+                    self.load_sponsorblock();
+                }
             }
-            self.refresh_sponsor_bands();
-            self.load_sponsorblock();
         }
         let locale_changed = (&new.content_language, &new.content_region)
             != (&old.content_language, &old.content_region);
-        // One reload covers the explicit filter, the locale and podcasts.
+        // one reload covers the explicit filter, the locale, podcasts, and Listen again
         if locale_changed || explicit_reload {
             if new.hides_podcasts {
                 let mut state = self.state.borrow_mut();
@@ -830,6 +1029,8 @@ impl App {
             }
         } else if new.hides_podcasts != old.hides_podcasts {
             self.apply_hides_podcasts(new.hides_podcasts);
+        } else if hidden_changed && self.state.borrow().route == Route::Home {
+            self.reshow_page();
         }
         if new.library_sorts != old.library_sorts {
             for route in [
@@ -843,15 +1044,9 @@ impl App {
                 self.forget_page(&route);
             }
         }
-        if new.folders != old.folders
+        let mut refresh_library = new.folders != old.folders
             || new.library_layout != old.library_layout
-            || new.library_sorts != old.library_sorts
-        {
-            self.refresh_library_view();
-        }
-        if new.speed != old.speed {
-            self.speed_changed();
-        }
+            || new.library_sorts != old.library_sorts;
         let metered = network::metered();
         if new.quality_now(|| metered) != old.quality_now(|| metered) {
             self.quality_changed();
@@ -870,12 +1065,24 @@ impl App {
         if new.animated_art != old.animated_art {
             self.refresh_motion();
         }
-        if (new.lyrics_translation, new.lyrics_romanisation)
-            != (old.lyrics_translation, old.lyrics_romanisation)
-        {
-            self.make_lyrics_extras();
+        if new.keep_screen_on != old.keep_screen_on {
+            self.sync_keep_screen_on();
         }
-        // These act beyond the setting, so only on a change.
+        // Restored picks reload the lyrics below, which covers these.
+        if !has_lyrics_backup {
+            if new.fill_censored_lyrics != old.fill_censored_lyrics {
+                self.refresh_censored_lyrics();
+            }
+            if (new.lyrics_translation, new.lyrics_romanisation)
+                != (old.lyrics_translation, old.lyrics_romanisation)
+            {
+                self.make_lyrics_extras();
+            }
+            if new.lyrics_offset != old.lyrics_offset {
+                self.show_lyric_line(f64::from(ui.get_np_position()));
+            }
+        }
+        // these act beyond the setting itself, so only run on a change
         if new.check_updates != old.check_updates {
             self.set_check_updates(new.check_updates);
         }
@@ -900,9 +1107,145 @@ impl App {
         if new.own_flacs != old.own_flacs {
             self.set_own_flacs(new.own_flacs);
         }
+        let mut update_speed = new.speed != old.speed;
+        // Each file is replaced atomically, but a restore isn't atomic across them.
+        let mut writes: Vec<RestoreWrite> = Vec::new();
+        let mut locals_write = None;
+        let mut replay_write: Option<RestoreWrite> = None;
+        if let Some(data) = data {
+            if let Some(locals) = data.locals {
+                let copy = locals.clone();
+                let missing_playlist = {
+                    let mut state = self.state.borrow_mut();
+                    state.local_library = locals;
+                    matches!(
+                        &state.route,
+                        Route::LocalPlaylist(id) if state.local_library.playlist(id).is_none()
+                    )
+                };
+                locals_write = Some(restore_write(
+                    &settings::LOCAL_LIBRARY_SAVES,
+                    copy,
+                    settings::LocalLibrary::save_restored,
+                ));
+                if missing_playlist {
+                    self.list_library();
+                    self.navigate(Route::Library, false);
+                    refresh_library = false;
+                } else {
+                    refresh_library = true;
+                }
+            }
+            if let Some(replay) = data.replay {
+                self.forget_replay_state();
+                replay_write = Some(Box::new(move || match settings::Replay::restore(&replay) {
+                    Ok(()) => true,
+                    Err(e) => {
+                        log::warn!("could not restore Replay: {e}");
+                        false
+                    }
+                }));
+            }
+            if let Some(picks) = data.lyrics {
+                writes.push(restore_write(
+                    &settings::LYRICS_PICKS_SAVES,
+                    picks.clone(),
+                    settings::LyricsPicks::save_restored,
+                ));
+                let visible = self.lyrics_visible(&ui);
+                self.leave_lyrics();
+                {
+                    let mut state = self.state.borrow_mut();
+                    state.lyrics.restore_picks(picks);
+                    state.sung_spans.clear();
+                }
+                if visible {
+                    self.load_lyrics();
+                }
+            }
+            // Left unsaved so a write that fails or never runs before quitting is saved again.
+            if let Some(versions) = data.versions {
+                let copy = versions.clone();
+                {
+                    let mut state = self.state.borrow_mut();
+                    state.versions = versions;
+                    state.versions_dirty = true;
+                }
+                writes.push(restore_write(
+                    &settings::VERSIONS_SAVES,
+                    copy,
+                    settings::Versions::save_restored,
+                ));
+            }
+            if let Some(episodes) = data.episodes {
+                let copy = episodes.clone();
+                let on_podcast = {
+                    let mut state = self.state.borrow_mut();
+                    state.episodes.replace(episodes);
+                    matches!(state.route, Route::Podcast(_))
+                };
+                writes.push(restore_write(
+                    &settings::EPISODES_SAVES,
+                    copy,
+                    settings::Episodes::save_restored,
+                ));
+                update_speed = true;
+                if on_podcast && !(locale_changed || explicit_reload) {
+                    self.reshow_page();
+                }
+            }
+        }
+        if refresh_library {
+            self.refresh_library_view();
+        }
+        if update_speed {
+            self.speed_changed();
+        }
         self.restoring.set(false);
-        self.state.borrow().settings.save_restored();
-        self.toast(tr!("Settings restored"));
+        let snapshot = self.state.borrow().settings.clone();
+        writes.push(restore_write(
+            &settings::SETTINGS_SAVES,
+            snapshot,
+            Settings::save_restored,
+        ));
+        let locals_restored = locals_write.is_some();
+        let replay_restored = replay_write.is_some();
+        let write = self.rt.spawn_blocking(move || {
+            // Replay first, so no play handed over meanwhile is saved into the old file.
+            let replay_written = replay_write.is_none_or(|write| write());
+            let locals_written = locals_write.is_none_or(|write| write());
+            let all = writes
+                .into_iter()
+                .fold(replay_written && locals_written, |all, write| {
+                    let written = write();
+                    all && written
+                });
+            (locals_written, all)
+        });
+        self.spawn(write, move |app, written| {
+            if replay_restored {
+                let route = app.state.borrow().route.clone();
+                if matches!(route, Route::Replay(_)) {
+                    app.navigate(route, false);
+                }
+            }
+            let (locals_written, all) = written.unwrap_or((false, false));
+            // Locals have no unsaved mark for persist, so a failed write is tried once more.
+            if locals_restored && !locals_written {
+                let retry = restore_write(
+                    &settings::LOCAL_LIBRARY_SAVES,
+                    app.state.borrow().local_library.clone(),
+                    settings::LocalLibrary::save_restored,
+                );
+                app.rt.spawn_blocking(retry);
+            }
+            if all {
+                app.toast(tr!("Settings restored"));
+            } else {
+                log::warn!("a restored backup's files weren't all written");
+                app.toast(tr!("Couldn't restore the backup"));
+            }
+        });
     }
 
     /// Saves `choice` as the proxy for the next start, returning why it
@@ -945,6 +1288,60 @@ impl App {
         self.playing_on.take();
         self.output_changed();
     }
+}
+
+fn restore_confirm_message(sections: &[settings::BackupSection]) -> String {
+    restore_confirm_message_in(i18n::code(), sections)
+}
+
+/// Japanese and Chinese list with 、 rather than a comma.
+fn restore_confirm_message_in(lang: &str, sections: &[settings::BackupSection]) -> String {
+    if sections.is_empty() {
+        return tr!(
+            "Your settings will change to the backup's. Any it doesn't have stay as they are."
+        )
+        .to_owned();
+    }
+    let sep = match lang {
+        "ja" | "zh-Hans" => "、",
+        _ => ", ",
+    };
+    let list: Vec<&str> = sections.iter().map(|s| s.title()).collect();
+    tr!(
+        "Your settings will change to the backup's. Any it doesn't have stay as they are. Replaced with the backup's too: {}.",
+        list.join(sep)
+    )
+}
+
+type RestoreWrite = Box<dyn FnOnce() -> bool + Send>;
+
+/// A restored store's write, ticketed now so no save asked for earlier lands over it.
+fn restore_write<T: Send + 'static>(
+    saves: &settings::Saves,
+    value: T,
+    save: fn(&T, u64) -> bool,
+) -> RestoreWrite {
+    let ticket = saves.ticket();
+    Box::new(move || save(&value, ticket))
+}
+
+/// The user's own preset first, so one saved from a built-in one can be deleted.
+fn matching_eq_preset(settings: &Settings) -> (Option<usize>, &str) {
+    let preset = (settings.eq_presets().enumerate())
+        .filter(|(_, (_, gains))| **gains == settings.equaliser_gains)
+        .min_by_key(|(i, _)| *i < crate::audio::eq::PRESETS.len());
+    match preset {
+        Some((i, (name, _))) => (Some(i), crate::audio::eq::preset_label(i, name)),
+        None => (None, tr!("Custom")),
+    }
+}
+
+/// Off, the matching preset's name, or Custom.
+pub(super) fn equaliser_summary(settings: &Settings) -> String {
+    if !settings.equaliser {
+        return tr!("Off").to_owned();
+    }
+    matching_eq_preset(settings).1.to_owned()
 }
 
 /// Localised equaliser band label (`31 Hz`, `1 kHz`, etc.).
@@ -1020,6 +1417,18 @@ pub(super) fn size_text(bytes: u64) -> String {
     }
 }
 
+/// A track's file size: KB under 1 MB, then one decimal place.
+pub(super) fn file_size_text(bytes: u64) -> String {
+    if bytes >= 999_500_000 {
+        size_text(bytes)
+    } else if bytes >= 1_000_000 {
+        let mb = (bytes as f64 / 1e5).round() / 10.0;
+        tr!("{} MB", i18n::decimal(mb.to_string()))
+    } else {
+        tr!("{} KB", (bytes as f64 / 1e3).round())
+    }
+}
+
 /// The proxy row's pill: Windows', off, or the user's own.
 pub(super) fn proxy_mode(off: bool, saved: bool) -> i32 {
     if off { 1 } else { 2 * i32::from(saved) }
@@ -1085,6 +1494,17 @@ impl Cache {
     }
 }
 
+/// Each cache row's name, shown and in English, so Settings search finds either.
+pub(super) fn cache_entries() -> [(&'static str, &'static str); 5] {
+    [
+        (Cache::Artwork.name(), "Artwork"),
+        (Cache::Lyrics.name(), "Lyrics"),
+        (Cache::Translations.name(), "Lyrics translations"),
+        (Cache::Motion.name(), "Animated artwork"),
+        (Cache::Pages.name(), "Saved pages"),
+    ]
+}
+
 /// What the proxy row says of the choice saved, which is `pending` until the
 /// next start, as the clients took theirs at startup.
 pub(super) fn proxy_detail(off: bool, saved: bool, pending: bool) -> &'static str {
@@ -1113,6 +1533,44 @@ mod tests {
     }
 
     #[test]
+    fn formats_track_file_sizes() {
+        assert_eq!(file_size_text(0), "0 KB");
+        assert_eq!(file_size_text(842_000), "842 KB");
+        assert_eq!(file_size_text(999_499), "999 KB");
+        assert_eq!(file_size_text(1_000_000), "1 MB");
+        assert_eq!(file_size_text(3_400_000), "3.4 MB");
+        assert_eq!(file_size_text(999_499_999), "999.5 MB");
+        assert_eq!(file_size_text(999_500_000), "1 GB");
+        assert_eq!(file_size_text(1_200_000_000), "1.2 GB");
+    }
+
+    #[test]
+    fn summarises_equaliser_state() {
+        let mut settings = Settings::default();
+        assert_eq!(equaliser_summary(&settings), "Off");
+
+        settings.equaliser_gains = crate::audio::eq::PRESETS[1].1;
+        assert_eq!(equaliser_summary(&settings), "Off");
+        assert_eq!(matching_eq_preset(&settings), (Some(1), "Bass boost"));
+
+        settings.equaliser = true;
+        assert_eq!(equaliser_summary(&settings), "Bass boost");
+
+        let custom_gains = [1.0, 2.0, -1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 3.0];
+        settings.equaliser_gains = custom_gains;
+        assert_eq!(equaliser_summary(&settings), "Custom");
+        assert_eq!(matching_eq_preset(&settings), (None, "Custom"));
+
+        assert!(settings.save_eq_preset("Late night"));
+        assert_eq!(equaliser_summary(&settings), "Late night");
+
+        // user presets matching a built-in curve still win over the built-in label
+        settings.equaliser_gains = crate::audio::eq::PRESETS[0].1;
+        assert!(settings.save_eq_preset("My flat"));
+        assert_eq!(equaliser_summary(&settings), "My flat");
+    }
+
+    #[test]
     fn counts_only_motion_clips_never_its_tokens() {
         for kept in ["apple-token.txt", "spotify.json", "misses.json"] {
             assert!(!Cache::Motion.counts(Path::new(kept)), "{kept}");
@@ -1137,5 +1595,32 @@ mod tests {
 
         let missing = locale_options(true, None, "zzzz-no-such-region");
         assert!(missing.is_empty());
+    }
+
+    #[test]
+    fn formats_restore_confirmation_message_for_extra_sections() {
+        use settings::BackupSection;
+
+        assert_eq!(
+            restore_confirm_message(&[]),
+            "Your settings will change to the backup's. Any it doesn't have stay as they are."
+        );
+        assert_eq!(
+            restore_confirm_message(&[BackupSection::Replay]),
+            "Your settings will change to the backup's. Any it doesn't have stay as they are. Replaced with the backup's too: Replay stats."
+        );
+        assert_eq!(
+            restore_confirm_message(&[
+                BackupSection::Locals,
+                BackupSection::Replay,
+                BackupSection::Episodes,
+            ]),
+            "Your settings will change to the backup's. Any it doesn't have stay as they are. Replaced with the backup's too: Playlists on this PC, Replay stats, Where episodes were left."
+        );
+        assert!(
+            restore_confirm_message_in("ja", &[BackupSection::Locals, BackupSection::Replay])
+                .contains("Playlists on this PC、Replay stats")
+        );
+        assert_eq!(cache_entries().len(), Cache::ALL.len());
     }
 }

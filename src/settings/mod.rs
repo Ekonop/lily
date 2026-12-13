@@ -17,6 +17,7 @@ use crate::{
 
 mod account;
 pub mod automix;
+mod backup;
 mod blocked;
 mod episodes;
 mod files;
@@ -35,20 +36,24 @@ mod song_versions;
 mod versions;
 
 pub use account::{
-    SavedFeed, account_check_due, fresh_saved_home, load_client_version, load_home, load_library,
-    load_visitor, remove_account_data, remove_visitor, renewal_due, save_account_checked,
-    save_client_version, save_home_for, save_library, save_renewal, save_visitor, time_left,
+    SavedFeed, account_check_due, fresh_saved_home, load_client_version, load_home_for,
+    load_library, load_visitor, remove_account_data, remove_visitor, save_account_checked,
+    save_client_version, save_home_for, save_library, save_visitor, time_left,
 };
 pub use automix::AutomixMemory;
-pub use blocked::{Blocked, BlockedSongs, ExplicitFilter, Listed, leave_out_matching};
+pub use backup::{BackupData, BackupSection, ParsedBackup};
+pub use blocked::{
+    Blocked, BlockedSongs, ExplicitFilter, HiddenCard, HiddenListenAgain, Listed,
+    leave_out_matching,
+};
 pub use episodes::Episodes;
 pub use files::{
     AUTOMIX_SAVES, EPISODES_SAVES, HISTORY_SAVES, LIBRARY_ARTISTS_SAVES, LISTENS_SAVES,
-    LOCAL_LIBRARY_SAVES, LOCAL_MATCHES_SAVES, LYRICS_PICKS_SAVES, ReadJsonError, SCROBBLES_SAVES,
-    SEGMENTS_SAVES, SESSION_SAVES, SONG_VERSIONS_SAVES, Saves, VERSIONS_SAVES, data_dir,
-    etag_is_valid, move_data_dir, partial, prune, prune_count, read_etag, remove_old_cookie,
-    set_data_dir, size, touch, try_read_json_within, write_atomic, write_atomic_parts, write_etag,
-    write_json_pretty,
+    LOCAL_LIBRARY_SAVES, LOCAL_MATCHES_SAVES, LOCALE_SAVES, LYRICS_PICKS_SAVES, ReadJsonError,
+    SCROBBLES_SAVES, SEGMENTS_SAVES, SESSION_SAVES, SETTINGS_SAVES, SONG_VERSIONS_SAVES, Saves,
+    VERSIONS_SAVES, data_dir, etag_is_valid, move_data_dir, partial, prune, prune_count, read_etag,
+    remove_old_cookie, set_data_dir, size, touch, try_read_json_within, write_atomic,
+    write_atomic_parts, write_etag, write_json_pretty,
 };
 pub(crate) use files::{SaveHold, read_json, read_json_within, read_or_set_aside, save_json};
 pub use history::History;
@@ -63,7 +68,9 @@ pub use pins::Pins;
 pub use radar::Radar;
 #[cfg(test)]
 pub use replay::{MilestoneSong, MilestoneYear};
-pub use replay::{Milestones, Plays, Replay, Summary, local_offset_at};
+pub use replay::{
+    Milestones, Plays, Replay, ReplayArtist, Summary, local_offset_at, oldest_kept_date,
+};
 pub use searches::Searches;
 pub use session::Session;
 pub use song_versions::SongVersionsCache;
@@ -75,20 +82,9 @@ fn settings_path() -> PathBuf {
 
 static KEEP_SETTINGS_FILE: files::SaveHold = files::SaveHold::new();
 
-/// Names Lily, as any JSON object would read as settings.
-#[derive(Serialize, Deserialize)]
-struct Backup<S> {
-    app: String,
-    version: u32,
-    settings: S,
-}
-
 // Raw top-level JSON fields kept unparsed so each setting streams straight from its slice.
 pub type Fields = HashMap<String, Box<RawValue>>;
 
-const BACKUP_APP: &str = "Lily";
-const BACKUP_VERSION: u32 = 1;
-const BACKUP_MAX: u64 = 1_000_000;
 const SETTINGS_MAX: u64 = 16 << 20;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -270,6 +266,10 @@ pub const RADIO_MINUTES: [u32; 5] = [0, 5, 8, 10, 15];
 /// How long a play must be heard to count, as Settings offers, in seconds.
 pub const PLAY_COUNT_SECS: [u32; 3] = [10, 30, 60];
 const DEFAULT_PLAY_COUNT_SECS: u32 = 30;
+/// Shares of a song, in percent, that Settings offers to count as a scrobble.
+// Never under half: Last.fm and ListenBrainz count a play at half the song or four minutes.
+pub const SCROBBLE_PERCENTS: [u32; 3] = [50, 75, 90];
+const DEFAULT_SCROBBLE_PERCENT: u32 = 50;
 
 /// One of those sizes in bytes.
 pub const fn mb_bytes(mb: u32) -> u64 {
@@ -393,6 +393,30 @@ where
     let mut out = Vec::new();
     read_seq_each(deserializer, |item| out.push(item))?;
     Ok(out)
+}
+
+/// Decodes `T` from a JSON object only: a derived struct also takes an
+/// array, which would read a bad backup section as empty.
+pub(super) fn deserialize_object<'de, T, D>(deserializer: D) -> Result<T, D::Error>
+where
+    T: Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    struct ObjectVisitor<T>(std::marker::PhantomData<T>);
+
+    impl<'de, T: Deserialize<'de>> serde::de::Visitor<'de> for ObjectVisitor<T> {
+        type Value = T;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("an object")
+        }
+
+        fn visit_map<A: serde::de::MapAccess<'de>>(self, map: A) -> Result<T, A::Error> {
+            T::deserialize(serde::de::value::MapAccessDeserializer::new(map))
+        }
+    }
+
+    deserializer.deserialize_map(ObjectVisitor(std::marker::PhantomData))
 }
 
 // Streams a JSON object one raw value at a time so bad entries drop alone.
@@ -574,6 +598,79 @@ impl DiscordDisplay {
     }
 }
 
+/// Where Lily asks Windows to keep the display awake during playback.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum KeepScreenOn {
+    #[default]
+    Never,
+    Player,
+    Lyrics,
+    Both,
+}
+
+impl KeepScreenOn {
+    pub fn index(self) -> i32 {
+        self as i32
+    }
+
+    pub fn from_index(i: i32) -> Self {
+        match i {
+            1 => Self::Player,
+            2 => Self::Lyrics,
+            3 => Self::Both,
+            _ => Self::Never,
+        }
+    }
+}
+
+/// The sidebar page Lily opens on at launch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum StartPage {
+    #[default]
+    Home,
+    Explore,
+    Library,
+    History,
+    Downloads,
+    #[serde(alias = "local")]
+    LocalFiles,
+}
+
+impl StartPage {
+    pub const ALL: [Self; 6] = [
+        Self::Home,
+        Self::Explore,
+        Self::Library,
+        Self::History,
+        Self::Downloads,
+        Self::LocalFiles,
+    ];
+
+    pub fn index(self) -> i32 {
+        self as i32
+    }
+
+    pub fn from_index(i: i32) -> Self {
+        usize::try_from(i)
+            .ok()
+            .and_then(|i| Self::ALL.get(i).copied())
+            .unwrap_or_default()
+    }
+
+    pub fn route(self) -> crate::api::Route {
+        match self {
+            Self::Home => crate::api::Route::Home,
+            Self::Explore => crate::api::Route::Explore,
+            Self::Library => crate::api::Route::Library,
+            Self::History => crate::api::Route::History,
+            Self::Downloads => crate::api::Route::Downloads,
+            Self::LocalFiles => crate::api::Route::LocalFiles,
+        }
+    }
+}
+
 /// Playlists and albums whose song order is kept; the oldest go past it.
 const KEPT_LIST_SORTS: usize = 100;
 
@@ -632,6 +729,10 @@ pub struct Settings {
     pub discord_show_button: bool,
     pub discord_hide_episodes: bool,
     pub autoplay: bool,
+    /// Skips songs already waiting in the queue; Play next moves a waiting copy up.
+    pub avoid_queue_duplicates: bool,
+    /// A clicked song plays next without replacing the rest of the queue.
+    pub tap_keeps_queue: bool,
     /// Radios and autoplay leave out longer songs; 0 for no limit.
     #[serde(deserialize_with = "radio_minutes")]
     pub radio_max_minutes: u32,
@@ -646,6 +747,11 @@ pub struct Settings {
     /// reaches Listen again.
     #[serde(deserialize_with = "play_counts_after")]
     pub play_counts_after: u32,
+    /// Share of a song, in percent, that must play before it's scrobbled.
+    #[serde(deserialize_with = "scrobble_percent")]
+    pub scrobble_percent: u32,
+    /// Likes and unlikes go to Last.fm too when it's connected.
+    pub lastfm_love: bool,
     pub rating_buttons: bool,
     /// Songs the account disliked are left out of the queue unless picked.
     pub skip_disliked: bool,
@@ -732,6 +838,10 @@ pub struct Settings {
     #[serde(deserialize_with = "list_sorts")]
     pub list_sorts: Vec<ListSort>,
     pub library_layout: LibraryLayout,
+    /// Shown at launch unless a launch link picks another page.
+    pub start_page: StartPage,
+    /// Keeps the display awake while music plays in the chosen view.
+    pub keep_screen_on: KeepScreenOn,
     pub new_releases: NewReleases,
     /// Local playlist folders in Library, first created first.
     #[serde(deserialize_with = "playlist_folders")]
@@ -757,6 +867,8 @@ pub struct Settings {
     /// Tenths of a second every song's lyrics move later, on top of its own
     /// timing; earlier below zero.
     pub lyrics_offset: i8,
+    /// Fills starred-out words from another lyrics site with matching lines.
+    pub fill_censored_lyrics: bool,
     /// Trims leading and trailing silence from tracks.
     pub skip_silence: bool,
     /// SponsorBlock categories skipped in music videos and podcast episodes.
@@ -781,6 +893,8 @@ pub struct Settings {
     pub blocked_artists: Blocked,
     /// Individual songs that play only when chosen, never sent to YouTube.
     pub blocked_songs: BlockedSongs,
+    /// Cards left out of Home's Listen again until put back in Settings.
+    pub hidden_from_listen_again: HiddenListenAgain,
     /// Leaves out the artists a community list names as making AI music.
     pub block_ai: bool,
     /// Explicit track handling: off, skip in queues, or hide from pages too.
@@ -968,6 +1082,15 @@ fn play_counts_after<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u32, D::E
     })
 }
 
+/// Fails on a share Settings doesn't offer, so the field falls back alone.
+fn scrobble_percent<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
+    let percent = u32::deserialize(d)?;
+    if !SCROBBLE_PERCENTS.contains(&percent) {
+        return Err(serde::de::Error::custom("unsupported scrobble percent"));
+    }
+    Ok(percent)
+}
+
 /// Older versions had six bands, which are carried over to the ten by
 /// interpolating in log-frequency between their centres, to the whole dB
 /// the sliders step in, so the old presets land on the new ones.
@@ -1086,11 +1209,15 @@ impl Default for Settings {
             discord_show_button: true,
             discord_hide_episodes: false,
             autoplay: true,
+            avoid_queue_duplicates: false,
+            tap_keeps_queue: false,
             radio_max_minutes: 0,
             radio_songs_only: false,
             youtube_history: true,
             history_paused: false,
             play_counts_after: DEFAULT_PLAY_COUNT_SECS,
+            scrobble_percent: DEFAULT_SCROBBLE_PERCENT,
+            lastfm_love: false,
             rating_buttons: true,
             skip_disliked: true,
             shuffle: false,
@@ -1135,6 +1262,8 @@ impl Default for Settings {
             library_sorts: HashMap::new(),
             list_sorts: Vec::new(),
             library_layout: LibraryLayout::Grid,
+            start_page: StartPage::Home,
+            keep_screen_on: KeepScreenOn::Never,
             new_releases: NewReleases::Everyone,
             folders: Vec::new(),
             hides_podcasts: false,
@@ -1145,6 +1274,7 @@ impl Default for Settings {
             lyrics_translation: LyricsTranslation::Off,
             lyrics_romanisation: false,
             lyrics_offset: 0,
+            fill_censored_lyrics: true,
             skip_silence: false,
             sponsor_block: crate::sponsorblock::SegmentCategory::defaults(),
             window: None,
@@ -1156,6 +1286,7 @@ impl Default for Settings {
             pinned: Pins::default(),
             blocked_artists: Blocked::default(),
             blocked_songs: BlockedSongs::default(),
+            hidden_from_listen_again: HiddenListenAgain::default(),
             block_ai: false,
             explicit_filter: ExplicitFilter::Off,
             palette_recent: Vec::new(),
@@ -1300,13 +1431,18 @@ impl Settings {
             .unwrap_or_default();
         let mut file = base.clone();
         for (key, value) in &fields {
-            file.insert(key.clone(), value.clone());
+            let canonical = canonical_field(key);
+            // keep native snake_case if a backup somehow carries both names
+            if canonical != key && fields.contains_key(canonical) {
+                continue;
+            }
+            file.insert(canonical.to_owned(), value.clone());
         }
         self.restoring(Self::read(&file, Some(&fields), &base))
     }
 
     /// True if `fields` names at least one key this version of Lily reads.
-    fn recognises_any(fields: &Fields) -> bool {
+    pub(super) fn recognises_any(fields: &Fields) -> bool {
         if fields.is_empty() {
             return false;
         }
@@ -1319,52 +1455,16 @@ impl Settings {
         };
         fields
             .keys()
-            .any(|key| known.contains_key(key) || key == "premium_audio")
+            .any(|key| known.contains_key(canonical_field(key)) || key == "premium_audio")
     }
 
-    /// A backup file, with what `restoring` keeps at its defaults.
-    pub fn backup(&self) -> serde_json::Result<Vec<u8>> {
-        serde_json::to_vec_pretty(&Backup {
-            app: BACKUP_APP.into(),
-            version: BACKUP_VERSION,
-            settings: Self::default().restoring(self.clone()),
-        })
-    }
-
-    /// A backup file's settings, or why it isn't one.
-    pub fn read_backup(path: &Path) -> Result<Fields, String> {
-        // A backup is a few KB, so never more than 1 MB is read.
-        let backup: Backup<Fields> = match try_read_json_within(path, BACKUP_MAX) {
-            Ok(backup) => backup,
-            Err(ReadJsonError::Io(e)) => return Err(tr!("Couldn't read the file: {}", e)),
-            Err(ReadJsonError::TooLarge) => {
-                return Err(tr!("This file is too large to be a settings backup.").into());
-            }
-            Err(ReadJsonError::Invalid) => {
-                return Err(tr!("This file isn't a Lily settings backup.").into());
-            }
-        };
-        Self::validate_backup(backup).map_err(Into::into)
-    }
-
-    #[cfg(test)]
-    fn from_backup(json: &[u8]) -> Result<Fields, &'static str> {
-        let backup: Backup<Fields> = serde_json::from_slice(json)
-            .map_err(|_| tr!("This file isn't a Lily settings backup."))?;
-        Self::validate_backup(backup)
-    }
-
-    fn validate_backup(backup: Backup<Fields>) -> Result<Fields, &'static str> {
-        if backup.app != BACKUP_APP || backup.version == 0 {
-            return Err(tr!("This file isn't a Lily settings backup."));
-        }
-        if backup.version > BACKUP_VERSION {
-            return Err(tr!("This backup is from a newer version of Lily."));
-        }
-        if !Self::recognises_any(&backup.settings) {
-            return Err(tr!("This file isn't a Lily settings backup."));
-        }
-        Ok(backup.settings)
+    /// The YouTube language and region pages are asked in, as `ContentLocale` picks them.
+    pub fn effective_locale(&self) -> (String, Option<String>) {
+        let locale = crate::api::ContentLocale::new(
+            self.content_language.clone(),
+            self.content_region.clone(),
+        );
+        (locale.hl().to_owned(), locale.gl().map(str::to_owned))
     }
 
     pub fn library_sort(&self, list: crate::api::LibraryList) -> crate::api::LibrarySort {
@@ -1561,23 +1661,134 @@ impl Settings {
     }
 
     pub fn save(&self) {
-        if !KEEP_SETTINGS_FILE.allows::<Fields>(&settings_path(), SETTINGS_MAX, "settings.json") {
-            return;
-        }
-        if let Err(e) = std::fs::create_dir_all(data_dir()) {
-            log::warn!("could not save settings: {e}");
-            return;
-        }
-        // Pretty, as people open this file to look at it.
-        write_json_pretty(&settings_path(), self, "settings");
+        self.save_ticket(SETTINGS_SAVES.ticket());
+    }
+
+    /// `save` with a ticket taken on the UI thread, for a save run elsewhere.
+    pub fn save_ticket(&self, ticket: u64) {
+        SETTINGS_SAVES.save_with(ticket, || {
+            let dir = data_dir();
+            if !KEEP_SETTINGS_FILE.allows::<Fields>(
+                &dir.join("settings.json"),
+                SETTINGS_MAX,
+                "settings.json",
+            ) {
+                return false;
+            }
+            self.write_settings_in(&dir)
+        });
     }
 
     /// `save` for a backup the user chose to restore, which may replace a
     /// file the load couldn't read.
-    pub fn save_restored(&self) {
-        KEEP_SETTINGS_FILE.set(false);
-        self.save();
+    pub fn save_restored(&self, ticket: u64) -> bool {
+        self.save_restored_in(&KEEP_SETTINGS_FILE, &SETTINGS_SAVES, ticket, &data_dir())
     }
+
+    fn save_restored_in(&self, hold: &SaveHold, saves: &Saves, ticket: u64, dir: &Path) -> bool {
+        files::save_restored_with(hold, saves, ticket, || self.write_settings_in(dir))
+    }
+
+    fn write_settings_in(&self, dir: &Path) -> bool {
+        if let Err(e) = std::fs::create_dir_all(dir) {
+            log::warn!("could not save settings: {e}");
+            return false;
+        }
+        // Pretty, as people open this file to look at it.
+        write_json_pretty(&dir.join("settings.json"), self, "settings")
+    }
+}
+
+/// Maps camelCase keys from other builds' backups to our names.
+const FIELD_ALIASES: [(&str, &str); 6] = [
+    ("scrobblePercent", "scrobble_percent"),
+    ("lastFMLove", "lastfm_love"),
+    ("avoidQueueDuplicates", "avoid_queue_duplicates"),
+    ("tapKeepsQueue", "tap_keeps_queue"),
+    ("startTab", "start_page"),
+    ("keepScreenOn", "keep_screen_on"),
+];
+
+fn canonical_field(key: &str) -> &str {
+    FIELD_ALIASES
+        .iter()
+        .find_map(|&(alias, canonical)| (alias == key).then_some(canonical))
+        .unwrap_or(key)
+}
+
+const PAGES_LOCALE_FILE: &str = "pages-locale.txt";
+
+fn drop_locale_caches(artists_ticket: u64) {
+    pages::remove_pages();
+    account::remove_home();
+    LIBRARY_ARTISTS_SAVES.save_with(artists_ticket, || {
+        LibraryArtistsDisk::remove();
+        true
+    });
+}
+
+fn format_locale_stamp(hl: &str, gl: Option<&str>) -> String {
+    format!("{hl}|{}\n", gl.unwrap_or(""))
+}
+
+fn write_locale_stamp(dir: &Path, wanted: &str) {
+    let _ = std::fs::create_dir_all(dir);
+    if let Err(e) = write_atomic(&dir.join(PAGES_LOCALE_FILE), wanted.as_bytes()) {
+        log::warn!("could not save {PAGES_LOCALE_FILE}: {e}");
+    }
+}
+
+/// Drops the caches kept in another YouTube language or region, then stamps
+/// the new one; a crash before the stamp just drops them again next start.
+pub fn drop_caches_if_locale_changed(hl: &str, gl: Option<&str>) {
+    let ticket = LOCALE_SAVES.ticket();
+    let artists_ticket = LIBRARY_ARTISTS_SAVES.ticket();
+    LOCALE_SAVES.save_with(ticket, || {
+        drop_caches_if_locale_changed_in(&data_dir(), hl, gl, || {
+            drop_locale_caches(artists_ticket);
+        });
+        true
+    });
+}
+
+/// Drops them whatever the stamp says, as the locale changes in Settings.
+pub fn drop_caches_for_locale(ticket: u64, artists_ticket: u64, hl: &str, gl: Option<&str>) {
+    drop_caches_for_locale_in(&LOCALE_SAVES, ticket, &data_dir(), hl, gl, || {
+        drop_locale_caches(artists_ticket);
+    });
+}
+
+fn drop_caches_if_locale_changed_in(
+    dir: &Path,
+    hl: &str,
+    gl: Option<&str>,
+    drop_caches: impl FnOnce(),
+) {
+    let stamp_path = dir.join(PAGES_LOCALE_FILE);
+    let wanted = format_locale_stamp(hl, gl);
+    let previous = std::fs::read_to_string(&stamp_path).ok();
+    if previous.as_deref() == Some(wanted.as_str()) {
+        return;
+    }
+    if previous.is_some() {
+        drop_caches();
+    }
+    write_locale_stamp(dir, &wanted);
+}
+
+fn drop_caches_for_locale_in(
+    saves: &Saves,
+    ticket: u64,
+    dir: &Path,
+    hl: &str,
+    gl: Option<&str>,
+    drop_caches: impl FnOnce(),
+) {
+    saves.save_with(ticket, || {
+        drop_caches();
+        write_locale_stamp(dir, &format_locale_stamp(hl, gl));
+        true
+    });
 }
 
 #[cfg(test)]
@@ -1916,7 +2127,11 @@ mod tests {
     }
 
     fn round_trip(settings: &Settings) -> Settings {
-        Settings::default().with_backup(Settings::from_backup(&settings.backup().unwrap()).unwrap())
+        Settings::default().with_backup(
+            Settings::from_backup(&settings.backup().unwrap())
+                .unwrap()
+                .settings,
+        )
     }
 
     #[test]
@@ -2009,7 +2224,7 @@ mod tests {
             accent: Accent::Blue,
             ..Default::default()
         };
-        let settings = here.with_backup(Settings::from_backup(lone).unwrap());
+        let settings = here.with_backup(Settings::from_backup(lone).unwrap().settings);
         assert!(settings.radio_songs_only, "one the backup lacks stays");
         assert_eq!(
             settings.speed,
@@ -2041,7 +2256,9 @@ mod tests {
         ] {
             assert_eq!(
                 Settings::from_backup(json.as_bytes()).err(),
-                Some(tr!("This file isn't a Lily settings backup.")),
+                Some(tr!(
+                    "This backup has no settings this version of Lily can use."
+                )),
                 "{json}"
             );
         }
@@ -2120,7 +2337,8 @@ mod tests {
         let old_backup = Settings::from_backup(
             br#"{"app": "Lily", "version": 1, "settings": {"albums_by_artist": true}}"#,
         )
-        .unwrap();
+        .unwrap()
+        .settings;
         let restored = Settings::default().with_backup(old_backup);
         assert_eq!(
             restored.library_sort(LibraryList::Albums),
@@ -2191,7 +2409,8 @@ mod tests {
         let bad_backup = Settings::from_backup(
             br#"{"app": "Lily", "version": 1, "settings": {"content_language": "zz", "content_region": "AD"}}"#,
         )
-        .unwrap();
+        .unwrap()
+        .settings;
         let kept = ok.with_backup(bad_backup);
         assert_eq!(kept.content_language.as_deref(), Some("ja"));
         assert_eq!(kept.content_region.as_deref(), Some("JP"));
@@ -2318,5 +2537,368 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(round_trip(&custom), custom);
+    }
+
+    #[test]
+    fn fill_censored_lyrics_defaults_true_and_restores_from_backup() {
+        assert!(Settings::default().fill_censored_lyrics);
+        assert!(Settings::parse(b"{}").fill_censored_lyrics);
+        assert!(
+            serde_json::from_str::<Settings>(r#"{"volume": 0.5}"#)
+                .unwrap()
+                .fill_censored_lyrics
+        );
+        assert!(!Settings::parse(br#"{"fill_censored_lyrics": false}"#).fill_censored_lyrics);
+
+        let bad = Settings::parse(br#"{"fill_censored_lyrics": "nope", "volume": 0.4}"#);
+        assert!(bad.fill_censored_lyrics);
+        assert_eq!(bad.volume, 0.4);
+
+        let mut local = Settings::default();
+        let backup_off = Settings {
+            fill_censored_lyrics: false,
+            ..Default::default()
+        };
+        assert!(!local.restoring(backup_off.clone()).fill_censored_lyrics);
+        assert_eq!(round_trip(&backup_off), backup_off);
+
+        local.fill_censored_lyrics = false;
+        assert!(local.restoring(Settings::default()).fill_censored_lyrics);
+
+        let partial = Settings::from_backup(
+            br#"{"app": "Lily", "version": 1, "settings": {"fill_censored_lyrics": false}}"#,
+        )
+        .unwrap()
+        .settings;
+        assert!(
+            !Settings::default()
+                .with_backup(partial)
+                .fill_censored_lyrics
+        );
+    }
+
+    #[test]
+    fn scrobble_percent_and_new_options_validate_and_fallback_cleanly() {
+        assert_eq!(Settings::default().scrobble_percent, 50);
+        assert_eq!(Settings::parse(b"{}").scrobble_percent, 50);
+        for pct in SCROBBLE_PERCENTS {
+            let json = format!(r#"{{"scrobble_percent": {pct}}}"#);
+            assert_eq!(Settings::parse(json.as_bytes()).scrobble_percent, pct);
+        }
+        for unsupported in [25, 60] {
+            let json = format!(r#"{{"scrobble_percent": {unsupported}, "volume": 0.4}}"#);
+            let invalid_pct = Settings::parse(json.as_bytes());
+            assert_eq!(invalid_pct.scrobble_percent, 50);
+            assert_eq!(invalid_pct.volume, 0.4);
+        }
+
+        let keep_base = Settings {
+            scrobble_percent: 75,
+            start_page: StartPage::Library,
+            keep_screen_on: KeepScreenOn::Lyrics,
+            ..Default::default()
+        };
+        let bad_backup = Settings::from_backup(
+            br#"{"app": "Lily", "version": 1, "settings": {"scrobble_percent": 60, "start_page": "search", "keep_screen_on": "always"}}"#,
+        )
+        .unwrap()
+        .settings;
+        let kept = keep_base.with_backup(bad_backup);
+        assert_eq!(kept.scrobble_percent, 75);
+        assert_eq!(kept.start_page, StartPage::Library);
+        assert_eq!(kept.keep_screen_on, KeepScreenOn::Lyrics);
+
+        let unknown_enums = Settings::parse(
+            br#"{"start_page": "search", "keep_screen_on": "always", "volume": 0.3}"#,
+        );
+        assert_eq!(unknown_enums.start_page, StartPage::Home);
+        assert_eq!(unknown_enums.keep_screen_on, KeepScreenOn::Never);
+        assert_eq!(unknown_enums.volume, 0.3);
+
+        for (i, page) in StartPage::ALL.into_iter().enumerate() {
+            assert_eq!(page.index(), i as i32);
+            assert_eq!(StartPage::from_index(page.index()), page);
+        }
+        assert_eq!(StartPage::from_index(-1), StartPage::Home);
+        assert_eq!(StartPage::from_index(99), StartPage::Home);
+        assert_eq!(StartPage::LocalFiles.route(), crate::api::Route::LocalFiles);
+        assert_eq!(
+            Settings::parse(br#"{"start_page": "local"}"#).start_page,
+            StartPage::LocalFiles
+        );
+
+        for (i, mode) in [
+            KeepScreenOn::Never,
+            KeepScreenOn::Player,
+            KeepScreenOn::Lyrics,
+            KeepScreenOn::Both,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert_eq!(mode.index(), i as i32);
+            assert_eq!(KeepScreenOn::from_index(mode.index()), mode);
+        }
+        assert_eq!(KeepScreenOn::from_index(-1), KeepScreenOn::Never);
+        assert_eq!(KeepScreenOn::from_index(99), KeepScreenOn::Never);
+    }
+
+    #[test]
+    fn camel_case_backup_keys_restore_and_never_cost_a_file_its_settings() {
+        // a file holding both spellings keeps every setting rather than failing whole
+        let both = Settings::parse(
+            br#"{"startTab": "library", "start_page": "history", "scrobblePercent": 25, "volume": 0.3}"#,
+        );
+        assert_eq!(both.start_page, StartPage::History);
+        assert_eq!(both.scrobble_percent, DEFAULT_SCROBBLE_PERCENT);
+        assert_eq!(both.volume, 0.3);
+
+        let both_in_backup = Settings::from_backup(
+            br#"{"app": "Lily", "version": 1, "settings": {"startTab": "library", "start_page": "history"}}"#,
+        )
+        .unwrap()
+        .settings;
+        assert_eq!(
+            Settings::default().with_backup(both_in_backup).start_page,
+            StartPage::History
+        );
+
+        let backup_json = br#"{"app": "Lily", "version": 1, "settings": {
+            "scrobblePercent": 90,
+            "lastFMLove": true,
+            "avoidQueueDuplicates": true,
+            "tapKeepsQueue": true,
+            "startTab": "library",
+            "keepScreenOn": "both"
+        }}"#;
+        let restored =
+            Settings::default().with_backup(Settings::from_backup(backup_json).unwrap().settings);
+        assert_eq!(restored.scrobble_percent, 90);
+        assert!(restored.lastfm_love);
+        assert!(restored.avoid_queue_duplicates);
+        assert!(restored.tap_keeps_queue);
+        assert_eq!(restored.start_page, StartPage::Library);
+        assert_eq!(restored.keep_screen_on, KeepScreenOn::Both);
+
+        let bad_alias = br#"{"app": "Lily", "version": 1, "settings": {"scrobblePercent": 60}}"#;
+        let base = Settings {
+            scrobble_percent: 75,
+            ..Default::default()
+        };
+        let kept = base.with_backup(Settings::from_backup(bad_alias).unwrap().settings);
+        assert_eq!(kept.scrobble_percent, 75);
+    }
+
+    #[test]
+    fn effective_locale_resolves_overrides_and_falls_back_to_app_language() {
+        let custom = Settings {
+            content_language: Some("ja".into()),
+            content_region: Some("JP".into()),
+            ..Default::default()
+        };
+        assert_eq!(custom.effective_locale(), ("ja".into(), Some("JP".into())));
+
+        let defaults = Settings::default();
+        assert_eq!(
+            defaults.effective_locale(),
+            (crate::i18n::youtube_language().into(), None)
+        );
+
+        let invalid = Settings {
+            content_language: Some("zz".into()),
+            content_region: Some("Q1".into()),
+            ..Default::default()
+        };
+        assert_eq!(invalid.effective_locale(), defaults.effective_locale());
+    }
+
+    #[test]
+    fn drop_caches_if_locale_changed_removes_caches_before_updating_stamp() {
+        let dir = std::env::temp_dir().join(format!("lily-locale-stamp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let stamp_path = dir.join(PAGES_LOCALE_FILE);
+
+        // first launch writes the stamp without dropping caches
+        let mut drops = 0;
+        drop_caches_if_locale_changed_in(&dir, "en", Some("US"), || drops += 1);
+        assert_eq!(drops, 0);
+        assert_eq!(std::fs::read_to_string(&stamp_path).unwrap(), "en|US\n");
+
+        // matching locale does nothing
+        drop_caches_if_locale_changed_in(&dir, "en", Some("US"), || drops += 1);
+        assert_eq!(drops, 0);
+
+        // if cache removal aborts mid-way, the old stamp stays on disk so the next launch retries
+        let aborted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            drop_caches_if_locale_changed_in(&dir, "ja", Some("JP"), || {
+                panic!("simulated crash before stamp update");
+            });
+        }));
+        assert!(aborted.is_err());
+        assert_eq!(std::fs::read_to_string(&stamp_path).unwrap(), "en|US\n");
+
+        // changed locale drops caches while the old stamp is still on disk, then writes the new one
+        let pages_dir = dir.join("pages");
+        let home_file = dir.join("home.json");
+        let artists_file = dir.join("library-artists.json");
+        std::fs::create_dir_all(&pages_dir).unwrap();
+        std::fs::write(pages_dir.join("cached.json"), b"{}").unwrap();
+        std::fs::write(&home_file, b"{}").unwrap();
+        std::fs::write(&artists_file, b"{}").unwrap();
+
+        drop_caches_if_locale_changed_in(&dir, "ja", None, || {
+            assert_eq!(std::fs::read_to_string(&stamp_path).unwrap(), "en|US\n");
+            let _ = std::fs::remove_dir_all(&pages_dir);
+            let _ = std::fs::remove_file(&home_file);
+            let _ = std::fs::remove_file(&artists_file);
+            drops += 1;
+        });
+        assert_eq!(drops, 1);
+        assert!(!pages_dir.exists() && !home_file.exists() && !artists_file.exists());
+        assert_eq!(std::fs::read_to_string(&stamp_path).unwrap(), "ja|\n");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn drop_caches_for_locale_drops_once_before_writing_stamp() {
+        let dir = std::env::temp_dir().join(format!("lily-locale-drop-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let stamp_path = dir.join(PAGES_LOCALE_FILE);
+        let saves = Saves::new();
+
+        // drops once and writes the stamp even when no stamp existed yet
+        let mut drops = 0;
+        drop_caches_for_locale_in(&saves, saves.ticket(), &dir, "ja", Some("JP"), || {
+            assert!(!stamp_path.exists());
+            drops += 1;
+        });
+        assert_eq!(drops, 1);
+        assert_eq!(std::fs::read_to_string(&stamp_path).unwrap(), "ja|JP\n");
+
+        // still drops once even when the target locale already matches the stamp
+        drop_caches_for_locale_in(&saves, saves.ticket(), &dir, "ja", Some("JP"), || {
+            assert_eq!(std::fs::read_to_string(&stamp_path).unwrap(), "ja|JP\n");
+            drops += 1;
+        });
+        assert_eq!(drops, 2);
+
+        // preserves the previous stamp if cache dropping aborts mid-way
+        let aborted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            drop_caches_for_locale_in(&saves, saves.ticket(), &dir, "fr", None, || {
+                panic!("simulated crash before stamp update");
+            });
+        }));
+        assert!(aborted.is_err());
+        assert_eq!(std::fs::read_to_string(&stamp_path).unwrap(), "ja|JP\n");
+
+        // an older locale ticket arriving after a newer one skips dropping and keeps the newer stamp
+        let older = saves.ticket();
+        let newer = saves.ticket();
+        drop_caches_for_locale_in(&saves, newer, &dir, "en", Some("US"), || {
+            drops += 1;
+        });
+        assert_eq!(drops, 3);
+        assert_eq!(std::fs::read_to_string(&stamp_path).unwrap(), "en|US\n");
+
+        drop_caches_for_locale_in(&saves, older, &dir, "de", Some("DE"), || {
+            drops += 1;
+        });
+        assert_eq!(drops, 3);
+        assert_eq!(std::fs::read_to_string(&stamp_path).unwrap(), "en|US\n");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hidden_listen_again_round_trips_clears_on_empty_backup_and_is_recognised() {
+        use crate::api::{Card, CardKind};
+
+        // a backup containing only hidden_from_listen_again is accepted by recognises_any
+        let only_hidden = Settings::from_backup(
+            br#"{"app": "Lily", "version": 1, "settings": {"hidden_from_listen_again": [{"kind": "Song", "id": "s1", "title": "Track"}]}}"#,
+        )
+        .unwrap();
+        assert!(Settings::recognises_any(&only_hidden.settings));
+        let restored = Settings::default().with_backup(only_hidden.settings);
+        assert!(
+            restored
+                .hidden_from_listen_again
+                .contains(CardKind::Song, "s1")
+        );
+
+        // an empty backup serialises hidden_from_listen_again so restoring clears existing cards
+        let empty_backup = Settings::default().backup().unwrap();
+        let parsed_empty = Settings::from_backup(&empty_backup).unwrap();
+        assert!(
+            parsed_empty
+                .settings
+                .contains_key("hidden_from_listen_again")
+        );
+
+        let mut existing = Settings::default();
+        existing
+            .hidden_from_listen_again
+            .hide(&Card::bare(CardKind::Album, "alb1", "Old Album"));
+        assert!(!existing.hidden_from_listen_again.cards().is_empty());
+
+        let cleared = existing.with_backup(parsed_empty.settings);
+        assert!(cleared.hidden_from_listen_again.cards().is_empty());
+        assert!(cleared.hidden_from_listen_again.ids().is_empty());
+
+        // a backup holding only an empty hidden_from_listen_again array is recognised and clears
+        let explicit_empty = Settings::from_backup(
+            br#"{"app": "Lily", "version": 1, "settings": {"hidden_from_listen_again": []}}"#,
+        )
+        .unwrap();
+        assert!(Settings::recognises_any(&explicit_empty.settings));
+        let cleared_explicit = existing.with_backup(explicit_empty.settings);
+        assert!(cleared_explicit.hidden_from_listen_again.cards().is_empty());
+    }
+
+    #[test]
+    fn save_restored_lifts_hold_only_on_success_and_honors_tickets() {
+        let dir =
+            std::env::temp_dir().join(format!("lily-settings-restore-hold-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let file = dir.join("settings.json");
+        std::fs::create_dir_all(&file).unwrap();
+        std::fs::write(file.join("block"), b"1").unwrap();
+
+        let hold = SaveHold::new();
+        hold.set(true);
+        let saves = Saves::new();
+        let restored = Settings {
+            look: Look::Light,
+            ..Default::default()
+        };
+
+        // failed restore write keeps KEEP_SETTINGS_FILE held
+        assert!(!restored.save_restored_in(&hold, &saves, saves.ticket(), &dir));
+        assert!(hold.is_held());
+
+        std::fs::remove_dir_all(&file).unwrap();
+        let stale = saves.ticket();
+        assert!(restored.save_restored_in(&hold, &saves, saves.ticket(), &dir));
+        assert!(!hold.is_held());
+        assert_eq!(
+            Settings::parse(&std::fs::read(&file).unwrap()).look,
+            Look::Light
+        );
+
+        // an older ticket arriving after restore must not overwrite the restored settings
+        let older = Settings {
+            look: Look::Dark,
+            ..Default::default()
+        };
+        assert!(older.save_restored_in(&hold, &saves, stale, &dir));
+        assert_eq!(
+            Settings::parse(&std::fs::read(&file).unwrap()).look,
+            Look::Light
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -158,18 +158,22 @@ impl SaveHold {
     }
 
     pub(crate) fn set(&self, held: bool) {
-        self.held.store(held, Ordering::Relaxed);
         self.warned.store(false, Ordering::Relaxed);
+        self.held.store(held, Ordering::Release);
+    }
+
+    pub(crate) fn is_held(&self) -> bool {
+        self.held.load(Ordering::Acquire)
     }
 
     /// Whether a save may go over `path`, read as the load read it: one gone
     /// or set aside lifts the hold, but one that reads now still wasn't loaded.
     pub(crate) fn allows<T: DeserializeOwned>(&self, path: &Path, max: u64, what: &str) -> bool {
-        if !self.held.load(Ordering::Relaxed) {
+        if !self.held.load(Ordering::Acquire) {
             return true;
         }
         if let Ok(None) = read_or_set_aside::<T>(path, max, what) {
-            self.held.store(false, Ordering::Relaxed);
+            self.held.store(false, Ordering::Release);
             return true;
         }
         if !self.warned.swap(true, Ordering::Relaxed) {
@@ -177,6 +181,92 @@ impl SaveHold {
         }
         false
     }
+}
+
+fn save_in_dir(path: &Path, value: &impl Serialize, what: &str) -> bool {
+    if let Some(dir) = path.parent()
+        && !dir.as_os_str().is_empty()
+        && let Err(e) = std::fs::create_dir_all(dir)
+    {
+        log::warn!("could not save {what}: {e}");
+        return false;
+    }
+    save_json(path, value, what)
+}
+
+/// One JSON file's load hold, save order and size cap.
+pub(super) struct Store<'a> {
+    hold: &'a SaveHold,
+    saves: &'a Saves,
+    max: u64,
+    file_name: &'static str,
+    what: &'static str,
+}
+
+impl<'a> Store<'a> {
+    pub(super) const fn new(
+        hold: &'a SaveHold,
+        saves: &'a Saves,
+        max: u64,
+        file_name: &'static str,
+        what: &'static str,
+    ) -> Self {
+        Self {
+            hold,
+            saves,
+            max,
+            file_name,
+            what,
+        }
+    }
+
+    pub(super) fn load<T: DeserializeOwned + Default>(&self, path: &Path) -> T {
+        let read: io::Result<Option<T>> = read_or_set_aside(path, self.max, self.file_name);
+        self.hold.set(read.is_err());
+        read.unwrap_or_else(|e| {
+            log::warn!(
+                "{} could not be read ({e}); not saving over it",
+                self.file_name
+            );
+            None
+        })
+        .unwrap_or_default()
+    }
+
+    pub(super) fn save<T: Serialize + DeserializeOwned>(
+        &self,
+        ticket: u64,
+        path: &Path,
+        value: &T,
+    ) -> bool {
+        self.saves.save_with(ticket, || {
+            self.hold.allows::<T>(path, self.max, self.file_name)
+                && save_in_dir(path, value, self.what)
+        })
+    }
+
+    pub(super) fn save_restored<T: Serialize>(&self, ticket: u64, path: &Path, value: &T) -> bool {
+        save_restored_with(self.hold, self.saves, ticket, || {
+            save_in_dir(path, value, self.what)
+        })
+    }
+}
+
+/// Writes a restore the user confirmed over whatever is there, lifting the
+/// load's hold only once it's written.
+pub(super) fn save_restored_with(
+    hold: &SaveHold,
+    saves: &Saves,
+    ticket: u64,
+    write: impl FnOnce() -> bool,
+) -> bool {
+    saves.save_with(ticket, || {
+        let saved = write();
+        if saved {
+            hold.set(false);
+        }
+        saved
+    })
 }
 
 // Streams JSON from `path` up to `max` bytes without buffering the raw file twice.
@@ -343,7 +433,7 @@ pub struct Saves {
 }
 
 impl Saves {
-    const fn new() -> Self {
+    pub(super) const fn new() -> Self {
         Self {
             issued: AtomicU64::new(0),
             written: Mutex::new(0),
@@ -364,11 +454,16 @@ impl Saves {
         value: &impl Serialize,
         what: &str,
     ) -> bool {
+        self.save_with(ticket, || save_json(path, value, what))
+    }
+
+    /// `save` with its own write, which returns whether it wrote.
+    pub(crate) fn save_with(&self, ticket: u64, write: impl FnOnce() -> bool) -> bool {
         let mut written = self.written.lock().unwrap_or_else(PoisonError::into_inner);
         if ticket < *written {
             return true;
         }
-        let saved = save_json(path, value, what);
+        let saved = write();
         if saved {
             *written = ticket;
         }
@@ -376,6 +471,7 @@ impl Saves {
     }
 }
 
+pub static SETTINGS_SAVES: Saves = Saves::new();
 pub static SESSION_SAVES: Saves = Saves::new();
 pub static HISTORY_SAVES: Saves = Saves::new();
 pub static LYRICS_PICKS_SAVES: Saves = Saves::new();
@@ -387,6 +483,7 @@ pub static LOCAL_LIBRARY_SAVES: Saves = Saves::new();
 pub static VERSIONS_SAVES: Saves = Saves::new();
 pub static SONG_VERSIONS_SAVES: Saves = Saves::new();
 pub static LIBRARY_ARTISTS_SAVES: Saves = Saves::new();
+pub static LOCALE_SAVES: Saves = Saves::new();
 pub static SCROBBLES_SAVES: Saves = Saves::new();
 pub static LISTENS_SAVES: Saves = Saves::new();
 
@@ -497,17 +594,61 @@ mod tests {
         let path = dir.join("settings.json");
         std::fs::create_dir_all(&path).unwrap();
         let hold = SaveHold::new();
+        assert!(!hold.is_held());
         hold.set(true);
+        assert!(hold.is_held());
         assert!(!hold.allows::<u8>(&path, 64, "a test"));
+        assert!(hold.is_held());
         std::fs::remove_dir(&path).unwrap();
         std::fs::write(&path, b"1").unwrap();
         assert!(
             !hold.allows::<u8>(&path, 64, "a test"),
             "it reads, unloaded"
         );
+        assert!(hold.is_held());
         std::fs::remove_file(&path).unwrap();
         assert!(hold.allows::<u8>(&path, 64, "a test"));
+        assert!(!hold.is_held());
         assert!(hold.allows::<u8>(&path, 64, "a test"), "lifted for good");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn store_blocks_saves_while_held_until_save_restored_lifts_it() {
+        let dir = std::env::temp_dir().join(format!("lily-store-hold-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("store.json");
+        std::fs::create_dir_all(&path).unwrap();
+        std::fs::write(path.join("block"), b"1").unwrap();
+        let hold = SaveHold::new();
+        let saves = Saves::new();
+        let store = Store::new(&hold, &saves, 1024, "store.json", "test store");
+
+        assert_eq!(store.load::<u32>(&path), 0);
+        assert!(hold.is_held());
+
+        // a failed restore leaves the load hold in place
+        assert!(!store.save_restored(saves.ticket(), &path, &42u32));
+        assert!(hold.is_held());
+
+        // replace the directory with a readable file that was never loaded
+        std::fs::remove_dir_all(&path).unwrap();
+        std::fs::write(&path, b"7").unwrap();
+        let stale = saves.ticket();
+        assert!(!store.save(saves.ticket(), &path, &99u32));
+        assert!(hold.is_held());
+        assert_eq!(read_json::<u32>(&path), Some(7));
+
+        assert!(store.save_restored(saves.ticket(), &path, &42u32));
+        assert!(!hold.is_held());
+        assert_eq!(read_json::<u32>(&path), Some(42));
+
+        // an older ticket arriving after restore cannot overwrite the restored file
+        assert!(store.save(stale, &path, &1u32));
+        assert_eq!(read_json::<u32>(&path), Some(42));
+
+        assert!(store.save(saves.ticket(), &path, &100u32));
+        assert_eq!(read_json::<u32>(&path), Some(100));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

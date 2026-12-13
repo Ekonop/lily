@@ -5,7 +5,10 @@ use std::{collections::VecDeque, path::PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use super::{EPISODES_SAVES, data_dir, deserialize_each_vec, read_json_within};
+use super::{
+    EPISODES_SAVES, data_dir, deserialize_each_vec, deserialize_object,
+    files::{SaveHold, Store},
+};
 use crate::{
     api::Track,
     audio::{MAX_SPEED, MIN_SPEED},
@@ -15,6 +18,9 @@ const PLACES_LIMIT: usize = 200;
 const SPEEDS_LIMIT: usize = 100;
 /// Well past a long show's back catalogue so Hide listened keeps it hidden.
 const LISTENED_LIMIT: usize = 2000;
+pub(super) const MOST_BYTES: u64 = 4 << 20;
+
+static KEEP_FILE: SaveHold = SaveHold::new();
 /// Left nearer the start than this, or nearer the end than `END_SECS`, an
 /// episode starts over.
 const START_SECS: f64 = 10.0;
@@ -53,18 +59,44 @@ pub struct Episodes {
     saved: u64,
 }
 
+impl PartialEq for Episodes {
+    // ignores revision tracking so loaded and mutated copies with equal data match
+    fn eq(&self, other: &Self) -> bool {
+        self.places == other.places
+            && self.speeds == other.speeds
+            && self.listened == other.listened
+    }
+}
+
 #[derive(Default, Deserialize)]
+#[serde(default)]
 struct Stored {
-    #[serde(default, deserialize_with = "deserialize_each_vec")]
+    #[serde(deserialize_with = "deserialize_each_vec")]
     places: Vec<PlaceEntry>,
-    #[serde(default, deserialize_with = "deserialize_each_vec")]
+    #[serde(deserialize_with = "deserialize_each_vec")]
     speeds: Vec<Kept<f32>>,
-    #[serde(default, deserialize_with = "deserialize_each_vec")]
+    #[serde(deserialize_with = "deserialize_each_vec")]
     listened: Vec<String>,
+}
+
+impl<'de> Deserialize<'de> for Episodes {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserialize_object(deserializer).map(Self::from_stored)
+    }
 }
 
 fn episodes_path() -> PathBuf {
     data_dir().join("episodes.json")
+}
+
+fn store() -> Store<'static> {
+    Store::new(
+        &KEEP_FILE,
+        &EPISODES_SAVES,
+        MOST_BYTES,
+        "episodes.json",
+        "the episodes' places",
+    )
 }
 
 /// Puts `id` first with `value`, or drops it for `None`, dropping oldest past `limit`.
@@ -151,8 +183,12 @@ impl Episodes {
     /// Reads each entry on its own oldest-first so hand edits bring in no
     /// duplicates, out-of-range speeds, or bad places.
     pub fn load() -> Self {
-        let stored: Stored = read_json_within(&episodes_path(), 4 << 20).unwrap_or_default();
-        Self::from_stored(stored)
+        store().load(&episodes_path())
+    }
+
+    /// Whether the file found at load wouldn't read, so this holds none of it.
+    pub fn is_held() -> bool {
+        KEEP_FILE.is_held()
     }
 
     fn from_stored(stored: Stored) -> Self {
@@ -267,9 +303,26 @@ impl Episodes {
         self.saved = self.saved.max(revision);
     }
 
+    /// Swaps in a restored copy, unsaved until a save writes it again, and
+    /// numbered past any revision a save still in flight could report.
+    pub fn replace(&mut self, restored: Self) {
+        let saved = self.revision.max(self.saved);
+        *self = Self {
+            revision: saved + 1,
+            saved,
+            ..restored
+        };
+    }
+
     /// Returns whether it was saved.
     pub fn save(&self, ticket: u64) -> bool {
-        EPISODES_SAVES.save(ticket, &episodes_path(), self, "the episodes' places")
+        store().save(ticket, &episodes_path(), self)
+    }
+
+    /// `save` for a backup the user chose to restore, which may replace a
+    /// file the load couldn't read.
+    pub fn save_restored(&self, ticket: u64) -> bool {
+        store().save_restored(ticket, &episodes_path(), self)
     }
 }
 
@@ -423,5 +476,104 @@ mod tests {
         assert_eq!(read.progress_with_duration("c", Some(140)), Some(0.5));
         assert!(!read.is_listened("c"));
         assert_eq!(read.speed("PLfast"), Some(MAX_SPEED));
+    }
+
+    #[test]
+    fn round_trips_serde_ignoring_revision_and_rejects_bad_payloads() {
+        let mut episodes = Episodes::default();
+        episodes.leave("ep1", 125.0, 900.0, true);
+        episodes.set_speed("PLshow", Some(1.5));
+        episodes.set_listened("done1", true);
+        assert!(episodes.unsaved().is_some());
+
+        let json = serde_json::to_string(&episodes).unwrap();
+        let reloaded: Episodes = serde_json::from_str(&json).unwrap();
+        assert!(reloaded.unsaved().is_none());
+        assert_eq!(reloaded, episodes, "PartialEq ignores revision and saved");
+
+        // unknown fields are skipped cleanly for forward compatibility
+        let with_unknown: Episodes = serde_json::from_str(r#"{"future":[1]}"#).unwrap();
+        assert_eq!(with_unknown, Episodes::default());
+
+        assert!(serde_json::from_str::<Episodes>(r#""nope""#).is_err());
+        assert!(serde_json::from_str::<Episodes>("[]").is_err());
+        assert!(serde_json::from_str::<Episodes>("123").is_err());
+        assert!(serde_json::from_str::<Episodes>("null").is_err());
+        assert!(serde_json::from_str::<Episodes>(r#"{"places":"nope"}"#).is_err());
+    }
+
+    #[test]
+    fn a_late_save_of_the_old_copy_cannot_pass_a_restored_change_as_saved() {
+        let mut live = Episodes::default();
+        for n in 0..5 {
+            live.set_listened(&format!("old{n}"), true);
+        }
+        let (_, in_flight) = live.unsaved().unwrap();
+
+        live.replace(Episodes::default());
+        live.saved_up_to(in_flight);
+        assert!(live.unsaved().is_some(), "the restored copy is saved again");
+        for n in 0..5 {
+            live.set_listened(&format!("new{n}"), true);
+            assert!(live.unsaved().is_some(), "edit {n} after the restore");
+        }
+    }
+
+    #[test]
+    fn hold_blocks_saves_until_save_restored_lifts_it() {
+        let dir = std::env::temp_dir().join(format!("lily-episodes-hold-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let file = dir.join("episodes.json");
+        std::fs::create_dir_all(&file).unwrap();
+        let hold = SaveHold::new();
+        let saves = crate::settings::Saves::new();
+        let test_store = Store::new(
+            &hold,
+            &saves,
+            MOST_BYTES,
+            "episodes.json",
+            "the episodes' places",
+        );
+
+        let loaded: Episodes = test_store.load(&file);
+        assert_eq!(loaded, Episodes::default());
+        assert!(hold.is_held());
+
+        // swap in an existing file to verify normal saves never overwrite an unloaded file
+        std::fs::remove_dir(&file).unwrap();
+        let mut on_disk = Episodes::default();
+        on_disk.leave("orig", 60.0, 600.0, true);
+        std::fs::write(&file, serde_json::to_vec(&on_disk).unwrap()).unwrap();
+
+        assert!(!test_store.save(saves.ticket(), &file, &Episodes::default()));
+        assert!(hold.is_held());
+        assert_eq!(
+            crate::settings::read_json::<Episodes>(&file).as_ref(),
+            Some(&on_disk)
+        );
+
+        let mut restored = Episodes::default();
+        restored.set_speed("PLrestored", Some(1.25));
+        restored.set_listened("ep_restored", true);
+        assert!(test_store.save_restored(saves.ticket(), &file, &restored));
+        assert!(!hold.is_held());
+        assert_eq!(
+            crate::settings::read_json::<Episodes>(&file).as_ref(),
+            Some(&restored)
+        );
+
+        // corrupt file is moved aside instead of holding future saves
+        std::fs::write(&file, "{broken").unwrap();
+        let after_corrupt: Episodes = test_store.load(&file);
+        assert_eq!(after_corrupt, Episodes::default());
+        assert!(!hold.is_held());
+        assert!(!file.exists());
+        let set_aside = std::fs::read_dir(&dir).unwrap().flatten().any(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .starts_with("episodes.unreadable-")
+        });
+        assert!(set_aside);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

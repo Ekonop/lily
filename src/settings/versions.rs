@@ -8,12 +8,17 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
-use super::{VERSIONS_SAVES, data_dir, read_json_within};
+use super::{
+    VERSIONS_SAVES, data_dir,
+    files::{SaveHold, Store},
+};
 use crate::api::Track;
 
 /// Oldest pick drops once full.
 pub const LIMIT: usize = 500;
-const MOST_BYTES: u64 = 4 << 20;
+pub(super) const MOST_BYTES: u64 = 4 << 20;
+
+static KEEP_FILE: SaveHold = SaveHold::new();
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 struct Pick {
@@ -61,6 +66,16 @@ fn path() -> PathBuf {
     data_dir().join("versions.json")
 }
 
+fn store() -> Store<'static> {
+    Store::new(
+        &KEEP_FILE,
+        &VERSIONS_SAVES,
+        MOST_BYTES,
+        "versions.json",
+        "the version picks",
+    )
+}
+
 fn now_unix() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -69,11 +84,22 @@ fn now_unix() -> i64 {
 
 impl Versions {
     pub fn load() -> Self {
-        read_json_within(&path(), MOST_BYTES).unwrap_or_default()
+        store().load(&path())
+    }
+
+    /// Whether the file found at load wouldn't read, so this holds none of it.
+    pub fn is_held() -> bool {
+        KEEP_FILE.is_held()
     }
 
     pub fn save(&self, ticket: u64) -> bool {
-        VERSIONS_SAVES.save(ticket, &path(), self, "the version picks")
+        store().save(ticket, &path(), self)
+    }
+
+    /// `save` for a backup the user chose to restore, which may replace a
+    /// file the load couldn't read.
+    pub fn save_restored(&self, ticket: u64) -> bool {
+        store().save_restored(ticket, &path(), self)
     }
 
     #[cfg(test)]
@@ -237,5 +263,67 @@ mod tests {
         assert!(cycle.version("a").is_none());
         assert_eq!(cycle.version("b").map(|t| t.id.as_str()), Some("a"));
         assert_eq!(cycle.len(), 1);
+    }
+
+    #[test]
+    fn hold_blocks_saves_until_save_restored_and_rejects_non_objects() {
+        assert!(serde_json::from_str::<Versions>(r#""nope""#).is_err());
+        assert!(serde_json::from_str::<Versions>("[]").is_err());
+        assert!(serde_json::from_str::<Versions>("123").is_err());
+        assert!(serde_json::from_str::<Versions>("null").is_err());
+
+        let dir = std::env::temp_dir().join(format!("lily-versions-hold-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let file = dir.join("versions.json");
+        std::fs::create_dir_all(&file).unwrap();
+        let hold = SaveHold::new();
+        let saves = crate::settings::Saves::new();
+        let test_store = Store::new(
+            &hold,
+            &saves,
+            MOST_BYTES,
+            "versions.json",
+            "the version picks",
+        );
+
+        let loaded: Versions = test_store.load(&file);
+        assert_eq!(loaded, Versions::default());
+        assert!(hold.is_held());
+
+        // swap in an existing file to verify normal saves never clobber an unloaded file
+        std::fs::remove_dir(&file).unwrap();
+        let mut on_disk = Versions::default();
+        on_disk.pick_at(song("p_orig"), song("o_orig"), 10);
+        std::fs::write(&file, serde_json::to_vec(&on_disk).unwrap()).unwrap();
+
+        assert!(!test_store.save(saves.ticket(), &file, &Versions::default()));
+        assert!(hold.is_held());
+        assert_eq!(
+            crate::settings::read_json::<Versions>(&file).as_ref(),
+            Some(&on_disk)
+        );
+
+        let mut restored = Versions::default();
+        restored.pick_at(song("p_new"), song("o_new"), 20);
+        assert!(test_store.save_restored(saves.ticket(), &file, &restored));
+        assert!(!hold.is_held());
+        assert_eq!(
+            crate::settings::read_json::<Versions>(&file).as_ref(),
+            Some(&restored)
+        );
+
+        // corrupt file is moved aside instead of holding future saves
+        std::fs::write(&file, "{broken").unwrap();
+        let after_corrupt: Versions = test_store.load(&file);
+        assert_eq!(after_corrupt, Versions::default());
+        assert!(!hold.is_held());
+        assert!(!file.exists());
+        let set_aside = std::fs::read_dir(&dir).unwrap().flatten().any(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .starts_with("versions.unreadable-")
+        });
+        assert!(set_aside);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

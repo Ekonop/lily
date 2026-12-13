@@ -2,14 +2,14 @@
 //! PC and never sent to YouTube.
 
 use std::{
-    collections::HashSet,
+    collections::{HashSet, VecDeque},
     hash::{DefaultHasher, Hasher},
     sync::Arc,
 };
 
 use serde::{Deserialize, Serialize};
 
-use crate::api::{ArtistRef, Track};
+use crate::api::{ArtistRef, Card, CardKind, Track};
 
 /// Drops tracks matching `drop` except the one at `chosen`, returning its new index.
 pub fn leave_out_matching(
@@ -345,6 +345,104 @@ impl BlockedSongs {
     }
 }
 
+/// Just enough of a card to list it in Settings, as settings.json keeps it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HiddenCard {
+    pub kind: CardKind,
+    pub id: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub subtitle: String,
+}
+
+impl From<&Card> for HiddenCard {
+    fn from(card: &Card) -> Self {
+        Self {
+            kind: card.kind,
+            id: card.id.clone(),
+            title: card.title.clone(),
+            subtitle: card.subtitle.clone(),
+        }
+    }
+}
+
+/// Most cards kept hidden; the oldest are shown again past it.
+const HIDDEN_LIMIT: usize = 500;
+
+/// Cards hidden from Listen again, oldest first, keyed by kind and ID.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HiddenListenAgain {
+    cards: VecDeque<HiddenCard>,
+    keys: HashSet<(&'static str, String)>,
+}
+
+impl Serialize for HiddenListenAgain {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.cards.serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for HiddenListenAgain {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let mut hidden = Self::default();
+        super::read_seq_each(deserializer, |card| {
+            hidden.push_unique(card);
+        })?;
+        Ok(hidden)
+    }
+}
+
+impl HiddenListenAgain {
+    pub fn cards(&self) -> &VecDeque<HiddenCard> {
+        &self.cards
+    }
+
+    /// Kind (`CardKind::as_str`) and ID of each hidden card, for the Home feed.
+    pub fn ids(&self) -> &HashSet<(&'static str, String)> {
+        &self.keys
+    }
+
+    pub fn contains(&self, kind: CardKind, id: &str) -> bool {
+        self.keys.contains(&(kind.as_str(), id.to_owned()))
+    }
+
+    fn push_unique(&mut self, card: HiddenCard) -> bool {
+        if card.id.is_empty() || !self.keys.insert((card.kind.as_str(), card.id.clone())) {
+            return false;
+        }
+        self.cards.push_back(card);
+        if self.cards.len() > HIDDEN_LIMIT
+            && let Some(old) = self.cards.pop_front()
+        {
+            self.keys.remove(&(old.kind.as_str(), old.id));
+        }
+        true
+    }
+
+    /// Hides `card`, returning the slim copy kept when it's new.
+    pub fn hide(&mut self, card: &Card) -> Option<HiddenCard> {
+        let entry = HiddenCard::from(card);
+        self.push_unique(entry.clone()).then_some(entry)
+    }
+
+    pub fn restore(&mut self, kind: CardKind, id: &str) -> bool {
+        if !self.keys.remove(&(kind.as_str(), id.to_owned())) {
+            return false;
+        }
+        self.cards.retain(|c| !(c.kind == kind && c.id == id));
+        true
+    }
+
+    pub fn restore_at(&mut self, index: usize) -> bool {
+        let Some(removed) = self.cards.remove(index) else {
+            return false;
+        };
+        self.keys.remove(&(removed.kind.as_str(), removed.id));
+        true
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -530,5 +628,114 @@ mod tests {
         ] {
             assert_eq!(ExplicitFilter::from_index(filter.index()), filter);
         }
+    }
+
+    #[test]
+    fn hidden_listen_again_hides_dedups_and_restores() {
+        let mut hidden = HiddenListenAgain::default();
+        assert!(hidden.cards().is_empty());
+        assert!(!hidden.restore_at(0));
+        assert!(!hidden.restore_at(usize::MAX));
+
+        let blank = Card::bare(CardKind::Song, "", "Blank");
+        assert_eq!(hidden.hide(&blank), None);
+        assert!(hidden.cards().is_empty());
+
+        let track = Track {
+            title: "Song A".into(),
+            thumb: Some("https://i.ytimg.com/s1.jpg".into()),
+            ..by("s1", Some("UC1"), "Artist")
+        };
+        let song_card = Card::song(&track);
+        let first = hidden.hide(&song_card).unwrap();
+        assert_eq!(
+            first,
+            HiddenCard {
+                kind: CardKind::Song,
+                id: "s1".into(),
+                title: "Song A".into(),
+                subtitle: "Artist".into(),
+            }
+        );
+        assert_eq!(hidden.hide(&song_card), None);
+
+        let mut album = Card::bare(CardKind::Album, "shared", "Album");
+        album.subtitle = "2026".into();
+        album.thumb = Some("https://i.ytimg.com/alb.jpg".into());
+        let playlist = Card::bare(CardKind::Playlist, "shared", "Mix");
+        assert!(hidden.hide(&album).is_some());
+        assert!(hidden.hide(&album).is_none());
+        assert!(hidden.hide(&playlist).is_some());
+        assert_eq!(hidden.cards().len(), 3);
+        assert!(hidden.contains(CardKind::Song, "s1"));
+        assert!(hidden.contains(CardKind::Album, "shared"));
+        assert!(hidden.contains(CardKind::Playlist, "shared"));
+        assert!(!hidden.contains(CardKind::Song, "shared"));
+
+        // restoring one kind leaves another kind with the same ID hidden
+        assert!(hidden.restore(CardKind::Album, "shared"));
+        assert!(!hidden.restore(CardKind::Album, "shared"));
+        assert!(!hidden.contains(CardKind::Album, "shared"));
+        assert!(hidden.contains(CardKind::Playlist, "shared"));
+        assert!(hidden.restore(CardKind::Playlist, "shared"));
+        assert!(!hidden.contains(CardKind::Playlist, "shared"));
+
+        assert!(!hidden.restore_at(99));
+        assert!(!hidden.restore_at(usize::MAX));
+        assert!(hidden.restore_at(0));
+        assert!(hidden.cards().is_empty() && hidden.ids().is_empty());
+    }
+
+    #[test]
+    fn hidden_listen_again_drops_the_oldest_past_its_limit() {
+        let mut hidden = HiddenListenAgain::default();
+        for i in 0..=HIDDEN_LIMIT {
+            hidden.hide(&Card::bare(CardKind::Song, format!("s{i}"), "Song"));
+        }
+        assert_eq!(hidden.cards().len(), HIDDEN_LIMIT);
+        assert_eq!(hidden.ids().len(), HIDDEN_LIMIT);
+        assert!(!hidden.contains(CardKind::Song, "s0"));
+        assert!(hidden.contains(CardKind::Song, &format!("s{HIDDEN_LIMIT}")));
+    }
+
+    #[test]
+    fn hidden_listen_again_round_trips_slim_and_skips_corrupt_entries() {
+        let mut hidden = HiddenListenAgain::default();
+        let track = Track {
+            title: "Track".into(),
+            thumb: Some("https://i.ytimg.com/v1.jpg".into()),
+            ..by("v1", Some("UC1"), "Band")
+        };
+        hidden.hide(&Card::song(&track));
+        let serialized = serde_json::to_string(&hidden).unwrap();
+        assert!(!serialized.contains("thumb") && !serialized.contains("track"));
+        let round: HiddenListenAgain = serde_json::from_str(&serialized).unwrap();
+        assert_eq!(round, hidden);
+        assert!(round.contains(CardKind::Song, "v1"));
+
+        let messy = r#"[
+            {"kind": "Album", "id": "a1", "title": "First", "subtitle": "Band", "thumb": "https://x/t.jpg", "track": null},
+            {"kind": "Album", "id": "", "title": "Empty ID"},
+            {"kind": "Album", "id": 123},
+            {"kind": "Unknown", "id": "bad"},
+            {"kind": "Album", "id": "a1", "title": "Duplicate"},
+            {"kind": "Playlist", "id": "a1"},
+            {"kind": "Song", "id": "s2", "title": "Two"}
+        ]"#;
+        let parsed: HiddenListenAgain = serde_json::from_str(messy).unwrap();
+        assert_eq!(parsed.cards().len(), 3);
+        assert_eq!(parsed.cards()[0].kind, CardKind::Album);
+        assert_eq!(parsed.cards()[0].title, "First");
+        assert_eq!(parsed.cards()[1].kind, CardKind::Playlist);
+        assert_eq!(parsed.cards()[1].title, "");
+        assert_eq!(parsed.cards()[2].kind, CardKind::Song);
+        assert!(parsed.contains(CardKind::Playlist, "a1") && parsed.contains(CardKind::Song, "s2"));
+
+        let reslim = serde_json::to_string(&parsed).unwrap();
+        assert!(!reslim.contains("thumb") && !reslim.contains("track"));
+        assert_eq!(
+            serde_json::from_str::<HiddenListenAgain>(&reslim).unwrap(),
+            parsed
+        );
     }
 }

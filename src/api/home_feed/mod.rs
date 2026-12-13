@@ -4,7 +4,7 @@
 mod parse;
 
 use std::{
-    collections::VecDeque,
+    collections::{HashSet, VecDeque},
     future::Future,
     sync::{Arc, Mutex, PoisonError},
     time::{Duration, Instant},
@@ -13,7 +13,7 @@ use std::{
 use tokio::task::JoinHandle;
 
 use super::{
-    Card, CardLayout, HomeChip, QueueMode, Section, Track,
+    Card, CardKind, CardLayout, HomeChip, QueueMode, Section, Track,
     innertube::{ContentLocale, Error, Query, masks},
     parse::proto::{field, unbase64},
 };
@@ -36,7 +36,7 @@ const SHELVES: [&[&str]; 6] = [
     &[MIXED_FOR_YOU],
     &[tr_noop!("Fresh finds, old favorites")],
 ];
-const LISTEN_AGAIN: &str = tr_noop!("Listen again");
+pub const LISTEN_AGAIN: &str = tr_noop!("Listen again");
 const SONG_MIXES: &str = tr_noop!("Song mixes");
 const MIXED_FOR_YOU: &str = tr_noop!("Mixed for you");
 /// Song mixes' place in `SHELVES`.
@@ -622,45 +622,64 @@ pub fn arrange(sections: Vec<Section>) -> Vec<Section> {
     feed.release()
 }
 
-/// Mixes the latest of `recent`, songs played newest first, into Listen
-/// again, keeping its length, or makes the shelf of them when the feed has
-/// none. A song YouTube shows already stays where it is.
-pub fn add_recent<'a>(sections: &mut Vec<Section>, recent: impl Iterator<Item = &'a Track>) {
-    match sections.iter_mut().find(|s| s.title() == LISTEN_AGAIN) {
-        Some(Section::Cards { cards, .. }) => {
-            let len = cards.len();
-            // Slots first, so a card is made only for a slot within the shelf.
-            let slots = (RECENT_EVERY..len).step_by(RECENT_EVERY + 1).take(RECENT);
-            let fresh: Vec<(usize, Card)> = slots
-                .zip(recent.filter(|t| !cards.iter().any(|c| c.id == t.id)))
-                .map(|(slot, track)| (slot, Card::song(track)))
-                .collect();
+/// Mixes recent plays into Listen again, skipping hidden cards and refilling any gaps.
+pub fn add_recent<'a>(
+    sections: &mut Vec<Section>,
+    recent: impl Iterator<Item = &'a Track>,
+    hidden: &HashSet<(&'static str, String)>,
+) {
+    let hides = |kind: CardKind, id: &str| {
+        !hidden.is_empty() && hidden.contains(&(kind.as_str(), id.to_owned()))
+    };
+    let recent = recent.filter(|t| !hides(CardKind::Song, &t.id));
+    if let Some(index) = sections.iter().position(|s| s.title() == LISTEN_AGAIN) {
+        let Section::Cards { cards, .. } = &mut sections[index] else {
+            return;
+        };
+        let before = cards.len();
+        cards.retain(|c| !hides(c.kind, &c.id));
+        if !cards.is_empty() {
+            let count = cards.len();
+            let (fresh, fill) = {
+                let picked: HashSet<&str> = cards.iter().map(|c| c.id.as_str()).collect();
+                let mut unpicked = recent.filter(|t| !picked.contains(t.id.as_str()));
+                // slots first so zip stops without pulling an extra recent play
+                let fresh: Vec<(usize, Card)> = (RECENT_EVERY..count)
+                    .step_by(RECENT_EVERY + 1)
+                    .take(RECENT)
+                    .zip(&mut unpicked)
+                    .map(|(slot, track)| (slot, Card::song(track)))
+                    .collect();
+                // fill the gaps hidden cards left so the shelf keeps its length
+                let fill: Vec<Card> = unpicked.take(before - count).map(Card::song).collect();
+                (fresh, fill)
+            };
             for (slot, card) in fresh {
                 cards.insert(slot, card);
             }
-            cards.truncate(len);
+            cards.truncate(count);
+            cards.extend(fill);
+            return;
         }
-        Some(Section::Tracks { .. }) => {}
-        None => {
-            let cards: Vec<Card> = recent.take(RECENT).map(Card::song).collect();
-            if !cards.is_empty() {
-                sections.insert(
-                    0,
-                    Section::Cards {
-                        title: LISTEN_AGAIN.to_owned(),
-                        cards,
-                        layout: CardLayout::Carousel,
-                    },
-                );
-            }
-        }
+        // drop the empty shelf when everything is hidden so recent plays can rebuild it
+        sections.remove(index);
+    }
+    let cards: Vec<Card> = recent.take(RECENT).map(Card::song).collect();
+    if !cards.is_empty() {
+        sections.insert(
+            0,
+            Section::Cards {
+                title: LISTEN_AGAIN.to_owned(),
+                cards,
+                layout: CardLayout::Carousel,
+            },
+        );
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::api::CardKind;
 
     /// A first page's token in YouTube's layout.
     fn feed_token(shelf: u8) -> String {
@@ -1106,12 +1125,13 @@ mod tests {
 
     #[test]
     fn listen_again_mixes_in_recent_plays() {
+        let none = HashSet::new();
         let mut sections = vec![
             shelf("Listen again", &["a", "b", "c", "d", "e", "f", "g"]),
             shelf("Mixed for you", &["m"]),
         ];
         let recent = [track("c"), track("x"), track("y"), track("z")];
-        add_recent(&mut sections, recent.iter());
+        add_recent(&mut sections, recent.iter(), &none);
         assert_eq!(
             ids(&sections[0]),
             ["a", "b", "c", "x", "d", "e", "f"],
@@ -1123,7 +1143,7 @@ mod tests {
         let youtube: Vec<&str> = youtube.iter().map(String::as_str).collect();
         let mut sections = vec![shelf("Listen again", &youtube)];
         let recent: Vec<Track> = ["r1", "r2", "r3", "r4", "r5"].map(track).into();
-        add_recent(&mut sections, recent.iter());
+        add_recent(&mut sections, recent.iter(), &none);
         let shown = ids(&sections[0]);
         assert_eq!(shown.len(), 19);
         let at: Vec<usize> = (0..19).filter(|&i| shown[i].starts_with('r')).collect();
@@ -1131,7 +1151,7 @@ mod tests {
 
         let mut sections = vec![shelf("Quick picks", &["q"])];
         let recent = [track("c"), track("d")];
-        add_recent(&mut sections, recent.iter());
+        add_recent(&mut sections, recent.iter(), &none);
         assert_eq!(
             sections[0].title(),
             "Listen again",
@@ -1140,7 +1160,85 @@ mod tests {
         assert_eq!(ids(&sections[0]), ["c", "d"]);
 
         let mut sections = vec![shelf("Listen again", &["a"])];
-        add_recent(&mut sections, std::iter::empty());
+        add_recent(&mut sections, std::iter::empty(), &none);
         assert_eq!(ids(&sections[0]), ["a"], "unchanged with nothing played");
+    }
+
+    #[test]
+    fn listen_again_leaves_out_hidden_tiles() {
+        let played = ["x", "h", "y", "z"].map(track);
+        let hidden = HashSet::from([("song", "h".to_owned())]);
+
+        let mut kept = vec![shelf(LISTEN_AGAIN, &["a", "h", "b", "c", "d"])];
+        add_recent(&mut kept, played.iter(), &hidden);
+        assert_eq!(
+            ids(&kept[0]),
+            ["a", "b", "c", "x", "y"],
+            "hidden ones stay out and a recent play fills the gap"
+        );
+
+        let mut rebuilt = vec![shelf(LISTEN_AGAIN, &["h"]), shelf("Mixed for you", &["m"])];
+        add_recent(&mut rebuilt, played.iter(), &hidden);
+        assert_eq!(rebuilt.len(), 2);
+        assert_eq!(rebuilt[0].title(), LISTEN_AGAIN);
+        assert_eq!(
+            ids(&rebuilt[0]),
+            ["x", "y", "z"],
+            "every tile hidden so recent plays rebuild the shelf"
+        );
+        assert_eq!(ids(&rebuilt[1]), ["m"]);
+
+        let mut dropped = vec![shelf(LISTEN_AGAIN, &["h"])];
+        add_recent(&mut dropped, std::iter::empty(), &hidden);
+        assert!(dropped.is_empty(), "shelf disappears when nothing is left");
+    }
+
+    #[test]
+    fn listen_again_skips_hidden_recent_plays() {
+        let hidden = HashSet::from([("song", "h".to_owned())]);
+
+        let mut existing = vec![shelf(LISTEN_AGAIN, &["a", "b", "c", "d", "e"])];
+        let recent = ["h", "x"].map(track);
+        add_recent(&mut existing, recent.iter(), &hidden);
+        assert_eq!(
+            ids(&existing[0]),
+            ["a", "b", "c", "x", "d"],
+            "hidden recent plays never get interleaved"
+        );
+
+        let mut fallback = vec![shelf("Quick picks", &["q"])];
+        let recent = ["h", "r1", "r2", "r3", "r4", "r5"].map(track);
+        add_recent(&mut fallback, recent.iter(), &hidden);
+        assert_eq!(fallback[0].title(), LISTEN_AGAIN);
+        assert_eq!(
+            ids(&fallback[0]),
+            ["r1", "r2", "r3", "r4", "r5"],
+            "hidden recent plays are filtered before taking RECENT"
+        );
+
+        let mut only_hidden = vec![shelf("Quick picks", &["q"])];
+        let recent = [track("h")];
+        add_recent(&mut only_hidden, recent.iter(), &hidden);
+        assert_eq!(
+            titles(&only_hidden),
+            ["Quick picks"],
+            "no shelf is created when every recent play is hidden"
+        );
+
+        let album_only = HashSet::from([("album", "h".to_owned())]);
+        let mut other_kind = vec![shelf("Quick picks", &["q"])];
+        add_recent(&mut other_kind, recent.iter(), &album_only);
+        assert_eq!(
+            ids(&other_kind[0]),
+            ["h"],
+            "an album hidden by ID leaves its song"
+        );
+
+        let mut all_hidden = vec![shelf(LISTEN_AGAIN, &["h"])];
+        add_recent(&mut all_hidden, recent.iter(), &hidden);
+        assert!(
+            all_hidden.is_empty(),
+            "shelf drops when both feed cards and recent plays are hidden"
+        );
     }
 }
