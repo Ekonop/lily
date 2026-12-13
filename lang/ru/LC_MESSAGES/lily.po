@@ -858,6 +858,21 @@ msgstr "Импортировать плейлист из файла"
 msgid "Import playlist from Spotify"
 msgstr "Импортировать плейлист из Spotify"
 
+msgid "Spotify playlist link"
+msgstr "Ссылка на плейлист Spotify"
+
+msgid "Spotify playlist"
+msgstr "Плейлист Spotify"
+
+msgid "That isn't a Spotify playlist link"
+msgstr "Это не ссылка на плейлист Spotify"
+
+msgid "Paste a Spotify playlist link"
+msgstr "Вставьте ссылку на плейлист Spotify"
+
+msgid "Choose the match"
+msgstr "Выбрать совпадение"
+
 msgid "Try again"
 msgstr "Повторить"
 
@@ -1419,9 +1434,6 @@ msgstr "Не удалось выполнить поиск"
 msgid "Reading your Spotify playlists…"
 msgstr "Чтение плейлистов Spotify…"
 
-msgid "there are no playlists in your library"
-msgstr "в медиатеке нет плейлистов"
-
 msgid "Pick a playlist to import"
 msgstr "Выберите плейлист для импорта"
 
@@ -1904,6 +1916,30 @@ msgstr "Суббота, {}"
 
 msgid "Sunday {}"
 msgstr "Воскресенье, {}"
+
+msgid "Days of the week"
+msgstr "Дни недели"
+
+msgid "Monday"
+msgstr "Понедельник"
+
+msgid "Tuesday"
+msgstr "Вторник"
+
+msgid "Wednesday"
+msgstr "Среда"
+
+msgid "Thursday"
+msgstr "Четверг"
+
+msgid "Friday"
+msgstr "Пятница"
+
+msgid "Saturday"
+msgstr "Суббота"
+
+msgid "Sunday"
+msgstr "Воскресенье"
 
 msgid "PNG picture"
 msgstr "Изображение PNG"
@@ -3388,3 +3424,39 @@ msgstr "Карточки, убранные из «Слушать снова», �
 
 msgid "Restore {}"
 msgstr "Восстановить: {}"
+
+msgid "Instrumental"
+msgstr "Инструментальный проигрыш"
+
+msgid "You're offline, and nothing else in the queue is downloaded."
+msgstr "Нет подключения к интернету, а в очереди больше нет загруженных песен."
+
+msgid "Shows the length"
+msgstr "Показывает длительность"
+
+msgid "Shows the time left"
+msgstr "Показывает оставшееся время"
+
+msgid "Select all"
+msgstr "Выбрать все"
+
+msgid "Deselect all"
+msgstr "Снять выделение"
+
+msgid "Top artist {n} month running"
+msgid_plural "Top artist {n} months running"
+msgstr[0] "Топ-артист {n} месяц подряд"
+msgstr[1] "Топ-артист {n} месяца подряд"
+msgstr[2] "Топ-артист {n} месяцев подряд"
+
+msgid "Against the {n} day before"
+msgid_plural "Against the {n} days before"
+msgstr[0] "По сравнению с {n} предыдущим днем"
+msgstr[1] "По сравнению с {n} предыдущими днями"
+msgstr[2] "По сравнению с {n} предыдущими днями"
+
+msgid "Add {n} minute"
+msgid_plural "Add {n} minutes"
+msgstr[0] "Добавить {n} минуту"
+msgstr[1] "Добавить {n} минуты"
+msgstr[2] "Добавить {n} минут"

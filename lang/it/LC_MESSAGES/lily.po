@@ -1405,9 +1405,6 @@ msgstr "Ricerca non riuscita"
 msgid "Reading your Spotify playlists…"
 msgstr "Lettura delle tue playlist di Spotify…"
 
-msgid "there are no playlists in your library"
-msgstr "non ci sono playlist nella tua libreria"
-
 msgid "Pick a playlist to import"
 msgstr "Scegli una playlist da importare"
 
@@ -3349,3 +3346,75 @@ msgstr "Le schede che rimuovi da Ascolta di nuovo restano fuori dalla Home. Ripr
 
 msgid "Restore {}"
 msgstr "Ripristina {}"
+
+msgid "Instrumental"
+msgstr "Strumentale"
+
+msgid "Spotify playlist link"
+msgstr "Link della playlist di Spotify"
+
+msgid "Spotify playlist"
+msgstr "Playlist di Spotify"
+
+msgid "That isn't a Spotify playlist link"
+msgstr "Questo non è il link di una playlist di Spotify"
+
+msgid "Paste a Spotify playlist link"
+msgstr "Incolla il link di una playlist di Spotify"
+
+msgid "Choose the match"
+msgstr "Scegli la corrispondenza"
+
+msgid "Days of the week"
+msgstr "Giorni della settimana"
+
+msgid "Monday"
+msgstr "Lunedì"
+
+msgid "Tuesday"
+msgstr "Martedì"
+
+msgid "Wednesday"
+msgstr "Mercoledì"
+
+msgid "Thursday"
+msgstr "Giovedì"
+
+msgid "Friday"
+msgstr "Venerdì"
+
+msgid "Saturday"
+msgstr "Sabato"
+
+msgid "Sunday"
+msgstr "Domenica"
+
+msgid "You're offline, and nothing else in the queue is downloaded."
+msgstr "Sei offline e nessun altro brano in coda è stato scaricato."
+
+msgid "Shows the length"
+msgstr "Mostra la durata"
+
+msgid "Shows the time left"
+msgstr "Mostra il tempo rimanente"
+
+msgid "Select all"
+msgstr "Seleziona tutto"
+
+msgid "Deselect all"
+msgstr "Deseleziona tutto"
+
+msgid "Top artist {n} month running"
+msgid_plural "Top artist {n} months running"
+msgstr[0] "Artista più ascoltato per {n} mese di fila"
+msgstr[1] "Artista più ascoltato per {n} mesi di fila"
+
+msgid "Against the {n} day before"
+msgid_plural "Against the {n} days before"
+msgstr[0] "Rispetto a {n} giorno prima"
+msgstr[1] "Rispetto ai {n} giorni precedenti"
+
+msgid "Add {n} minute"
+msgid_plural "Add {n} minutes"
+msgstr[0] "Aggiungi {n} minuto"
+msgstr[1] "Aggiungi {n} minuti"

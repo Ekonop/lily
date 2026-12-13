@@ -815,6 +815,9 @@ msgstr "待播清单"
 msgid "Lyrics"
 msgstr "歌词"
 
+msgid "Instrumental"
+msgstr "间奏"
+
 msgid "{n} selected"
 msgid_plural "{n} selected"
 msgstr[0] "已选择 {n} 项"
@@ -895,6 +898,16 @@ msgstr "睡眠定时器"
 
 msgid "Turn off sleep timer"
 msgstr "关闭睡眠定时器"
+
+msgid "Add {n} minute"
+msgid_plural "Add {n} minutes"
+msgstr[0] "增加 {n} 分钟"
+
+msgid "Shows the length"
+msgstr "显示总时长"
+
+msgid "Shows the time left"
+msgstr "显示剩余时间"
 
 msgid "Full player"
 msgstr "完整播放器"
@@ -1391,8 +1404,20 @@ msgstr "无法搜索"
 msgid "Reading your Spotify playlists…"
 msgstr "正在读取你的 Spotify 播放列表…"
 
-msgid "there are no playlists in your library"
-msgstr "你的资料库中没有播放列表"
+msgid "Spotify playlist link"
+msgstr "Spotify 播放列表链接"
+
+msgid "Spotify playlist"
+msgstr "Spotify 播放列表"
+
+msgid "That isn't a Spotify playlist link"
+msgstr "这不是 Spotify 播放列表链接"
+
+msgid "Paste a Spotify playlist link"
+msgstr "粘贴 Spotify 播放列表链接"
+
+msgid "Choose the match"
+msgstr "选择匹配的歌曲"
 
 msgid "Pick a playlist to import"
 msgstr "选择要导入的播放列表"
@@ -1567,6 +1592,9 @@ msgstr[0] "正在下载 {n} 首歌曲"
 
 msgid "Downloads are ready to play offline"
 msgstr "下载内容已可离线播放"
+
+msgid "You're offline, and nothing else in the queue is downloaded."
+msgstr "你处于离线状态，且队列中没有其他已下载的歌曲。"
 
 msgid "Offline"
 msgstr "离线"
@@ -1864,6 +1892,27 @@ msgstr "{} 星期六"
 
 msgid "Sunday {}"
 msgstr "{} 星期日"
+
+msgid "Monday"
+msgstr "星期一"
+
+msgid "Tuesday"
+msgstr "星期二"
+
+msgid "Wednesday"
+msgstr "星期三"
+
+msgid "Thursday"
+msgstr "星期四"
+
+msgid "Friday"
+msgstr "星期五"
+
+msgid "Saturday"
+msgstr "星期六"
+
+msgid "Sunday"
+msgstr "星期日"
 
 msgid "PNG picture"
 msgstr "PNG 图片"
@@ -2826,6 +2875,12 @@ msgstr "搜索 YouTube Music"
 msgid "Select"
 msgstr "选择"
 
+msgid "Select all"
+msgstr "全选"
+
+msgid "Deselect all"
+msgstr "取消全选"
+
 msgid "Sign in to see your library."
 msgstr "登录后即可查看你的资料库。"
 
@@ -3115,6 +3170,17 @@ msgstr "本周"
 
 msgid "Last week"
 msgstr "上周"
+
+msgid "Days of the week"
+msgstr "一周各天"
+
+msgid "Top artist {n} month running"
+msgid_plural "Top artist {n} months running"
+msgstr[0] "连续 {n} 个月的热门艺人"
+
+msgid "Against the {n} day before"
+msgid_plural "Against the {n} days before"
+msgstr[0] "与之前 {n} 天相比"
 
 msgid "Top songs aren't kept this far back, so only time listened shows here."
 msgstr "热门歌曲不会保留这么久，因此这里只显示收听时长。"

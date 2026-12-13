@@ -896,6 +896,16 @@ msgstr "スリープタイマー"
 msgid "Turn off sleep timer"
 msgstr "スリープタイマーをオフにする"
 
+msgid "Add {n} minute"
+msgid_plural "Add {n} minutes"
+msgstr[0] "{n}分延長"
+
+msgid "Shows the length"
+msgstr "曲の長さを表示中"
+
+msgid "Shows the time left"
+msgstr "残り時間を表示中"
+
 msgid "Full player"
 msgstr "フルプレーヤー"
 
@@ -1391,8 +1401,20 @@ msgstr "検索できませんでした"
 msgid "Reading your Spotify playlists…"
 msgstr "Spotifyのプレイリストを読み込み中…"
 
-msgid "there are no playlists in your library"
-msgstr "ライブラリにプレイリストがありません"
+msgid "Spotify playlist link"
+msgstr "Spotifyプレイリストのリンク"
+
+msgid "Spotify playlist"
+msgstr "Spotifyプレイリスト"
+
+msgid "That isn't a Spotify playlist link"
+msgstr "Spotifyプレイリストのリンクではありません"
+
+msgid "Paste a Spotify playlist link"
+msgstr "Spotifyプレイリストのリンクを貼り付けてください"
+
+msgid "Choose the match"
+msgstr "一致する曲を選択"
 
 msgid "Pick a playlist to import"
 msgstr "読み込むプレイリストを選択"
@@ -1568,6 +1590,9 @@ msgstr[0] "{n}曲をダウンロード中"
 msgid "Downloads are ready to play offline"
 msgstr "ダウンロードした曲をオフラインで再生できます"
 
+msgid "You're offline, and nothing else in the queue is downloaded."
+msgstr "オフラインです。キュー内にほかにダウンロード済みの曲はありません。"
+
 msgid "Offline"
 msgstr "オフライン"
 
@@ -1708,6 +1733,9 @@ msgstr "歌詞を読み込めませんでした:{}"
 
 msgid "Lyrics aren't available for this song."
 msgstr "この曲の歌詞はありません。"
+
+msgid "Instrumental"
+msgstr "間奏"
 
 msgid "Source: {}"
 msgstr "提供元:{}"
@@ -1864,6 +1892,27 @@ msgstr "{} 土曜日"
 
 msgid "Sunday {}"
 msgstr "{} 日曜日"
+
+msgid "Monday"
+msgstr "月曜日"
+
+msgid "Tuesday"
+msgstr "火曜日"
+
+msgid "Wednesday"
+msgstr "水曜日"
+
+msgid "Thursday"
+msgstr "木曜日"
+
+msgid "Friday"
+msgstr "金曜日"
+
+msgid "Saturday"
+msgstr "土曜日"
+
+msgid "Sunday"
+msgstr "日曜日"
 
 msgid "PNG picture"
 msgstr "PNG画像"
@@ -2572,6 +2621,17 @@ msgstr "木"
 msgid "Top artist of {}"
 msgstr "トップアーティスト（{}）"
 
+msgid "Top artist {n} month running"
+msgid_plural "Top artist {n} months running"
+msgstr[0] "{n}か月連続でトップアーティスト"
+
+msgid "Against the {n} day before"
+msgid_plural "Against the {n} days before"
+msgstr[0] "直前の{n}日間との比較"
+
+msgid "Days of the week"
+msgstr "曜日"
+
 msgid "Transitions"
 msgstr "曲のつなぎ"
 
@@ -2825,6 +2885,12 @@ msgstr "YouTube Musicを検索"
 
 msgid "Select"
 msgstr "選択"
+
+msgid "Select all"
+msgstr "すべて選択"
+
+msgid "Deselect all"
+msgstr "すべての選択を解除"
 
 msgid "Sign in to see your library."
 msgstr "ライブラリを表示するにはサインインしてください。"

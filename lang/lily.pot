@@ -506,7 +506,7 @@ msgstr ""
 msgid "Reverb mix"
 msgstr ""
 
-#: ui/dialogs/settings.slint
+#: ui/dialogs/settings.slint src/app/library/replay.rs
 msgid "{}%"
 msgstr ""
 
@@ -1100,6 +1100,14 @@ msgid "{n} selected"
 msgid_plural "{n} selected"
 msgstr[0] ""
 msgstr[1] ""
+
+#: ui/shell/page-view.slint
+msgid "Select all"
+msgstr ""
+
+#: ui/shell/page-view.slint
+msgid "Deselect all"
+msgstr ""
 
 #: ui/panel/side-panel.slint
 msgid "Queue  •  {n} song"
@@ -1925,7 +1933,23 @@ msgid "Reading your Spotify playlists…"
 msgstr ""
 
 #: src/app/library/import.rs
-msgid "there are no playlists in your library"
+msgid "Paste a Spotify playlist link"
+msgstr ""
+
+#: src/app/library/import.rs
+msgid "Spotify playlist"
+msgstr ""
+
+#: src/app/library/import.rs
+msgid "That isn't a Spotify playlist link"
+msgstr ""
+
+#: ui/dialogs/playlist-import.slint
+msgid "Spotify playlist link"
+msgstr ""
+
+#: ui/dialogs/history-import.slint ui/dialogs/playlist-import.slint
+msgid "Choose the match"
 msgstr ""
 
 #: src/app/library/import.rs
@@ -2409,6 +2433,10 @@ msgstr ""
 msgid "YouTube refused the stream"
 msgstr ""
 
+#: src/app/playback/mod.rs
+msgid "You're offline, and nothing else in the queue is downloaded."
+msgstr ""
+
 #: src/app/playback/sleep.rs
 msgid "Paused by the sleep timer"
 msgstr ""
@@ -2813,6 +2841,10 @@ msgstr ""
 
 #: ui/panel/lyrics.slint
 msgid "Wrong lyrics"
+msgstr ""
+
+#: ui/panel/lyrics.slint
+msgid "Instrumental"
 msgstr ""
 
 #: ui/dialogs/equaliser.slint src/app/dialogs.rs
@@ -4233,6 +4265,50 @@ msgstr ""
 msgid "Your most played"
 msgstr ""
 
+#: ui/page/replay.slint
+msgid "Days of the week"
+msgstr ""
+
+#: src/i18n/mod.rs
+msgid "Monday"
+msgstr ""
+
+#: src/i18n/mod.rs
+msgid "Tuesday"
+msgstr ""
+
+#: src/i18n/mod.rs
+msgid "Wednesday"
+msgstr ""
+
+#: src/i18n/mod.rs
+msgid "Thursday"
+msgstr ""
+
+#: src/i18n/mod.rs
+msgid "Friday"
+msgstr ""
+
+#: src/i18n/mod.rs
+msgid "Saturday"
+msgstr ""
+
+#: src/i18n/mod.rs
+msgid "Sunday"
+msgstr ""
+
+#: src/app/library/replay.rs
+msgid "Top artist {n} month running"
+msgid_plural "Top artist {n} months running"
+msgstr[0] ""
+msgstr[1] ""
+
+#: src/app/library/replay.rs
+msgid "Against the {n} day before"
+msgid_plural "Against the {n} days before"
+msgstr[0] ""
+msgstr[1] ""
+
 #: ui/dialogs/settings.slint src/app/settings_search.rs
 msgid "Avoid duplicates in the queue"
 msgstr ""
@@ -4287,6 +4363,20 @@ msgstr ""
 
 #: ui/shell/player-bar.slint
 msgid "Turn off ({} hr {} min left)"
+msgstr ""
+
+#: ui/shell/player-bar.slint
+msgid "Add {n} minute"
+msgid_plural "Add {n} minutes"
+msgstr[0] ""
+msgstr[1] ""
+
+#: ui/shell/player-bar.slint
+msgid "Shows the length"
+msgstr ""
+
+#: ui/shell/player-bar.slint
+msgid "Shows the time left"
 msgstr ""
 
 #: ui/dialogs/sleep-timer.slint

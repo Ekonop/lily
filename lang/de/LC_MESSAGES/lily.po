@@ -814,6 +814,9 @@ msgstr "Aus Warteliste entfernen"
 msgid "Up next"
 msgstr "Als Nächstes"
 
+msgid "Instrumental"
+msgstr "Instrumental"
+
 msgid "Lyrics"
 msgstr "Liedtext"
 
@@ -900,6 +903,17 @@ msgstr "Schlaftimer"
 
 msgid "Turn off sleep timer"
 msgstr "Schlaftimer ausschalten"
+
+msgid "Add {n} minute"
+msgid_plural "Add {n} minutes"
+msgstr[0] "{n} Minute hinzufügen"
+msgstr[1] "{n} Minuten hinzufügen"
+
+msgid "Shows the length"
+msgstr "Zeigt die Länge"
+
+msgid "Shows the time left"
+msgstr "Zeigt die Restzeit"
 
 msgid "Full player"
 msgstr "Großer Player"
@@ -1405,8 +1419,20 @@ msgstr "Suche nicht möglich"
 msgid "Reading your Spotify playlists…"
 msgstr "Deine Spotify-Playlists werden gelesen …"
 
-msgid "there are no playlists in your library"
-msgstr "in deiner Mediathek gibt es keine Playlists"
+msgid "Spotify playlist link"
+msgstr "Link zur Spotify-Playlist"
+
+msgid "Spotify playlist"
+msgstr "Spotify-Playlist"
+
+msgid "That isn't a Spotify playlist link"
+msgstr "Das ist kein Link zu einer Spotify-Playlist"
+
+msgid "Paste a Spotify playlist link"
+msgstr "Füge einen Link zu einer Spotify-Playlist ein"
+
+msgid "Choose the match"
+msgstr "Zuordnung auswählen"
 
 msgid "Pick a playlist to import"
 msgstr "Wähle eine Playlist zum Importieren"
@@ -1683,6 +1709,40 @@ msgid "{n} minute listened"
 msgid_plural "{n} minutes listened"
 msgstr[0] "{n} Minute gehört"
 msgstr[1] "{n} Minuten gehört"
+
+msgid "Days of the week"
+msgstr "Wochentage"
+
+msgid "Monday"
+msgstr "Montag"
+
+msgid "Tuesday"
+msgstr "Dienstag"
+
+msgid "Wednesday"
+msgstr "Mittwoch"
+
+msgid "Thursday"
+msgstr "Donnerstag"
+
+msgid "Friday"
+msgstr "Freitag"
+
+msgid "Saturday"
+msgstr "Samstag"
+
+msgid "Sunday"
+msgstr "Sonntag"
+
+msgid "Top artist {n} month running"
+msgid_plural "Top artist {n} months running"
+msgstr[0] "Top-Künstler seit {n} Monat"
+msgstr[1] "Top-Künstler seit {n} Monaten"
+
+msgid "Against the {n} day before"
+msgid_plural "Against the {n} days before"
+msgstr[0] "Gegenüber {n} Tag davor"
+msgstr[1] "Gegenüber {n} Tagen davor"
 
 msgid "Top songs"
 msgstr "Top-Songs"
@@ -2863,6 +2923,12 @@ msgstr "YouTube Music durchsuchen"
 msgid "Select"
 msgstr "Auswählen"
 
+msgid "Select all"
+msgstr "Alle auswählen"
+
+msgid "Deselect all"
+msgstr "Auswahl aufheben"
+
 msgid "Sign in to see your library."
 msgstr "Melde dich an, um deine Mediathek zu sehen."
 
@@ -3199,6 +3265,9 @@ msgstr "Ein Titel, den du in einer Liste anklickst, spielt sofort, hinter dem ak
 
 msgid "Already in the queue"
 msgstr "Bereits in der Warteliste"
+
+msgid "You're offline, and nothing else in the queue is downloaded."
+msgstr "Du bist offline, und sonst ist nichts in der Warteliste heruntergeladen."
 
 msgid "Start page"
 msgstr "Startbildschirm"

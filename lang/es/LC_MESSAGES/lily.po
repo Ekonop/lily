@@ -167,6 +167,19 @@ msgstr "TUS ÁLBUMES MÁS ESCUCHADOS"
 msgid "YOUR BIGGEST MONTH"
 msgstr "TU MES CON MÁS ESCUCHAS"
 
+msgid "Days of the week"
+msgstr "Días de la semana"
+
+msgid "Top artist {n} month running"
+msgid_plural "Top artist {n} months running"
+msgstr[0] "Artista más escuchado {n} mes seguido"
+msgstr[1] "Artista más escuchado {n} meses seguidos"
+
+msgid "Against the {n} day before"
+msgid_plural "Against the {n} days before"
+msgstr[0] "Frente al {n} día anterior"
+msgstr[1] "Frente a los {n} días anteriores"
+
 msgctxt "January"
 msgid "J"
 msgstr "E"
@@ -817,6 +830,9 @@ msgstr "A continuación"
 msgid "Lyrics"
 msgstr "Letra"
 
+msgid "Instrumental"
+msgstr "Instrumental"
+
 msgid "{n} selected"
 msgid_plural "{n} selected"
 msgstr[0] "{n} seleccionada"
@@ -900,6 +916,17 @@ msgstr "Temporizador de apagado"
 
 msgid "Turn off sleep timer"
 msgstr "Desactivar el temporizador de apagado"
+
+msgid "Add {n} minute"
+msgid_plural "Add {n} minutes"
+msgstr[0] "Agregar {n} minuto"
+msgstr[1] "Agregar {n} minutos"
+
+msgid "Shows the length"
+msgstr "Muestra la duración"
+
+msgid "Shows the time left"
+msgstr "Muestra el tiempo restante"
 
 msgid "Full player"
 msgstr "Reproductor completo"
@@ -1399,14 +1426,26 @@ msgstr[1] "No se pudieron buscar {n} canciones. Puede que YouTube esté ocupado 
 msgid "No match"
 msgstr "Sin coincidencias"
 
+msgid "Choose the match"
+msgstr "Elegir la coincidencia"
+
 msgid "Couldn't search"
 msgstr "No se pudo buscar"
 
 msgid "Reading your Spotify playlists…"
 msgstr "Leyendo tus playlists de Spotify…"
 
-msgid "there are no playlists in your library"
-msgstr "no hay playlists en tu biblioteca"
+msgid "Spotify playlist link"
+msgstr "Enlace de playlist de Spotify"
+
+msgid "Spotify playlist"
+msgstr "Playlist de Spotify"
+
+msgid "That isn't a Spotify playlist link"
+msgstr "Ese no es un enlace de playlist de Spotify"
+
+msgid "Paste a Spotify playlist link"
+msgstr "Pega un enlace de playlist de Spotify"
 
 msgid "Pick a playlist to import"
 msgstr "Elige una playlist para importar"
@@ -1587,6 +1626,9 @@ msgstr "Las descargas están listas para escucharse sin conexión"
 
 msgid "Offline"
 msgstr "Sin conexión"
+
+msgid "You're offline, and nothing else in the queue is downloaded."
+msgstr "No tienes conexión y no hay nada más descargado en la cola."
 
 msgid "Songs you download will show up here."
 msgstr "Las canciones que descargues aparecerán aquí."
@@ -1884,6 +1926,27 @@ msgstr "sábado, {}"
 
 msgid "Sunday {}"
 msgstr "domingo, {}"
+
+msgid "Monday"
+msgstr "Lunes"
+
+msgid "Tuesday"
+msgstr "Martes"
+
+msgid "Wednesday"
+msgstr "Miércoles"
+
+msgid "Thursday"
+msgstr "Jueves"
+
+msgid "Friday"
+msgstr "Viernes"
+
+msgid "Saturday"
+msgstr "Sábado"
+
+msgid "Sunday"
+msgstr "Domingo"
 
 msgid "PNG picture"
 msgstr "Imagen PNG"
@@ -2862,6 +2925,12 @@ msgstr "Buscar en YouTube Music"
 
 msgid "Select"
 msgstr "Seleccionar"
+
+msgid "Select all"
+msgstr "Seleccionar todo"
+
+msgid "Deselect all"
+msgstr "Deseleccionar todo"
 
 msgid "Sign in to see your library."
 msgstr "Inicia sesión para ver tu biblioteca."

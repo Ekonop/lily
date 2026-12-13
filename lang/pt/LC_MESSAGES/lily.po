@@ -817,10 +817,19 @@ msgstr "A Seguir"
 msgid "Lyrics"
 msgstr "Letra"
 
+msgid "Instrumental"
+msgstr "Instrumental"
+
 msgid "{n} selected"
 msgid_plural "{n} selected"
 msgstr[0] "{n} selecionada"
 msgstr[1] "{n} selecionadas"
+
+msgid "Select all"
+msgstr "Selecionar Tudo"
+
+msgid "Deselect all"
+msgstr "Desmarcar Tudo"
 
 msgid "Queue  •  {n} song"
 msgid_plural "Queue  •  {n} songs"
@@ -900,6 +909,17 @@ msgstr "Timer de Desligamento"
 
 msgid "Turn off sleep timer"
 msgstr "Desativar Timer de Desligamento"
+
+msgid "Add {n} minute"
+msgid_plural "Add {n} minutes"
+msgstr[0] "Adicionar {n} Minuto"
+msgstr[1] "Adicionar {n} Minutos"
+
+msgid "Shows the length"
+msgstr "Mostra a duração"
+
+msgid "Shows the time left"
+msgstr "Mostra o tempo restante"
 
 msgid "Full player"
 msgstr "Player Completo"
@@ -1405,8 +1425,20 @@ msgstr "Não foi possível buscar"
 msgid "Reading your Spotify playlists…"
 msgstr "Lendo suas playlists do Spotify…"
 
-msgid "there are no playlists in your library"
-msgstr "não há playlists na sua biblioteca"
+msgid "Spotify playlist link"
+msgstr "Link da playlist do Spotify"
+
+msgid "Spotify playlist"
+msgstr "Playlist do Spotify"
+
+msgid "That isn't a Spotify playlist link"
+msgstr "Esse não é um link de playlist do Spotify"
+
+msgid "Paste a Spotify playlist link"
+msgstr "Cole um link de playlist do Spotify"
+
+msgid "Choose the match"
+msgstr "Escolher a correspondência"
 
 msgid "Pick a playlist to import"
 msgstr "Escolha uma playlist para importar"
@@ -1587,6 +1619,9 @@ msgstr "Os downloads estão prontos para tocar off-line"
 
 msgid "Offline"
 msgstr "Off-line"
+
+msgid "You're offline, and nothing else in the queue is downloaded."
+msgstr "Você está off-line e nada mais na fila foi baixado."
 
 msgid "Songs you download will show up here."
 msgstr "As músicas que você baixar aparecerão aqui."
@@ -2599,6 +2634,40 @@ msgstr "Q"
 
 msgid "Top artist of {}"
 msgstr "Top artista de {}"
+
+msgid "Top artist {n} month running"
+msgid_plural "Top artist {n} months running"
+msgstr[0] "Top artista há {n} mês seguido"
+msgstr[1] "Top artista há {n} meses seguidos"
+
+msgid "Against the {n} day before"
+msgid_plural "Against the {n} days before"
+msgstr[0] "Em relação ao {n} dia anterior"
+msgstr[1] "Em relação aos {n} dias anteriores"
+
+msgid "Days of the week"
+msgstr "Dias da Semana"
+
+msgid "Monday"
+msgstr "Segunda-feira"
+
+msgid "Tuesday"
+msgstr "Terça-feira"
+
+msgid "Wednesday"
+msgstr "Quarta-feira"
+
+msgid "Thursday"
+msgstr "Quinta-feira"
+
+msgid "Friday"
+msgstr "Sexta-feira"
+
+msgid "Saturday"
+msgstr "Sábado"
+
+msgid "Sunday"
+msgstr "Domingo"
 
 msgid "Transitions"
 msgstr "Transições"

@@ -817,10 +817,19 @@ msgstr "Sıradaki"
 msgid "Lyrics"
 msgstr "Şarkı sözleri"
 
+msgid "Instrumental"
+msgstr "Enstrümantal"
+
 msgid "{n} selected"
 msgid_plural "{n} selected"
 msgstr[0] "{n} seçili"
 msgstr[1] "{n} seçili"
+
+msgid "Select all"
+msgstr "Tümünü seç"
+
+msgid "Deselect all"
+msgstr "Tüm seçimi kaldır"
 
 msgid "Queue  •  {n} song"
 msgid_plural "Queue  •  {n} songs"
@@ -900,6 +909,17 @@ msgstr "Uyku zamanlayıcısı"
 
 msgid "Turn off sleep timer"
 msgstr "Uyku zamanlayıcısını kapat"
+
+msgid "Add {n} minute"
+msgid_plural "Add {n} minutes"
+msgstr[0] "{n} dakika ekle"
+msgstr[1] "{n} dakika ekle"
+
+msgid "Shows the length"
+msgstr "Süreyi gösterir"
+
+msgid "Shows the time left"
+msgstr "Kalan süreyi gösterir"
 
 msgid "Full player"
 msgstr "Tam oynatıcı"
@@ -1399,14 +1419,26 @@ msgstr[1] "{n} şarkı aranamadı. YouTube meşgul olabilir veya çevrimdışı 
 msgid "No match"
 msgstr "Eşleşme yok"
 
+msgid "Choose the match"
+msgstr "Eşleşmeyi seç"
+
 msgid "Couldn't search"
 msgstr "Aranamadı"
 
 msgid "Reading your Spotify playlists…"
 msgstr "Spotify oynatma listeleriniz okunuyor…"
 
-msgid "there are no playlists in your library"
-msgstr "kitaplığınızda oynatma listesi yok"
+msgid "Spotify playlist link"
+msgstr "Spotify oynatma listesi bağlantısı"
+
+msgid "Spotify playlist"
+msgstr "Spotify oynatma listesi"
+
+msgid "That isn't a Spotify playlist link"
+msgstr "Bu bir Spotify oynatma listesi bağlantısı değil"
+
+msgid "Paste a Spotify playlist link"
+msgstr "Bir Spotify oynatma listesi bağlantısı yapıştırın"
 
 msgid "Pick a playlist to import"
 msgstr "İçe aktarılacak bir oynatma listesi seçin"
@@ -1587,6 +1619,9 @@ msgstr "İndirilenler çevrimdışı çalınmaya hazır"
 
 msgid "Offline"
 msgstr "Çevrimdışı"
+
+msgid "You're offline, and nothing else in the queue is downloaded."
+msgstr "Çevrimdışısınız ve sıradaki başka hiçbir şarkı indirilmemiş."
 
 msgid "Songs you download will show up here."
 msgstr "İndirdiğiniz şarkılar burada görünür."
@@ -1884,6 +1919,40 @@ msgstr "{} Cumartesi"
 
 msgid "Sunday {}"
 msgstr "{} Pazar"
+
+msgid "Days of the week"
+msgstr "Haftanın günleri"
+
+msgid "Monday"
+msgstr "Pazartesi"
+
+msgid "Tuesday"
+msgstr "Salı"
+
+msgid "Wednesday"
+msgstr "Çarşamba"
+
+msgid "Thursday"
+msgstr "Perşembe"
+
+msgid "Friday"
+msgstr "Cuma"
+
+msgid "Saturday"
+msgstr "Cumartesi"
+
+msgid "Sunday"
+msgstr "Pazar"
+
+msgid "Top artist {n} month running"
+msgid_plural "Top artist {n} months running"
+msgstr[0] "{n} ay üst üste en çok dinlenen sanatçı"
+msgstr[1] "{n} ay üst üste en çok dinlenen sanatçı"
+
+msgid "Against the {n} day before"
+msgid_plural "Against the {n} days before"
+msgstr[0] "Önceki {n} güne göre"
+msgstr[1] "Önceki {n} güne göre"
 
 msgid "PNG picture"
 msgstr "PNG resmi"

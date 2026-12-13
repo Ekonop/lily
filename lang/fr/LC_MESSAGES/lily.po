@@ -817,6 +817,9 @@ msgstr "À suivre"
 msgid "Lyrics"
 msgstr "Paroles"
 
+msgid "Instrumental"
+msgstr "Passage instrumental"
+
 msgid "{n} selected"
 msgid_plural "{n} selected"
 msgstr[0] "{n} sélectionné"
@@ -900,6 +903,17 @@ msgstr "Minuterie de mise en veille"
 
 msgid "Turn off sleep timer"
 msgstr "Désactiver la minuterie de mise en veille"
+
+msgid "Add {n} minute"
+msgid_plural "Add {n} minutes"
+msgstr[0] "Ajouter {n} minute"
+msgstr[1] "Ajouter {n} minutes"
+
+msgid "Shows the length"
+msgstr "Affiche la durée"
+
+msgid "Shows the time left"
+msgstr "Affiche le temps restant"
 
 msgid "Full player"
 msgstr "Lecteur complet"
@@ -1265,6 +1279,9 @@ msgstr "Rechercher des mises à jour"
 msgid "Nothing is queued"
 msgstr "La file d’attente est vide"
 
+msgid "You're offline, and nothing else in the queue is downloaded."
+msgstr "Vous êtes hors ligne et aucun autre morceau de la file d’attente n’est téléchargé."
+
 msgid "Paste your cookies first."
 msgstr "Collez d’abord vos cookies."
 
@@ -1405,8 +1422,20 @@ msgstr "Recherche impossible"
 msgid "Reading your Spotify playlists…"
 msgstr "Lecture de vos playlists Spotify…"
 
-msgid "there are no playlists in your library"
-msgstr "votre bibliothèque ne contient aucune playlist"
+msgid "Spotify playlist link"
+msgstr "Lien de playlist Spotify"
+
+msgid "Spotify playlist"
+msgstr "Playlist Spotify"
+
+msgid "That isn't a Spotify playlist link"
+msgstr "Ce n’est pas un lien de playlist Spotify"
+
+msgid "Paste a Spotify playlist link"
+msgstr "Collez un lien de playlist Spotify"
+
+msgid "Choose the match"
+msgstr "Choisir le morceau correspondant"
 
 msgid "Pick a playlist to import"
 msgstr "Choisissez une playlist à importer"
@@ -2600,6 +2629,40 @@ msgstr "J"
 msgid "Top artist of {}"
 msgstr "Top artiste de {}"
 
+msgid "Top artist {n} month running"
+msgid_plural "Top artist {n} months running"
+msgstr[0] "Top artiste {n} mois d’affilée"
+msgstr[1] "Top artiste {n} mois d’affilée"
+
+msgid "Against the {n} day before"
+msgid_plural "Against the {n} days before"
+msgstr[0] "Par rapport au {n} jour précédent"
+msgstr[1] "Par rapport aux {n} jours précédents"
+
+msgid "Days of the week"
+msgstr "Jours de la semaine"
+
+msgid "Monday"
+msgstr "Lundi"
+
+msgid "Tuesday"
+msgstr "Mardi"
+
+msgid "Wednesday"
+msgstr "Mercredi"
+
+msgid "Thursday"
+msgstr "Jeudi"
+
+msgid "Friday"
+msgstr "Vendredi"
+
+msgid "Saturday"
+msgstr "Samedi"
+
+msgid "Sunday"
+msgstr "Dimanche"
+
 msgid "Transitions"
 msgstr "Transitions"
 
@@ -2862,6 +2925,12 @@ msgstr "Rechercher sur YouTube Music"
 
 msgid "Select"
 msgstr "Sélectionner"
+
+msgid "Select all"
+msgstr "Tout sélectionner"
+
+msgid "Deselect all"
+msgstr "Tout désélectionner"
 
 msgid "Sign in to see your library."
 msgstr "Connectez-vous pour voir votre bibliothèque."
