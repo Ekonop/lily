@@ -15,7 +15,10 @@ use crate::{
         self, Page, Route, Track,
         import::{self, ImportRow, MAX_ROWS},
     },
-    app::App,
+    app::{
+        App,
+        dialogs::{MatchFor, matched_label},
+    },
     i18n::{self, tr, trn},
     motion::SpotifyPlaylist,
     platform::file_dialog::{self, Pick},
@@ -138,6 +141,13 @@ impl SearchRun {
         self.found[row] = found;
     }
 
+    /// Settles a row still being searched, so a match picked by hand stays.
+    fn settle_searching(&mut self, row: usize, found: Found) {
+        if matches!(self.found[row], Found::Searching) {
+            self.settle(row, found);
+        }
+    }
+
     fn done(&self) -> bool {
         self.tasks.is_empty() && self.next >= self.asking.len()
     }
@@ -233,21 +243,21 @@ impl SearchRun {
             Ok(songs) => {
                 self.failures = 0;
                 for (row, song) in rows.into_iter().zip(songs) {
-                    self.settle(row, song.map_or(Found::Missed, Found::Song));
+                    self.settle_searching(row, song.map_or(Found::Missed, Found::Song));
                 }
             }
             Err(e) => {
                 log::debug!("an import's search failed: {e}");
                 self.failures += 1;
                 for row in rows {
-                    self.settle(row, Found::Failed);
+                    self.settle_searching(row, Found::Failed);
                 }
                 if self.failures >= FAILURES_TO_STOP {
                     let left: Vec<usize> = (self.asking[self.next..].iter())
                         .flat_map(|&s| self.searches[s].iter().copied())
                         .collect();
                     for row in left {
-                        self.settle(row, Found::Failed);
+                        self.settle_searching(row, Found::Failed);
                     }
                     self.next = self.asking.len();
                 }
@@ -267,8 +277,10 @@ impl SearchRun {
             .collect();
         self.next = 0;
         self.failures = 0;
+        // Only the failed rows, so a sibling picked by hand keeps its match.
         let rows: Vec<usize> = (self.asking.iter())
             .flat_map(|&s| self.searches[s].iter().copied())
+            .filter(|&i| matches!(self.found[i], Found::Failed))
             .collect();
         for row in rows {
             self.settle(row, Found::Searching);
@@ -485,9 +497,14 @@ impl App {
             return;
         }
         let playlists = match listed {
-            Ok(playlists) if !playlists.is_empty() => playlists,
-            Ok(_) => return self.import_failed(tr!("there are no playlists in your library")),
+            Ok(playlists) => playlists,
             Err(e) => return self.import_failed(&e),
+        };
+        // Kept open when empty, so a link can still be pasted.
+        let status = if playlists.is_empty() {
+            tr!("Paste a Spotify playlist link")
+        } else {
+            tr!("Pick a playlist to import")
         };
         let items: Vec<ImportItem> = (playlists.iter())
             .map(|playlist| ImportItem {
@@ -499,16 +516,29 @@ impl App {
         let ui = self.ui();
         let global = ui.global::<PlaylistImport>();
         global.set_items(ModelRc::new(VecModel::from(items)));
-        global.set_status(tr!("Pick a playlist to import").into());
+        global.set_status(status.into());
         self.import.borrow_mut().playlists = playlists;
     }
 
-    pub(in crate::app) fn pick_spotify_playlist(self: &Rc<Self>, index: usize) {
-        let Some(SpotifyPlaylist { uri, name, .. }) =
-            self.import.borrow().playlists.get(index).cloned()
-        else {
-            return;
-        };
+    /// A row clicked: Spotify's playlist to read while choosing, else a
+    /// searched song to match by hand.
+    pub(in crate::app) fn pick_import_row(self: &Rc<Self>, index: usize) {
+        let playlist = self.import.borrow().playlists.get(index).cloned();
+        match playlist {
+            Some(playlist) => self.read_spotify_playlist(playlist),
+            None => self.open_import_match(false, index),
+        }
+    }
+
+    /// Imports the Spotify playlist a pasted link names.
+    pub(in crate::app) fn import_spotify_link(self: &Rc<Self>, text: &str) {
+        match SpotifyPlaylist::from_link(text, tr!("Spotify playlist").to_owned()) {
+            Some(playlist) => self.read_spotify_playlist(playlist),
+            None => self.toast(tr!("That isn't a Spotify playlist link")),
+        }
+    }
+
+    fn read_spotify_playlist(self: &Rc<Self>, SpotifyPlaylist { uri, name, .. }: SpotifyPlaylist) {
         let status = tr!("Reading \u{201c}{}\u{201d}\u{2026}", name);
         let generation = self.import_waiting(&status);
         let motion = self.motion.clone();
@@ -622,6 +652,72 @@ impl App {
         }
     }
 
+    /// The open playlist or history import's generation and searches.
+    fn with_import_search<R>(
+        &self,
+        history: bool,
+        f: impl FnOnce(u64, &mut SearchRun) -> R,
+    ) -> Option<R> {
+        if history {
+            return self.with_history_search(f);
+        }
+        let mut import = self.import.borrow_mut();
+        let generation = import.generation;
+        import.run.as_mut().map(|run| f(generation, &mut run.search))
+    }
+
+    /// Opens the song picker on a row of a settled import, to match it by hand.
+    pub(in crate::app) fn open_import_match(self: &Rc<Self>, history: bool, row: usize) {
+        let opened = self.with_import_search(history, |generation, search| {
+            let found = search.found.get(row).filter(|_| search.ready())?;
+            let current = match found {
+                Found::Song(track) => matched_label(&track.title, &track.artist_names()),
+                Found::Missed => tr!("No match").to_owned(),
+                Found::Failed => tr!("Couldn't search").to_owned(),
+                Found::Searching => String::new(),
+            };
+            Some((generation, search.rows[row].track(), current))
+        });
+        let Some((generation, track, current)) = opened.flatten() else {
+            return;
+        };
+        self.open_match_picker(
+            MatchFor::Import {
+                history,
+                generation,
+                row,
+            },
+            &track.title,
+            &track.artist_names(),
+            track.duration,
+            &current,
+            false,
+        );
+    }
+
+    /// Puts a match picked by hand, or none, on the row of the import the
+    /// picker was opened on, if that import is still open.
+    pub(in crate::app) fn import_row_picked(
+        self: &Rc<Self>,
+        history: bool,
+        generation: u64,
+        row: usize,
+        song: Option<Track>,
+    ) {
+        let picked = self.with_import_search(history, |now, search| {
+            let open = now == generation && search.ready() && row < search.rows.len();
+            if open {
+                search.settle(row, song.map_or(Found::Missed, Found::Song));
+            }
+            open
+        });
+        match picked {
+            Some(true) if history => self.ask_history_searches(),
+            Some(true) => self.ask_searches(),
+            _ => {}
+        }
+    }
+
     pub(in crate::app) fn create_import(self: &Rc<Self>, name: &str) {
         let title = name.trim();
         if title.is_empty() {
@@ -719,6 +815,44 @@ mod tests {
             "2 songs will be added\n1 song couldn't be matched.\n\
              Couldn't search for 1 song. YouTube may be busy or you may be offline."
         );
+    }
+
+    #[test]
+    fn a_match_picked_by_hand_outlasts_retry_and_answers() {
+        let song = |id: &str| Track {
+            id: id.into(),
+            ..row("A").track()
+        };
+        let ids = |search: &SearchRun| -> Vec<String> {
+            (search.found.iter())
+                .map(|found| match found {
+                    Found::Song(track) => track.id.clone(),
+                    _ => String::new(),
+                })
+                .collect()
+        };
+        let mut search = SearchRun::new(vec![row("A"), row("A"), row("B")]);
+        search.next = search.asking.len();
+        search.answer(0, Err("busy".into()));
+        search.answer(1, Err("busy".into()));
+        assert_eq!(search.counts, [0, 0, 0, 3]);
+        search.settle(0, Found::Song(song("picked")));
+        search.settle(2, Found::Song(song("pickedB")));
+        assert_eq!(search.counts, [0, 2, 0, 1]);
+        assert!(search.can_retry());
+
+        assert!(search.retry());
+        assert_eq!(
+            search.asking, [0],
+            "a search whose rows are all picked isn't asked"
+        );
+        assert_eq!(ids(&search), ["picked", "", "pickedB"]);
+        assert_eq!(search.counts, [1, 2, 0, 0]);
+        search.next = search.asking.len();
+        search.answer(0, Ok(vec![Some(song("auto")), Some(song("auto"))]));
+        assert_eq!(ids(&search), ["picked", "auto", "pickedB"]);
+        assert_eq!(search.counts, [0, 3, 0, 0]);
+        assert!(!search.can_retry());
     }
 
     fn sample_track() -> Track {

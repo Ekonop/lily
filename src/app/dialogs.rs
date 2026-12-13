@@ -41,6 +41,26 @@ enum FolderTarget {
     RenameFolder(String),
 }
 
+/// What the song picker matches: a file on this PC, or a row of an import.
+#[derive(Clone)]
+pub(in crate::app) enum MatchFor {
+    File(String),
+    Import {
+        history: bool,
+        generation: u64,
+        row: usize,
+    },
+}
+
+/// The picker's note of a song already matched, naming its artist if known.
+pub(in crate::app) fn matched_label(title: &str, artist: &str) -> String {
+    if artist.is_empty() {
+        tr!("Matched to {}", title)
+    } else {
+        tr!("Matched to {} \u{2014} {}", title, artist)
+    }
+}
+
 /// Unfiltered row kept while the folder dialog's search box filters visible entries.
 struct FolderItem {
     id: String,
@@ -68,7 +88,7 @@ pub(super) struct Dialogs {
     versions_track: Option<Track>,
     versions_list: Vec<Track>,
     local_match_gen: u64,
-    local_match_path: Option<String>,
+    local_match_for: Option<MatchFor>,
     local_match_results: Vec<Track>,
     folder_session_gen: u64,
     folder_mode_target: Option<FolderTarget>,
@@ -644,12 +664,7 @@ impl App {
             let state = self.state.borrow();
             match state.local_matches.get(&track.id) {
                 Some(MatchOverride::Matched(matched)) => {
-                    let label = if matched.artist.is_empty() {
-                        tr!("Matched to {}", matched.title)
-                    } else {
-                        tr!("Matched to {} \u{2014} {}", matched.title, matched.artist)
-                    };
-                    (true, label)
+                    (true, matched_label(&matched.title, &matched.artist))
                 }
                 Some(MatchOverride::Unmatched) => {
                     (true, tr!("Marked as no YouTube match").to_owned())
@@ -658,24 +673,49 @@ impl App {
             }
         };
         let artists = track.artist_names();
-        let (file_title, query) = if artists.is_empty() {
-            (track.title.clone(), track.title.clone())
+        self.open_match_picker(
+            MatchFor::File(track.id.clone()),
+            &track.title,
+            &artists,
+            None,
+            &current_match,
+            has_override,
+        );
+    }
+
+    /// Opens the song picker for `target` on a song's title, artists and
+    /// length, searching for it at once.
+    pub(in crate::app) fn open_match_picker(
+        self: &Rc<Self>,
+        target: MatchFor,
+        title: &str,
+        artists: &str,
+        duration: Option<u32>,
+        current_match: &str,
+        has_override: bool,
+    ) {
+        let (mut file_title, query) = if artists.is_empty() {
+            (title.to_owned(), title.to_owned())
         } else {
             (
-                format!("{} \u{2014} {artists}", track.title),
-                format!("{} {artists}", track.title),
+                format!("{title} \u{2014} {artists}"),
+                format!("{title} {artists}"),
             )
         };
+        if let Some(seconds) = duration {
+            file_title.push_str(" \u{00b7} ");
+            file_title.push_str(&api::format_duration(seconds));
+        }
         {
             let mut dialogs = self.dialogs.borrow_mut();
-            dialogs.local_match_path = Some(track.id.clone());
+            dialogs.local_match_for = Some(target);
             dialogs.local_match_results.clear();
         }
 
         let ui = self.ui();
         let dialog = ui.global::<LocalMatchState>();
         dialog.set_file_title(s(&file_title));
-        dialog.set_current_match(s(&current_match));
+        dialog.set_current_match(s(current_match));
         dialog.set_has_override(has_override);
         dialog.set_query(s(&query));
         dialog.set_error(SharedString::new());
@@ -756,16 +796,30 @@ impl App {
         );
     }
 
+    /// The file being matched; for an import's row, settles it with `song`
+    /// (None for no match) and closes the picker instead.
+    fn matching_file(self: &Rc<Self>, song: Option<&Track>) -> Option<String> {
+        let target = self.dialogs.borrow().local_match_for.clone()?;
+        match target {
+            MatchFor::File(path) => Some(path),
+            MatchFor::Import {
+                history,
+                generation,
+                row,
+            } => {
+                self.close_local_match();
+                self.import_row_picked(history, generation, row, song.cloned());
+                None
+            }
+        }
+    }
+
     pub(in crate::app) fn pick_local_match(self: &Rc<Self>, index: usize) {
-        let (path, picked) = {
-            let dialogs = self.dialogs.borrow();
-            let Some(path) = dialogs.local_match_path.clone() else {
-                return;
-            };
-            let Some(picked) = dialogs.local_match_results.get(index).cloned() else {
-                return;
-            };
-            (path, picked)
+        let Some(picked) = self.dialogs.borrow().local_match_results.get(index).cloned() else {
+            return;
+        };
+        let Some(path) = self.matching_file(Some(&picked)) else {
+            return;
         };
         let matched = ManualMatch {
             video_id: picked.id.clone(),
@@ -781,7 +835,7 @@ impl App {
     }
 
     pub(in crate::app) fn mark_local_unmatched(self: &Rc<Self>) {
-        let Some(path) = self.dialogs.borrow().local_match_path.clone() else {
+        let Some(path) = self.matching_file(None) else {
             return;
         };
         let (changed, stale) = self.update_local_match(path, |m, p| m.set_unmatched(p));
@@ -789,7 +843,7 @@ impl App {
     }
 
     pub(in crate::app) fn clear_local_match_override(self: &Rc<Self>) {
-        let Some(path) = self.dialogs.borrow().local_match_path.clone() else {
+        let Some(MatchFor::File(path)) = self.dialogs.borrow().local_match_for.clone() else {
             return;
         };
         let (changed, stale) = self.update_local_match(path, |m, p| m.clear(&p));
@@ -835,7 +889,7 @@ impl App {
         {
             let mut dialogs = self.dialogs.borrow_mut();
             dialogs.local_match_gen = dialogs.local_match_gen.wrapping_add(1);
-            dialogs.local_match_path = None;
+            dialogs.local_match_for = None;
             dialogs.local_match_results.clear();
         }
         let ui = self.ui();

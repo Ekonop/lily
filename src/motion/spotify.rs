@@ -74,6 +74,35 @@ pub struct SpotifyPlaylist {
     pub count: Option<u64>,
 }
 
+impl SpotifyPlaylist {
+    /// A pasted open.spotify.com link or spotify: URI, read here so only the ID
+    /// goes out; spotify.link short links stay refused, as resolving one needs another host.
+    pub fn from_link(text: &str, name: String) -> Option<Self> {
+        let text = text.trim();
+        let id = match text.strip_prefix("spotify:playlist:") {
+            Some(id) => id.to_owned(),
+            None => {
+                let url = Url::parse(text).ok()?;
+                if url.scheme() != "https" || url.host_str() != Some("open.spotify.com") {
+                    return None;
+                }
+                let mut path = url.path_segments()?.filter(|s| !s.is_empty()).peekable();
+                path.next_if(|s| s.starts_with("intl-"));
+                match (path.next(), path.next(), path.next()) {
+                    (Some("playlist"), Some(id), None) => id.to_owned(),
+                    _ => return None,
+                }
+            }
+        };
+        let valid = id.len() == 22 && id.bytes().all(|b| b.is_ascii_alphanumeric());
+        valid.then(|| Self {
+            uri: format!("spotify:playlist:{id}"),
+            name,
+            count: None,
+        })
+    }
+}
+
 /// How many entries a page held, and Spotify's count of them all, as
 /// entries that aren't songs are passed over.
 struct Page<T> {
@@ -1192,6 +1221,50 @@ fn canvases(response: &[u8]) -> Option<HashMap<String, Url>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_only_playlist_links() {
+        const ID: &str = "37i9dQZF1DXcBWIGoYBM5M";
+        let uri = |link: &str| Some(SpotifyPlaylist::from_link(link, String::new())?.uri);
+        for good in [
+            format!("https://open.spotify.com/playlist/{ID}"),
+            format!("https://open.spotify.com/playlist/{ID}?si=a1b2c3d4e5f6"),
+            format!("https://open.spotify.com/intl-de/playlist/{ID}?si=x"),
+            format!("spotify:playlist:{ID}"),
+            format!("  \n https://open.spotify.com/playlist/{ID}\t "),
+        ] {
+            assert_eq!(
+                uri(&good),
+                Some(format!("spotify:playlist:{ID}")),
+                "{good}"
+            );
+        }
+        let short = &ID[..21];
+        for bad in [
+            format!("https://open.spotify.com/album/{ID}"),
+            format!("https://open.spotify.com/track/{ID}"),
+            format!("https://open.spotify.com/playlist/{short}"),
+            format!("https://open.spotify.com/playlist/{ID}A"),
+            format!("spotify:playlist:{short}"),
+            format!("https://example.com/playlist/{ID}"),
+            format!("https://open.spotify.com.example.com/playlist/{ID}"),
+            format!("http://open.spotify.com/playlist/{ID}"),
+            "https://spotify.link/AbCdEfGhIjK".into(),
+            format!("spotify:album:{ID}"),
+            "https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5-".into(),
+            String::new(),
+        ] {
+            assert_eq!(uri(&bad), None, "{bad}");
+        }
+        assert_eq!(
+            SpotifyPlaylist::from_link(&format!("spotify:playlist:{ID}"), "Shared".into()),
+            Some(SpotifyPlaylist {
+                uri: format!("spotify:playlist:{ID}"),
+                name: "Shared".into(),
+                count: None,
+            })
+        );
+    }
 
     // Codes
 

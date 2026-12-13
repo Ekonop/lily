@@ -344,7 +344,17 @@ impl App {
         self.ask_history_searches();
     }
 
-    fn ask_history_searches(self: &Rc<Self>) {
+    /// The open history import's generation and searches.
+    pub(in crate::app::library) fn with_history_search<R>(
+        &self,
+        f: impl FnOnce(u64, &mut SearchRun) -> R,
+    ) -> Option<R> {
+        let mut state = self.history_import.borrow_mut();
+        let generation = state.generation.load(Ordering::Acquire);
+        state.run.as_mut().map(|run| f(generation, &mut run.search))
+    }
+
+    pub(in crate::app::library) fn ask_history_searches(self: &Rc<Self>) {
         let mut state = self.history_import.borrow_mut();
         let generation = state.generation.load(Ordering::Acquire);
         let Some(run) = state.run.as_mut() else {

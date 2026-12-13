@@ -48,7 +48,8 @@ fn push_cell(out: &mut Vec<u8>, cell: &str, text: bool) {
     if quoted {
         out.push(b'"');
     }
-    if text && cell.starts_with(['=', '+', '-', '@', '\t', '\r']) {
+    // One already apostrophed gets another, so import's stripping gives it back whole.
+    if text && (starts_formula(cell) || cell.strip_prefix('\'').is_some_and(starts_formula)) {
         out.push(b'\'');
     }
     for &b in cell.as_bytes() {
@@ -60,6 +61,11 @@ fn push_cell(out: &mut Vec<u8>, cell: &str, text: bool) {
     if quoted {
         out.push(b'"');
     }
+}
+
+/// Whether a spreadsheet would run the cell as a formula.
+pub(super) fn starts_formula(cell: &str) -> bool {
+    cell.starts_with(['=', '+', '-', '@', '\t', '\r'])
 }
 
 /// A list of songs, durations in seconds, serialised straight from `tracks`.
@@ -212,6 +218,15 @@ mod tests {
             cell, b"\"'\rx\"",
             "a leading return is both quoted and defused"
         );
+        for (text, written) in [
+            ("'=x", "''=x"),
+            ("'Til Tuesday", "'Til Tuesday"),
+            ("Plain", "Plain"),
+        ] {
+            cell.clear();
+            push_cell(&mut cell, text, true);
+            assert_eq!(cell, written.as_bytes());
+        }
     }
 
     #[test]

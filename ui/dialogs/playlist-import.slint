@@ -25,7 +25,10 @@ export global PlaylistImport {
     in property <bool> can-retry;
     /// Waiting on Spotify: any items are its playlists, one to be picked.
     in property <bool> choosing;
+    /// A row clicked: Spotify's playlist to read, or a searched song to match by hand.
     callback pick(index: int);
+    /// Imports the Spotify playlist a pasted link names.
+    callback open-link(link: string);
     callback retry();
     callback create(name: string);
     /// Ends the import, its searches too.
@@ -48,6 +51,23 @@ export component ImportDialog inherits Dialog {
         placeholder-text: @tr("Name");
     }
 
+    if PlaylistImport.choosing: HorizontalLayout {
+        spacing: 10px;
+        link := LineEdit {
+            horizontal-stretch: 1;
+            placeholder-text: @tr("Spotify playlist link");
+            accessible-label: @tr("Spotify playlist link");
+            accepted(text) => { PlaylistImport.open-link(text); }
+        }
+
+        PillButton {
+            y: (parent.height - self.height) / 2;
+            text: @tr("Import");
+            small: true;
+            clicked => { PlaylistImport.open-link(link.text); }
+        }
+    }
+
     Text {
         text: PlaylistImport.status;
         wrap: word-wrap;
@@ -63,8 +83,12 @@ export component ImportDialog inherits Dialog {
             border-radius: 8px;
             background: touch.enabled && touch.has-hover ? Theme.hover : transparent;
             touch := TouchArea {
-                enabled: PlaylistImport.choosing;
+                enabled: PlaylistImport.choosing || PlaylistImport.done;
                 mouse-cursor: self.enabled ? pointer : default;
+                accessible-role: button;
+                accessible-label: item.title;
+                accessible-description: PlaylistImport.choosing ? "" : @tr("Choose the match");
+                accessible-action-default => { PlaylistImport.pick(index); }
                 clicked => { PlaylistImport.pick(index); }
             }
 

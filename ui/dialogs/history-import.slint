@@ -23,6 +23,8 @@ export global HistoryImport {
     callback pick-files();
     callback fetch-lastfm(user: string);
     callback retry();
+    /// Opens the song picker on a searched row.
+    callback choose-match(index: int);
     callback add();
     callback back();
     callback close();
@@ -167,9 +169,21 @@ export component HistoryImportDialog inherits Dialog {
 
         songs := ListView {
             height: min(320px, HistoryImport.items.length * root.row-height);
-            for item in HistoryImport.items: Rectangle {
+            for item[index] in HistoryImport.items: Rectangle {
                 width: songs.visible-width;
                 height: root.row-height;
+                border-radius: 8px;
+                background: touch.enabled && touch.has-hover ? Theme.hover : transparent;
+                touch := TouchArea {
+                    enabled: HistoryImport.done;
+                    mouse-cursor: self.enabled ? pointer : default;
+                    accessible-role: button;
+                    accessible-label: item.title;
+                    accessible-description: @tr("Choose the match");
+                    accessible-action-default => { HistoryImport.choose-match(index); }
+                    clicked => { HistoryImport.choose-match(index); }
+                }
+
                 HorizontalLayout {
                     padding-left: 12px;
                     padding-right: 12px;

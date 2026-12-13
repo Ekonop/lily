@@ -334,7 +334,9 @@ impl App {
         on!(share.on_closed, |app| app.lyric_share_closed());
         let import = ui.global::<PlaylistImport>();
         on!(import.on_pick, |app, index| app
-            .pick_spotify_playlist(index as usize));
+            .pick_import_row(index as usize));
+        on!(import.on_open_link, |app, link| app
+            .import_spotify_link(&link));
         on!(import.on_retry, |app| app.retry_import());
         on!(import.on_create, |app, name| app.create_import(&name));
         on!(import.on_close, |app| app.close_import());
@@ -361,6 +363,8 @@ impl App {
         on!(history_import.on_fetch_lastfm, |app, user| app
             .fetch_lastfm_history(&user));
         on!(history_import.on_retry, |app| app.retry_history_import());
+        on!(history_import.on_choose_match, |app, index| app
+            .open_import_match(true, index as usize));
         on!(history_import.on_add, |app| app.confirm_history_import());
         on!(history_import.on_back, |app| app.reset_history_import());
         on!(history_import.on_close, |app| app.close_history_import());

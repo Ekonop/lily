@@ -7,7 +7,7 @@ use std::{borrow::Cow, collections::HashMap, fs::File, io::Read, path::Path};
 use crate::{http::percent_decode, i18n::tr, launch::Link};
 
 use super::{
-    ArtistRef, Result, Track, is_video_id,
+    ArtistRef, Result, Track, export::starts_formula, is_video_id,
     lyrics::matching::{all_artists, same_album, same_edition, same_name, same_song},
     parse::seconds,
 };
@@ -383,23 +383,54 @@ impl Columns {
             .map(|ms| ms / 1000.0)
             .or_else(|| seconds(field(self.clock)).map(f64::from));
         ImportRow::checked(
-            field(self.title).to_owned(),
+            undefused(field(self.title)).to_owned(),
             // Exportify escapes commas within names.
-            field(self.artist).replace("\\,", ","),
-            field(self.album).to_owned(),
+            undefused(field(self.artist)).replace("\\,", ","),
+            undefused(field(self.album)).to_owned(),
             duration,
             video_id,
         )
     }
 }
 
-/// Hands `take` each record of comma-separated `data`, read tolerantly, until
-/// it answers false; false should a record be wider than `MAX_FIELDS`.
+/// A text cell without the apostrophe export puts before a formula, so
+/// "'Til Tuesday" stays as it is.
+fn undefused(cell: &str) -> &str {
+    match cell.strip_prefix('\'') {
+        Some(rest)
+            if starts_formula(rest) || rest.strip_prefix('\'').is_some_and(starts_formula) =>
+        {
+            rest.trim()
+        }
+        _ => cell,
+    }
+}
+
+/// The separator of the header line: a semicolon when it has more of them
+/// than commas outside quotes, as decimal-comma spreadsheets save.
+fn separator(data: &[u8]) -> u8 {
+    let (mut quoted, mut commas, mut semicolons) = (false, 0usize, 0usize);
+    for &b in data {
+        match b {
+            b'"' => quoted = !quoted,
+            _ if quoted => {}
+            b',' => commas += 1,
+            b';' => semicolons += 1,
+            b'\r' | b'\n' => break,
+            _ => {}
+        }
+    }
+    if semicolons > commas { b';' } else { b',' }
+}
+
+/// Hands `take` each record of comma- or semicolon-separated `data`, read
+/// tolerantly, until it answers false; false should a record be wider than `MAX_FIELDS`.
 fn each_record(data: &[u8], mut take: impl FnMut(&[String]) -> bool) -> bool {
     if let Some(text) = utf16(data) {
         return each_record(text.as_bytes(), take);
     }
     let data = data.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(data);
+    let sep = separator(data);
     let mut record: Vec<String> = Vec::new();
     let mut field = Vec::new();
     let mut quoted = false;
@@ -422,7 +453,7 @@ fn each_record(data: &[u8], mut take: impl FnMut(&[String]) -> bool) -> bool {
         }
         match byte {
             b'"' if field.is_empty() => quoted = true,
-            b',' => {
+            b if b == sep => {
                 if record.len() + 1 >= MAX_FIELDS {
                     return false;
                 }
@@ -590,6 +621,8 @@ mod tests {
         no_len.duration = None;
         let mut defused = song("-CmadmM5cOk", "=SUM(1,2)", &["-minus"], "", 180);
         defused.album = None;
+        let mut quoted = song("kJQP7kiw5Fk", "'=quoted", &["'Til Tuesday"], "", 200);
+        quoted.album = None;
         let tracks = [
             song(
                 "dQw4w9WgXcQ",
@@ -600,6 +633,7 @@ mod tests {
             ),
             no_len,
             defused,
+            quoted,
         ];
 
         let mut csv_out = Vec::new();
@@ -624,11 +658,18 @@ mod tests {
                     video_id: Some("abcdefghijk".into()),
                 },
                 ImportRow {
-                    title: "'=SUM(1,2)".into(),
-                    artist: "'-minus".into(),
+                    title: "=SUM(1,2)".into(),
+                    artist: "-minus".into(),
                     album: String::new(),
                     duration: Some(180.0),
                     video_id: Some("-CmadmM5cOk".into()),
+                },
+                ImportRow {
+                    title: "'=quoted".into(),
+                    artist: "'Til Tuesday".into(),
+                    album: String::new(),
+                    duration: Some(200.0),
+                    video_id: Some("kJQP7kiw5Fk".into()),
                 },
             ]
         );
@@ -661,7 +702,36 @@ mod tests {
                     duration: Some(180.0),
                     video_id: Some("-CmadmM5cOk".into()),
                 },
+                ImportRow {
+                    title: "'=quoted".into(),
+                    artist: "'Til Tuesday".into(),
+                    album: String::new(),
+                    duration: Some(200.0),
+                    video_id: Some("kJQP7kiw5Fk".into()),
+                },
             ]
+        );
+    }
+
+    #[test]
+    fn reads_semicolon_files_by_their_header() {
+        assert_eq!(
+            records(b"Title;\"Art;ist\";Duration\n\"a; b\";\"c, d\";3,5\n"),
+            [vec!["Title", "Art;ist", "Duration"], vec!["a; b", "c, d", "3,5"]]
+        );
+        assert_eq!(
+            records(b"\"a;b;c\",d\ne;f,g\n"),
+            [vec!["a;b;c", "d"], vec!["e;f", "g"]]
+        );
+        let (read, _) = rows(b"\xEF\xBB\xBFTitle;Artist;Duration\r\n\"Song, Live\";Band;3:45\r\n");
+        assert_eq!(
+            read,
+            [ImportRow {
+                title: "Song, Live".into(),
+                artist: "Band".into(),
+                duration: Some(225.0),
+                ..Default::default()
+            }]
         );
     }
 
