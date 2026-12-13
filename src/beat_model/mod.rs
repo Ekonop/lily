@@ -218,13 +218,10 @@ fn remove_in(dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Maps Windows disk-full errors so the UI can tell the user directly.
-fn is_no_room(err: &io::Error) -> bool {
-    err.kind() == io::ErrorKind::StorageFull || matches!(err.raw_os_error(), Some(39 | 112))
-}
-
+/// Disk full gets its own error so the UI can tell the user directly; std maps
+/// Win32 112 and 39 to `StorageFull`.
 fn map_io_err(err: io::Error) -> InstallError {
-    if is_no_room(&err) {
+    if err.kind() == io::ErrorKind::StorageFull {
         InstallError::NoRoom
     } else {
         InstallError::Network(err.to_string())
@@ -665,13 +662,6 @@ mod tests {
         assert!(!dir.exists());
         // Removing an already-absent folder is a no-op.
         remove_in(&dir).unwrap();
-    }
-
-    #[test]
-    fn maps_windows_disk_full_errors_to_no_room() {
-        assert!(is_no_room(&io::Error::from_raw_os_error(112)));
-        assert!(is_no_room(&io::Error::from_raw_os_error(39)));
-        assert!(!is_no_room(&io::Error::from_raw_os_error(5)));
     }
 
     #[test]

@@ -4,6 +4,7 @@
 use std::{
     cell::RefCell,
     collections::HashMap,
+    fmt, io,
     path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, SystemTime},
@@ -13,11 +14,84 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     api::{Lyrics, Track},
-    audio::{self, Refresh, Source},
+    audio::{self, FetchFileError, Refresh, Source},
     audio_cache::AudioCache,
+    i18n::tr,
     settings,
     streams::{ResolvedStream, sabr::Cancel},
 };
+
+/// Why a download failed: offline and disk full pause the queue, the rest
+/// show a short reason on the Downloads page.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DownloadError {
+    Offline,
+    StorageFull,
+    Refused,
+    NoAudio,
+    Damaged,
+    Unavailable,
+    NeedsSignIn,
+    Cancelled,
+    Other(String),
+}
+
+impl DownloadError {
+    /// Translated as asked, so a language change shows at once.
+    pub fn short_reason(&self) -> &'static str {
+        match self {
+            Self::Refused => tr!("Refused by YouTube"),
+            Self::NoAudio => tr!("YouTube sent no audio"),
+            Self::Damaged => tr!("Damaged file"),
+            Self::Unavailable => tr!("Not available"),
+            Self::NeedsSignIn => tr!("Needs sign-in"),
+            Self::Offline => tr!("Offline"),
+            Self::StorageFull => tr!("Not enough space"),
+            Self::Cancelled | Self::Other(_) => tr!("Something went wrong"),
+        }
+    }
+}
+
+impl fmt::Display for DownloadError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Offline => f.write_str("offline"),
+            Self::StorageFull => f.write_str("not enough disk space"),
+            Self::Refused => f.write_str("refused by YouTube"),
+            Self::NoAudio => f.write_str("YouTube sent no audio"),
+            Self::Damaged => f.write_str("damaged file"),
+            Self::Unavailable => f.write_str("not available"),
+            Self::NeedsSignIn => f.write_str("needs sign-in"),
+            Self::Cancelled => f.write_str("download cancelled"),
+            Self::Other(msg) => f.write_str(msg),
+        }
+    }
+}
+
+impl std::error::Error for DownloadError {}
+
+// std maps Win32 112 and 39 to StorageFull
+fn io_download_error(e: io::Error) -> DownloadError {
+    if e.kind() == io::ErrorKind::StorageFull {
+        DownloadError::StorageFull
+    } else {
+        DownloadError::Other(format!("couldn't save it: {e}"))
+    }
+}
+
+impl From<FetchFileError> for DownloadError {
+    fn from(err: FetchFileError) -> Self {
+        match err {
+            FetchFileError::Io(e) => io_download_error(e),
+            FetchFileError::Cancelled => Self::Cancelled,
+            FetchFileError::Offline(_) => Self::Offline,
+            FetchFileError::Refused(_) => Self::Refused,
+            FetchFileError::NoAudio(_) => Self::NoAudio,
+            FetchFileError::Damaged(_) => Self::Damaged,
+            FetchFileError::Other(msg) => Self::Other(msg),
+        }
+    }
+}
 
 thread_local! {
     /// Each saved cover by the thumbnail it was saved from, so artwork shows
@@ -32,6 +106,11 @@ pub fn cover(url: &str) -> Option<PathBuf> {
 
 fn dir() -> PathBuf {
     settings::data_dir().join("downloads")
+}
+
+/// Whether `path` is a download, which stats name as the song's source.
+pub fn owns(path: &Path) -> bool {
+    path.file_name().is_some() && path.parent() == Some(dir().as_path())
 }
 
 fn index_path() -> PathBuf {
@@ -153,15 +232,20 @@ impl Saved {
         source: Source,
         refresh: Refresh,
         cancel: Arc<Cancel>,
-    ) -> Result<Self, String> {
+    ) -> Result<Self, DownloadError> {
+        if cancel.is_cancelled() {
+            return Err(DownloadError::Cancelled);
+        }
         if !crate::api::is_video_id(&track.id) {
-            return Err("not a YouTube song".into());
+            return Err(DownloadError::Unavailable);
         }
         let base = dir();
-        let saving = |e: std::io::Error| format!("couldn't save it: {e}");
-        std::fs::create_dir_all(&base).map_err(saving)?;
+        std::fs::create_dir_all(&base).map_err(io_download_error)?;
         // First, so the audio lands just before the index can hold it.
         let cover = track.large_thumb().and_then(|url| fetch_cover(&url));
+        if cancel.is_cancelled() {
+            return Err(DownloadError::Cancelled);
+        }
         let cache = AudioCache::default();
         let audio = audio_path_in(&base, &track.id, &stream.mime);
         let moved = cache.holding(&track.id, &stream).is_some_and(|from| {
@@ -176,11 +260,14 @@ impl Saved {
                     Ok(()) => Ok(()),
                     Err(e) => {
                         fetch_err = Some(e);
-                        Err(std::io::Error::other("download failed"))
+                        Err(io::Error::other("download failed"))
                     }
                 };
-            if let Err(io_err) = settings::write_atomic_parts(&audio, write) {
-                return Err(fetch_err.unwrap_or_else(|| saving(io_err)));
+            if let Err(err) = settings::write_atomic_parts(&audio, write) {
+                return Err(match fetch_err {
+                    Some(e) => DownloadError::from(e),
+                    None => io_download_error(err),
+                });
             }
         }
         // Without its cover it still plays, with the cover online.
@@ -290,6 +377,10 @@ impl Downloads {
         self.songs.contains_key(id)
     }
 
+    pub fn track(&self, id: &str) -> Option<Track> {
+        self.songs.get(id).map(|s| s.track.clone())
+    }
+
     /// The stream to play `id` from, or `None` should it not be downloaded,
     /// or its file have gone.
     pub fn stream(&self, id: &str) -> Option<ResolvedStream> {
@@ -341,6 +432,23 @@ impl Downloads {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn owns_matches_only_files_inside_the_downloads_folder() {
+        let base = dir();
+        assert!(owns(&base.join("dQw4w9WgXcQ.webm")));
+        assert!(owns(&base.join("dQw4w9WgXcQ.m4a")));
+        assert!(!owns(&base));
+        assert!(!owns(&base.join(".")));
+        assert!(!owns(&base.join("..")));
+        assert!(!owns(&base.join("nested").join("dQw4w9WgXcQ.webm")));
+        assert!(!owns(
+            &base.with_file_name("audio_cache").join("dQw4w9WgXcQ.webm")
+        ));
+        assert!(!owns(&base.with_file_name("downloads.json")));
+        assert!(!owns(Path::new("dQw4w9WgXcQ.webm")));
+        assert!(!owns(Path::new("")));
+    }
 
     #[test]
     fn adopt_moves_cached_audio_and_falls_back_cleanly_on_error() {
@@ -406,5 +514,41 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn win32_disk_full_codes_pause_as_storage_full() {
+        for code in [112, 39] {
+            assert_eq!(
+                DownloadError::from(FetchFileError::Io(io::Error::from_raw_os_error(code))),
+                DownloadError::StorageFull
+            );
+        }
+        assert!(matches!(
+            DownloadError::from(FetchFileError::Io(io::Error::from_raw_os_error(5))),
+            DownloadError::Other(_)
+        ));
+    }
+
+    #[test]
+    fn track_returns_cloned_track_when_present() {
+        let mut downloads = Downloads::default();
+        assert!(downloads.track("dQw4w9WgXcQ").is_none());
+
+        downloads.insert(Saved {
+            track: Track {
+                id: "dQw4w9WgXcQ".into(),
+                title: "Offline Hit".into(),
+                ..Default::default()
+            },
+            stream: ResolvedStream::default(),
+            added: SystemTime::now(),
+            cover: false,
+        });
+
+        let found = downloads.track("dQw4w9WgXcQ").expect("returns saved track");
+        assert_eq!(found.id, "dQw4w9WgXcQ");
+        assert_eq!(found.title, "Offline Hit");
+        assert!(downloads.track("other123456").is_none());
     }
 }

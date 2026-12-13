@@ -2,31 +2,43 @@
 //! folders they add.
 
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet, hash_map::Entry},
     path::{Path, PathBuf},
     rc::Rc,
     sync::{Arc, Mutex, PoisonError},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
-use slint::{ComponentHandle, Model, SharedString};
+use slint::{ComponentHandle, Model, SharedString, VecModel};
 
-use crate::app::{App, State, browse::page::track_list_page, playback::premium_state::PREMIUM_NO};
+use crate::app::{
+    App, State,
+    browse::{items::download_status, page::track_list_page},
+    playback::premium_state::PREMIUM_NO,
+    state::FailedDownload,
+};
 use crate::{
-    Api as ApiGlobal, PageHeaderState, RowKind,
+    Api as ApiGlobal, PageHeaderState, RowItem, RowKind, TrackItem,
     api::{self, Header, Page, QueueMode, Route, Section, Track},
     audio::Normalise,
     audio_cache::AudioCache,
-    downloads::Saved,
+    downloads::{DownloadError, Saved},
     i18n::{tr, trn},
     local::{self, cache::LocalCache},
-    platform::file_dialog::Pick,
+    platform::{
+        file_dialog::Pick,
+        network::{self, Online},
+    },
     settings::Quality,
     streams::{self, ResolvedStream, sabr::Cancel},
 };
 
 /// How long a song waits on its own FLAC file before it streams.
 const OWN_FLAC_WAIT: Duration = Duration::from_secs(2);
+/// The first rest before downloads try again while Windows says online, doubling each time.
+const DOWNLOAD_RETRY_REST: Duration = Duration::from_secs(60);
+/// Timed retries before only the user or Windows coming back online starts them again.
+const DOWNLOAD_RETRIES: u32 = 4;
 
 /// Reads the folders' music, saving what changed, with the library's
 /// revision. The folders are read once locked, so a scan waiting behind
@@ -41,21 +53,25 @@ fn scan_library(library: &Mutex<Option<local::Library>>) -> (Vec<Track>, u64) {
     (tracks, library.revision())
 }
 
-/// Builds the Downloads page from permanent downloads plus heard songs still in the audio cache,
-/// with a header alone while a `batching` download has yet to finish one.
+/// Downloads: the songs downloaded, those that failed, then cached songs heard lately.
 pub(super) fn downloads_page<'a>(
     downloaded: Vec<Track>,
+    failed: Vec<Track>,
     heard: impl IntoIterator<Item = &'a Track>,
     cached_ids: &HashSet<String>,
     batching: bool,
 ) -> Option<Page> {
     let held: HashSet<&str> = downloaded.iter().map(|t| t.id.as_str()).collect();
+    let failed: Vec<Track> = failed
+        .into_iter()
+        .filter(|t| !held.contains(t.id.as_str()))
+        .collect();
     let saved_while_playing: Vec<Track> = heard
         .into_iter()
         .filter(|t| cached_ids.contains(&t.id) && !held.contains(t.id.as_str()))
         .cloned()
         .collect();
-    if !batching && downloaded.is_empty() && saved_while_playing.is_empty() {
+    if !batching && downloaded.is_empty() && failed.is_empty() && saved_while_playing.is_empty() {
         return None;
     }
     let meta = if downloaded.is_empty() {
@@ -63,11 +79,19 @@ pub(super) fn downloads_page<'a>(
     } else {
         api::songs(downloaded.len() as u64)
     };
-    let mut sections = Vec::with_capacity(2);
+    let mut sections = Vec::with_capacity(3);
     if !downloaded.is_empty() {
         sections.push(Section::Tracks {
             title: String::new(),
             tracks: downloaded,
+            mode: QueueMode::Section,
+            numbered: false,
+        });
+    }
+    if !failed.is_empty() {
+        sections.push(Section::Tracks {
+            title: tr!("Couldn't download").to_owned(),
+            tracks: failed,
             mode: QueueMode::Section,
             numbered: false,
         });
@@ -90,6 +114,199 @@ pub(super) fn downloads_page<'a>(
         sections,
         ..Default::default()
     })
+}
+
+/// Keeps where it first failed in the list, and shows it again should it have been cleared.
+fn record_download_failure(
+    failed: &mut HashMap<String, FailedDownload>,
+    track: Track,
+    error: DownloadError,
+) {
+    match failed.entry(track.id.clone()) {
+        Entry::Occupied(mut held) => {
+            let held = held.get_mut();
+            held.track = track;
+            held.error = error;
+            held.cleared = false;
+        }
+        Entry::Vacant(slot) => {
+            slot.insert(FailedDownload {
+                track,
+                error,
+                at: Instant::now(),
+                cleared: false,
+            });
+        }
+    }
+}
+
+fn clear_failure(failed: &mut HashMap<String, FailedDownload>, id: &str) -> bool {
+    failed
+        .get_mut(id)
+        .is_some_and(|f| !std::mem::replace(&mut f.cleared, true))
+}
+
+/// The failed songs `keep` picks, in the order they first failed.
+fn failed_tracks(
+    failed: &HashMap<String, FailedDownload>,
+    keep: impl Fn(&FailedDownload) -> bool,
+) -> Vec<Track> {
+    let mut picked: Vec<&FailedDownload> = failed.values().filter(|f| keep(f)).collect();
+    picked.sort_unstable_by(|a, b| (a.at, &a.track.id).cmp(&(b.at, &b.track.id)));
+    picked.into_iter().map(|f| f.track.clone()).collect()
+}
+
+fn visible_failed_downloads(state: &State) -> Vec<Track> {
+    failed_tracks(&state.download_failed, |f| {
+        !f.cleared && !state.downloads.contains(&f.track.id)
+    })
+}
+
+/// An album or playlist whose missing songs all failed, with none still queued.
+fn is_download_incomplete(
+    route: &Route,
+    tracks: &[Track],
+    is_downloaded: impl Fn(&str) -> bool,
+    is_failed: impl Fn(&str) -> bool,
+    is_queued: impl Fn(&str) -> bool,
+) -> bool {
+    if tracks.is_empty() || !matches!(route, Route::Album(_) | Route::Playlist(_)) {
+        return false;
+    }
+    let mut all_downloaded = true;
+    let mut any_failed = false;
+    for track in tracks {
+        if is_downloaded(&track.id) {
+            continue;
+        }
+        all_downloaded = false;
+        if is_queued(&track.id) {
+            return false;
+        }
+        if is_failed(&track.id) {
+            any_failed = true;
+        } else {
+            return false;
+        }
+    }
+    !all_downloaded && any_failed
+}
+
+pub(in crate::app) fn page_download_incomplete(
+    state: &State,
+    route: &Route,
+    tracks: &[Track],
+) -> bool {
+    is_download_incomplete(
+        route,
+        tracks,
+        |id| state.downloads.contains(id),
+        |id| state.download_failed_contains(id),
+        |id| state.download_queue.iter().any(|queued| queued.id == id),
+    )
+}
+
+/// The ID names a file in the cache, so only a video ID, and never the song playing.
+fn can_remove_saved(id: &str, is_current: bool) -> bool {
+    !is_current && api::is_video_id(id)
+}
+
+/// Waits for Windows to say the internet is back, or `rest` should that come
+/// first; true when Windows said so.
+async fn wait_downloads_online(
+    online: Option<impl Future<Output = ()>>,
+    rest: Option<Duration>,
+) -> bool {
+    match (online, rest) {
+        (Some(back), Some(rest)) => tokio::time::timeout(rest, back).await.is_ok(),
+        (Some(back), None) => {
+            back.await;
+            true
+        }
+        (None, Some(rest)) => {
+            tokio::time::sleep(rest).await;
+            false
+        }
+        (None, None) => std::future::pending().await,
+    }
+}
+
+/// The rest before timed retry `tries`, or none once they've run out.
+fn download_retry_rest(tries: u32) -> Option<Duration> {
+    (tries < DOWNLOAD_RETRIES).then(|| DOWNLOAD_RETRY_REST * 2u32.pow(tries))
+}
+
+fn update_track_download_state(
+    track: &mut TrackItem,
+    downloaded: bool,
+    download_failed: bool,
+    download_error: Option<&str>,
+) -> bool {
+    let expected_error = download_error.unwrap_or("");
+    let dl_changed = std::mem::replace(&mut track.downloaded, downloaded) != downloaded;
+    let failed_changed =
+        std::mem::replace(&mut track.download_failed, download_failed) != download_failed;
+    let err_changed = if track.download_error.as_str() != expected_error {
+        track.download_error = expected_error.into();
+        true
+    } else {
+        false
+    };
+    dl_changed || failed_changed || err_changed
+}
+
+/// Brings each row's download flags up to date; only Downloads' failed list shows why.
+fn sync_rows_downloaded_with<'a>(
+    rows: &VecModel<RowItem>,
+    downloads_route: bool,
+    is_downloaded: impl Fn(&str) -> bool,
+    status: impl Fn(&str, bool) -> (bool, Option<&'a str>),
+) {
+    let sync_track = |track: &mut TrackItem, show_error: bool| {
+        let downloaded = is_downloaded(&track.id);
+        let (failed, error) = status(&track.id, show_error);
+        update_track_download_state(track, downloaded, failed, error)
+    };
+    let mut in_failed_section = false;
+    for i in 0..rows.row_count() {
+        let Some(mut row) = rows.row_data(i) else {
+            continue;
+        };
+        let changed = match row.kind {
+            RowKind::Title => {
+                in_failed_section = downloads_route && row.retry_downloads;
+                false
+            }
+            RowKind::Columns | RowKind::Header => {
+                in_failed_section = false;
+                false
+            }
+            RowKind::Track => sync_track(&mut row.track, in_failed_section),
+            RowKind::Songs => {
+                for t in 0..row.tracks.row_count() {
+                    if let Some(mut track) = row.tracks.row_data(t)
+                        && sync_track(&mut track, in_failed_section)
+                    {
+                        row.tracks.set_row_data(t, track);
+                    }
+                }
+                false
+            }
+            _ => false,
+        };
+        if changed {
+            rows.set_row_data(i, row);
+        }
+    }
+}
+
+fn sync_rows_downloaded(rows: &VecModel<RowItem>, state: &State) {
+    sync_rows_downloaded_with(
+        rows,
+        state.route == Route::Downloads,
+        |id| state.downloads.contains(id),
+        |id, show_error| download_status(state, id, show_error),
+    );
 }
 
 /// The song downloading and how many were queued, while a batch of them is under way.
@@ -348,20 +565,92 @@ impl App {
     /// Queues `tracks` to download one after another, skipping those
     /// downloaded or on their way.
     pub(in crate::app) fn download(self: &Rc<Self>, tracks: Vec<Track>) {
-        self.queue_downloads(tracks, None);
+        self.enqueue_downloads(tracks, None, false);
     }
 
     /// An album's or playlist's songs, its page then showing how far they've got.
     pub(in crate::app) fn download_page(self: &Rc<Self>, tracks: Vec<Track>, route: Route) {
-        self.queue_downloads(tracks, Some(route));
+        self.enqueue_downloads(tracks, Some(route), false);
     }
 
-    fn queue_downloads(self: &Rc<Self>, tracks: Vec<Track>, page: Option<Route>) {
-        let (added, waiting) = {
-            let mut state = self.state.borrow_mut();
+    /// Every failed song again, cleared ones too, which also wakes a paused queue.
+    pub(in crate::app) fn retry_failed(self: &Rc<Self>) {
+        let (tracks, paused) = {
+            let state = self.state.borrow();
+            let paused = (state.download_paused_offline || state.download_out_of_room)
+                && !state.download_queue.is_empty();
+            (failed_tracks(&state.download_failed, |_| true), paused)
+        };
+        if tracks.is_empty() && !paused {
+            return;
+        }
+        self.enqueue_downloads(tracks, None, false);
+    }
+
+    /// Hides a failed song from Downloads until it fails again.
+    pub(in crate::app) fn clear_download_failure(self: &Rc<Self>, id: &str) {
+        let changed = clear_failure(&mut self.state.borrow_mut().download_failed, id);
+        if changed {
+            self.refresh_downloads_page();
+        }
+    }
+
+    pub(in crate::app) fn remove_failed_download(self: &Rc<Self>, id: &str) {
+        let removed = self.state.borrow_mut().download_failed.remove(id).is_some();
+        if removed {
+            self.show_downloaded();
+            self.refresh_downloads_page();
+        }
+    }
+
+    /// Deletes a song from Saved while playing, unless it's playing or open.
+    pub(in crate::app) fn remove_saved(self: &Rc<Self>, id: String) {
+        if !can_remove_saved(&id, self.is_current(&id)) {
+            return;
+        }
+        let remove = self
+            .rt
+            .spawn_blocking(move || AudioCache::default().remove_if_unused(&id));
+        self.spawn(remove, |app, result| {
+            if !matches!(result, Ok(true)) {
+                return;
+            }
+            app.refresh_downloads_page();
+            if app.ui().get_settings_open() {
+                app.show_storage(|| {});
+            }
+        });
+    }
+
+    /// Drops the wait to resume downloads, so one already waking does nothing.
+    pub(in crate::app) fn disarm_downloads_online_wait(&self) -> u64 {
+        let next = self.download_online_gen.get().wrapping_add(1);
+        self.download_online_gen.set(next);
+        if let Some(wait) = self.download_online_wait.take() {
+            wait.abort();
+        }
+        next
+    }
+
+    /// `quiet` is the network coming back rather than the user, so no toast
+    /// and the timed retries keep counting.
+    fn enqueue_downloads(self: &Rc<Self>, tracks: Vec<Track>, page: Option<Route>, quiet: bool) {
+        self.disarm_downloads_online_wait();
+        if !quiet {
+            self.download_online_tries.set(0);
+        }
+        let (added, waiting, failed_changed, resumed) = {
+            let mut state_guard = self.state.borrow_mut();
+            let state = &mut *state_guard;
+            let was_paused = state.download_paused_offline || state.download_out_of_room;
+            state.download_out_of_room = false;
+            state.download_paused_offline = false;
             let before = state.download_queue.len();
             let mut waiting = false;
+            let mut failed_changed = false;
             for track in tracks {
+                streams::forget_refusal(&track.id);
+                failed_changed |= state.download_failed.remove(&track.id).is_some();
                 if state.download_queue.iter().any(|t| t.id == track.id) {
                     waiting = true;
                 } else if !state.downloads.contains(&track.id) && api::is_video_id(&track.id) {
@@ -376,39 +665,118 @@ impl App {
             if added > 0 && page.is_some() {
                 state.download_page = page;
             }
-            (added, waiting)
+            let resumed = was_paused && !state.download_queue.is_empty();
+            (added, waiting, failed_changed, resumed)
         };
-        match added {
-            0 if waiting => self.toast(tr!("Already downloading")),
-            0 => self.toast(tr!("Already downloaded")),
-            1 => self.toast(tr!("Downloading the song")),
-            n => self.toast(trn!(
-                "Downloading {n} song",
-                "Downloading {n} songs",
-                n as u64
-            )),
+        if !quiet {
+            match added {
+                0 if waiting || resumed => self.toast(tr!("Already downloading")),
+                0 => self.toast(tr!("Already downloaded")),
+                1 => self.toast(tr!("Downloading the song")),
+                n => self.toast(trn!(
+                    "Downloading {n} song",
+                    "Downloading {n} songs",
+                    n as u64
+                )),
+            }
         }
-        self.show_download_progress();
+        if failed_changed {
+            self.show_downloaded();
+        }
+        if self.show_download_progress() || failed_changed {
+            self.refresh_downloads_page();
+        }
         self.download_next();
     }
 
     /// Stops the song downloading and drops those waiting; finished ones stay.
     pub(in crate::app) fn cancel_downloads(self: &Rc<Self>) {
+        self.disarm_downloads_online_wait();
         {
             let state = &mut *self.state.borrow_mut();
             if let Some(cancel) = &state.downloading {
                 cancel.cancel();
             }
-            // The one under way leaves now too, so a batch queued behind it counts only its own.
+            // a paused queue lists its waiting song as failed, which a cancel takes back
+            if (state.download_paused_offline || state.download_out_of_room)
+                && let Some(waiting) = state.download_queue.front()
+            {
+                state.download_failed.remove(&waiting.id);
+            }
+            // drop the queued batch now so a fresh download counts only its own tracks
             state.download_queue.clear();
             state.download_total = 0;
             state.download_page = None;
+            state.download_paused_offline = false;
+            state.download_out_of_room = false;
         }
-        self.show_download_progress();
+        self.show_downloaded();
+        if self.show_download_progress() {
+            self.refresh_downloads_page();
+        }
     }
 
-    /// Shows the open page how far the downloads have got, where it should.
-    fn show_download_progress(self: &Rc<Self>) {
+    /// Waits for Windows to say the internet is back. While it says online,
+    /// a few timed retries back off too, then only it or the user starts them again.
+    fn watch_downloads_online(self: &Rc<Self>) {
+        let generation = self.disarm_downloads_online_wait();
+        let online = Online::watch();
+        let tries = self.download_online_tries.get();
+        // Windows saying offline will say when it's back, so no timer then.
+        let rest = if online.is_some() && network::offline() {
+            self.download_online_tries.set(0);
+            None
+        } else {
+            download_retry_rest(tries)
+        };
+        if online.is_none() && rest.is_none() {
+            return;
+        }
+        if rest.is_some() {
+            self.download_online_tries.set(tries + 1);
+        }
+        let wait = wait_downloads_online(online.map(Online::back), rest);
+        let wait = self.spawn(async move { Some(wait.await) }, move |app, back| {
+            if app.download_online_gen.get() != generation {
+                return;
+            }
+            app.download_online_wait.take();
+            if back == Some(true) {
+                app.download_online_tries.set(0);
+            }
+            app.resume_downloads_online();
+        });
+        self.download_online_wait.set(Some(wait));
+    }
+
+    /// The paused queue carries on, with any song that failed on the network;
+    /// lasting failures wait for the user.
+    fn resume_downloads_online(self: &Rc<Self>) {
+        let (tracks, paused) = {
+            let state = self.state.borrow();
+            if state.download_out_of_room {
+                return;
+            }
+            for queued in &state.download_queue {
+                streams::forget_refusal(&queued.id);
+            }
+            let tracks = failed_tracks(&state.download_failed, |f| {
+                matches!(f.error, DownloadError::Offline | DownloadError::Other(_))
+            });
+            (
+                tracks,
+                state.download_paused_offline && !state.download_queue.is_empty(),
+            )
+        };
+        if tracks.is_empty() && !paused {
+            return;
+        }
+        self.enqueue_downloads(tracks, None, true);
+    }
+
+    /// Shows the open page how far the downloads have got; true when the
+    /// Downloads page must be shown again for it.
+    fn show_download_progress(&self) -> bool {
         let progress = {
             let state = self.state.borrow();
             download_progress(&state, &state.route)
@@ -417,10 +785,8 @@ impl App {
         let header = ui.global::<PageHeaderState>();
         let reshow = header.get_download_progress().is_empty() != progress.is_empty();
         header.set_download_progress(progress);
-        // An empty Downloads page only has a header for the progress while a batch runs.
-        if reshow {
-            self.refresh_downloads_page();
-        }
+        // An empty Downloads page has a header only while a batch runs.
+        reshow
     }
 
     /// Starts the first queued download unless one is under way. Adopts a complete
@@ -428,7 +794,11 @@ impl App {
     fn download_next(self: &Rc<Self>) {
         let (track, quality, allow_premium, cancel) = {
             let mut state = self.state.borrow_mut();
-            if state.downloading.is_some() || state.removing_downloads > 0 {
+            if state.downloading.is_some()
+                || state.removing_downloads > 0
+                || state.download_out_of_room
+                || state.download_paused_offline
+            {
                 return;
             }
             let Some(track) = state.download_queue.front().cloned() else {
@@ -462,6 +832,9 @@ impl App {
             });
             self.spawn(adopt, move |app, result| match result {
                 Ok(Some(saved)) => app.download_done(Ok(saved)),
+                _ if cancel.is_cancelled() => {
+                    app.download_done(Err((track, DownloadError::Cancelled)))
+                }
                 _ => app.resolve_download(track, cancel),
             });
             return;
@@ -471,61 +844,139 @@ impl App {
 
     fn resolve_download(self: &Rc<Self>, track: Track, cancel: Arc<Cancel>) {
         let resolve = self.keeping_future(&track);
-        self.spawn(resolve, move |app, result| match result {
-            Ok(stream) if !cancel.is_cancelled() => app.save_download(track, stream, cancel),
-            Ok(_) => app.download_done(Err((track.title, String::new()))),
-            Err(e) => app.download_done(Err((track.title, e))),
-        });
+        // wrap in Option so App::spawn's Outcome impl reports panics back to download_done
+        self.spawn(
+            async move { Some(resolve.await) },
+            move |app, result| match result {
+                Some(Ok(stream)) if !cancel.is_cancelled() => {
+                    app.save_download(track, stream, cancel)
+                }
+                Some(Ok(_)) => app.download_done(Err((track, DownloadError::Cancelled))),
+                _ if cancel.is_cancelled() => {
+                    app.download_done(Err((track, DownloadError::Cancelled)))
+                }
+                Some(Err(err)) => app.download_done(Err((track, err))),
+                None => app.download_done(Err((
+                    track,
+                    DownloadError::Other("the download stopped".into()),
+                ))),
+            },
+        );
     }
 
     fn save_download(self: &Rc<Self>, track: Track, stream: ResolvedStream, cancel: Arc<Cancel>) {
         let (source, refresh) = self.remote_source(&track.id, stream.clone());
-        let title = track.title.clone();
+        let failed_track = track.clone();
         // Blocking, as the player's download is, so off Tokio's workers.
         let save = self
             .rt
             .spawn_blocking(move || Saved::fetch(track, stream, source, refresh, cancel));
         self.spawn(save, move |app, result| {
-            let result = result
-                .unwrap_or_else(|_| Err("the download stopped".into()))
-                .map_err(|e| (title, e));
+            let result = match result {
+                Ok(Ok(saved)) => Ok(saved),
+                Ok(Err(err)) => Err((failed_track, err)),
+                Err(_) => Err((
+                    failed_track,
+                    DownloadError::Other("the download stopped".into()),
+                )),
+            };
             app.download_done(result);
         });
     }
 
-    fn download_done(self: &Rc<Self>, result: Result<Saved, (String, String)>) {
-        let (finished, cancelled) = {
-            let mut state = self.state.borrow_mut();
-            let cancelled = (state.downloading.take()).is_some_and(|c| c.is_cancelled());
-            // A cancel already took it off the queue.
-            if !cancelled {
-                state.download_queue.pop_front();
-            }
-            let finished = state.download_queue.is_empty();
-            if finished {
-                state.download_page = None;
-            }
-            (finished, cancelled)
-        };
+    fn download_done(self: &Rc<Self>, result: Result<Saved, (Track, DownloadError)>) {
+        let cancelled = self
+            .state
+            .borrow_mut()
+            .downloading
+            .take()
+            .is_some_and(|c| c.is_cancelled());
         match result {
-            // Done before the cancel reached it, so kept.
+            // Finished before the cancel reached it, so the file stays.
             Ok(saved) => {
+                self.download_online_tries.set(0);
                 let track = saved.track.clone();
-                self.state.borrow_mut().downloads.insert(saved);
+                let finished = {
+                    let mut state_guard = self.state.borrow_mut();
+                    let state = &mut *state_guard;
+                    // A cancel already cleared the old queue.
+                    if !cancelled {
+                        state.download_queue.pop_front();
+                    }
+                    state.download_failed.remove(&track.id);
+                    state.download_out_of_room = false;
+                    state.download_paused_offline = false;
+                    state.downloads.insert(saved);
+                    let finished = state.download_queue.is_empty();
+                    if finished {
+                        state.download_page = None;
+                    }
+                    finished
+                };
                 self.downloads_changed();
                 self.keep_download_lyrics(track.clone());
                 self.prefetch_sponsorblock(track);
                 if finished && !cancelled {
                     self.toast(tr!("Downloads are ready to play offline"));
                 }
+                // `downloads_changed` already showed Downloads again.
+                self.show_download_progress();
+                self.download_next();
             }
-            Err(_) if cancelled => {}
-            Err((title, e)) => {
-                self.toast(tr!("Couldn't download \u{201c}{}\u{201d}: {}", title, e))
+            Err((_, error)) if cancelled || error == DownloadError::Cancelled => {
+                if self.show_download_progress() {
+                    self.refresh_downloads_page();
+                }
+                self.download_next();
+            }
+            // The queue waits on this song, listed as failed meanwhile so Retry all wakes it.
+            Err((track, error @ (DownloadError::StorageFull | DownloadError::Offline))) => {
+                log::warn!(
+                    "downloads paused ({error}) on {} ({})",
+                    track.title,
+                    track.id
+                );
+                let offline = error == DownloadError::Offline;
+                let first_full = {
+                    let mut state = self.state.borrow_mut();
+                    record_download_failure(&mut state.download_failed, track, error);
+                    if offline {
+                        state.download_paused_offline = true;
+                        false
+                    } else {
+                        !std::mem::replace(&mut state.download_out_of_room, true)
+                    }
+                };
+                if first_full {
+                    self.toast(tr!(
+                        "There's no room to download more songs. Free some space and try again."
+                    ));
+                }
+                if offline {
+                    self.watch_downloads_online();
+                }
+                self.show_downloaded();
+                self.show_download_progress();
+                self.refresh_downloads_page();
+            }
+            Err((track, error)) => {
+                log::warn!("couldn't download {} ({}): {error}", track.title, track.id);
+                {
+                    let mut state = self.state.borrow_mut();
+                    state.download_queue.pop_front();
+                    if !state.downloads.contains(&track.id) {
+                        record_download_failure(&mut state.download_failed, track, error);
+                    }
+                    if state.download_queue.is_empty() {
+                        state.download_page = None;
+                    }
+                }
+                self.show_downloaded();
+                self.show_download_progress();
+                self.refresh_downloads_page();
+                self.download_next();
             }
         }
-        self.show_download_progress();
-        self.download_next();
     }
 
     /// Queues a batch of selected tracks for offline download.
@@ -592,7 +1043,7 @@ impl App {
         self.refresh_downloads_page();
     }
 
-    /// Marks the rows and the playing song as downloaded or not, after one changed.
+    /// Marks the rows and the playing song as downloaded, failed or not, after one changed.
     fn show_downloaded(&self) {
         let state = self.state.borrow();
         let ui = self.ui();
@@ -613,37 +1064,20 @@ impl App {
         {
             let header = state.page.header_tracks();
             let all = !header.is_empty() && header.iter().all(|t| state.downloads.contains(&t.id));
+            let incomplete = page_download_incomplete(&state, &state.route, header);
             let hdr = ui.global::<PageHeaderState>();
             if hdr.get_downloaded() != all {
                 hdr.set_downloaded(all);
             }
-        }
-        for i in 0..self.rows().row_count() {
-            let Some(mut row) = self.rows().row_data(i) else {
-                continue;
-            };
-            let changed = match row.kind {
-                RowKind::Track => {
-                    let downloaded = state.downloads.contains(&row.track.id);
-                    std::mem::replace(&mut row.track.downloaded, downloaded) != downloaded
-                }
-                // Changed in the shelf's own model, so the row itself isn't.
-                RowKind::Songs => {
-                    for t in 0..row.tracks.row_count() {
-                        if let Some(mut track) = row.tracks.row_data(t) {
-                            let downloaded = state.downloads.contains(&track.id);
-                            if std::mem::replace(&mut track.downloaded, downloaded) != downloaded {
-                                row.tracks.set_row_data(t, track);
-                            }
-                        }
-                    }
-                    false
-                }
-                _ => false,
-            };
-            if changed {
-                self.rows().set_row_data(i, row);
+            if hdr.get_download_incomplete() != incomplete {
+                hdr.set_download_incomplete(incomplete);
             }
+        }
+        let base = self.rows();
+        sync_rows_downloaded(&base, &state);
+        let displayed = self.displayed_rows();
+        if !Rc::ptr_eq(&base, &displayed) {
+            sync_rows_downloaded(&displayed, &state);
         }
     }
 
@@ -677,6 +1111,7 @@ impl App {
                 download_count(state.download_total, state.download_queue.len()).is_some();
             downloads_page(
                 state.downloads.tracks(),
+                visible_failed_downloads(&state),
                 state.history.heard(),
                 cached_ids,
                 batching,
@@ -949,8 +1384,8 @@ mod tests {
             "xxxxxxxxxxx".to_owned(),
         ]);
 
-        // Only cached songs: page shows them under "Saved while playing" with blank download count.
-        let page = downloads_page(Vec::new(), history.heard(), &cached, false).unwrap();
+        // only cached songs show under "Saved while playing" with blank download count
+        let page = downloads_page(Vec::new(), Vec::new(), history.heard(), &cached, false).unwrap();
         assert_eq!(page.header.as_ref().unwrap().meta, "");
         assert_eq!(page.sections.len(), 1);
         assert_eq!(page.sections[0].title(), "Saved while playing");
@@ -961,9 +1396,15 @@ mod tests {
             "heard only, newest first, skipping unplayed/skipped"
         );
 
-        // Once ddddddddddd is downloaded, it leaves "Saved while playing" and leads Downloads.
-        let both =
-            downloads_page(vec![song("ddddddddddd")], history.heard(), &cached, false).unwrap();
+        // once ddddddddddd is downloaded it leaves "Saved while playing" and leads Downloads
+        let both = downloads_page(
+            vec![song("ddddddddddd")],
+            Vec::new(),
+            history.heard(),
+            &cached,
+            false,
+        )
+        .unwrap();
         assert_eq!(both.header.as_ref().unwrap().meta, "1 song");
         assert_eq!(both.sections.len(), 2);
         assert_eq!(both.sections[0].title(), "");
@@ -974,11 +1415,304 @@ mod tests {
         assert_eq!(tracks.len(), 1);
         assert_eq!(tracks[0].id, "bbbbbbbbbbb");
 
-        // Nothing downloaded or cached returns None.
-        assert!(downloads_page(Vec::new(), history.heard(), &HashSet::new(), false).is_none());
-        // A batch under way keeps a header for its progress.
-        let batching = downloads_page(Vec::new(), history.heard(), &HashSet::new(), true).unwrap();
+        // nothing downloaded, failed, or cached returns None
+        assert!(
+            downloads_page(
+                Vec::new(),
+                Vec::new(),
+                history.heard(),
+                &HashSet::new(),
+                false
+            )
+            .is_none()
+        );
+        // a batch under way keeps a header for its progress
+        let batching = downloads_page(
+            Vec::new(),
+            Vec::new(),
+            history.heard(),
+            &HashSet::new(),
+            true,
+        )
+        .unwrap();
         assert!(batching.header.is_some() && batching.sections.is_empty());
+    }
+
+    #[test]
+    fn downloads_page_orders_downloaded_failed_and_saved_sections() {
+        let mut history = History::default();
+        history.record(&song("ccccccccccc"));
+        history.mark_heard("ccccccccccc");
+        let cached = HashSet::from(["ccccccccccc".to_owned()]);
+
+        let page = downloads_page(
+            vec![song("aaaaaaaaaaa")],
+            vec![song("aaaaaaaaaaa"), song("bbbbbbbbbbb")],
+            history.heard(),
+            &cached,
+            false,
+        )
+        .unwrap();
+        let titles: Vec<&str> = page.sections.iter().map(Section::title).collect();
+        assert_eq!(titles, ["", "Couldn't download", "Saved while playing"]);
+        let Section::Tracks { tracks, .. } = &page.sections[1] else {
+            panic!("expected failed tracks section");
+        };
+        assert_eq!(tracks.len(), 1);
+        assert_eq!(tracks[0].id, "bbbbbbbbbbb");
+
+        // failed-only still builds a page so "Couldn't download" is reachable
+        let failed_only = downloads_page(
+            Vec::new(),
+            vec![song("bbbbbbbbbbb")],
+            std::iter::empty(),
+            &HashSet::new(),
+            false,
+        )
+        .unwrap();
+        assert_eq!(failed_only.header.as_ref().unwrap().meta, "");
+        assert_eq!(failed_only.sections.len(), 1);
+        assert_eq!(failed_only.sections[0].title(), "Couldn't download");
+    }
+
+    #[test]
+    fn clear_download_failure_hides_until_it_fails_again() {
+        let mut failed = HashMap::new();
+        let ids = |tracks: Vec<Track>| tracks.into_iter().map(|t| t.id).collect::<Vec<_>>();
+        let shown =
+            |failed: &HashMap<String, FailedDownload>| failed_tracks(failed, |f| !f.cleared);
+        record_download_failure(&mut failed, song("aaaaaaaaaaa"), DownloadError::Unavailable);
+        record_download_failure(&mut failed, song("bbbbbbbbbbb"), DownloadError::Refused);
+
+        assert!(!clear_failure(&mut failed, "zzzzzzzzzzz"));
+        assert!(clear_failure(&mut failed, "aaaaaaaaaaa"));
+        assert!(!clear_failure(&mut failed, "aaaaaaaaaaa"));
+        assert_eq!(ids(shown(&failed)), ["bbbbbbbbbbb"]);
+        assert_eq!(failed.len(), 2, "cleared track stays in failed for retry");
+
+        // failing again unhides it in its first place, with the new reason
+        record_download_failure(&mut failed, song("aaaaaaaaaaa"), DownloadError::NeedsSignIn);
+        assert_eq!(ids(shown(&failed)), ["aaaaaaaaaaa", "bbbbbbbbbbb"]);
+        assert_eq!(failed["aaaaaaaaaaa"].error, DownloadError::NeedsSignIn);
+    }
+
+    #[test]
+    fn timed_download_retries_back_off_then_stop() {
+        let rests: Vec<_> = (0..=DOWNLOAD_RETRIES).map(download_retry_rest).collect();
+        assert_eq!(
+            rests,
+            [
+                Some(Duration::from_secs(60)),
+                Some(Duration::from_secs(120)),
+                Some(Duration::from_secs(240)),
+                Some(Duration::from_secs(480)),
+                None,
+            ]
+        );
+    }
+
+    #[test]
+    fn page_download_incomplete_only_when_every_missing_track_failed_and_none_queued() {
+        let tracks = [song("aaaaaaaaaaa"), song("bbbbbbbbbbb")];
+        let album = Route::Album("MPREb_test".into());
+        let playlist = Route::Playlist("PLtest".into());
+        fn dl<'a>(ids: &'a [&'a str]) -> impl Fn(&str) -> bool + 'a {
+            move |id: &str| ids.contains(&id)
+        }
+
+        assert!(!is_download_incomplete(
+            &Route::Downloads,
+            &tracks,
+            dl(&["aaaaaaaaaaa"]),
+            dl(&["bbbbbbbbbbb"]),
+            dl(&[]),
+        ));
+        assert!(!is_download_incomplete(
+            &album,
+            &[],
+            dl(&[]),
+            dl(&[]),
+            dl(&[]),
+        ));
+        assert!(!is_download_incomplete(
+            &album,
+            &tracks,
+            dl(&["aaaaaaaaaaa", "bbbbbbbbbbb"]),
+            dl(&[]),
+            dl(&[]),
+        ));
+        assert!(is_download_incomplete(
+            &album,
+            &tracks,
+            dl(&["aaaaaaaaaaa"]),
+            dl(&["bbbbbbbbbbb"]),
+            dl(&[]),
+        ));
+        assert!(is_download_incomplete(
+            &playlist,
+            &tracks,
+            dl(&[]),
+            dl(&["aaaaaaaaaaa", "bbbbbbbbbbb"]),
+            dl(&[]),
+        ));
+        assert!(!is_download_incomplete(
+            &album,
+            &tracks,
+            dl(&["aaaaaaaaaaa"]),
+            dl(&["bbbbbbbbbbb"]),
+            dl(&["bbbbbbbbbbb"]),
+        ));
+        assert!(!is_download_incomplete(
+            &album,
+            &tracks,
+            dl(&[]),
+            dl(&["bbbbbbbbbbb"]),
+            dl(&[]),
+        ));
+    }
+
+    #[test]
+    fn can_remove_saved_rejects_current_and_invalid_ids() {
+        let id = "dQw4w9WgXcQ";
+        assert!(!can_remove_saved("../evil", false));
+        assert!(!can_remove_saved("", false));
+        assert!(!can_remove_saved(id, true));
+        assert!(can_remove_saved(id, false));
+    }
+
+    #[test]
+    fn sync_rows_downloaded_sets_failed_everywhere_and_scopes_error_to_failed_section() {
+        let make_track = |id: &str, error: &str| TrackItem {
+            id: id.into(),
+            download_error: error.into(),
+            ..Default::default()
+        };
+        let shelf_tracks = slint::ModelRc::new(VecModel::from(vec![make_track("b", "stale")]));
+        let rows = VecModel::from(vec![
+            RowItem {
+                kind: RowKind::Header,
+                ..Default::default()
+            },
+            RowItem {
+                kind: RowKind::Columns,
+                ..Default::default()
+            },
+            RowItem {
+                kind: RowKind::Track,
+                track: make_track("a", "stale"),
+                ..Default::default()
+            },
+            RowItem {
+                kind: RowKind::Title,
+                retry_downloads: true,
+                ..Default::default()
+            },
+            RowItem {
+                kind: RowKind::Track,
+                track: make_track("b", ""),
+                ..Default::default()
+            },
+            RowItem {
+                kind: RowKind::Title,
+                retry_downloads: false,
+                ..Default::default()
+            },
+            RowItem {
+                kind: RowKind::Track,
+                track: make_track("b", "stale"),
+                ..Default::default()
+            },
+            RowItem {
+                kind: RowKind::Songs,
+                tracks: shelf_tracks.clone(),
+                ..Default::default()
+            },
+        ]);
+
+        let is_dl = |id: &str| id == "a";
+        let status = |id: &str, show_error: bool| {
+            let reason = (id == "b").then_some("Refused by YouTube");
+            (reason.is_some(), reason.filter(|_| show_error))
+        };
+
+        sync_rows_downloaded_with(&rows, true, is_dl, status);
+        let dl_row = rows.row_data(2).unwrap().track;
+        assert!(dl_row.downloaded && !dl_row.download_failed && dl_row.download_error.is_empty());
+        let failed_row = rows.row_data(4).unwrap().track;
+        assert!(
+            !failed_row.downloaded
+                && failed_row.download_failed
+                && failed_row.download_error == "Refused by YouTube"
+        );
+        let saved_row = rows.row_data(6).unwrap().track;
+        assert!(
+            !saved_row.downloaded
+                && saved_row.download_failed
+                && saved_row.download_error.is_empty()
+        );
+        let shelf_row = shelf_tracks.row_data(0).unwrap();
+        assert!(
+            !shelf_row.downloaded
+                && shelf_row.download_failed
+                && shelf_row.download_error.is_empty()
+        );
+
+        // off the Downloads route, even a retry-flagged title never populates download_error
+        sync_rows_downloaded_with(&rows, false, is_dl, status);
+        let non_dl_row = rows.row_data(4).unwrap().track;
+        assert!(non_dl_row.download_failed && non_dl_row.download_error.is_empty());
+    }
+
+    #[test]
+    fn wait_downloads_online_wakes_on_windows_or_the_rest() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            // without a rest it waits on Windows alone
+            let notify = Arc::new(tokio::sync::Notify::new());
+            let n = Arc::clone(&notify);
+            let mut task = tokio::spawn(wait_downloads_online(
+                Some(async move { n.notified().await }),
+                None,
+            ));
+            assert!(
+                tokio::time::timeout(Duration::from_millis(60), &mut task)
+                    .await
+                    .is_err()
+            );
+            notify.notify_one();
+            let back = tokio::time::timeout(Duration::from_millis(200), task)
+                .await
+                .expect("wakes once online")
+                .unwrap();
+            assert!(back);
+
+            // a silent watcher gives way to the rest
+            let back = tokio::time::timeout(
+                Duration::from_millis(200),
+                wait_downloads_online(
+                    Some(std::future::pending::<()>()),
+                    Some(Duration::from_millis(20)),
+                ),
+            )
+            .await
+            .expect("the rest ends it");
+            assert!(!back);
+
+            // with no watcher it sleeps the rest
+            let back = tokio::time::timeout(
+                Duration::from_millis(200),
+                wait_downloads_online(
+                    None::<std::future::Pending<()>>,
+                    Some(Duration::from_millis(20)),
+                ),
+            )
+            .await
+            .expect("the rest ends it");
+            assert!(!back);
+        });
     }
 
     #[test]

@@ -2,7 +2,7 @@ use std::collections::HashSet;
 
 use slint::{Image, SharedString};
 
-use crate::app::s;
+use crate::app::{State, s};
 use crate::{
     CardItem, RowItem, RowKind, TrackItem,
     api::{self, Card, CardKind, Track},
@@ -47,6 +47,9 @@ pub(in crate::app) fn track_item_with(
         has_artist: track.artist_page().is_some(),
         has_album: track.album_id().is_some(),
         downloaded: downloads.contains(&track.id),
+        download_failed: false,
+        download_error: SharedString::new(),
+        saved_cache: false,
         local: track.is_local(),
         episode: episode.is_some(),
         radio: track.seeds_radio(),
@@ -56,6 +59,57 @@ pub(in crate::app) fn track_item_with(
         selected: selected_keys.contains(track_select_key(track)),
         rating: track.rating.index(),
     }
+}
+
+pub(super) fn apply_download_status(
+    item: &mut TrackItem,
+    download_failed: bool,
+    download_error: Option<&str>,
+    saved_cache: bool,
+) {
+    item.download_failed = download_failed;
+    item.download_error = download_error.map_or_else(SharedString::new, s);
+    item.saved_cache = saved_cache;
+}
+
+/// Whether `id`'s download failed, and why when `show_error` (only Downloads' failed list says).
+pub(in crate::app) fn download_status(
+    state: &State,
+    id: &str,
+    show_error: bool,
+) -> (bool, Option<&'static str>) {
+    let reason = state.download_failed_reason(id);
+    (reason.is_some(), reason.filter(|_| show_error))
+}
+
+fn apply_state_download_status(
+    item: &mut TrackItem,
+    id: &str,
+    state: &State,
+    show_error: bool,
+    saved_cache: bool,
+) {
+    let (failed, error) = download_status(state, id, show_error);
+    apply_download_status(item, failed, error, saved_cache);
+}
+
+/// `track_item_with` plus this run's download failures and the saved-cache flag.
+pub(super) fn track_item_for(
+    track: &Track,
+    number: usize,
+    state: &State,
+    show_error: bool,
+    saved_cache: bool,
+) -> TrackItem {
+    let mut item = track_item_with(
+        track,
+        number,
+        &state.downloads,
+        &state.episodes,
+        &state.page_selected,
+    );
+    apply_state_download_status(&mut item, &track.id, state, show_error, saved_cache);
+    item
 }
 
 fn track_number(track: &Track, index: usize, numbered: bool) -> usize {
@@ -85,6 +139,29 @@ pub(in crate::app) fn track_row_with(
         index: index as i32,
         ..Default::default()
     }
+}
+
+/// `track_row_with` plus this run's download failures and the saved-cache flag.
+pub(in crate::app) fn track_row_for(
+    track: &Track,
+    index: usize,
+    numbered: bool,
+    section: usize,
+    state: &State,
+    show_error: bool,
+    saved_cache: bool,
+) -> RowItem {
+    let mut row = track_row_with(
+        track,
+        index,
+        numbered,
+        section,
+        &state.downloads,
+        &state.episodes,
+        &state.page_selected,
+    );
+    apply_state_download_status(&mut row.track, &track.id, state, show_error, saved_cache);
+    row
 }
 
 pub(in crate::app) fn card_item(card: &Card, edge: u32) -> CardItem {
@@ -202,6 +279,38 @@ mod tests {
         assert!(song_item.explicit);
         assert_eq!(song_item.episode_progress, -1.0);
         assert!(!song_item.listened);
+        assert!(!song_item.download_failed);
+        assert!(song_item.download_error.is_empty());
+        assert!(!song_item.saved_cache);
+    }
+
+    #[test]
+    fn apply_download_status_sets_failure_flags_reason_and_saved_cache() {
+        let mut item = track_item_with(
+            &Track {
+                id: "vid12345678".into(),
+                title: "Song".into(),
+                ..Default::default()
+            },
+            1,
+            &Downloads::default(),
+            &Episodes::default(),
+            &HashSet::new(),
+        );
+        apply_download_status(&mut item, true, Some("Not available"), false);
+        assert!(item.download_failed);
+        assert_eq!(item.download_error.as_str(), "Not available");
+        assert!(!item.saved_cache);
+
+        apply_download_status(&mut item, true, None, true);
+        assert!(item.download_failed);
+        assert!(item.download_error.is_empty());
+        assert!(item.saved_cache);
+
+        apply_download_status(&mut item, false, None, false);
+        assert!(!item.download_failed);
+        assert!(item.download_error.is_empty());
+        assert!(!item.saved_cache);
     }
 
     #[test]
