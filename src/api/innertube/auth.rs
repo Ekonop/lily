@@ -48,8 +48,14 @@ const ESSENTIAL_COOKIES: &[&str] = &[
 ];
 /// Cookies used to derive `Authorization` hashes.
 const SESSION_COOKIES: &[&str] = &["SAPISID", "__Secure-1PAPISID", "__Secure-3PAPISID"];
-/// Login-identifying cookies; at least one must remain after any `Set-Cookie` deletion.
-const LOGIN_COOKIES: &[&str] = &["SAPISID", "__Secure-3PAPISID"];
+/// The only cookies a `Set-Cookie` deletion may remove, as none of them signs in.
+const DELETABLE_COOKIES: &[&str] = &[
+    "SIDCC",
+    "__Secure-1PSIDCC",
+    "__Secure-3PSIDCC",
+    "SOCS",
+    "CONSENT",
+];
 
 /// Strips non-essential cookies from a `Cookie` header while never emptying a valid session.
 pub fn prune_cookies(cookie: &str) -> String {
@@ -829,14 +835,11 @@ fn merge_set_cookies<'s>(
             continue;
         }
         if deleted {
-            let remaining: Vec<(&str, &str)> =
-                jar.iter().copied().filter(|(n, _)| *n != name).collect();
-            // Never drop the last login cookie so only explicit sign-out ends a session.
-            if remaining.len() != jar.len()
-                && remaining.iter().any(|(n, _)| LOGIN_COOKIES.contains(n))
-            {
-                jar = remaining;
-                changed = true;
+            // Never a cookie that signs in, so only an explicit sign-out ends a session.
+            if DELETABLE_COOKIES.contains(&name) {
+                let before = jar.len();
+                jar.retain(|(n, _)| *n != name);
+                changed |= jar.len() != before;
             }
             continue;
         }
@@ -905,8 +908,8 @@ mod tests {
         );
         assert_eq!(
             merged.as_deref(),
-            Some("__Secure-1PSIDTS=new; SAPISID=s; SIDCC=c"),
-            "non-essential bloat and expired SID drop while the last SAPISID stays"
+            Some("SID=a; __Secure-1PSIDTS=new; SAPISID=s; SIDCC=c"),
+            "non-essential bloat drops while the expired SID and SAPISID stay"
         );
         let clean = "SID=a; __Secure-1PSIDTS=old; SAPISID=s";
         assert_eq!(
@@ -914,22 +917,22 @@ mod tests {
             None,
             "nothing changed"
         );
+        for kept in ["__Secure-1PSIDTS", "SID", "SAPISID"] {
+            let deletion = format!("{kept}=; Domain=.youtube.com; Max-Age=0");
+            assert_eq!(
+                merge_set_cookies(clean, [deletion.as_str()]),
+                None,
+                "a cookie that signs in is never deleted"
+            );
+        }
         assert_eq!(
-            merge_set_cookies(clean, ["__Secure-1PSIDTS=; Domain=.youtube.com; Max-Age=0"])
-                .as_deref(),
+            merge_set_cookies(
+                "SID=a; SIDCC=c; SAPISID=s",
+                ["SIDCC=; Domain=.youtube.com; Max-Age=0"]
+            )
+            .as_deref(),
             Some("SID=a; SAPISID=s"),
-            "non-login token deletions apply"
-        );
-        assert_eq!(
-            merge_set_cookies(clean, ["SAPISID=; Domain=.youtube.com"]),
-            None,
-            "refuses to drop the last login cookie"
-        );
-        let dual = "SAPISID=s; __Secure-3PAPISID=t";
-        assert_eq!(
-            merge_set_cookies(dual, ["SAPISID=; Domain=.youtube.com; Max-Age=0"]).as_deref(),
-            Some("__Secure-3PAPISID=t"),
-            "dropping one login cookie is allowed while another remains"
+            "one that doesn't is"
         );
     }
 

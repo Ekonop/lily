@@ -211,7 +211,8 @@ impl Api {
         self.tube.signed_out().await;
     }
 
-    /// Checks the stored cookie via a masked account menu call; `None` if unreachable.
+    /// Checks the stored cookie via a masked account menu call; `None` if
+    /// unreachable or answered in a shape that says neither.
     pub async fn cookie_valid(&self) -> Option<bool> {
         if !self.has_cookie() {
             return Some(false);
@@ -233,7 +234,13 @@ where
     Fut: Future<Output = std::result::Result<String, Error>>,
 {
     match fetch().await {
-        Ok(json) => Some(is_signed_in_menu(&json)),
+        Ok(json) => {
+            let valid = signed_in_menu(&json);
+            if valid.is_none() {
+                log::warn!("could not check the sign-in: YouTube answered in an unexpected shape");
+            }
+            valid
+        }
         Err(Error::Status(401, _)) => Some(false),
         Err(e) => {
             log::warn!("could not check the sign-in: {e}");
@@ -279,17 +286,16 @@ fn account_photo_url(node: &Value) -> Option<String> {
     pick_photo(node.pointer("/accountPhoto/thumbnails")?)
 }
 
-/// True when the account menu answers signed in with a non-empty account name.
-fn is_signed_in_menu(json: &str) -> bool {
+/// Whether the account menu answers signed in, by a named account, or signed
+/// out, by saying so; `None` for any other answer, which never ends a session.
+fn signed_in_menu(json: &str) -> Option<bool> {
     if answered_signed_out(json) {
-        return false;
+        return Some(false);
     }
-    let Ok(response) = serde_json::from_str::<Value>(json) else {
-        return false;
-    };
+    let response = serde_json::from_str::<Value>(json).ok()?;
     account_menu_header(&response)
         .and_then(|header| json_text(&header["accountName"]))
-        .is_some()
+        .map(|_| true)
 }
 
 fn parse_account(json: &str, guide_photo: Option<String>) -> Option<Account> {
@@ -557,12 +563,14 @@ mod tests {
 
     #[tokio::test]
     async fn session_validity_from_account_menu() {
-        assert!(is_signed_in_menu(MENU));
-        assert!(!is_signed_in_menu(r#"{"actions":[]}"#));
+        assert_eq!(signed_in_menu(MENU), Some(true));
+        // Only an answer saying so signs out, not one missing the account or unreadable.
+        assert_eq!(signed_in_menu(r#"{"actions":[]}"#), None);
+        assert_eq!(signed_in_menu("<html>"), None);
         let signed_out = r#"{"responseContext":{"serviceTrackingParams":[{"params":[{"key":"logged_in","value":"0"}]}]},
             "actions":[{"openPopupAction":{"popup":{"multiPageMenuRenderer":{"header":
             {"activeAccountHeaderRenderer":{"accountName":{"runs":[{"text":"Alex"}]}}}}}}}]}"#;
-        assert!(!is_signed_in_menu(signed_out));
+        assert_eq!(signed_in_menu(signed_out), Some(false));
 
         assert_eq!(
             session_validity(|| async { Ok(MENU.to_owned()) }).await,
@@ -570,6 +578,10 @@ mod tests {
         );
         assert_eq!(
             session_validity(|| async { Ok(r#"{"actions":[]}"#.to_owned()) }).await,
+            None
+        );
+        assert_eq!(
+            session_validity(|| async { Ok(signed_out.to_owned()) }).await,
             Some(false)
         );
         assert_eq!(
