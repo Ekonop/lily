@@ -2,14 +2,16 @@
 
 use std::path::{Path, PathBuf};
 
-use super::{SONG_VERSIONS_SAVES, data_dir, read_json_within};
+use super::{SONG_VERSIONS_SAVES, data_dir, read_json_within, save_json};
 use crate::{api::Track, lru::LruCache};
 
 const MAX_ENTRIES: usize = 512;
 const MAX_BYTES: u64 = 1 << 20;
 
+const FILE: &str = "song-versions-2.json";
+
 fn path() -> PathBuf {
-    data_dir().join("song-versions.json")
+    data_dir().join(FILE)
 }
 
 /// Ordered LRU cache of resolved video-to-song swaps; transient errors are never stored.
@@ -31,7 +33,24 @@ impl SongVersionsCache {
     }
 
     pub fn load() -> Self {
-        Self::load_from(&path(), MAX_ENTRIES)
+        Self::load_in(&data_dir())
+    }
+
+    fn load_in(dir: &Path) -> Self {
+        let file = dir.join(FILE);
+        if file.exists() {
+            return Self::load_from(&file, MAX_ENTRIES);
+        }
+        // Its "no song version" answers came from a stricter match, so only songs carry over.
+        let old = dir.join("song-versions.json");
+        let mut loaded = Self::load_from(&old, MAX_ENTRIES);
+        if old.exists() {
+            loaded.cache.retain(|_, song| song.is_some());
+            // Written before the old file goes, so a session with no lookup keeps them.
+            save_json(&file, &loaded.snapshot(), "song versions");
+            let _ = std::fs::remove_file(old);
+        }
+        loaded
     }
 
     fn load_from(file: &Path, limit: usize) -> Self {
@@ -110,6 +129,28 @@ mod tests {
         assert_eq!(reloaded.get("v1").unwrap().unwrap().id, "s1");
         assert_eq!(reloaded.get("v4").unwrap().unwrap().id, "s4");
         assert!(reloaded.peek("v2").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_old_files_no_song_answers_go_once() {
+        let dir = std::env::temp_dir().join(format!("lily-song-versions-2-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let old = dir.join("song-versions.json");
+        let entries = [("v1".to_owned(), Some(track("s1"))), ("v2".to_owned(), None)];
+        crate::settings::save_json(&old, &entries, "test song versions");
+
+        let loaded = SongVersionsCache::load_in(&dir);
+        assert_eq!(loaded.peek("v1").unwrap().unwrap().id, "s1");
+        assert!(loaded.peek("v2").is_none(), "asked again with today's match");
+        assert!(!old.exists());
+        let carried = SongVersionsCache::load_in(&dir);
+        assert!(carried.peek("v1").is_some(), "saved as it went");
+
+        crate::settings::save_json(&dir.join(FILE), &entries, "test song versions");
+        let reloaded = SongVersionsCache::load_in(&dir);
+        assert_eq!(reloaded.peek("v2"), Some(None), "new answers stay");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

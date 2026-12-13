@@ -243,7 +243,7 @@ pub struct App {
     prefetch_timer: Timer,
     prefetch_pending: Cell<bool>,
     prefetch_handles: RefCell<HashMap<String, AbortHandle>>,
-    /// Debounces writes to `song-versions.json`.
+    /// Debounces writes to `song-versions-2.json`.
     song_versions_timer: Timer,
     /// Local files found this run to carry their own cover art, or to have none
     /// anywhere, so they aren't probed again.

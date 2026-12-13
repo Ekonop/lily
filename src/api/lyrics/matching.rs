@@ -76,31 +76,8 @@ const CREDIT_JOINS: [&str; 8] = [
 
 /// The title as a lyrics site files it: without credits or upload labels, but
 /// keeping a version such as "(Live)", lest another recording's lyrics be taken.
-pub(super) fn title(title: &str) -> String {
-    let mut kept = String::new();
-    let mut credited = false;
-    scan(title, |part, bracketed| {
-        if bracketed {
-            if !is_credit(part) && !is_packaging(part) {
-                kept.push_str(part);
-            }
-        } else if !credited {
-            // A bare credit runs to the next bracket. The title's first word is
-            // a name, as in "Ft. Lauderdale".
-            let skip = usize::from(kept.trim().is_empty());
-            match part
-                .split_whitespace()
-                .skip(skip)
-                .find(|word| is_bare_credit(word))
-            {
-                Some(credit) => {
-                    kept.push_str(&part[..credit.as_ptr().addr() - part.as_ptr().addr()]);
-                    credited = true;
-                }
-                None => kept.push_str(part),
-            }
-        }
-    });
+pub(in crate::api) fn title(title: &str) -> String {
+    let (kept, _) = cut(title);
     let mut name = String::with_capacity(kept.len());
     for word in kept.split_whitespace() {
         if !name.is_empty() {
@@ -117,6 +94,57 @@ pub(super) fn title(title: &str) -> String {
     } else {
         name
     }
+}
+
+/// The title without credits or labels, and what a bare credit cut from a
+/// spaced dash, bar or slash on, with any unbracketed text after it.
+fn cut(title: &str) -> (String, String) {
+    let (mut kept, mut tail) = (String::new(), String::new());
+    let mut credited = false;
+    scan(title, |part, bracketed| {
+        if bracketed {
+            if !is_credit(part) && !is_packaging(part) {
+                kept.push_str(part);
+            }
+        } else if credited {
+            tail.push_str(part);
+        } else {
+            // A bare credit runs to the next bracket. The title's first word is
+            // a name, as in "Ft. Lauderdale".
+            let at = |word: &str| word.as_ptr().addr() - part.as_ptr().addr();
+            let skip = usize::from(kept.trim().is_empty());
+            let mut words = part.split_whitespace().skip(skip);
+            match words.find(|word| is_bare_credit(word)) {
+                Some(credit) => {
+                    kept.push_str(&part[..at(credit)]);
+                    credited = true;
+                    // A lone dash ends the names, unlike the hyphen in "Jay-Z".
+                    if let Some(dash) = words.find(|w| w.chars().all(|c| "-–—|/".contains(c))) {
+                        tail.push_str(&part[at(dash)..]);
+                    }
+                }
+                None => kept.push_str(part),
+            }
+        }
+    });
+    (kept, tail)
+}
+
+/// What `title` drops with a bare credit past the names, as "Stripped" in
+/// "Song ft. X - Stripped", as a `key`; empty for a label such as "- Official Video".
+pub(in crate::api) fn credit_tail(title: &str) -> String {
+    let (_, tail) = cut(title);
+    if is_packaging(&tail) {
+        String::new()
+    } else {
+        key(&tail)
+    }
+}
+
+/// Every version word anywhere in the title, as bits of `VERSION_WORDS`, as
+/// `title` drops what follows a bare credit.
+pub(in crate::api) fn versions(title: &str) -> u32 {
+    version_bits(title) & LYRIC_VERSIONS
 }
 
 /// The first artist's name left once YouTube's " - Topic" is cut.
@@ -365,12 +393,16 @@ pub(crate) fn parts(title: &str) -> (String, u32) {
     if name.is_empty() {
         name = key(&kept);
     }
-    let versions = words(&folded(&rest))
+    (name, version_bits(&rest))
+}
+
+/// The version and edition words in `text`, as bits of `VERSION_WORDS` then `EDITION_WORDS`.
+fn version_bits(text: &str) -> u32 {
+    words(&folded(text))
         .filter_map(|word| {
             (VERSION_WORDS.iter().chain(&EDITION_WORDS)).position(|&version| version == word)
         })
-        .fold(0, |set, i| set | 1 << i);
-    (name, versions)
+        .fold(0, |set, i| set | 1 << i)
 }
 
 fn without_topic(name: &str) -> &str {

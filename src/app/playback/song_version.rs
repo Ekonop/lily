@@ -6,7 +6,7 @@ use std::{cell::Cell, rc::Rc, time::Duration};
 use super::{parse_prefetch_key, swap_prefetch_key, take_matching_handle};
 use crate::{api::Track, app::App, audio_cache::AudioCache, settings};
 
-/// Debounce before persisting `song-versions.json` to disk.
+/// Debounce before persisting `song-versions-2.json` to disk.
 const SONG_VERSIONS_SAVE_AFTER: Duration = Duration::from_secs(5);
 
 /// True when Windows reports no internet access; false when online or unknown.

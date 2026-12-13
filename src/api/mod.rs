@@ -91,10 +91,18 @@ fn video_id(id: &str) -> Result<&str> {
 }
 
 /// Only the same title by one of the same artists counts, so an edit is
-/// never swapped for the original or a namesake by someone else.
+/// never swapped for the original or a namesake by someone else. Labels such
+/// as "(Official Video)" and the artist a video leads with don't count.
 fn is_song_version(video: &Track, song: &Track) -> bool {
-    model::folded(song.title.trim()).eq(model::folded(video.title.trim()))
-        && song.is_by_any(&video.artists)
+    use lyrics::matching::{credit_tail, song_title, title, versions};
+    if !song.is_by_any(&video.artists) {
+        return false;
+    }
+    let (video, song) = (song_title(video), song_title(song));
+    // The raw titles' versions too, as `title` cuts one after a bare "ft." credit.
+    model::folded(&title(video)).eq(model::folded(&title(song)))
+        && versions(video) == versions(song)
+        && credit_tail(video) == credit_tail(song)
 }
 
 type CachedGenres = Option<(ContentLocale, Arc<Vec<pages::Genre>>)>;
@@ -242,5 +250,81 @@ mod tests {
             &[("UCcult", "Cult Member")],
         );
         assert!(!is_song_version(&upload, &original));
+    }
+
+    fn video(title: &str) -> Track {
+        Track {
+            video: true,
+            ..track("v", title, &[("UCart", "Artist")])
+        }
+    }
+
+    fn song(title: &str) -> Track {
+        track("s", title, &[("UCart", "Artist")])
+    }
+
+    #[test]
+    fn drops_a_videos_labels_and_leading_artist() {
+        for title in [
+            "Artist - Song (Official Video)",
+            "Artist - Song (Official Audio)",
+            "Song (Lyric Video)",
+            "Song [HD]",
+        ] {
+            assert!(is_song_version(&video(title), &song("Song")), "{title}");
+        }
+    }
+
+    #[test]
+    fn keeps_versions_apart() {
+        for title in [
+            "Song (Live)",
+            "Song (Remix)",
+            "Song (Slowed)",
+            "Song (Acoustic)",
+            "Song (Remastered 2011)",
+            "Song - Remastered",
+            "Song ft. X - Live",
+            "Song ft. X - Remastered",
+            "Artist - Song (Live)",
+        ] {
+            assert!(!is_song_version(&video(title), &song("Song")), "{title}");
+        }
+        assert!(is_song_version(&video("Song (Live)"), &song("Song (Live)")));
+        assert!(!is_song_version(
+            &video("Artist - Song (Slowed) (Visualizer)"),
+            &song("Song (Sped Up)")
+        ));
+    }
+
+    #[test]
+    fn keeps_what_follows_a_bare_credit() {
+        for tail in [
+            "Stripped",
+            "Lofi",
+            "Reverb",
+            "8D Audio",
+            "Bass Boosted",
+            "Part II",
+        ] {
+            let title = format!("Song ft. X - {tail}");
+            assert!(!is_song_version(&video(&title), &song("Song")), "{title}");
+        }
+        assert!(!is_song_version(
+            &video("Song ft. X (Official Video) Stripped"),
+            &song("Song")
+        ));
+        assert!(is_song_version(
+            &video("Song ft. X - Stripped"),
+            &song("Song ft. X - Stripped")
+        ));
+        for title in [
+            "Artist - Song ft. X (Official Video)",
+            "Song (feat. X)",
+            "Song ft. Jay-Z",
+            "Song ft. X - Official Video",
+        ] {
+            assert!(is_song_version(&video(title), &song("Song")), "{title}");
+        }
     }
 }
