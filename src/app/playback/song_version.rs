@@ -22,6 +22,36 @@ fn keep_original_offline(
     orig_local && !picked_local && offline()
 }
 
+/// What a start YouTube refused does next.
+#[derive(Debug, PartialEq)]
+enum Refused {
+    /// Plays this song version in the video's place.
+    Swap(Track),
+    LookUp,
+    Fail,
+}
+
+/// Only a music video refused for good, not picked by hand or downloaded, and
+/// only online; `known` is the remembered lookup, if any.
+fn refused_plan(
+    video: &Track,
+    refused: bool,
+    chosen: bool,
+    known: Option<Option<Track>>,
+    leaves_out: impl FnOnce(&Track) -> bool,
+    offline: impl FnOnce() -> bool,
+) -> Refused {
+    if !video.video || !refused || chosen || offline() {
+        return Refused::Fail;
+    }
+    match known {
+        // A song, so a refusal of it too can't come back here.
+        Some(Some(song)) if !song.video && !leaves_out(&song) => Refused::Swap(song),
+        Some(_) => Refused::Fail,
+        None => Refused::LookUp,
+    }
+}
+
 /// Records a confirmed lookup in the persistent LRU; transient errors stay uncached.
 fn record_song_version_result(
     cache: &mut settings::SongVersionsCache,
@@ -139,23 +169,8 @@ impl App {
                 if !active {
                     return;
                 }
-                let persisted = {
-                    let mut state = app.state.borrow_mut();
-                    let crate::app::State {
-                        song_versions,
-                        song_versions_dirty,
-                        ..
-                    } = &mut *state;
-                    record_song_version_result(
-                        song_versions,
-                        song_versions_dirty,
-                        id.clone(),
-                        result,
-                    )
-                };
-                match persisted {
+                match app.record_song_version(id.clone(), result) {
                     Ok(song) => {
-                        app.save_song_versions_soon();
                         let (usable, is_next) = {
                             let state = app.state.borrow();
                             let is_next = state.queue.peek_next().is_some_and(|t| t.id == id);
@@ -331,14 +346,22 @@ impl App {
 
     /// Never swaps a video already playing, manually picked, or blocked. Returns whether it swapped.
     fn put_song_version(self: &Rc<Self>, video_id: &str, song: &Track) -> bool {
-        let rows = {
-            let mut state = self.state.borrow_mut();
+        {
+            let state = self.state.borrow();
             if state.queue.current().is_some_and(|t| t.id == video_id)
                 || state.versions.is_picked(video_id)
                 || state.leaves_out(song)
             {
                 return false;
             }
+        }
+        self.replace_with_song(video_id, song)
+    }
+
+    /// Puts `song` wherever `video_id` sits in the queue. Returns whether any did.
+    fn replace_with_song(self: &Rc<Self>, video_id: &str, song: &Track) -> bool {
+        let rows = {
+            let mut state = self.state.borrow_mut();
             let rows = state.queue.replace(|t| t.id == video_id, song);
             if !rows.is_empty() {
                 state.playback.prefetched.remove(video_id);
@@ -351,6 +374,100 @@ impl App {
         log::info!("{video_id}: playing its song version, {}", song.id);
         self.refresh_queue_rows(&rows);
         true
+    }
+
+    /// A music video YouTube refused plays its song version instead, looked up
+    /// once if not known; anything else fails as before.
+    pub(super) fn resolve_refused(self: &Rc<Self>, video: Track, error: String) {
+        let known = (self.state.borrow().song_versions.peek(&video.id)).map(|s| s.cloned());
+        self.play_refused(video, error, known);
+    }
+
+    fn play_refused(self: &Rc<Self>, video: Track, error: String, known: Option<Option<Track>>) {
+        let plan = {
+            let state = self.state.borrow();
+            let chosen = state.versions.is_picked(&video.id) || state.downloads.contains(&video.id);
+            let refused = crate::streams::refusal(&video.id).is_err();
+            refused_plan(
+                &video,
+                refused,
+                chosen,
+                known,
+                |s| state.leaves_out(s),
+                is_offline,
+            )
+        };
+        match plan {
+            Refused::Swap(song) => {
+                if !self.replace_with_song(&video.id, &song) {
+                    return self.playback_failed(&video.title, &error);
+                }
+                {
+                    let playback = &mut self.state.borrow_mut().playback;
+                    if playback.picked == video.id {
+                        song.id.clone_into(&mut playback.picked);
+                    }
+                }
+                self.start_current();
+            }
+            Refused::LookUp => self.look_up_refused(video, error),
+            Refused::Fail => self.playback_failed(&video.title, &error),
+        }
+    }
+
+    fn look_up_refused(self: &Rc<Self>, video: Track, error: String) {
+        let generation = {
+            let mut state = self.state.borrow_mut();
+            // This lookup answers for it.
+            if let Some(old) = state.song_versions_looking.remove(&video.id) {
+                old.abort();
+            }
+            state.playback.generation
+        };
+        let api = self.api.clone();
+        let asked = video.clone();
+        self.spawn(
+            async move { api.song_version(&asked).await },
+            move |app, result| {
+                let found = app.record_song_version(video.id.clone(), result);
+                let current = {
+                    let state = app.state.borrow();
+                    state.playback.generation == generation
+                        && state.queue.current().is_some_and(|t| t.id == video.id)
+                };
+                if !current {
+                    return;
+                }
+                match found {
+                    Ok(song) => app.play_refused(video, error, Some(song)),
+                    Err(e) => {
+                        log::debug!("{}: could not look for a song version: {e}", video.id);
+                        app.playback_failed(&video.title, &error);
+                    }
+                }
+            },
+        );
+    }
+
+    /// Remembers a lookup's answer, saved soon; an error stays unremembered.
+    fn record_song_version(
+        self: &Rc<Self>,
+        video_id: String,
+        result: Result<Option<Track>, String>,
+    ) -> Result<Option<Track>, String> {
+        let result = {
+            let mut state = self.state.borrow_mut();
+            let crate::app::State {
+                song_versions,
+                song_versions_dirty,
+                ..
+            } = &mut *state;
+            record_song_version_result(song_versions, song_versions_dirty, video_id, result)
+        };
+        if result.is_ok() {
+            self.save_song_versions_soon();
+        }
+        result
     }
 
     fn save_song_versions_soon(self: &Rc<Self>) {
@@ -457,6 +574,43 @@ mod tests {
         assert!(!keep_original_offline(false, false, || {
             panic!("offline check skipped when original isn't local")
         }));
+    }
+
+    #[test]
+    fn a_refused_music_video_plays_its_song_and_nothing_else_does() {
+        let track = |id: &str, video| Track {
+            id: id.into(),
+            video,
+            ..Default::default()
+        };
+        let (video, song) = (track("v", true), track("s", false));
+        let plan = |video: &Track, refused, chosen, known: Option<Option<Track>>, offline| {
+            refused_plan(video, refused, chosen, known, |_| false, || offline)
+        };
+        assert_eq!(
+            plan(&video, true, false, Some(Some(song.clone())), false),
+            Refused::Swap(song.clone())
+        );
+        assert_eq!(plan(&video, true, false, None, false), Refused::LookUp);
+        let fails = |video: &Track, refused, chosen, known, offline| {
+            plan(video, refused, chosen, known, offline) == Refused::Fail
+        };
+        assert!(fails(&video, true, false, Some(None), false), "no song");
+        let other = Some(Some(track("v2", true)));
+        assert!(fails(&video, true, false, other, false), "a video too");
+        assert!(fails(&song, true, false, None, false), "a refused song");
+        assert!(fails(&video, false, false, None, false), "not refused");
+        assert!(fails(&video, true, true, None, false), "picked or kept");
+        assert!(fails(&video, true, false, None, true), "offline");
+        let blocked = refused_plan(
+            &video,
+            true,
+            false,
+            Some(Some(song)),
+            |_| true,
+            || false,
+        );
+        assert_eq!(blocked, Refused::Fail, "its song is blocked");
     }
 
     #[test]

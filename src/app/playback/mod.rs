@@ -407,7 +407,7 @@ impl App {
                 }
                 // Still offline.
                 Err(e) if reopening => app.connection_lost(&e),
-                Err(e) => app.playback_failed(&track.title, &e),
+                Err(e) => app.resolve_refused(track, e),
             }
         });
         if let Some(old) = self.stream_resolve.replace(Some(handle)) {
