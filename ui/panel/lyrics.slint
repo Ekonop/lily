@@ -295,9 +295,9 @@ export component Lyrics inherits Rectangle {
     }
     // winit waits on a high-resolution timer, so this fires on time; each
     // period runs from when the last fired, so a little under 60 Hz's frame
-    // keeps a 60 Hz screen from ever showing one twice.
+    // keeps a 60 Hz screen from ever showing one twice. A break's dots need far less.
     Timer {
-        interval: 15ms;
+        interval: root.lines[root.current].interlude-end > 0 ? 50ms : 15ms;
         running: root.filling;
         triggered => {
             root.clock-now = animation-tick();

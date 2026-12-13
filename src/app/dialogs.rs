@@ -796,19 +796,22 @@ impl App {
         );
     }
 
-    /// The file being matched; for an import's row, settles it with `song`
-    /// (None for no match) and closes the picker instead.
-    fn matching_file(self: &Rc<Self>, song: Option<&Track>) -> Option<String> {
+    /// The file being matched, with `song` handed back; for an import's row,
+    /// instead closes the picker and settles the row with `song` (None for no match).
+    fn file_or_settle_import(
+        self: &Rc<Self>,
+        song: Option<Track>,
+    ) -> Option<(String, Option<Track>)> {
         let target = self.dialogs.borrow().local_match_for.clone()?;
         match target {
-            MatchFor::File(path) => Some(path),
+            MatchFor::File(path) => Some((path, song)),
             MatchFor::Import {
                 history,
                 generation,
                 row,
             } => {
                 self.close_local_match();
-                self.import_row_picked(history, generation, row, song.cloned());
+                self.import_row_picked(history, generation, row, song);
                 None
             }
         }
@@ -818,7 +821,7 @@ impl App {
         let Some(picked) = self.dialogs.borrow().local_match_results.get(index).cloned() else {
             return;
         };
-        let Some(path) = self.matching_file(Some(&picked)) else {
+        let Some((path, Some(picked))) = self.file_or_settle_import(Some(picked)) else {
             return;
         };
         let matched = ManualMatch {
@@ -835,7 +838,7 @@ impl App {
     }
 
     pub(in crate::app) fn mark_local_unmatched(self: &Rc<Self>) {
-        let Some(path) = self.matching_file(None) else {
+        let Some((path, _)) = self.file_or_settle_import(None) else {
             return;
         };
         let (changed, stale) = self.update_local_match(path, |m, p| m.set_unmatched(p));
@@ -883,6 +886,17 @@ impl App {
             self.reload_own_flacs_with_overrides();
         }
         self.toast(message);
+    }
+
+    /// Closes the picker if it's open on a row of the import closing.
+    pub(in crate::app) fn close_import_match(&self, history: bool) {
+        let on_import = matches!(
+            self.dialogs.borrow().local_match_for,
+            Some(MatchFor::Import { history: on, .. }) if on == history
+        );
+        if on_import {
+            self.close_local_match();
+        }
     }
 
     pub(in crate::app) fn close_local_match(&self) {

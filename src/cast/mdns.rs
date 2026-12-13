@@ -1073,7 +1073,7 @@ impl DiscoveryCache {
                 .friendly_name
                 .clone()
                 .unwrap_or_else(|| entry.instance_display.clone());
-            let model = entry.model.clone().filter(|m| *m != name);
+            let model = entry.model.as_ref().filter(|m| **m != name).cloned();
             devices.push(CastDevice {
                 id,
                 name,

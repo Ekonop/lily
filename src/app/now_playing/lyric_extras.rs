@@ -240,10 +240,10 @@ impl App {
         let ui = self.ui();
         if let Some(translations) = translations {
             // Translation-only mode lays the lines out by the script it shows.
-            let state = self.state.borrow();
-            let lines = &state.lyrics.shown.lines;
-            let rtl = super::lyrics::translation_reads_right_to_left(lines, translations);
-            drop(state);
+            let rtl = super::lyrics::translation_reads_right_to_left(
+                &self.state.borrow().lyrics.shown.lines,
+                translations,
+            );
             ui.global::<LyricsExtras>().set_translation_rtl(rtl);
         }
         let rows = ui.get_lyrics();

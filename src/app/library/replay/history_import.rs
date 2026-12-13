@@ -464,6 +464,7 @@ impl App {
     /// Closes the dialog and cancels any file read, Last.fm fetch or YouTube search.
     pub(in crate::app) fn close_history_import(&self) {
         self.history_import.borrow_mut().reset();
+        self.close_import_match(true);
         self.ui().global::<HistoryImport>().set_open(false);
     }
 

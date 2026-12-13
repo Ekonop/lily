@@ -95,14 +95,7 @@ fn calendar_grid(
     month: ReplayMonth,
     minutes: &[u64],
 ) -> Option<(Vec<ReplayDay>, i32, String, u64)> {
-    let (best_idx, peak) = minutes
-        .iter()
-        .copied()
-        .enumerate()
-        .fold(
-            (0, 0),
-            |best, (i, mins)| if mins > best.1 { (i, mins) } else { best },
-        );
+    let (best_idx, peak) = busiest(minutes);
     if peak == 0 {
         return None;
     }
@@ -132,7 +125,7 @@ fn calendar_grid(
 }
 
 fn month_bars(months: &[u64; 12]) -> Option<(Vec<ReplayBar>, String, u64)> {
-    let (best_idx, peak) = best_month(months);
+    let (best_idx, peak) = busiest(months);
     if peak == 0 {
         return None;
     }
@@ -150,14 +143,7 @@ fn month_bars(months: &[u64; 12]) -> Option<(Vec<ReplayBar>, String, u64)> {
 
 /// Unlabelled bars against the busiest, the first of a tie, with its index and minutes.
 fn peak_bars(minutes: &[u64]) -> Option<(Vec<ReplayBar>, usize, u64)> {
-    let (best_idx, peak) = minutes
-        .iter()
-        .copied()
-        .enumerate()
-        .fold(
-            (0, 0),
-            |best, (i, mins)| if mins > best.1 { (i, mins) } else { best },
-        );
+    let (best_idx, peak) = busiest(minutes);
     if peak == 0 {
         return None;
     }
@@ -178,23 +164,11 @@ fn clock_bars(hours: &[u64; 24]) -> Option<(Vec<ReplayBar>, String, u64)> {
     Some((bars, tr!("Most around {}", format_hour(best)), peak))
 }
 
-/// Monday first, as Lily's calendar is.
-fn weekday_name(index: usize) -> &'static str {
-    match index {
-        0 => tr!("Monday"),
-        1 => tr!("Tuesday"),
-        2 => tr!("Wednesday"),
-        3 => tr!("Thursday"),
-        4 => tr!("Friday"),
-        5 => tr!("Saturday"),
-        _ => tr!("Sunday"),
-    }
-}
-
-/// Unlabelled, as the page gives them the calendar's day letters.
+/// Unlabelled, as the page gives them the calendar's day letters; Monday first.
 fn week_bars(week: &[u64; 7]) -> Option<(Vec<ReplayBar>, String, u64)> {
     let (bars, best, peak) = peak_bars(week)?;
-    Some((bars, weekday_name(best).into(), peak))
+    let day = time::Weekday::Monday.nth_next(best as u8);
+    Some((bars, i18n::weekday(day).into(), peak))
 }
 
 fn milestone_tiles(milestones: &Milestones) -> Vec<MilestoneTile> {
@@ -243,7 +217,7 @@ fn milestone_tiles(milestones: &Milestones) -> Vec<MilestoneTile> {
     tiles
 }
 
-/// A signed whole percent, so no change reads "+0%".
+/// A whole percent, always signed, so a change rounding to nothing shows as "+0%".
 fn change_tile((change, days): (f64, u32)) -> MilestoneTile {
     let percent = format!("{:+}", (change * 100.0).round() as i64);
     MilestoneTile {
@@ -257,15 +231,8 @@ fn change_tile((change, days): (f64, u32)) -> MilestoneTile {
     }
 }
 
-fn month_of_date(date: time::Date) -> ReplayMonth {
-    ReplayMonth {
-        year: date.year(),
-        month: u8::from(date.month()),
-    }
-}
-
 pub(in crate::app) fn this_month() -> ReplayMonth {
-    month_of_date(local_now().date())
+    ReplayMonth::from(local_now().date())
 }
 
 /// The Replay date range picker, kept apart from the UI so tests can drive it.
@@ -295,7 +262,7 @@ impl RangePickerState {
         Self {
             from,
             through,
-            viewing: month_of_date(from),
+            viewing: ReplayMonth::from(from),
             min,
             max,
             picking_to: false,
@@ -303,17 +270,17 @@ impl RangePickerState {
     }
 
     pub(in crate::app) fn can_prev(&self) -> bool {
-        self.viewing > month_of_date(self.min)
+        self.viewing > ReplayMonth::from(self.min)
     }
 
     pub(in crate::app) fn can_next(&self) -> bool {
-        self.viewing < month_of_date(self.max)
+        self.viewing < ReplayMonth::from(self.max)
     }
 
     pub(in crate::app) fn step_month(&mut self, delta: i32) {
         let to_months = |m: ReplayMonth| m.year * 12 + i32::from(m.month - 1);
-        let min_m = to_months(month_of_date(self.min));
-        let max_m = to_months(month_of_date(self.max));
+        let min_m = to_months(ReplayMonth::from(self.min));
+        let max_m = to_months(ReplayMonth::from(self.max));
         let total = to_months(self.viewing)
             .saturating_add(delta)
             .clamp(min_m, max_m);
@@ -563,7 +530,7 @@ fn replay_choices(shown: ReplayPeriod, replay: &Replay, today: time::Date) -> Ve
             choices.push(period);
         }
     }
-    choices.extend(replay.periods(month_of_date(today)));
+    choices.extend(replay.periods(ReplayMonth::from(today)));
     if !choices.contains(&shown) {
         choices.push(shown);
     }
@@ -572,7 +539,7 @@ fn replay_choices(shown: ReplayPeriod, replay: &Replay, today: time::Date) -> Ve
 
 /// As the period pills name it.
 fn title(period: ReplayPeriod, today: time::Date) -> String {
-    let now = month_of_date(today);
+    let now = ReplayMonth::from(today);
     match period {
         ReplayPeriod::Month(month) if month == now => tr!("This month").to_owned(),
         ReplayPeriod::Year(year) if year == now.year => tr!("This year").to_owned(),
@@ -632,9 +599,9 @@ fn story_pages(summary: &Summary, months: &[u64; 12]) -> Vec<&'static str> {
     .collect()
 }
 
-/// The month heard most, the earliest of a tie, and its minutes.
-fn best_month(months: &[u64; 12]) -> (usize, u64) {
-    (months.iter().copied().enumerate()).fold(
+/// The index heard most, the earliest of a tie, and its minutes.
+fn busiest(minutes: &[u64]) -> (usize, u64) {
+    (minutes.iter().copied().enumerate()).fold(
         (0, 0),
         |best, (i, m)| if m > best.1 { (i, m) } else { best },
     )
@@ -1120,7 +1087,7 @@ impl App {
                     .collect(),
             )
         };
-        let (best, best_minutes) = best_month(months);
+        let (best, best_minutes) = busiest(months);
         let shares: Vec<f32> = (months.iter())
             .map(|&m| m as f32 / best_minutes.max(1) as f32)
             .collect();
@@ -1396,7 +1363,7 @@ mod tests {
         let monday = date(2026, 11, 9);
         assert_eq!(week_start(monday), monday);
         let mon_choices =
-            replay_choices(ReplayPeriod::Month(month_of_date(monday)), &replay, monday);
+            replay_choices(ReplayPeriod::Month(ReplayMonth::from(monday)), &replay, monday);
         let mon_labels: Vec<String> = mon_choices.iter().map(|&p| title(p, monday)).collect();
         assert_eq!(
             mon_labels,
@@ -1906,13 +1873,13 @@ mod tests {
     }
 
     #[test]
-    fn best_month_is_the_earliest_of_a_tie() {
+    fn busiest_is_the_earliest_of_a_tie() {
         let mut months = [0; 12];
-        assert_eq!(best_month(&months), (0, 0));
+        assert_eq!(busiest(&months), (0, 0));
         months[2] = 40;
         months[7] = 40;
         months[9] = 12;
-        assert_eq!(best_month(&months), (2, 40));
+        assert_eq!(busiest(&months), (2, 40));
         assert_eq!(month_name(3), "March");
     }
 

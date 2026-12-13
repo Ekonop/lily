@@ -141,6 +141,17 @@ impl SearchRun {
         self.found[row] = found;
     }
 
+    /// Settles `row` by hand, and every row listing the very same song, as
+    /// they share one search's answer and would otherwise keep the old match.
+    fn settle_alike(&mut self, row: usize, song: Option<Track>) {
+        for i in 0..self.rows.len() {
+            if i != row && self.rows[i] == self.rows[row] {
+                self.settle(i, song.clone().map_or(Found::Missed, Found::Song));
+            }
+        }
+        self.settle(row, song.map_or(Found::Missed, Found::Song));
+    }
+
     /// Settles a row still being searched, so a match picked by hand stays.
     fn settle_searching(&mut self, row: usize, found: Found) {
         if matches!(self.found[row], Found::Searching) {
@@ -707,7 +718,7 @@ impl App {
         let picked = self.with_import_search(history, |now, search| {
             let open = now == generation && search.ready() && row < search.rows.len();
             if open {
-                search.settle(row, song.map_or(Found::Missed, Found::Song));
+                search.settle_alike(row, song);
             }
             open
         });
@@ -755,6 +766,7 @@ impl App {
     /// Ends the import, aborting its searches.
     pub(in crate::app) fn close_import(&self) {
         self.import.borrow_mut().reset();
+        self.close_import_match(false);
         self.ui().global::<PlaylistImport>().set_open(false);
     }
 
@@ -831,14 +843,18 @@ mod tests {
                 })
                 .collect()
         };
-        let mut search = SearchRun::new(vec![row("A"), row("A"), row("B")]);
+        let live = ImportRow {
+            album: "Live".into(),
+            ..row("A")
+        };
+        let mut search = SearchRun::new(vec![live, row("A"), row("B"), row("A")]);
         search.next = search.asking.len();
         search.answer(0, Err("busy".into()));
         search.answer(1, Err("busy".into()));
-        assert_eq!(search.counts, [0, 0, 0, 3]);
-        search.settle(0, Found::Song(song("picked")));
-        search.settle(2, Found::Song(song("pickedB")));
-        assert_eq!(search.counts, [0, 2, 0, 1]);
+        assert_eq!(search.counts, [0, 0, 0, 4]);
+        search.settle_alike(0, Some(song("picked")));
+        search.settle_alike(2, Some(song("pickedB")));
+        assert_eq!(search.counts, [0, 2, 0, 2], "another album isn't the same song");
         assert!(search.can_retry());
 
         assert!(search.retry());
@@ -846,13 +862,21 @@ mod tests {
             search.asking, [0],
             "a search whose rows are all picked isn't asked"
         );
-        assert_eq!(ids(&search), ["picked", "", "pickedB"]);
-        assert_eq!(search.counts, [1, 2, 0, 0]);
+        assert_eq!(ids(&search), ["picked", "", "pickedB", ""]);
+        assert_eq!(search.counts, [2, 2, 0, 0]);
         search.next = search.asking.len();
-        search.answer(0, Ok(vec![Some(song("auto")), Some(song("auto"))]));
-        assert_eq!(ids(&search), ["picked", "auto", "pickedB"]);
-        assert_eq!(search.counts, [0, 3, 0, 0]);
+        let auto = Some(song("auto"));
+        search.answer(0, Ok(vec![auto.clone(), auto.clone(), auto]));
+        assert_eq!(ids(&search), ["picked", "auto", "pickedB", "auto"]);
+        assert_eq!(search.counts, [0, 4, 0, 0]);
         assert!(!search.can_retry());
+
+        // identical rows take one pick together
+        search.settle_alike(1, Some(song("hand")));
+        assert_eq!(ids(&search), ["picked", "hand", "pickedB", "hand"]);
+        search.settle_alike(3, None);
+        assert_eq!(ids(&search), ["picked", "", "pickedB", ""]);
+        assert_eq!(search.counts, [0, 2, 2, 0]);
     }
 
     fn sample_track() -> Track {

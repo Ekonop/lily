@@ -397,28 +397,44 @@ impl Columns {
 /// "'Til Tuesday" stays as it is.
 fn undefused(cell: &str) -> &str {
     match cell.strip_prefix('\'') {
-        Some(rest)
-            if starts_formula(rest) || rest.strip_prefix('\'').is_some_and(starts_formula) =>
-        {
-            rest.trim()
-        }
+        Some(rest) if starts_formula(rest) => rest.trim(),
         _ => cell,
     }
 }
 
-/// The separator of the header line: a semicolon when it has more of them
-/// than commas outside quotes, as decimal-comma spreadsheets save.
+/// The separator of the first line with any outside quotes: a semicolon when
+/// it has more of them than commas, as decimal-comma spreadsheets save. Lines
+/// with neither, such as a title above the header, are passed over.
 fn separator(data: &[u8]) -> u8 {
-    let (mut quoted, mut commas, mut semicolons) = (false, 0usize, 0usize);
-    for &b in data {
+    let (mut commas, mut semicolons, mut lines) = (0usize, 0usize, 0usize);
+    // Quotes as `each_record` reads them: opened only at a field's start.
+    let (mut quoted, mut empty, mut blank) = (false, true, true);
+    let mut bytes = data.iter().copied().peekable();
+    while let Some(b) = bytes.next() {
+        if quoted {
+            if b == b'"' && bytes.next_if_eq(&b'"').is_none() {
+                quoted = false;
+            } else {
+                empty = false;
+            }
+            continue;
+        }
         match b {
-            b'"' => quoted = !quoted,
-            _ if quoted => {}
+            b'"' if empty => quoted = true,
             b',' => commas += 1,
             b';' => semicolons += 1,
-            b'\r' | b'\n' => break,
+            b'\r' | b'\n' => {
+                lines += usize::from(!blank);
+                if commas + semicolons > 0 || lines >= HEADER_WITHIN {
+                    break;
+                }
+                (empty, blank) = (true, true);
+                continue;
+            }
             _ => {}
         }
+        empty = matches!(b, b',' | b';') || (b == b'"' && empty);
+        blank = false;
     }
     if semicolons > commas { b';' } else { b',' }
 }
@@ -711,6 +727,16 @@ mod tests {
                 },
             ]
         );
+        // export adds one apostrophe before a formula, so one comes off
+        for (cell, read) in [
+            ("'=x", "=x"),
+            ("''=x", "'=x"),
+            ("'''=x", "''=x"),
+            ("=x", "=x"),
+            ("'Til Tuesday", "'Til Tuesday"),
+        ] {
+            assert_eq!(undefused(cell), read);
+        }
     }
 
     #[test]
@@ -722,6 +748,16 @@ mod tests {
         assert_eq!(
             records(b"\"a;b;c\",d\ne;f,g\n"),
             [vec!["a;b;c", "d"], vec!["e;f", "g"]]
+        );
+        assert_eq!(
+            separator(b"My list\r\n\r\n\"Mix, vol. 2\"\nTitle;Artist;Album\n"),
+            b';',
+            "lines without one outside quotes are passed over"
+        );
+        assert_eq!(
+            separator(b"12\" Mix;Artist;Album,x\n"),
+            b';',
+            "a quote mid-field opens nothing"
         );
         let (read, _) = rows(b"\xEF\xBB\xBFTitle;Artist;Duration\r\n\"Song, Live\";Band;3:45\r\n");
         assert_eq!(

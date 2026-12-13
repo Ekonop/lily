@@ -394,7 +394,7 @@ mod tests {
     }
 
     #[test]
-    fn a_seek_or_load_while_fading_out_stays_silent() {
+    fn a_seek_or_load_while_paused_fades_the_held_audio_out() {
         let shared = shared(1.0);
         {
             let mut out = shared.output.lock().unwrap();

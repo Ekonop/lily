@@ -677,6 +677,31 @@ pub struct ReplayMonth {
     pub month: u8,
 }
 
+impl From<time::Date> for ReplayMonth {
+    fn from(date: time::Date) -> Self {
+        Self {
+            year: date.year(),
+            month: u8::from(date.month()),
+        }
+    }
+}
+
+impl ReplayMonth {
+    /// The month before, last December for a January.
+    pub fn before(self) -> Self {
+        match self.month {
+            1 => Self {
+                year: self.year - 1,
+                month: 12,
+            },
+            m => Self {
+                year: self.year,
+                month: m.saturating_sub(1),
+            },
+        }
+    }
+}
+
 // inclusive calendar-day range, normalised so from <= through
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ReplayDays {

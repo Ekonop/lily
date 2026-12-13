@@ -42,7 +42,7 @@ const CHANGE_MIN_DAYS: i64 = 7;
 /// Less than half an hour before makes any change look huge.
 const CHANGE_MIN_MS: u64 = 30 * 60_000;
 
-const PLAY_STEPS: [u32; 9] =[10, 25, 50, 100, 250, 500, 1000, 2500, 5000];
+const PLAY_STEPS: [u32; 9] = [10, 25, 50, 100, 250, 500, 1000, 2500, 5000];
 const HOUR_STEPS: [u64; 9] = [10, 24, 50, 100, 250, 500, 1000, 2500, 5000];
 
 /// Saves and reads go one at a time; holds the file as artist pages last
@@ -429,27 +429,7 @@ fn local_time(at: i64, offset_at: OffsetAt) -> Option<time::OffsetDateTime> {
 }
 
 fn month_of(dt: time::OffsetDateTime) -> ReplayMonth {
-    month_of_date(dt.date())
-}
-
-fn month_of_date(date: time::Date) -> ReplayMonth {
-    ReplayMonth {
-        year: date.year(),
-        month: u8::from(date.month()),
-    }
-}
-
-fn month_before(month: ReplayMonth) -> ReplayMonth {
-    match month.month {
-        1 => ReplayMonth {
-            year: month.year - 1,
-            month: 12,
-        },
-        m => ReplayMonth {
-            year: month.year,
-            month: m.saturating_sub(1),
-        },
-    }
+    ReplayMonth::from(dt.date())
 }
 
 /// The first day of the oldest month Replay keeps.
@@ -755,10 +735,7 @@ impl Replay {
             let Ok(date) = time::Date::from_julian_day(jd) else {
                 continue;
             };
-            let month = ReplayMonth {
-                year: date.year(),
-                month: u8::from(date.month()),
-            };
+            let month = ReplayMonth::from(date);
             if self.months.iter().any(|m| m.month == month) {
                 self.add_day(jd, today, bucket.total, &bucket.songs, |id| {
                     plays.tracks.get(id)
@@ -1165,11 +1142,6 @@ impl Replay {
         ms.map(minutes)
     }
 
-    #[cfg(test)]
-    pub fn minutes_by_hour(&self, period: ReplayPeriod) -> [u64; 24] {
-        self.period_times(period, time::OffsetDateTime::UNIX_EPOCH).hours
-    }
-
     /// Minutes by hour and by weekday, and the change against the days just before.
     pub fn period_times(&self, period: ReplayPeriod, now: time::OffsetDateTime) -> PeriodTimes {
         let mut hours = [0u64; 24];
@@ -1274,35 +1246,47 @@ impl Replay {
         let opened = earlier.midnight().assume_offset(now.offset()).unix_timestamp();
         // At the cap the oldest months went, and the earlier days with them.
         let gone = self.months.len() >= MONTHS_KEPT
-            && self.months.last().is_some_and(|m| m.month > month_of_date(earlier));
+            && self.months.last().is_some_and(|m| m.month > ReplayMonth::from(earlier));
         (self.since? <= opened && !gone).then_some((earlier, start, until))
     }
 
     /// Counts back from the latest month, which must be this one or the last.
     fn top_artist_run(&self, today: time::Date) -> Option<(String, u32)> {
-        let current = month_of_date(today);
+        let current = ReplayMonth::from(today);
         let newest = self.months.first()?.month;
-        if newest != current && newest != month_before(current) {
+        if newest != current && newest != current.before() {
             return None;
         }
         // By name, as the ranking groups an artist's channels.
-        let top = |month| {
-            let summary = self.summary(ReplayPeriod::Month(month), 1);
-            summary.artists.into_iter().next().map(|artist| artist.title)
-        };
-        let name = top(newest)?;
+        let name = self.top_artist(newest)?;
         let key = name.to_lowercase();
         let mut run = 1u32;
         for pair in self.months.windows(2) {
             let (newer, older) = (pair[0].month, pair[1].month);
-            if older != month_before(newer)
-                || !top(older).is_some_and(|t| eq_lowercased(&t, &key))
+            if older != newer.before()
+                || !self.top_artist(older).is_some_and(|t| eq_lowercased(t, &key))
             {
                 break;
             }
             run += 1;
         }
-        (run > 1).then_some((name, run))
+        (run > 1).then(|| (name.to_owned(), run))
+    }
+
+    /// The artist `summary` would put first for `month`, without building the rest.
+    fn top_artist(&self, month: ReplayMonth) -> Option<&str> {
+        let (songs, _) = self.songs_of(ReplayPeriod::Month(month));
+        let mut artists = HashMap::new();
+        for (id, tally) in songs {
+            if let Some(track) = self.tracks.get(id) {
+                add_artists(&mut artists, track, tally);
+            }
+        }
+        let artists = (artists.into_values())
+            .filter(|(artist, _)| artist.id.is_some())
+            .collect();
+        let top = ranked(artists, 1, |a| (&a.name, a.id.as_deref().unwrap_or("")));
+        top.into_iter().next().map(|(artist, _)| artist.name.as_str())
     }
 
     /// Day 1 at index 0 up to the last recorded day in `month`; empty if none recorded.
@@ -1932,6 +1916,8 @@ mod tests {
     };
 
     const UTC: OffsetAt = |_| time::UtcOffset::UTC;
+    /// A `now` long past, for tests of the hours alone.
+    const EPOCH: time::OffsetDateTime = time::OffsetDateTime::UNIX_EPOCH;
 
     fn month(year: i32, month: u8) -> ReplayMonth {
         ReplayMonth { year, month }
@@ -2168,14 +2154,14 @@ mod tests {
         let mut hours = [0; 24];
         hours[0] = 2;
         hours[21] = 11;
-        assert_eq!(replay.minutes_by_hour(ReplayPeriod::Month(NOVEMBER)), hours);
+        assert_eq!(replay.period_times(ReplayPeriod::Month(NOVEMBER), EPOCH).hours, hours);
         hours[21] = 111;
-        assert_eq!(replay.minutes_by_hour(ReplayPeriod::AllTime), hours);
+        assert_eq!(replay.period_times(ReplayPeriod::AllTime, EPOCH).hours, hours);
 
         // Round-trip preserves days, hours and since.
         let round: Replay = serde_json::from_str(&serde_json::to_string(&replay).unwrap()).unwrap();
         assert_eq!(round.minutes_by_day(NOVEMBER), [2, 0, 11]);
-        assert_eq!(round.minutes_by_hour(ReplayPeriod::AllTime), hours);
+        assert_eq!(round.period_times(ReplayPeriod::AllTime, EPOCH).hours, hours);
         assert_eq!(
             round.since(),
             Some(moment(2026, 10, 3, 21).unix_timestamp())
@@ -2185,7 +2171,7 @@ mod tests {
         let legacy = r#"{"months":[{"month":{"year":2026,"month":11},"songs":{"a":{"plays":1,"ms":600000}},"total":{"plays":1,"ms":600000}}],"tracks":{}}"#;
         let old: Replay = serde_json::from_str(legacy).unwrap();
         assert!(old.minutes_by_day(NOVEMBER).is_empty());
-        assert_eq!(old.minutes_by_hour(ReplayPeriod::AllTime), [0; 24]);
+        assert_eq!(old.period_times(ReplayPeriod::AllTime, EPOCH).hours, [0; 24]);
         assert!(
             old.since().is_some(),
             "legacy file infers since from oldest month"
@@ -2249,7 +2235,7 @@ mod tests {
             spotify_entry("A", 60_000, "2026-01-15T12:01:00Z"),
         ]);
         assert!(replay.merge_imported(&read, &HashMap::new(), summer));
-        let hours = replay.minutes_by_hour(ReplayPeriod::AllTime);
+        let hours = replay.period_times(ReplayPeriod::AllTime, EPOCH).hours;
         assert_eq!((hours[0], hours[12], hours[23]), (1, 1, 0));
         assert_eq!(
             replay.minutes_by_day(month(2026, 7))[1],
@@ -2281,7 +2267,7 @@ mod tests {
             replay.minutes_by_day(NOVEMBER),
             [0, 0, 0, 0, 0, 0, 0, 0, 0, 3, 3, 2]
         );
-        assert_eq!(replay.minutes_by_hour(ReplayPeriod::AllTime)[21], 2);
+        assert_eq!(replay.period_times(ReplayPeriod::AllTime, EPOCH).hours[21], 2);
         assert!(replay.since().is_none(), "imports don't set since");
         assert!(
             !replay.merge_imported(&read, &found, UTC),
@@ -2363,7 +2349,7 @@ mod tests {
         // Sparse-map hours JSON and `Plays::count_at` / `heard_at` preserve day & hour.
         let sparse = r#"{"months":[{"month":{"year":2026,"month":11},"songs":{},"total":{"plays":1,"ms":120000},"hours":{"9":{"plays":1,"ms":120000}}}],"tracks":{},"imports":[]}"#;
         let parsed: Replay = serde_json::from_str(sparse).unwrap();
-        assert_eq!(parsed.minutes_by_hour(ReplayPeriod::AllTime)[9], 2);
+        assert_eq!(parsed.period_times(ReplayPeriod::AllTime, EPOCH).hours[9], 2);
 
         let mut buffered = Plays::default();
         buffered.count_at(
@@ -2375,7 +2361,7 @@ mod tests {
         let mut merged = Replay::default();
         merged.merge(&buffered);
         assert_eq!(merged.minutes_by_day(NOVEMBER), [0, 0, 0, 3]);
-        assert_eq!(merged.minutes_by_hour(ReplayPeriod::Month(NOVEMBER))[8], 3);
+        assert_eq!(merged.period_times(ReplayPeriod::Month(NOVEMBER), EPOCH).hours[8], 3);
         assert_eq!(
             merged.since(),
             Some(moment(2026, 11, 4, 8).unix_timestamp())
@@ -2498,7 +2484,7 @@ mod tests {
         assert_eq!(summary.plays, 3);
         assert_eq!(summary.minutes, 4);
         assert_eq!(ids(&summary.songs), ["b", "a"]);
-        assert_eq!(replay.minutes_by_hour(edge), [0; 24]);
+        assert_eq!(replay.period_times(edge, EPOCH).hours, [0; 24]);
 
         let quiet = ReplayPeriod::Days(ReplayDays::single(date(2026, 11, 2)));
         let quiet_summary = replay.summary(quiet, 5);

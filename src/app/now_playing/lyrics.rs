@@ -19,7 +19,7 @@ use crate::{
     AppWindow, LyricLine, LyricShare, LyricWord, LyricsClock, LyricsExtras,
     api::{
         self, Track,
-        lyrics::{Source, hub, picked},
+        lyrics::{Source, hub, is_break, picked},
     },
     downloads,
     i18n::tr,
@@ -246,9 +246,10 @@ fn reads_right_to_left<S: AsRef<str>>(lines: impl IntoIterator<Item = S>) -> boo
     let (mut lettered, mut rtl) = (0usize, 0usize);
     for line in lines {
         let line = line.as_ref();
-        if line.chars().any(char::is_alphabetic) {
+        // from the first letter on, so `right_to_left` finds it at once
+        if let Some(at) = line.find(char::is_alphabetic) {
             lettered += 1;
-            rtl += usize::from(romanise::right_to_left(line));
+            rtl += usize::from(romanise::right_to_left(&line[at..]));
         }
     }
     rtl * 2 > lettered
@@ -269,7 +270,6 @@ const MIN_INTERLUDE: f64 = 4.0;
 /// Synced break `i`'s span to the next line, when long enough to count out
 /// with dots.
 fn interlude(lyrics: &api::Lyrics, i: usize) -> Option<(f32, f32)> {
-    use api::lyrics::is_break;
     let background = lyrics.background.get(i).map_or("", String::as_str);
     let start = *lyrics.starts.get(i)?;
     if !lyrics.is_synced() || !is_break(&lyrics.lines[i]) || !is_break(background) {
@@ -1516,7 +1516,7 @@ impl App {
                 background: extra(&lyrics.background, i),
                 background_words: word_model(bg, lyrics.background_words(i)),
                 trailing: lyrics.trailing.binary_search(&i).is_ok(),
-                pickable: !api::lyrics::is_break(text),
+                pickable: !is_break(text),
                 interlude_start,
                 interlude_end,
             }
@@ -1537,7 +1537,7 @@ impl App {
         extras.set_can_report_wrong(found && Source::of(&lyrics).is_some());
         extras.set_machine_translated(false);
         ui.global::<LyricShare>()
-            .set_available(found && lyrics.lines.iter().any(|line| !api::lyrics::is_break(line)));
+            .set_available(found && lyrics.lines.iter().any(|line| !is_break(line)));
         ui.set_lyrics_synced(lyrics.is_synced());
         // Kept in English, as sources are told apart and saved by it.
         let source = if lyrics.source == api::lyrics::FROM_FILE {

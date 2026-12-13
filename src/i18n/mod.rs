@@ -401,6 +401,19 @@ pub fn month(month: time::Month) -> &'static str {
     }
 }
 
+pub fn weekday(weekday: time::Weekday) -> &'static str {
+    use time::Weekday::*;
+    match weekday {
+        Monday => tr!("Monday"),
+        Tuesday => tr!("Tuesday"),
+        Wednesday => tr!("Wednesday"),
+        Thursday => tr!("Thursday"),
+        Friday => tr!("Friday"),
+        Saturday => tr!("Saturday"),
+        Sunday => tr!("Sunday"),
+    }
+}
+
 /// "4 December", each month its own template, so a language orders the day
 /// and gives the month the case a date takes.
 pub fn day_month(date: time::Date) -> String {

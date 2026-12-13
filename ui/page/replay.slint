@@ -86,25 +86,9 @@ export global ReplayExtras {
         return 60px + 36px + 22px + self.calendar-rows * (self.calendar-cell(inner) + 4px);
     }
 
-    public pure function months-height() -> length {
-        if !self.has-months {
-            return 0px;
-        }
-        return 60px + 36px + 126px;
-    }
-
-    public pure function clock-height() -> length {
-        if !self.has-clock {
-            return 0px;
-        }
-        return 60px + 36px + 126px;
-    }
-
-    public pure function week-height() -> length {
-        if !self.has-week {
-            return 0px;
-        }
-        return 60px + 36px + 126px;
+    /// A bar chart's height, nothing when it isn't shown.
+    public pure function chart-height(shown: bool) -> length {
+        return shown ? 60px + 36px + 126px : 0px;
     }
 
     public pure function milestones-height(inner: length) -> length {
@@ -119,9 +103,9 @@ export global ReplayExtras {
             return 160px + 112px;
         }
         return self.calendar-height(inner)
-            + self.months-height()
-            + self.clock-height()
-            + self.week-height()
+            + self.chart-height(self.has-months)
+            + self.chart-height(self.has-clock)
+            + self.chart-height(self.has-week)
             + self.milestones-height(inner)
             + 112px;
     }
@@ -303,7 +287,7 @@ export component ReplayExtrasView inherits VerticalLayout {
     }
 
     if !ReplayExtras.empty && ReplayExtras.has-months: VerticalLayout {
-        height: ReplayExtras.months-height();
+        height: ReplayExtras.chart-height(ReplayExtras.has-months);
         spacing: 0px;
         alignment: start;
         ReplayHeading {
@@ -324,7 +308,7 @@ export component ReplayExtrasView inherits VerticalLayout {
     }
 
     if !ReplayExtras.empty && ReplayExtras.has-clock: VerticalLayout {
-        height: ReplayExtras.clock-height();
+        height: ReplayExtras.chart-height(ReplayExtras.has-clock);
         spacing: 0px;
         alignment: start;
         ReplayHeading {
@@ -345,7 +329,7 @@ export component ReplayExtrasView inherits VerticalLayout {
     }
 
     if !ReplayExtras.empty && ReplayExtras.has-week: VerticalLayout {
-        height: ReplayExtras.week-height();
+        height: ReplayExtras.chart-height(ReplayExtras.has-week);
         spacing: 0px;
         alignment: start;
         ReplayHeading {

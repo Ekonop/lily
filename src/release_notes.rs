@@ -25,8 +25,8 @@ pub fn sections(markdown: &str) -> Vec<Section> {
     for line in markdown.lines() {
         let line = line.trim_end_matches(blank);
         let trimmed = line.trim_start_matches(blank);
-        // Blank, or HTML such as the release page's banner.
-        if trimmed.is_empty() || trimmed.starts_with('<') {
+        // Blank, or the release page's banner.
+        if trimmed.is_empty() || trimmed.starts_with("<img") {
             continue;
         }
         if let Some(heading) = heading(trimmed) {
@@ -322,7 +322,7 @@ mod tests {
 
     #[test]
     fn escapes_what_it_does_not_keep() {
-        assert_eq!(body("a <u>x</u> **open"), "a \\<u\\>x\\<\\/u\\> \\*\\*open");
+        assert_eq!(body("<u>x</u> **open"), "\\<u\\>x\\<\\/u\\> \\*\\*open");
         assert_eq!(body("`` and"), "\\`\\` and");
         assert_eq!(
             body("1. one\n> quote\n---"),
