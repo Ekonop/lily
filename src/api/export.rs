@@ -1,7 +1,10 @@
 //! Playlists written out for elsewhere: CSV for spreadsheets, JSON for
 //! anything else. Lily's own import reads the CSV back.
 
-use std::io::{self, Write};
+use std::{
+    borrow::Cow,
+    io::{self, Write},
+};
 
 use serde::{Serialize, Serializer};
 
@@ -97,6 +100,54 @@ impl Serialize for Names<'_> {
     }
 }
 
+/// An extended M3U8 playlist, returning how many songs it holds, as one
+/// with neither a video ID nor a file is left out.
+pub fn m3u8(tracks: &[Track], to: &mut impl Write) -> io::Result<usize> {
+    to.write_all(b"#EXTM3U\n")?;
+    let mut out = Vec::with_capacity(256);
+    let mut name = String::with_capacity(128);
+    let mut written = 0;
+    for track in tracks {
+        let Some(location) = track_location(track) else {
+            continue;
+        };
+        out.clear();
+        name.clear();
+        name.push_str(&track.artist_names());
+        name.push_str(" - ");
+        name.push_str(&track.title);
+        let seconds = track.duration.map_or(-1i64, i64::from);
+        write!(out, "#EXTINF:{seconds},")?;
+        // Line breaks collapsed, so a title can't start an entry of its own.
+        for (i, part) in name.split(is_newline).filter(|s| !s.is_empty()).enumerate() {
+            if i > 0 {
+                out.push(b' ');
+            }
+            out.extend_from_slice(part.as_bytes());
+        }
+        out.push(b'\n');
+        out.extend_from_slice(location.as_bytes());
+        out.push(b'\n');
+        to.write_all(&out)?;
+        written += 1;
+    }
+    Ok(written)
+}
+
+fn is_newline(c: char) -> bool {
+    matches!(c, '\n' | '\r' | '\u{0085}' | '\u{2028}' | '\u{2029}')
+}
+
+fn track_location(track: &Track) -> Option<Cow<'_, str>> {
+    if let Some(url) = song_url(track) {
+        Some(Cow::Owned(url))
+    } else if track.is_local() && !track.id.chars().any(is_newline) {
+        Some(Cow::Borrowed(track.id.as_str()))
+    } else {
+        None
+    }
+}
+
 fn song_url(track: &Track) -> Option<String> {
     is_video_id(&track.id)
         .then(|| link("song", &track.id))
@@ -186,5 +237,40 @@ mod tests {
         assert!(read[1]["url"].is_null(), "a file on this PC has no link");
         assert!(read[1]["duration"].is_null());
         assert_eq!(written(&[]), b"[]");
+    }
+
+    #[test]
+    fn writes_m3u8_with_urls_local_paths_and_collapsed_newlines() {
+        let mut unknown = song("abcdefghijk", "No length", &["Band"], None);
+        unknown.duration = None;
+        let tracks = [
+            song(
+                "dQw4w9WgXcQ",
+                "Line\r\nBreak\u{0085}Next\u{2028}Para\u{2029}End",
+                &["Rick", "Astley"],
+                Some("LP"),
+            ),
+            unknown,
+            song(r"C:\Music\a.flac", "Local", &["A"], None),
+            song("C:\\Music\\bad\npath.flac", "Skip LF", &["A"], None),
+            song("C:\\Music\\bad\rpath.flac", "Skip CR", &["A"], None),
+            song("relative/song.mp3", "Skip relative", &["A"], None),
+        ];
+        let mut out = Vec::new();
+        assert_eq!(m3u8(&tracks, &mut out).unwrap(), 3);
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(
+            text,
+            "#EXTM3U\n\
+             #EXTINF:225,Rick, Astley - Line Break Next Para End\n\
+             https://music.youtube.com/watch?v=dQw4w9WgXcQ\n\
+             #EXTINF:-1,Band - No length\n\
+             https://music.youtube.com/watch?v=abcdefghijk\n\
+             #EXTINF:225,A - Local\n\
+             C:\\Music\\a.flac\n"
+        );
+        let mut empty = Vec::new();
+        m3u8(&[], &mut empty).unwrap();
+        assert_eq!(empty, b"#EXTM3U\n");
     }
 }

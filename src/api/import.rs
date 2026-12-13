@@ -2,9 +2,9 @@
 //! playlists, or Exportify's Spotify ones) read into rows, each a video ID or
 //! a title and artist to search for.
 
-use std::{collections::HashMap, fs::File, io::Read, path::Path};
+use std::{borrow::Cow, collections::HashMap, fs::File, io::Read, path::Path};
 
-use crate::i18n::tr;
+use crate::{http::percent_decode, i18n::tr, launch::Link};
 
 use super::{
     ArtistRef, Result, Track, is_video_id,
@@ -119,7 +119,159 @@ pub fn read(path: &Path) -> Result<(Vec<ImportRow>, bool)> {
     if data.len() as u64 > MAX_FILE {
         return Err(tr!("The file is too big to be a playlist.").into());
     }
-    Ok(rows(&data))
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase);
+    Ok(match ext.as_deref() {
+        Some("csv") => rows(&data),
+        Some("m3u" | "m3u8") => lines(&data, true),
+        _ => lines(&data, false),
+    })
+}
+
+/// M3U entries, or plain lines of links or "Artist - Title", with whether
+/// more than `MAX_ROWS` were left out.
+fn lines(data: &[u8], m3u: bool) -> (Vec<ImportRow>, bool) {
+    let text = decode_text(data);
+    let mut rows = Vec::new();
+    let mut info: Option<(Option<f64>, &str)> = None;
+    for raw in text.split(['\n', '\r', '\u{0085}', '\u{2028}', '\u{2029}']) {
+        let line = trim_blank(raw);
+        if m3u && line.starts_with('#') {
+            if let Some(body) = line.strip_prefix("#EXTINF:") {
+                info = Some(extinf(body));
+            }
+            continue;
+        }
+        if line.is_empty() {
+            continue;
+        }
+        let video_id = match Link::parse_web(line) {
+            Some(Link::Song(id, _)) => Some(id),
+            _ => None,
+        };
+        let (seconds, ext_name) = match info.take() {
+            Some((seconds, name)) => (seconds, Some(name)),
+            None => (None, None),
+        };
+        // A bare link stays nameless so its video ID shows.
+        let name: Cow<'_, str> = if video_id.is_some() {
+            Cow::Borrowed(ext_name.unwrap_or(""))
+        } else if !m3u {
+            Cow::Borrowed(line)
+        } else {
+            match ext_name {
+                Some(name) if name.contains(" - ") => Cow::Borrowed(name),
+                // A title alone takes the file's name only when that names the artist too.
+                Some(name) => Some(file_name(line))
+                    .filter(|file| file.contains(" - "))
+                    .unwrap_or(Cow::Borrowed(name)),
+                None => file_name(line),
+            }
+        };
+        let name: &str = &name;
+        let (artist, title) = name.split_once(" - ").unwrap_or(("", name));
+        let Some(row) = ImportRow::checked(
+            trim_blank(title).to_owned(),
+            trim_blank(artist).to_owned(),
+            String::new(),
+            seconds,
+            video_id,
+        ) else {
+            continue;
+        };
+        if rows.len() == MAX_ROWS {
+            return (rows, true);
+        }
+        rows.push(row);
+    }
+    (rows, false)
+}
+
+fn trim_blank(text: &str) -> &str {
+    text.trim_matches(|c: char| c.is_whitespace() || c == '\u{FEFF}')
+}
+
+/// An `#EXTINF` line's length and name, past any attributes.
+fn extinf(body: &str) -> (Option<f64>, &str) {
+    let (head, name) = body.split_once(',').unwrap_or((body, ""));
+    let seconds = head
+        .split_whitespace()
+        .next()
+        .and_then(|s| s.parse::<f64>().ok());
+    (seconds, name)
+}
+
+fn strip_file_name(path: &str) -> &str {
+    let file = path
+        .split(['/', '\\'])
+        .rfind(|s| !s.is_empty())
+        .unwrap_or(path);
+    // Only a short run of letters and digits is an extension, so "Mr. Big" stays whole.
+    match file.rsplit_once('.') {
+        Some((stem, ext))
+            if (1..=4).contains(&ext.len())
+                && ext.bytes().all(|b| b.is_ascii_alphanumeric())
+                && ext.bytes().any(|b| b.is_ascii_alphabetic()) =>
+        {
+            stem
+        }
+        _ => file,
+    }
+}
+
+/// The "Artist - Title" stem of a path or `file://` URI.
+fn file_name(line: &str) -> Cow<'_, str> {
+    if line.contains("://") {
+        Cow::Owned(strip_file_name(&percent_decode(line)).to_owned())
+    } else {
+        Cow::Borrowed(strip_file_name(line))
+    }
+}
+
+/// Windows-1252's 0x80..=0x9F; the other bytes are the same code points.
+const CP1252_EXTRA: [char; 32] = [
+    '\u{20AC}', '\u{FFFD}', '\u{201A}', '\u{0192}', '\u{201E}', '\u{2026}', '\u{2020}', '\u{2021}',
+    '\u{02C6}', '\u{2030}', '\u{0160}', '\u{2039}', '\u{0152}', '\u{FFFD}', '\u{017D}', '\u{FFFD}',
+    '\u{FFFD}', '\u{2018}', '\u{2019}', '\u{201C}', '\u{201D}', '\u{2022}', '\u{2013}', '\u{2014}',
+    '\u{02DC}', '\u{2122}', '\u{0161}', '\u{203A}', '\u{0153}', '\u{FFFD}', '\u{017E}', '\u{0178}',
+];
+
+/// The text of a file with a UTF-16 byte order mark, as spreadsheets save.
+fn utf16(data: &[u8]) -> Option<String> {
+    let (rest, unit) = match data {
+        [0xFF, 0xFE, rest @ ..] => (rest, u16::from_le_bytes as fn([u8; 2]) -> u16),
+        [0xFE, 0xFF, rest @ ..] => (rest, u16::from_be_bytes as fn([u8; 2]) -> u16),
+        _ => return None,
+    };
+    let units: Vec<u16> = rest
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&pair| unit(pair))
+        .collect();
+    Some(String::from_utf16_lossy(&units))
+}
+
+/// UTF-16 or UTF-8 text, else Windows-1252 as older players save lists.
+fn decode_text(data: &[u8]) -> Cow<'_, str> {
+    if let Some(text) = utf16(data) {
+        return Cow::Owned(text);
+    }
+    match std::str::from_utf8(data) {
+        Ok(text) => Cow::Borrowed(text),
+        Err(_) => Cow::Owned(cp1252(data)),
+    }
+}
+
+fn cp1252(data: &[u8]) -> String {
+    (data.iter())
+        .map(|&b| match b {
+            0x80..=0x9F => CP1252_EXTRA[(b - 0x80) as usize],
+            _ => b as char,
+        })
+        .collect()
 }
 
 /// The rows under the first header naming a video ID or a title and artist,
@@ -244,27 +396,16 @@ impl Columns {
 /// Hands `take` each record of comma-separated `data`, read tolerantly, until
 /// it answers false; false should a record be wider than `MAX_FIELDS`.
 fn each_record(data: &[u8], mut take: impl FnMut(&[String]) -> bool) -> bool {
-    // Spreadsheets save UTF-16.
-    let utf16 = match data {
-        [0xFF, 0xFE, rest @ ..] => Some((rest, u16::from_le_bytes as fn([u8; 2]) -> u16)),
-        [0xFE, 0xFF, rest @ ..] => Some((rest, u16::from_be_bytes as fn([u8; 2]) -> u16)),
-        _ => None,
-    };
-    if let Some((rest, unit)) = utf16 {
-        let units: Vec<u16> = rest
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|&pair| unit(pair))
-            .collect();
-        return each_record(String::from_utf16_lossy(&units).as_bytes(), take);
+    if let Some(text) = utf16(data) {
+        return each_record(text.as_bytes(), take);
     }
     let data = data.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(data);
     let mut record: Vec<String> = Vec::new();
     let mut field = Vec::new();
     let mut quoted = false;
     let end_field = |record: &mut Vec<String>, field: &mut Vec<u8>| {
-        record.push(String::from_utf8_lossy(field).into_owned());
+        // Field by field, so one stray byte can't turn the whole file into Windows-1252.
+        record.push(std::str::from_utf8(field).map_or_else(|_| cp1252(field), str::to_owned));
         field.clear();
     };
     let mut bytes = data.iter().copied().peekable();
@@ -440,5 +581,269 @@ mod tests {
         assert_eq!(id(row("Band", "Hits (Deluxe)", None)), Some("far"));
         assert_eq!(id(row("Band, Guest", "Other", None)), Some("guest"));
         assert_eq!(id(row("Other", "", None)), None);
+    }
+
+    #[test]
+    fn exports_read_back_as_the_same_songs() {
+        let mut no_len = song("abcdefghijk", "No length", &["Band"], "", 0);
+        no_len.album = None;
+        no_len.duration = None;
+        let mut defused = song("-CmadmM5cOk", "=SUM(1,2)", &["-minus"], "", 180);
+        defused.album = None;
+        let tracks = [
+            song(
+                "dQw4w9WgXcQ",
+                "Never, \"Gonna\"\nGive",
+                &["Rick", "Astley"],
+                "Whenever",
+                3725,
+            ),
+            no_len,
+            defused,
+        ];
+
+        let mut csv_out = Vec::new();
+        crate::api::export::csv(&tracks, &mut csv_out).unwrap();
+        let (csv_rows, csv_cut) = rows(&csv_out);
+        assert!(!csv_cut);
+        assert_eq!(
+            csv_rows,
+            [
+                ImportRow {
+                    title: "Never, \"Gonna\"\nGive".into(),
+                    artist: "Rick, Astley".into(),
+                    album: "Whenever".into(),
+                    duration: Some(3725.0),
+                    video_id: Some("dQw4w9WgXcQ".into()),
+                },
+                ImportRow {
+                    title: "No length".into(),
+                    artist: "Band".into(),
+                    album: String::new(),
+                    duration: None,
+                    video_id: Some("abcdefghijk".into()),
+                },
+                ImportRow {
+                    title: "'=SUM(1,2)".into(),
+                    artist: "'-minus".into(),
+                    album: String::new(),
+                    duration: Some(180.0),
+                    video_id: Some("-CmadmM5cOk".into()),
+                },
+            ]
+        );
+
+        let mut m3u_out = Vec::new();
+        crate::api::export::m3u8(&tracks, &mut m3u_out).unwrap();
+        let (m3u_rows, m3u_cut) = lines(&m3u_out, true);
+        assert!(!m3u_cut);
+        assert_eq!(
+            m3u_rows,
+            [
+                ImportRow {
+                    title: "Never, \"Gonna\" Give".into(),
+                    artist: "Rick, Astley".into(),
+                    album: String::new(),
+                    duration: Some(3725.0),
+                    video_id: Some("dQw4w9WgXcQ".into()),
+                },
+                ImportRow {
+                    title: "No length".into(),
+                    artist: "Band".into(),
+                    album: String::new(),
+                    duration: None,
+                    video_id: Some("abcdefghijk".into()),
+                },
+                ImportRow {
+                    title: "=SUM(1,2)".into(),
+                    artist: "-minus".into(),
+                    album: String::new(),
+                    duration: Some(180.0),
+                    video_id: Some("-CmadmM5cOk".into()),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn m3u_entries_by_name_path_uri_or_link() {
+        let file = "\u{FEFF}#EXTM3U\n\
+            #EXTINF:225 tvg-id=\"x\",Band - Song\n\
+            \n\
+            C:\\Music\\Whatever.mp3\n\
+            Music/Other Band - Other Song.flac\n\
+            file:///C:/Music/Daft%20Punk%20-%20Get%20Lucky.mp3\n\
+            Music/ELO - Mr. Blue Sky\n\
+            https://youtu.be/dQw4w9WgXcQ\n\
+            m.youtube.com/watch?v=kJQP7kiw5Fk\n\
+            lily://watch?v=9bZkp7q19f0\n\
+            https://example.com/watch?v=dQw4w9WgXcQ\n\
+            #EXTINF:-1,Untitled\n\
+            song.mp3\n";
+        let (parsed, cut) = lines(file.as_bytes(), true);
+        assert!(!cut);
+        assert_eq!(
+            parsed,
+            [
+                ImportRow {
+                    title: "Song".into(),
+                    artist: "Band".into(),
+                    duration: Some(225.0),
+                    ..Default::default()
+                },
+                ImportRow {
+                    title: "Other Song".into(),
+                    artist: "Other Band".into(),
+                    ..Default::default()
+                },
+                ImportRow {
+                    title: "Get Lucky".into(),
+                    artist: "Daft Punk".into(),
+                    ..Default::default()
+                },
+                ImportRow {
+                    title: "Mr. Blue Sky".into(),
+                    artist: "ELO".into(),
+                    ..Default::default()
+                },
+                ImportRow {
+                    video_id: Some("dQw4w9WgXcQ".into()),
+                    ..Default::default()
+                },
+                ImportRow {
+                    video_id: Some("kJQP7kiw5Fk".into()),
+                    ..Default::default()
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn plain_text_lines_decode_cp1252_and_cap_at_max_rows() {
+        let plain = "\u{FEFF}Band - Song - Live\r\n\nJust a title\n# Hash - Tag\n";
+        assert_eq!(
+            lines(plain.as_bytes(), false),
+            (
+                vec![
+                    ImportRow {
+                        title: "Song - Live".into(),
+                        artist: "Band".into(),
+                        ..Default::default()
+                    },
+                    ImportRow {
+                        title: "Tag".into(),
+                        artist: "# Hash".into(),
+                        ..Default::default()
+                    },
+                ],
+                false,
+            )
+        );
+
+        let mut western = b"Caf\xE9 - Se\xF1or\r\nThe \x80uro - Don\x92t Stop\x85".to_vec();
+        assert_eq!(
+            lines(&western, false).0,
+            [
+                ImportRow {
+                    title: "Señor".into(),
+                    artist: "Café".into(),
+                    ..Default::default()
+                },
+                ImportRow {
+                    title: "Don’t Stop…".into(),
+                    artist: "The €uro".into(),
+                    ..Default::default()
+                },
+            ]
+        );
+        western.clear();
+        western.extend([0xFF, 0xFE]);
+        western.extend("Café - Señor\n".encode_utf16().flat_map(u16::to_le_bytes));
+        assert_eq!(
+            lines(&western, false).0,
+            [ImportRow {
+                title: "Señor".into(),
+                artist: "Café".into(),
+                ..Default::default()
+            }]
+        );
+
+        let exact = "Band - Song\n".repeat(MAX_ROWS);
+        let (rows, cut) = lines(exact.as_bytes(), false);
+        assert_eq!((rows.len(), cut), (MAX_ROWS, false));
+        let over = "Band - Song\n".repeat(MAX_ROWS + 1);
+        let (rows, cut) = lines(over.as_bytes(), false);
+        assert_eq!((rows.len(), cut), (MAX_ROWS, true));
+    }
+
+    #[test]
+    fn read_dispatches_by_extension() {
+        struct Scratch(std::path::PathBuf);
+        impl Drop for Scratch {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let dir = Scratch(
+            std::env::temp_dir().join(format!("lily-import-dispatch-{}", std::process::id())),
+        );
+        std::fs::create_dir_all(&dir.0).unwrap();
+
+        let csv_path = dir.0.join("list.CSV");
+        std::fs::write(&csv_path, "Title,Artist\nSong,Band\n").unwrap();
+        assert_eq!(read(&csv_path).unwrap().0[0].title, "Song");
+
+        let m3u_path = dir.0.join("list.m3u");
+        std::fs::write(&m3u_path, "#EXTM3U\nhttps://youtu.be/dQw4w9WgXcQ\n").unwrap();
+        assert_eq!(
+            read(&m3u_path).unwrap().0[0].video_id.as_deref(),
+            Some("dQw4w9WgXcQ")
+        );
+
+        let m3u8_path = dir.0.join("list.M3U8");
+        std::fs::write(&m3u8_path, "#EXTINF:200,Band - Song\nfoo.mp3\n").unwrap();
+        assert_eq!(read(&m3u8_path).unwrap().0[0].duration, Some(200.0));
+
+        let txt_path = dir.0.join("list.txt");
+        std::fs::write(&txt_path, "# Hash - Tag\n").unwrap();
+        assert_eq!(read(&txt_path).unwrap().0[0].artist, "# Hash");
+
+        let plain_path = dir.0.join("playlist");
+        std::fs::write(&plain_path, "Band - Song\n").unwrap();
+        assert_eq!(read(&plain_path).unwrap().0[0].title, "Song");
+    }
+
+    #[test]
+    fn text_links_extinf_titles_and_dotted_names() {
+        let links = "https://youtu.be/dQw4w9WgXcQ\r\nmusic.youtube.com/watch?v=kJQP7kiw5Fk\n";
+        let (linked, _) = lines(links.as_bytes(), false);
+        let ids: Vec<_> = linked.iter().map(|row| row.video_id.as_deref()).collect();
+        assert_eq!(ids, [Some("dQw4w9WgXcQ"), Some("kJQP7kiw5Fk")]);
+
+        let m3u = "#EXTINF:225,Get Lucky\nD:\\Music\\Daft Punk - Get Lucky.mp3\n\
+            Music/Band - Mr. Big\n\
+            #EXTINF:200,Some Band - Some Song\nD:\\Music\\01.mp3\n\
+            #EXTINF:180,Title Only\nD:\\Music\\02.mp3\n";
+        let (parsed, _) = lines(m3u.as_bytes(), true);
+        let named: Vec<_> = (parsed.iter())
+            .map(|row| (row.artist.as_str(), row.title.as_str(), row.duration))
+            .collect();
+        assert_eq!(
+            named,
+            [
+                ("Daft Punk", "Get Lucky", Some(225.0)),
+                ("Band", "Mr. Big", None),
+                ("Some Band", "Some Song", Some(200.0)),
+            ]
+        );
+    }
+
+    #[test]
+    fn csv_fields_read_as_utf8_or_windows_1252_each() {
+        let (read, _) = rows(b"Title,Artist\nCaf\xC3\xA9,Beyonc\xE9\n");
+        assert_eq!(
+            (read[0].title.as_str(), read[0].artist.as_str()),
+            ("Caf\u{e9}", "Beyonc\u{e9}")
+        );
     }
 }

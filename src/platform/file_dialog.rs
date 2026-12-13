@@ -25,14 +25,14 @@ pub enum Pick {
     Folder,
     /// A JSON file to read.
     Open,
-    /// A CSV file to read.
-    Csv,
+    /// A playlist file to import: CSV, M3U, M3U8 or plain text.
+    PlaylistFile,
     /// One or more JSON files (listening history exports).
     JsonFiles,
     /// One or more audio files to upload.
     AudioFiles,
-    /// A file to write, named this at first: PNG, MP4 or CSV by extension,
-    /// else JSON.
+    /// A file to write, named this at first: PNG, MP4, CSV or M3U8 by
+    /// extension, else JSON.
     Save(String),
 }
 
@@ -70,7 +70,14 @@ fn filter_for(kind: &Pick) -> (&'static str, PCWSTR, PCWSTR) {
         Pick::Save(file) if file.ends_with(".png") => (tr!("PNG picture"), w!("*.png"), w!("png")),
         Pick::Save(file) if file.ends_with(".mp4") => (tr!("MP4 video"), w!("*.mp4"), w!("mp4")),
         Pick::Save(file) if file.ends_with(".csv") => ("CSV", w!("*.csv"), w!("csv")),
-        Pick::Csv => ("CSV", w!("*.csv"), w!("csv")),
+        Pick::Save(file) if file.ends_with(".m3u8") => {
+            (tr!("M3U8 playlist"), w!("*.m3u8"), w!("m3u8"))
+        }
+        Pick::PlaylistFile => (
+            tr!("Playlist files"),
+            w!("*.csv;*.m3u;*.m3u8;*.txt"),
+            w!("csv"),
+        ),
         Pick::AudioFiles => (
             tr!("Audio files"),
             w!("*.mp3;*.m4a;*.wma;*.flac;*.ogg"),
@@ -110,9 +117,11 @@ fn show(owner: HWND, kind: Pick, multi: bool) -> Vec<PathBuf> {
         let picked = (|| -> Option<Vec<PathBuf>> {
             let class = match kind {
                 Pick::Save(_) => &FileSaveDialog,
-                Pick::Folder | Pick::Open | Pick::Csv | Pick::JsonFiles | Pick::AudioFiles => {
-                    &FileOpenDialog
-                }
+                Pick::Folder
+                | Pick::Open
+                | Pick::PlaylistFile
+                | Pick::JsonFiles
+                | Pick::AudioFiles => &FileOpenDialog,
             };
             // Before the dialog, so it outlives it.
             let filter_name: HSTRING;
@@ -157,5 +166,38 @@ fn show(owner: HWND, kind: Pick, multi: bool) -> Vec<PathBuf> {
         .unwrap_or_default();
         CoUninitialize();
         picked
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn wide_str(ptr: PCWSTR) -> String {
+        // SAFETY: filter_for always hands back static NUL-terminated wide literals
+        unsafe { ptr.to_string() }.expect("valid UTF-16 filter literal")
+    }
+
+    #[test]
+    fn filter_for_handles_playlist_files_and_m3u8_saves() {
+        let (name, spec, ext) = filter_for(&Pick::PlaylistFile);
+        assert_eq!(name, "Playlist files");
+        assert_eq!(wide_str(spec), "*.csv;*.m3u;*.m3u8;*.txt");
+        assert_eq!(wide_str(ext), "csv");
+
+        let (name, spec, ext) = filter_for(&Pick::Save("mix.m3u8".into()));
+        assert_eq!(name, "M3U8 playlist");
+        assert_eq!(wide_str(spec), "*.m3u8");
+        assert_eq!(wide_str(ext), "m3u8");
+
+        let (name, spec, ext) = filter_for(&Pick::Save("mix.csv".into()));
+        assert_eq!(name, "CSV");
+        assert_eq!(wide_str(spec), "*.csv");
+        assert_eq!(wide_str(ext), "csv");
+
+        let (name, spec, ext) = filter_for(&Pick::Save("settings.json".into()));
+        assert_eq!(name, "JSON");
+        assert_eq!(wide_str(spec), "*.json");
+        assert_eq!(wide_str(ext), "json");
     }
 }

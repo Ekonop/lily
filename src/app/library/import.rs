@@ -1,7 +1,10 @@
-//! Playlists imported from a CSV file or Spotify, each song matched by a
-//! search and saved as a private playlist; also exported to CSV or JSON.
+//! Playlists imported from files or Spotify and exported to CSV, M3U8, or JSON.
 
-use std::{collections::HashSet, rc::Rc};
+use std::{
+    collections::HashSet,
+    io::{self, BufWriter, Write},
+    rc::Rc,
+};
 
 use slint::{ComponentHandle, Model, ModelRc, VecModel};
 use tokio::task::AbortHandle;
@@ -9,7 +12,7 @@ use tokio::task::AbortHandle;
 use crate::{
     ImportItem, PlaylistImport,
     api::{
-        self, Route, Track,
+        self, Page, Route, Track,
         import::{self, ImportRow, MAX_ROWS},
     },
     app::App,
@@ -327,10 +330,70 @@ fn item((row, found): (&ImportRow, &Found)) -> ImportItem {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::app) enum ExportFormat {
+    Csv,
+    M3u8,
+    Json,
+}
+
+impl ExportFormat {
+    fn ext(self) -> &'static str {
+        match self {
+            Self::Csv => "csv",
+            Self::M3u8 => "m3u8",
+            Self::Json => "json",
+        }
+    }
+
+    /// Writes the songs, returning how many the file holds.
+    fn write(self, tracks: &[Track], to: &mut impl Write) -> io::Result<usize> {
+        match self {
+            Self::Csv => api::export::csv(tracks, to).map(|()| tracks.len()),
+            Self::M3u8 => api::export::m3u8(tracks, to),
+            Self::Json => api::export::json(tracks, to).map(|()| tracks.len()),
+        }
+    }
+}
+
+#[derive(Debug, PartialEq)]
+enum ExportSource {
+    Loaded(Vec<Track>),
+    Fetch(String),
+}
+
+/// The playlist's title and songs, fetched whole when the page holds only some.
+fn export_target(route: &Route, page: &Page) -> Option<(String, ExportSource)> {
+    let header = page.header.as_ref()?;
+    let source = match route {
+        Route::Playlist(id) if page.more.is_some() => ExportSource::Fetch(id.clone()),
+        Route::Playlist(_) | Route::LocalPlaylist(_) => {
+            ExportSource::Loaded(page.header_tracks().to_vec())
+        }
+        _ => return None,
+    };
+    Some((header.title.clone(), source))
+}
+
+/// One export at a time, freed on drop so a cancel, error or panic never leaves it stuck.
+struct ExportGuard(Rc<App>);
+
+impl ExportGuard {
+    fn acquire(app: &Rc<App>) -> Option<Self> {
+        (!app.exporting_playlist.replace(true)).then(|| Self(Rc::clone(app)))
+    }
+}
+
+impl Drop for ExportGuard {
+    fn drop(&mut self) {
+        self.0.exporting_playlist.set(false);
+    }
+}
+
 impl App {
     pub(in crate::app) fn import_from_file(self: &Rc<Self>) {
         self.pick(
-            Pick::Csv,
+            Pick::PlaylistFile,
             |path| {
                 let name = path.file_stem().map(|n| n.to_string_lossy().into_owned());
                 (name.unwrap_or_default(), import::read(&path))
@@ -342,69 +405,65 @@ impl App {
         );
     }
 
-    /// Writes the playlist shown to a CSV or JSON file picked first, loading
-    /// the songs the page doesn't hold yet.
-    pub(in crate::app) fn export_playlist(self: &Rc<Self>, csv: bool) {
-        let (id, title, shown) = {
+    /// Writes the playlist shown to a CSV, M3U8 or JSON file picked first,
+    /// loading the songs the page doesn't hold yet.
+    pub(in crate::app) fn export_playlist(self: &Rc<Self>, format: ExportFormat) {
+        let Some((title, source)) = ({
             let state = self.state.borrow();
-            let (Route::Playlist(id), Some(header)) = (&state.route, &state.page.header) else {
-                return;
-            };
-            // Whole, the page has every song already, less any held behind Undo.
-            let whole = state.page.more.is_none();
-            (
-                id.clone(),
-                header.title.clone(),
-                whole.then(|| state.page.header_tracks().to_vec()),
-            )
+            export_target(&state.route, &state.page)
+        }) else {
+            return;
         };
-        let name = format!(
-            "{}.{}",
-            file_dialog::file_stem(&title),
-            if csv { "csv" } else { "json" }
-        );
+        let Some(guard) = ExportGuard::acquire(self) else {
+            return;
+        };
+        let name = format!("{}.{}", file_dialog::file_stem(&title), format.ext());
         self.pick(
             Pick::Save(name),
             |path| path,
             move |app, path| {
-                let whole = shown.is_some();
-                let export = move |app: &Rc<App>, id: String| {
+                let run = move |app: &Rc<App>, source: ExportSource, guard: ExportGuard| {
                     let api = app.api.clone();
                     app.spawn(
                         async move {
-                            let tracks = match shown {
-                                Some(tracks) => tracks,
-                                None => api.whole_playlist(&id).await?,
+                            let tracks = match source {
+                                ExportSource::Loaded(tracks) => tracks,
+                                ExportSource::Fetch(id) => api.whole_playlist(&id).await?,
                             };
                             let write = move || {
+                                let mut count = 0;
                                 settings::write_atomic_parts(&path, |file| {
-                                    let mut to = std::io::BufWriter::new(file);
-                                    if csv {
-                                        api::export::csv(&tracks, &mut to)?;
-                                    } else {
-                                        api::export::json(&tracks, &mut to)?;
-                                    }
-                                    std::io::Write::flush(&mut to)
+                                    let mut to = BufWriter::new(file);
+                                    count = format.write(&tracks, &mut to)?;
+                                    to.flush()
                                 })
-                                .map(|()| tracks.len())
+                                .map(|()| count)
                             };
                             let written = tokio::task::spawn_blocking(write).await;
                             (written.map_err(|e| e.to_string())?).map_err(|e| e.to_string())
                         },
-                        |app, written: api::Result<usize>| match written {
-                            Ok(n) => {
-                                app.toast(trn!("Exported {n} song", "Exported {n} songs", n as u64))
+                        move |app, written: api::Result<usize>| {
+                            drop(guard);
+                            match written {
+                                Ok(n) => app.toast(trn!(
+                                    "Exported {n} song",
+                                    "Exported {n} songs",
+                                    n as u64
+                                )),
+                                Err(e) => app.toast(tr!("Couldn't export the playlist: {}", e)),
                             }
-                            Err(e) => app.toast(tr!("Couldn't export the playlist: {}", e)),
                         },
                     );
                 };
-                if whole {
-                    export(app, id);
-                } else {
-                    // A removal held behind Undo goes first, so the fetch leaves it out.
-                    let route = Route::Playlist(id.clone());
-                    app.commit_undo_for(route, move |app, _| export(app, id));
+                match source {
+                    ExportSource::Fetch(id) => {
+                        // A removal held behind Undo goes first, so the fetch leaves it out.
+                        let route = Route::Playlist(id.clone());
+                        app.commit_undo_for(route, move |app, _| {
+                            run(app, ExportSource::Fetch(id), guard)
+                        });
+                    }
+                    loaded => run(app, loaded, guard),
                 }
             },
         );
@@ -660,5 +719,100 @@ mod tests {
             "2 songs will be added\n1 song couldn't be matched.\n\
              Couldn't search for 1 song. YouTube may be busy or you may be offline."
         );
+    }
+
+    fn sample_track() -> Track {
+        Track {
+            id: "dQw4w9WgXcQ".into(),
+            title: "Never Gonna Give You Up".into(),
+            artists: vec![api::ArtistRef {
+                id: None,
+                name: "Rick Astley".into(),
+            }],
+            duration: Some(213),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn export_format_extensions_and_writer_dispatch() {
+        assert_eq!(ExportFormat::Csv.ext(), "csv");
+        assert_eq!(ExportFormat::M3u8.ext(), "m3u8");
+        assert_eq!(ExportFormat::Json.ext(), "json");
+
+        let tracks = [sample_track()];
+
+        let mut csv_out = Vec::new();
+        ExportFormat::Csv.write(&tracks, &mut csv_out).unwrap();
+        let csv_text = String::from_utf8(csv_out).unwrap();
+        assert!(csv_text.starts_with("\u{feff}title,artists,album,duration,video id,url\r\n"));
+        assert!(csv_text.contains("Never Gonna Give You Up,Rick Astley,,3:33,dQw4w9WgXcQ,"));
+
+        let mut m3u8_out = Vec::new();
+        ExportFormat::M3u8.write(&tracks, &mut m3u8_out).unwrap();
+        let m3u8_text = String::from_utf8(m3u8_out).unwrap();
+        assert!(m3u8_text.starts_with("#EXTM3U\n"));
+        assert!(m3u8_text.contains("#EXTINF:213,Rick Astley - Never Gonna Give You Up"));
+        assert!(m3u8_text.contains("https://music.youtube.com/watch?v=dQw4w9WgXcQ"));
+
+        let mut json_out = Vec::new();
+        ExportFormat::Json.write(&tracks, &mut json_out).unwrap();
+        let json_val: serde_json::Value = serde_json::from_slice(&json_out).unwrap();
+        assert_eq!(json_val[0]["title"], "Never Gonna Give You Up");
+        assert_eq!(json_val[0]["artists"], serde_json::json!(["Rick Astley"]));
+        assert_eq!(json_val[0]["duration"], 213);
+        assert_eq!(json_val[0]["video_id"], "dQw4w9WgXcQ");
+        assert_eq!(
+            json_val[0]["url"],
+            "https://music.youtube.com/watch?v=dQw4w9WgXcQ"
+        );
+    }
+
+    #[test]
+    fn export_target_handles_youtube_and_local_playlists() {
+        let track = sample_track();
+        let mut page = Page {
+            header: Some(api::Header {
+                title: "Road Trip".into(),
+                ..Default::default()
+            }),
+            sections: vec![api::Section::Tracks {
+                title: String::new(),
+                tracks: vec![track.clone()],
+                mode: api::QueueMode::Section,
+                numbered: false,
+            }],
+            ..Default::default()
+        };
+
+        assert_eq!(
+            export_target(&Route::Playlist("PL1".into()), &page),
+            Some((
+                "Road Trip".into(),
+                ExportSource::Loaded(vec![track.clone()])
+            ))
+        );
+        assert_eq!(
+            export_target(&Route::LocalPlaylist("local-1".into()), &page),
+            Some((
+                "Road Trip".into(),
+                ExportSource::Loaded(vec![track.clone()])
+            ))
+        );
+        assert_eq!(export_target(&Route::Album("MPRE1".into()), &page), None);
+
+        // partially loaded YouTube playlists fetch the rest, while local playlists stay local
+        page.more = Some(api::More::Search("tok".into()));
+        assert_eq!(
+            export_target(&Route::Playlist("PL1".into()), &page),
+            Some(("Road Trip".into(), ExportSource::Fetch("PL1".into())))
+        );
+        assert_eq!(
+            export_target(&Route::LocalPlaylist("local-1".into()), &page),
+            Some(("Road Trip".into(), ExportSource::Loaded(vec![track])))
+        );
+
+        page.header = None;
+        assert_eq!(export_target(&Route::Playlist("PL1".into()), &page), None);
     }
 }
