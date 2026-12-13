@@ -22,7 +22,7 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
-pub(super) use youtube::{AndroidLyricsOutcome, fetch as fetch_android};
+pub(super) use youtube::{AndroidLyricsOutcome, ai_labelled, fetch as fetch_android};
 
 use super::Track;
 

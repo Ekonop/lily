@@ -933,6 +933,9 @@ impl App {
                 .collect();
             self.leave_out_of_queue(&added);
         }
+        if new.spared_artists != old.spared_artists {
+            self.leave_out_unspared(&old.spared_artists);
+        }
         if new.blocked_songs != old.blocked_songs {
             self.show_blocked();
             let added: settings::BlockedSongs = new

@@ -122,6 +122,11 @@ impl App {
     }
 
     pub(in crate::app) fn queue_remove(self: &Rc<Self>, rows: Vec<usize>) {
+        self.queue_remove_with(rows, true);
+    }
+
+    /// `undo` offers the songs back; a block found late goes quietly, as many may follow.
+    pub(in crate::app) fn queue_remove_with(self: &Rc<Self>, rows: Vec<usize>, undo: bool) {
         let removed = self.state.borrow_mut().queue.remove_many(rows);
         if removed.is_empty() {
             return;
@@ -134,13 +139,15 @@ impl App {
                 self.queue_model.remove(row);
             }
         }
-        let message = trn!(
-            "Removed {n} song from the queue",
-            "Removed {n} songs from the queue",
-            removed.len() as u64
-        );
-        // Held first, so Smart Shuffle waits on the Undo.
-        self.offer_undo(message, Edit::Queue(removed));
+        if undo {
+            let message = trn!(
+                "Removed {n} song from the queue",
+                "Removed {n} songs from the queue",
+                removed.len() as u64
+            );
+            // Held first, so Smart Shuffle waits on the Undo.
+            self.offer_undo(message, Edit::Queue(removed));
+        }
         self.queue_edited();
     }
 

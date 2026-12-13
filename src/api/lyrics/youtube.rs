@@ -1,5 +1,6 @@
 //! The web client gets lyrics as one block of text, while the Android app gets
 //! lines with their start times when synced, so timed lyrics are asked for as it.
+//! It's also the only client `/next` tells which songs YouTube labels AI.
 
 use serde::Deserialize;
 use serde_json::{Value, json, value::RawValue};
@@ -7,9 +8,19 @@ use serde_json::{Value, json, value::RawValue};
 use super::Lyrics;
 
 const BROWSE_URL: &str = "https://music.youtube.com/youtubei/v1/browse?prettyPrint=false";
-const VERSION: &str = "7.21.50";
-const USER_AGENT: &str =
-    "com.google.android.apps.youtube.music/7.21.50 (Linux; U; Android 14) gzip";
+const NEXT_URL: &str = "https://music.youtube.com/youtubei/v1/next?prettyPrint=false";
+// 9.40 and later get the AI label.
+macro_rules! version {
+    () => {
+        "9.46.51"
+    };
+}
+const VERSION: &str = version!();
+const USER_AGENT: &str = concat!(
+    "com.google.android.apps.youtube.music/",
+    version!(),
+    " (Linux; U; Android 14) gzip"
+);
 const LYRICS_DATA: &str =
     "/elementRenderer/newElement/type/componentType/model/timedLyricsModel/lyricsData";
 
@@ -53,26 +64,47 @@ struct CueRange {
 
 /// Fetches timed or plain lyrics in one masked Android request, or `Unresolved` on unknown shapes.
 pub(in crate::api) async fn fetch(browse_id: &str) -> Result<AndroidLyricsOutcome, String> {
-    let body = json!({
+    let mask = crate::api::innertube::masks::TIMED_LYRICS;
+    Ok(parse(&post(BROWSE_URL, mask, "browseId", browse_id).await?))
+}
+
+/// Whether YouTube labels the song AI, asked in English as the label's text is
+/// read, and signed out as it's public.
+pub(in crate::api) async fn ai_labelled(video_id: &str) -> Result<bool, String> {
+    let mask = crate::api::innertube::masks::AI_LABEL;
+    labelled_ai(&post(NEXT_URL, mask, "videoId", video_id).await?)
+}
+
+/// One masked, signed-out request as the Android app, with `key` set to `id`.
+async fn post(url: &str, mask: &str, key: &str, id: &str) -> Result<String, String> {
+    let mut body = json!({
         "context": { "client": {
             "clientName": "ANDROID_MUSIC",
             "clientVersion": VERSION,
             "androidSdkVersion": 34,
             "hl": "en",
         }},
-        "browseId": browse_id,
     });
+    body[key] = id.into();
     let request = crate::http::client()
-        .post(BROWSE_URL)
+        .post(url)
         .header(reqwest::header::USER_AGENT, USER_AGENT)
         .header("Content-Type", "application/json")
-        .header(
-            "X-Goog-FieldMask",
-            crate::api::innertube::masks::TIMED_LYRICS,
-        )
+        .header("X-Goog-FieldMask", mask)
         .body(body.to_string());
-    let text = crate::http::text(request, "the Android app's request").await?;
-    Ok(parse(&text))
+    crate::http::text(request, "the Android app's request").await
+}
+
+/// Icon and English text both, so no other info badge counts; no badges at all is unlabelled.
+fn labelled_ai(json: &str) -> Result<bool, String> {
+    let next: Value = serde_json::from_str(json).map_err(|e| e.to_string())?;
+    let badges = next.pointer("/playerOverlays/playerOverlayRenderer/subtitleBadges");
+    Ok(badges.and_then(Value::as_array).is_some_and(|badges| {
+        badges.iter().any(|badge| {
+            let badge = &badge["musicInlineBadgeRenderer"];
+            badge["icon"]["iconType"] == "INFO_OUTLINE" && badge["label"]["runs"][0]["text"] == "AI"
+        })
+    }))
 }
 
 fn runs_text(value: &Value) -> String {
@@ -227,5 +259,48 @@ mod tests {
             AndroidLyricsOutcome::Unresolved
         );
         assert_eq!(parse("not json"), AndroidLyricsOutcome::Unresolved);
+    }
+
+    #[test]
+    fn reads_the_ai_label_only_with_its_icon_and_english_text() {
+        let labelled = |badges: &str| {
+            let inner = format!(r#"{{"playerOverlayRenderer":{{"subtitleBadges":[{badges}]}}}}"#);
+            labelled_ai(&format!(r#"{{"playerOverlays":{inner}}}"#)).unwrap()
+        };
+        let badge = |icon: &str, runs: &str| {
+            let label = format!(r#""label":{{"runs":[{runs}]}}"#);
+            format!(r#"{{"musicInlineBadgeRenderer":{{"icon":{{"iconType":"{icon}"}},{label}}}}}"#)
+        };
+        let ai = badge("INFO_OUTLINE", r#"{"text":"AI"}"#);
+        let explicit =
+            r#"{"musicInlineBadgeRenderer":{"icon":{"iconType":"MUSIC_EXPLICIT_BADGE"}}}"#;
+        assert!(labelled(&ai));
+        assert!(labelled(&format!("{explicit},{ai}")), "after the explicit badge");
+        assert!(labelled(&format!(r#"{{"other":1}},{ai}"#)), "past an odd badge");
+        assert!(!labelled(explicit));
+        assert!(!labelled(""));
+        assert!(!labelled(&badge("INFO_OUTLINE", r#"{"text":"KI"}"#)), "another language");
+        assert!(!labelled(&badge("INFO_OUTLINE", r#"{"text":"ai"}"#)));
+        assert!(!labelled(&badge("OTHER_BADGE", r#"{"text":"AI"}"#)), "text alone");
+        assert!(!labelled(&badge("INFO_OUTLINE", "")), "no runs");
+        assert!(!labelled_ai(r#"{"playerOverlays":{"playerOverlayRenderer":{}}}"#).unwrap());
+        assert!(!labelled_ai("{}").unwrap());
+        assert!(labelled_ai("not json").is_err(), "asked again later");
+    }
+
+    /// `/next` labels the known AI songs but not the other.
+    #[test]
+    #[ignore = "asks YouTube Music, signed out"]
+    fn live_android_music_answers() {
+        let rt = tokio::runtime::Runtime::new().expect("runtime starts");
+        rt.block_on(async {
+            for (id, ai) in [
+                ("eQJ9IWoclhk", true),
+                ("2c8KuC9CbdI", true),
+                ("J7p4bzqLvCw", false),
+            ] {
+                assert_eq!(ai_labelled(id).await, Ok(ai), "{id}");
+            }
+        });
     }
 }

@@ -893,11 +893,15 @@ pub struct Settings {
     /// Artists whose songs play only when chosen, for every account on this
     /// PC; YouTube is never told.
     pub blocked_artists: Blocked,
+    /// Artists Block AI music lets through, from the list and YouTube's label
+    /// both; never over a block by hand.
+    pub spared_artists: Blocked,
     /// Individual songs that play only when chosen, never sent to YouTube.
     pub blocked_songs: BlockedSongs,
     /// Cards left out of Home's Listen again until put back in Settings.
     pub hidden_from_listen_again: HiddenListenAgain,
-    /// Leaves out the artists a community list names as making AI music.
+    /// Leaves out songs YouTube Music labels AI and the artists a community
+    /// list names as making AI music.
     pub block_ai: bool,
     /// Explicit track handling: off, skip in queues, or hide from pages too.
     pub explicit_filter: ExplicitFilter,
@@ -1288,6 +1292,7 @@ impl Default for Settings {
             account_photo: None,
             pinned: Pins::default(),
             blocked_artists: Blocked::default(),
+            spared_artists: Blocked::default(),
             blocked_songs: BlockedSongs::default(),
             hidden_from_listen_again: HiddenListenAgain::default(),
             block_ai: false,
@@ -1418,10 +1423,10 @@ impl Settings {
         backup.account_photo.clone_from(&self.account_photo);
         backup.last_version.clone_from(&self.last_version);
         backup.palette_recent.clone_from(&self.palette_recent);
-        // The run's AI music list.
+        // The run's AI music list and labels, sparing whom the backup spares.
         backup
             .blocked_artists
-            .set_listed(self.blocked_artists.listed());
+            .carry_ai(&self.blocked_artists, &backup.spared_artists);
         backup
     }
 
@@ -2195,8 +2200,9 @@ mod tests {
         assert_eq!(round_trip(&here), Settings::default());
 
         let mut held = here.clone();
+        held.blocked_artists.hold_ai(Some(&Blocked::default()));
         held.blocked_artists
-            .set_listed(Some(["Listed"].into_iter().collect()));
+            .set_ai_list(["Listed"].into_iter().collect());
         let restored = held.restoring(Settings {
             look: Look::Dark,
             volume: 1.0,
@@ -2209,7 +2215,7 @@ mod tests {
         assert_eq!(restored.account_photo, here.account_photo);
         assert!(restored.premium_account);
         assert!(
-            restored.blocked_artists.is_listed(),
+            restored.blocked_artists.ai_list().is_some(),
             "the run's AI list stays"
         );
     }

@@ -48,6 +48,7 @@ component CardArt {
 component CardMenuEntries inherits VerticalLayout {
     in property <CardItem> card;
     in property <string> block-label;
+    in property <string> spare-label;
     in property <string> song-block-label;
     in property <string> song-listened-label;
     in property <string> pin-label;
@@ -167,6 +168,12 @@ component CardMenuEntries inherits VerticalLayout {
         activated => { Api.card-action("block", root.card.kind, root.card.id); }
     }
 
+    if root.spare-label != "": MenuEntry {
+        text: root.spare-label;
+        icon: Icons.block;
+        activated => { Api.card-action("spare", root.card.kind, root.card.id); }
+    }
+
     if root.song-block-label != "": MenuEntry {
         text: root.song-block-label;
         icon: Icons.block;
@@ -197,6 +204,7 @@ export component Card {
     /// Where the menu was asked for, in window coordinates.
     property <Point> menu-at;
     property <string> block-label;
+    property <string> spare-label;
     property <string> song-block-label;
     property <string> song-listened-label;
     property <string> pin-label;
@@ -208,6 +216,7 @@ export component Card {
         CardMenuEntries {
             card: root.card;
             block-label: root.block-label;
+            spare-label: root.spare-label;
             song-block-label: root.song-block-label;
             song-listened-label: root.song-listened-label;
             pin-label: root.pin-label;
@@ -235,6 +244,7 @@ export component Card {
             if ev.button == PointerEventButton.right && ev.kind == PointerEventKind.up && !self.dragging {
                 root.menu-at = { x: self.pointer-x, y: self.absolute-position.y + self.mouse-y };
                 root.block-label = Api.block-label(root.card.kind, root.card.id);
+                root.spare-label = root.card.kind == "song" ? Api.spare-label(root.card.id) : "";
                 root.song-block-label = root.card.kind == "song" ? Api.song-block-label(root.card.id) : "";
                 root.song-listened-label = root.card.kind == "song" ? Api.song-listened-label(root.card.id) : "";
                 root.pin-label = Api.pin-label(root.card.kind, root.card.id);
@@ -338,6 +348,7 @@ export component CardListRow inherits Rectangle {
     /// Where the menu was asked for, in window coordinates.
     property <Point> menu-at;
     property <string> block-label;
+    property <string> spare-label;
     property <string> song-block-label;
     property <string> song-listened-label;
     property <string> pin-label;
@@ -346,6 +357,7 @@ export component CardListRow inherits Rectangle {
     function open-menu(x: length, y: length) {
         root.menu-at = { x: x, y: y };
         root.block-label = Api.block-label(root.card.kind, root.card.id);
+        root.spare-label = root.card.kind == "song" ? Api.spare-label(root.card.id) : "";
         root.song-block-label = root.card.kind == "song" ? Api.song-block-label(root.card.id) : "";
         root.song-listened-label = root.card.kind == "song" ? Api.song-listened-label(root.card.id) : "";
         root.pin-label = Api.pin-label(root.card.kind, root.card.id);
@@ -359,6 +371,7 @@ export component CardListRow inherits Rectangle {
         CardMenuEntries {
             card: root.card;
             block-label: root.block-label;
+            spare-label: root.spare-label;
             song-block-label: root.song-block-label;
             song-listened-label: root.song-listened-label;
             pin-label: root.pin-label;

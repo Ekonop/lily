@@ -140,6 +140,7 @@ export component QueueRow inherits Rectangle {
     /// Where the menu was asked for, in window coordinates.
     property <Point> menu-at;
     property <string> block-label;
+    property <string> spare-label;
     property <string> song-block-label;
     property <string> song-listened-label;
     property <string> pin-label;
@@ -218,6 +219,12 @@ export component QueueRow inherits Rectangle {
             activated => { Api.card-action("block", "song", root.item.id); }
         }
 
+        if !root.many && root.spare-label != "": MenuEntry {
+            text: root.spare-label;
+            icon: Icons.block;
+            activated => { Api.song-action("spare", root.item.id); }
+        }
+
         if !root.many && root.song-block-label != "": MenuEntry {
             text: root.song-block-label;
             icon: Icons.block;
@@ -254,6 +261,7 @@ export component QueueRow inherits Rectangle {
             if ev.button == PointerEventButton.right && ev.kind == PointerEventKind.up && !root.dragging {
                 root.menu-at = { x: self.absolute-position.x + self.mouse-x, y: self.absolute-position.y + self.mouse-y };
                 root.block-label = Api.block-label("song", root.item.id);
+                root.spare-label = Api.spare-label(root.item.id);
                 root.song-block-label = Api.song-block-label(root.item.id);
                 root.song-listened-label = Api.song-listened-label(root.item.id);
                 root.pin-label = Api.pin-label("song", root.item.id);

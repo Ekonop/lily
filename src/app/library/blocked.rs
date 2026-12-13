@@ -2,7 +2,7 @@
 //! plays unless chosen, and unblocking them from Settings; likewise the
 //! artists the AI music list names.
 
-use std::{rc::Rc, time::Duration};
+use std::{cell::Cell, rc::Rc, time::Duration};
 
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 
@@ -12,7 +12,8 @@ use crate::{
     api::{ArtistRef, CardKind, Route, Track},
     app::{
         App,
-        browse::actions::{card_kind, find_song},
+        browse::actions::{card_kind, find_song, row_track},
+        playback::take_matching_handle,
         undo::Edit,
     },
     i18n::tr,
@@ -28,6 +29,43 @@ fn ai_purge_decision(owed: bool, due: Option<Duration>) -> (bool, bool) {
     let purge = owed && due.is_some();
     let still_owed = owed && due.is_none_or(|d| d.is_zero());
     (purge, still_owed)
+}
+
+/// The song YouTube is asked about for `entry`: itself, or for a video that
+/// `may_swap`, its `known` song version. None for what plays whatever its
+/// label: an upload, episode or local file, a video staying itself, a spared
+/// artist's song or one `picked` by hand.
+fn ai_label_song<'a>(
+    entry: &'a Track,
+    known: Option<&'a Track>,
+    may_swap: bool,
+    spared: &Blocked,
+    picked: impl Fn(&str) -> bool,
+) -> Option<&'a Track> {
+    if entry.upload || entry.is_episode() || entry.is_local() {
+        return None;
+    }
+    let song = if entry.video {
+        known.filter(|_| may_swap)?
+    } else {
+        entry
+    };
+    let by_spared = |t: &Track| t.artists.iter().any(|a| spared.matches(a));
+    let asks = !song.video
+        && !by_spared(song)
+        && !by_spared(entry)
+        && !picked(&song.id)
+        && !picked(&entry.id);
+    asks.then_some(song)
+}
+
+/// "Mark {artist} as not AI", or "as AI" once spared, or empty for none.
+fn spare_label(blocked: &Blocked, track: Option<&Track>) -> SharedString {
+    match track.and_then(|t| blocked.ai_artist(t)) {
+        Some((artist, false)) => tr!("Mark {} as not AI", artist.name).into(),
+        Some((artist, true)) => tr!("Mark {} as AI", artist.name).into(),
+        None => SharedString::new(),
+    }
 }
 
 fn hidden_card_items(hidden: &HiddenListenAgain) -> Vec<HiddenCardItem> {
@@ -283,18 +321,178 @@ impl App {
         self.update_settings(|s| {
             s.block_ai = on;
             if !on {
-                s.blocked_artists.set_listed(None);
+                // Forgets the list and YouTube's labels until it's back on.
+                s.blocked_artists.hold_ai(None);
             }
         });
         self.ai_artists_failures.set(0);
         self.ai_artists_purge_owed.set(on);
         if on {
             self.load_ai_artists(true);
+            self.check_ai_label_next();
         } else {
             self.ai_artists_timer.stop();
             if let Some(load) = self.ai_artists_load.take() {
                 load.abort();
             }
+            let state = &mut *self.state.borrow_mut();
+            state.ai_label_looking.drain().for_each(|(_, handle)| handle.abort());
+            state.ai_label_ids.clear();
+            state.ai_unlabelled.clear();
+        }
+    }
+
+    /// Asks about the song coming up, never the one playing, which plays on;
+    /// only as prefetching would, being ahead of time.
+    fn check_ai_label_next(self: &Rc<Self>) {
+        let next = {
+            let state = self.state.borrow();
+            let current = state.queue.current().map(|t| t.id.as_str());
+            (state.queue.peek_next()).filter(|t| Some(t.id.as_str()) != current).cloned()
+        };
+        if let Some(next) = next.filter(|_| !self.skips_prefetch()) {
+            // The version picked by hand plays, so it's the one judged.
+            let next = self.with_picked_version(next);
+            self.check_ai_label(&next);
+        }
+    }
+
+    /// Asks once a session whether YouTube labels a song AI, a video by the
+    /// known song version that would play in its place. True when it took
+    /// `entry` out at once, so nothing more need be fetched for it.
+    pub(in crate::app) fn check_ai_label(self: &Rc<Self>, entry: &Track) -> bool {
+        if !self.state.borrow().settings.block_ai {
+            return false;
+        }
+        let may_swap = self.may_swap(entry);
+        let (song_id, ids, found) = {
+            let mut guard = self.state.borrow_mut();
+            let state = &mut *guard;
+            let known = (entry.video).then(|| state.song_versions.peek(&entry.id));
+            let picked = |id: &str| id == state.playback.picked || state.versions.is_picked(id);
+            let spared = &state.settings.spared_artists;
+            let known = known.flatten().flatten();
+            let Some(song) = ai_label_song(entry, known, may_swap, spared, picked) else {
+                return false;
+            };
+            let song_id = song.id.clone();
+            let found = state.settings.blocked_artists.is_tagged(&song_id);
+            if found && state.settings.blocked_artists.is_tagged(&entry.id) {
+                return false;
+            }
+            // Blocked some other way, the song never replaces the video, which plays as itself.
+            if !found && entry.video && state.leaves_out(song) {
+                return false;
+            }
+            if state.ai_unlabelled.get(&song_id).is_some() {
+                return false;
+            }
+            // One lookup a song, which a video standing in for it joins.
+            if let Some(joined) = state.ai_label_ids.get_mut(&song_id) {
+                if !joined.contains(&entry.id) {
+                    joined.push(entry.id.clone());
+                }
+                return false;
+            }
+            let mut ids = vec![song_id.clone()];
+            if entry.id != song_id {
+                ids.push(entry.id.clone());
+            }
+            if found {
+                // A video coming up after its song was found AI goes without asking.
+                state.settings.blocked_artists.tag(&ids);
+            }
+            (song_id, ids, found)
+        };
+        if found {
+            self.leave_out_found(&ids);
+            return true;
+        }
+        if crate::platform::network::offline() {
+            return false;
+        }
+        let api = self.api.clone();
+        let (asked, asked_id) = (song_id.clone(), song_id.clone());
+        let task_id = Rc::new(Cell::new(None));
+        let my_id = Rc::clone(&task_id);
+        let handle = self.spawn(
+            async move { api.ai_labelled(&asked).await },
+            move |app, labelled| {
+                let ids = {
+                    let state = &mut *app.state.borrow_mut();
+                    // An abort misses an answer already waiting its turn.
+                    let looking = &mut state.ai_label_looking;
+                    if !take_matching_handle(looking, &asked_id, my_id.get()) {
+                        return;
+                    }
+                    let ids = state.ai_label_ids.remove(&asked_id).unwrap_or_default();
+                    match labelled {
+                        // A version picked by hand meanwhile plays whatever it is.
+                        Ok(true) if !state.versions.is_picked(&asked_id) => {
+                            state.settings.blocked_artists.tag(&ids);
+                            ids
+                        }
+                        Ok(true) => return,
+                        Ok(false) => {
+                            state.ai_unlabelled.set(asked_id, ());
+                            return;
+                        }
+                        Err(e) => {
+                            log::debug!("could not ask whether the song is AI: {e}");
+                            return;
+                        }
+                    }
+                };
+                app.leave_out_found(&ids);
+            },
+        );
+        task_id.set(Some(handle.id()));
+        let state = &mut *self.state.borrow_mut();
+        state.ai_label_looking.insert(song_id.clone(), handle);
+        state.ai_label_ids.insert(song_id, ids);
+        false
+    }
+
+    /// A song row's entry sparing the artist Block AI music holds it back for.
+    pub(in crate::app) fn track_spare_label(&self, section: usize, index: usize) -> SharedString {
+        let state = self.state.borrow();
+        spare_label(&state.settings.blocked_artists, row_track(&state, section, index))
+    }
+
+    /// The same for a song by ID.
+    pub(in crate::app) fn song_spare_label(&self, id: &str) -> SharedString {
+        let state = self.state.borrow();
+        spare_label(&state.settings.blocked_artists, find_song(&state, id))
+    }
+
+    /// Sparing lifts only Block AI music's hold, so its toasts are blocking's.
+    pub(in crate::app) fn toggle_spared(self: &Rc<Self>, track: &Track) {
+        let found = self.state.borrow().settings.blocked_artists.ai_artist(track);
+        let Some((artist, was_spared)) = found.map(|(a, spared)| (a.clone(), spared)) else {
+            return;
+        };
+        self.update_settings(|s| {
+            s.spared_artists.toggle(artist.clone());
+            s.blocked_artists.hold_ai(s.block_ai.then_some(&s.spared_artists));
+        });
+        if was_spared {
+            self.toast(tr!("Blocked {}", artist.name));
+            self.leave_out_unspared(&[artist].into_iter().collect());
+        } else {
+            self.toast(tr!("Unblocked {}", artist.name));
+        }
+    }
+
+    /// Songs by artists in `was` no longer spared, which Block AI music now
+    /// holds back, leave the queue; the one playing stays, as the list skips none.
+    pub(in crate::app) fn leave_out_unspared(self: &Rc<Self>, was: &Blocked) {
+        let unspared: Blocked = {
+            let spared = &self.state.borrow().settings.spared_artists;
+            (was.artists().iter()).filter(|a| !spared.matches(a)).cloned().collect()
+        };
+        if !unspared.artists().is_empty() {
+            let held = |t: &Track| self.state.borrow().settings.blocked_artists.has(t);
+            self.leave_out(|t| unspared.has(t) && held(t));
         }
     }
 
@@ -303,11 +501,13 @@ impl App {
     /// the user is waiting; queue purging follows `ai_artists_purge_owed`.
     pub(in crate::app) fn load_ai_artists(self: &Rc<Self>, asked: bool) {
         let held = {
-            let settings = &self.state.borrow().settings;
+            let settings = &mut self.state.borrow_mut().settings;
             if !settings.block_ai {
                 return;
             }
-            settings.blocked_artists.listed()
+            // From launch too, so YouTube's label counts while the list loads.
+            settings.blocked_artists.hold_ai(Some(&settings.spared_artists));
+            settings.blocked_artists.ai_list()
         };
         let load = self.spawn(crate::ai_artists::load(held), move |app, listed| {
             // An abort misses a load already done whose `done` waits its turn.
@@ -322,11 +522,15 @@ impl App {
             let again = match listed {
                 Ok((listed, due)) => {
                     // First, so Smart Shuffle's top-up after a purge honours it.
-                    (app.state.borrow_mut().settings.blocked_artists)
-                        .set_listed(Some(listed.clone()));
-                    if purge {
+                    let spared = {
+                        let settings = &mut app.state.borrow_mut().settings;
+                        settings.blocked_artists.set_ai_list(listed.clone());
+                        purge.then(|| settings.spared_artists.clone())
+                    };
+                    if let Some(spared) = spared {
                         let mut only = Blocked::default();
-                        only.set_listed(Some(listed));
+                        only.hold_ai(Some(&spared));
+                        only.set_ai_list(listed);
                         app.leave_out_of_queue(&only);
                     }
                     app.ai_artists_failures.set(0);
@@ -360,6 +564,11 @@ impl App {
 
     /// Removes every queued track matching `pred`, never the current one.
     pub(super) fn leave_out(self: &Rc<Self>, pred: impl Fn(&Track) -> bool) {
+        self.leave_out_with(pred, true);
+    }
+
+    /// As `leave_out`, offering the songs back only when `undo`.
+    fn leave_out_with(self: &Rc<Self>, pred: impl Fn(&Track) -> bool, undo: bool) {
         let rows = {
             let queue = &self.state.borrow().queue;
             let current = queue.current_index();
@@ -368,13 +577,27 @@ impl App {
                 .map(|(i, _)| i)
                 .collect()
         };
-        self.queue_remove(rows);
+        self.queue_remove_with(rows, undo);
     }
 
-    /// Removes queued tracks matching `matches` and skips the current one if playing.
-    pub(super) fn leave_out_and_skip(self: &Rc<Self>, matches: impl Fn(&Track) -> bool) {
+    /// A block found late, a dislike or YouTube's AI label, takes `ids` out
+    /// quietly and skips the one playing, but never the song picked by hand.
+    pub(in crate::app) fn leave_out_found(self: &Rc<Self>, ids: &[String]) {
+        if ids.contains(&self.state.borrow().playback.picked) {
+            return;
+        }
+        self.leave_out_and_skip(|t| ids.contains(&t.id), false);
+    }
+
+    /// Removes queued tracks matching `matches` and skips the current one if
+    /// playing; `undo` offers the removed back.
+    pub(super) fn leave_out_and_skip(
+        self: &Rc<Self>,
+        matches: impl Fn(&Track) -> bool,
+        undo: bool,
+    ) {
         // First, so the skip lands on a song kept.
-        self.leave_out(&matches);
+        self.leave_out_with(&matches, undo);
         let playing = {
             let queue = &self.state.borrow().queue;
             (queue.current())
@@ -392,14 +615,14 @@ impl App {
         // Its entry, skipped past; stopped on it, `prefetch_next` takes it out
         // once the skip carries on.
         let row = self.state.borrow().queue.find_uid(uid);
-        self.queue_remove(row.into_iter().collect());
+        self.queue_remove_with(row.into_iter().collect(), undo);
     }
 
     /// Takes the artist just blocked out of the queue and skips their song
     /// playing, but not one paused, which a skip would play. Only this artist.
     fn leave_out_blocked(self: &Rc<Self>, artist: ArtistRef) {
         let blocked: Blocked = [artist].into_iter().collect();
-        self.leave_out_and_skip(|t| blocked.has(t));
+        self.leave_out_and_skip(|t| blocked.has(t), true);
     }
 }
 
@@ -440,6 +663,56 @@ mod tests {
             (false, false)
         );
         assert_eq!(ai_purge_decision(false, None), (false, false));
+    }
+
+    #[test]
+    fn asks_about_a_song_or_a_videos_song_version_unless_it_plays_whatever() {
+        let track = |id: &str, video, artist: &str| Track {
+            id: id.into(),
+            video,
+            artists: vec![ArtistRef {
+                id: None,
+                name: artist.into(),
+            }],
+            ..Default::default()
+        };
+        let (song, video) = (track("s", false, "Artist"), track("v", true, "Artist"));
+        let none = Blocked::default();
+        let asked = |entry: &Track, known: Option<&Track>, may_swap, spared: &Blocked| {
+            ai_label_song(entry, known, may_swap, spared, |id| id == "picked")
+                .map(|t| t.id.clone())
+        };
+        assert_eq!(asked(&song, None, false, &none).as_deref(), Some("s"));
+        assert_eq!(
+            asked(&video, Some(&song), true, &none).as_deref(),
+            Some("s"),
+            "a video by the song that would play in its place"
+        );
+        assert_eq!(asked(&video, None, true, &none), None, "never a video itself");
+        assert_eq!(asked(&video, Some(&song), false, &none), None, "a video staying itself");
+        let other_video = track("w", true, "Artist");
+        assert_eq!(asked(&video, Some(&other_video), true, &none), None);
+
+        let spared: Blocked = [ArtistRef {
+            id: None,
+            name: "artist".into(),
+        }]
+        .into_iter()
+        .collect();
+        assert_eq!(asked(&song, None, false, &spared), None, "a spared artist's");
+        let by_other = track("s", false, "Other");
+        assert_eq!(asked(&video, Some(&by_other), true, &spared), None, "spared on the video");
+
+        let upload = Track {
+            upload: true,
+            ..song.clone()
+        };
+        assert_eq!(asked(&upload, None, false, &none), None, "an upload");
+        let picked = track("picked", false, "Artist");
+        assert_eq!(asked(&picked, None, false, &none), None, "picked by hand");
+        let picked_video = track("picked", true, "Artist");
+        assert_eq!(asked(&picked_video, Some(&song), true, &none), None);
+        assert_eq!(asked(&video, Some(&picked), true, &none), None, "a version picked");
     }
 
     #[test]

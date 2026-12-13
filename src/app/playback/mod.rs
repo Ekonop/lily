@@ -1140,18 +1140,13 @@ impl App {
             self.with_picked_version(peeked)
         };
         if next.video && current_id.as_deref() != Some(next.id.as_str()) {
-            let (eligible, cached) = {
+            let eligible = self.may_swap(&next);
+            let cached = if eligible {
                 let mut state = self.state.borrow_mut();
-                let eligible = !state.downloads.contains(&next.id)
-                    && !state.versions.is_picked(&next.id)
-                    && !self.has_own_flac(&next);
-                let cached = if eligible {
-                    let entry = state.song_versions.get(&next.id).map(|o| o.cloned());
-                    entry.map(|song| song.filter(|s| !state.leaves_out(s)))
-                } else {
-                    None
-                };
-                (eligible, cached)
+                let entry = state.song_versions.get(&next.id).map(|o| o.cloned());
+                entry.map(|song| song.filter(|s| !state.leaves_out(s)))
+            } else {
+                None
             };
             if eligible {
                 match cached {
@@ -1195,6 +1190,12 @@ impl App {
         };
         let skips = self.skips_prefetch();
         if !skips {
+            // Never the song playing, as on repeat-one, which only its own start judges;
+            // nothing is fetched for one taken out.
+            let playing = self.state.borrow().queue.current().is_some_and(|t| t.id == next.id);
+            if !playing && self.check_ai_label(&next) {
+                return;
+            }
             // At the sizes `present` shows the moment the track starts; the
             // queue panel loads its own while open.
             let art = next.thumb.clone();

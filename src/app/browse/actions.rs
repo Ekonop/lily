@@ -212,7 +212,7 @@ pub(in crate::app) fn find_song<'a>(state: &'a State, id: &str) -> Option<&'a Tr
         .or_else(cards)
 }
 
-fn row_track(state: &State, section: usize, index: usize) -> Option<&Track> {
+pub(in crate::app) fn row_track(state: &State, section: usize, index: usize) -> Option<&Track> {
     match state.page.sections.get(section)? {
         Section::Tracks { tracks, .. } => tracks.get(index),
         Section::Cards { .. } => None,
@@ -1150,7 +1150,9 @@ impl App {
             "rename" if kind == "local-playlist" => self.ask_edit_local_playlist(id, true),
             "delete" if kind == "local-playlist" => self.ask_edit_local_playlist(id, false),
             "hide-listen-again" => self.hide_from_listen_again(kind, id),
-            "credits" | "versions" | "block-song" | "listened" => self.song_action(action, id),
+            "credits" | "versions" | "block-song" | "listened" | "spare" => {
+                self.song_action(action, id);
+            }
             _ => {}
         }
     }
@@ -1328,6 +1330,7 @@ impl App {
                 self.open_versions(track);
             }
             "block-song" if !track.is_episode() => self.toggle_block_song(&track),
+            "spare" => self.toggle_spared(&track),
             "listened" if track.is_episode() => {
                 let was = self.state.borrow().episodes.is_listened(&track.id);
                 self.set_episode_listened(&track.id, !was);
@@ -1650,7 +1653,7 @@ impl App {
             "delete-upload" if section == 0 => self.ask_delete_upload(Some(track)),
             "block" => self.toggle_block(track.artists.into_iter().next()),
             "select" => self.track_select(section, index, false),
-            "block-song" | "credits" | "versions" | "listened" => {
+            "block-song" | "credits" | "versions" | "listened" | "spare" => {
                 self.apply_song_action(action, track);
             }
             "match-local" => self.open_local_match(track),

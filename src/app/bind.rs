@@ -589,6 +589,9 @@ impl App {
         on!(api.on_track_listened_label, |app, section, index| app
             .track_listened_label(section as usize, index as usize));
         on!(api.on_song_block_label, |app, id| app.song_block_label(&id));
+        on!(api.on_track_spare_label, |app, section, index| app
+            .track_spare_label(section as usize, index as usize));
+        on!(api.on_spare_label, |app, id| app.song_spare_label(&id));
         on!(api.on_song_listened_label, |app, id| app
             .song_listened_label(&id));
         on!(api.on_song_action, |app, action, id| app

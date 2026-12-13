@@ -98,6 +98,7 @@ export component TrackRow inherits Rectangle {
     property <Point> menu-at;
     property <string> block-label;
     property <string> song-block-label;
+    property <string> spare-label;
     property <string> listened-label;
     property <string> pin-label;
 
@@ -105,6 +106,7 @@ export component TrackRow inherits Rectangle {
         root.menu-at = { x: x, y: y };
         // By where the row is, as its action goes.
         root.block-label = Api.track-block-label(root.section, root.index);
+        root.spare-label = Api.track-spare-label(root.section, root.index);
         root.song-block-label = Api.track-song-block-label(root.section, root.index);
         root.listened-label = Api.track-listened-label(root.section, root.index);
         root.pin-label = Api.pin-label("song", root.track.id);
@@ -250,6 +252,12 @@ export component TrackRow inherits Rectangle {
             text: root.block-label;
             icon: Icons.block;
             activated => { Api.track-action("block", root.section, root.index); }
+        }
+
+        if root.spare-label != "": MenuEntry {
+            text: root.spare-label;
+            icon: Icons.block;
+            activated => { Api.track-action("spare", root.section, root.index); }
         }
 
         if root.song-block-label != "": MenuEntry {

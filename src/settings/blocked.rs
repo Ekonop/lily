@@ -39,8 +39,18 @@ pub struct Blocked {
     ids: HashSet<String>,
     /// Names by `name_key`, as some rows carry no ID and others an alias's.
     names: HashSet<u64>,
-    /// Set each run, never saved.
+    /// Held only while Block AI music is on, never saved; shared so copies stay cheap.
+    ai: Option<Arc<AiHold>>,
+}
+
+/// What Block AI music leaves out this run beyond the user's own blocks.
+#[derive(Debug, Clone, Default, PartialEq)]
+struct AiHold {
     listed: Option<Listed>,
+    /// A copy of the spared artists, whom the list and YouTube's label both let through.
+    spared: Blocked,
+    /// Songs YouTube labels AI, by ID.
+    tagged: HashSet<String>,
 }
 
 /// Artists named on a list, by `name_key` alone, sorted: about half a
@@ -106,7 +116,7 @@ impl FromIterator<ArtistRef> for Blocked {
             ids: artists.iter().filter_map(|a| a.id.clone()).collect(),
             names: artists.iter().map(|a| name_key(&a.name)).collect(),
             artists,
-            listed: None,
+            ai: None,
         }
     }
 }
@@ -130,27 +140,77 @@ impl Blocked {
         &self.artists
     }
 
+    /// Holds what Block AI music leaves out, sparing `spared`'s artists;
+    /// `None` drops it all, list and labels, as the switch goes off.
+    pub fn hold_ai(&mut self, spared: Option<&Blocked>) {
+        match spared {
+            Some(spared) => Arc::make_mut(self.ai.get_or_insert_default()).spared = spared.clone(),
+            None => self.ai = None,
+        }
+    }
+
+    /// `from`'s hold, as restoring a backup keeps the run's, sparing `spared`.
+    pub fn carry_ai(&mut self, from: &Blocked, spared: &Blocked) {
+        self.ai.clone_from(&from.ai);
+        if self.ai.is_some() {
+            self.hold_ai(Some(spared));
+        }
+    }
+
     /// Songs by the list's artists are left out too, as the user's own are.
-    pub fn set_listed(&mut self, listed: Option<Listed>) {
-        self.listed = listed;
+    pub fn set_ai_list(&mut self, listed: Listed) {
+        if let Some(hold) = &mut self.ai {
+            Arc::make_mut(hold).listed = Some(listed);
+        }
     }
 
-    pub fn listed(&self) -> Option<Listed> {
-        self.listed.clone()
+    pub fn ai_list(&self) -> Option<Listed> {
+        self.ai.as_ref()?.listed.clone()
     }
 
-    #[cfg(test)]
-    pub fn is_listed(&self) -> bool {
-        self.listed.is_some()
+    /// Songs YouTube labels AI are left out too, unless by a spared artist.
+    pub fn tag(&mut self, ids: &[String]) {
+        if let Some(hold) = &mut self.ai {
+            Arc::make_mut(hold).tagged.extend(ids.iter().cloned());
+        }
+    }
+
+    pub fn is_tagged(&self, id: &str) -> bool {
+        self.ai.as_ref().is_some_and(|hold| hold.tagged.contains(id))
+    }
+
+    /// The artist "Mark as AI" acts on and whether they're spared, none while
+    /// Block AI music is off. Never one blocked by hand, as sparing can't unblock.
+    pub fn ai_artist<'a>(&self, track: &'a Track) -> Option<(&'a ArtistRef, bool)> {
+        let hold = self.ai.as_deref()?;
+        let open = || track.artists.iter().filter(|a| !self.matches(a));
+        let list = hold.listed.as_ref();
+        let listed = |a: &ArtistRef| list.is_some_and(|l| l.has(name_key(&a.name)));
+        let spared = |a: &&ArtistRef| hold.spared.matches(a);
+        if let Some(held) = open().find(|a| listed(a) && !spared(a)) {
+            return Some((held, false));
+        }
+        // YouTube's label is spared by any one artist, so a spared one is offered back first.
+        if hold.tagged.contains(&track.id) {
+            let first = || open().next().map(|a| (a, false));
+            return open().find(spared).map(|a| (a, true)).or_else(first);
+        }
+        // Only one the list names now, or unsparing would claim a block that never comes.
+        open().find(|a| listed(a) && spared(a)).map(|a| (a, true))
     }
 
     fn blocks_none(&self) -> bool {
-        self.artists.is_empty() && self.listed.is_none()
+        let holds_none = |hold: &AiHold| hold.listed.is_none() && hold.tagged.is_empty();
+        self.artists.is_empty() && self.ai.as_deref().is_none_or(holds_none)
     }
 
     /// The same artist by ID or by name, among those the user blocked.
     pub fn matches(&self, artist: &ArtistRef) -> bool {
-        self.matches_id(artist) || self.matches_name(artist, name_key(&artist.name))
+        self.matches_keyed(artist, name_key(&artist.name))
+    }
+
+    fn matches_keyed(&self, artist: &ArtistRef, key: u64) -> bool {
+        self.matches_id(artist) || self.matches_name(artist, key)
     }
 
     fn matches_id(&self, artist: &ArtistRef) -> bool {
@@ -163,15 +223,25 @@ impl Blocked {
             && (self.artists.iter()).any(|b| folded(&b.name).eq(folded(&artist.name)))
     }
 
-    /// Whether any of the song's artists is blocked or listed.
+    /// Whether any of the song's artists is blocked, or listed and not spared,
+    /// or YouTube labels it AI and none of its artists is spared.
     pub fn has(&self, track: &Track) -> bool {
-        !self.blocks_none()
-            && track.artists.iter().any(|a| {
-                self.matches_id(a) || {
-                    let key = name_key(&a.name);
-                    self.matches_name(a, key) || self.listed.as_ref().is_some_and(|l| l.has(key))
-                }
-            })
+        if self.blocks_none() {
+            return false;
+        }
+        let hold = self.ai.as_deref();
+        let spared = |a: &ArtistRef, key| hold.is_some_and(|h| h.spared.matches_keyed(a, key));
+        let listed = hold.and_then(|h| h.listed.as_ref());
+        hold.is_some_and(|h| {
+            h.tagged.contains(&track.id)
+                && !track.artists.iter().any(|a| spared(a, name_key(&a.name)))
+        }) || track.artists.iter().any(|a| {
+            self.matches_id(a) || {
+                let key = name_key(&a.name);
+                self.matches_name(a, key)
+                    || (listed.is_some_and(|l| l.has(key)) && !spared(a, key))
+            }
+        })
     }
 
     /// Blocks `artist`, or unblocks it, returning whether it is now blocked.
@@ -184,9 +254,9 @@ impl Blocked {
             let unblocked: Self = [artist].into_iter().collect();
             artists.retain(|a| !unblocked.matches(a));
         }
-        let listed = self.listed.take();
+        let ai = self.ai.take();
         *self = artists.into_iter().collect();
-        self.listed = listed;
+        self.ai = ai;
         blocking
     }
 
@@ -515,7 +585,10 @@ mod tests {
     #[test]
     fn listed_artists_are_left_out_but_never_blocked_or_saved() {
         let mut blocked = Blocked::default();
-        blocked.set_listed(Some(["Aria Vale"].into_iter().collect()));
+        blocked.set_ai_list(["Aria Vale"].into_iter().collect());
+        assert!(blocked.ai_list().is_none(), "only while Block AI music holds it");
+        blocked.hold_ai(Some(&Blocked::default()));
+        blocked.set_ai_list(["Aria Vale"].into_iter().collect());
         let listed = by("a", Some("UC1"), "ARIA VALE");
         let other = by("b", None, "Pond");
         assert!(blocked.has(&listed), "by name, whatever its case");
@@ -531,6 +604,104 @@ mod tests {
         assert!(!blocked.toggle(listed.artists[0].clone()));
         assert!(blocked.has(&listed), "toggling keeps the list");
         assert_eq!(serde_json::to_string(&blocked).unwrap(), "[]");
+    }
+
+    fn artist(name: &str) -> ArtistRef {
+        ArtistRef {
+            id: None,
+            name: name.into(),
+        }
+    }
+
+    /// Held with `listed` and `spared`, as while Block AI music is on.
+    fn holding(blocked: &[&str], listed: &[&str], spared: &[&str]) -> Blocked {
+        let mut held: Blocked = blocked.iter().map(|n| artist(n)).collect();
+        let spared: Blocked = spared.iter().map(|n| artist(n)).collect();
+        held.hold_ai(Some(&spared));
+        held.set_ai_list(listed.iter().copied().collect());
+        held
+    }
+
+    #[test]
+    fn sparing_keeps_an_artist_blocked_by_hand_blocked() {
+        let song = by("a", None, "Artist 0");
+        assert!(holding(&["Artist 0"], &["Artist 0"], &["Artist 0"]).has(&song));
+        assert!(
+            !holding(&[], &["Artist 0"], &["artist 0"]).has(&song),
+            "by name, whatever its case"
+        );
+        let mut by_two = song.clone();
+        by_two.artists.push(artist("Artist 1"));
+        let held = holding(&[], &["Artist 0", "Artist 1"], &["Artist 0"]);
+        assert!(held.has(&by_two), "another listed artist still blocks");
+    }
+
+    #[test]
+    fn leaves_songs_youtube_labels_ai_out_unless_their_artist_is_spared() {
+        let mut held = holding(&[], &[], &[]);
+        let labelled = by("t", Some("UC1"), "Aria Vale");
+        assert!(!held.has(&labelled));
+        held.tag(&["t".into()]);
+        assert!(held.has(&labelled) && held.is_tagged("t"));
+        assert!(!held.has(&by("c", Some("UC1"), "Aria Vale")), "another song by them");
+        assert_eq!(serde_json::to_string(&held).unwrap(), "[]", "never saved");
+
+        let mut spared = holding(&[], &[], &["Aria Vale"]);
+        spared.tag(&["t".into()]);
+        assert!(!spared.has(&labelled));
+
+        held.hold_ai(None);
+        assert!(!held.has(&labelled) && !held.is_tagged("t"), "off forgets");
+        held.tag(&["t".into()]);
+        assert!(!held.is_tagged("t"), "nothing kept while off");
+    }
+
+    #[test]
+    fn offers_to_spare_the_artist_holding_a_song_back() {
+        let song = |id: &str, names: &[&str]| Track {
+            id: id.into(),
+            artists: names.iter().map(|n| artist(n)).collect(),
+            ..Default::default()
+        };
+        let pick = |held: &Blocked, track: &Track| {
+            held.ai_artist(track).map(|(a, spared)| (a.name.clone(), spared))
+        };
+        let both = song("s", &["Mine", "Listed"]);
+        assert_eq!(pick(&Blocked::default(), &both), None, "Block AI music off");
+        let held = holding(&[], &["Listed"], &[]);
+        assert_eq!(pick(&held, &both), Some(("Listed".to_owned(), false)));
+        let held = holding(&[], &["Listed"], &["Listed"]);
+        assert_eq!(pick(&held, &both), Some(("Listed".to_owned(), true)));
+        let held = holding(&["Listed"], &["Listed"], &[]);
+        assert_eq!(pick(&held, &both), None, "blocked by hand");
+        assert_eq!(pick(&holding(&[], &[], &[]), &both), None, "neither listed nor labelled");
+
+        let mut held = holding(&[], &[], &["Listed"]);
+        held.tag(&["s".into()]);
+        assert_eq!(pick(&held, &both), Some(("Listed".to_owned(), true)), "the one sparing it");
+        let mut held = holding(&[], &[], &[]);
+        held.tag(&["s".into()]);
+        assert_eq!(pick(&held, &both), Some(("Mine".to_owned(), false)), "the first");
+    }
+
+    #[test]
+    fn spared_artists_round_trip_and_older_settings_have_none() {
+        use crate::settings::Settings;
+        let mut settings = Settings::default();
+        settings.spared_artists.toggle(ArtistRef {
+            id: Some("UC1".into()),
+            name: "Tame Impala".into(),
+        });
+        settings.spared_artists.toggle(artist("Pond"));
+        let json = serde_json::to_vec(&settings).unwrap();
+        assert_eq!(Settings::parse(&json), settings);
+        assert!(Settings::parse(b"{}").spared_artists.artists().is_empty());
+        let file = br#"{"spared_artists": [{"id": "UC1", "name": "Tame Impala"}, {"id": 3}, {"name": "Pond"}]}"#;
+        assert_eq!(
+            Settings::parse(file).spared_artists,
+            settings.spared_artists,
+            "one that won't read loses only itself"
+        );
     }
 
     #[test]

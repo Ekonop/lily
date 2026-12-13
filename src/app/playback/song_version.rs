@@ -99,6 +99,17 @@ impl App {
             || self.has_own_flac(track)
     }
 
+    /// Whether `video` may play as its song version: not playing, downloaded,
+    /// picked by hand or matched to the user's own file.
+    pub(in crate::app) fn may_swap(&self, video: &Track) -> bool {
+        video.video && !self.has_own_flac(video) && {
+            let state = self.state.borrow();
+            !state.queue.current().is_some_and(|t| t.id == video.id)
+                && !state.downloads.contains(&video.id)
+                && !state.versions.is_picked(&video.id)
+        }
+    }
+
     /// True if `song` already has a matched local file ready on disk.
     pub(super) fn has_own_flac(&self, song: &Track) -> bool {
         if !crate::api::is_video_id(&song.id) || self.own_flacs_failed.borrow().contains(&song.id) {
@@ -212,6 +223,10 @@ impl App {
 
     /// Until the song's stream resolves, the queue keeps the video and its stream.
     fn prefetch_song_version(self: &Rc<Self>, video: Track, song: Track) {
+        // Asks about the song with the video attached, so a yes takes both out.
+        if self.check_ai_label(&video) {
+            return;
+        }
         let local_ready = self.has_own_flac(&song) || self.held_stream(&song.id).is_some();
         let (skip_swap, is_next_video, ready, already_prefetching) = {
             let state = self.state.borrow();

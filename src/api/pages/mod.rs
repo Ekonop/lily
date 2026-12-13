@@ -776,6 +776,11 @@ impl Api {
         }
     }
 
+    /// Whether YouTube Music labels the song AI.
+    pub async fn ai_labelled(&self, id: &str) -> Result<bool> {
+        lyrics::ai_labelled(super::video_id(id)?).await
+    }
+
     /// Replays heat map, with chapter markers included only when requested.
     pub async fn markers_for(&self, id: &str, include_chapters: bool) -> Result<Markers> {
         replays::markers(&self.query(), id, include_chapters).await

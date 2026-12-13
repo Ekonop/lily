@@ -15,6 +15,7 @@ use super::{account, library, now_playing, playback, session};
 use crate::{
     api::{self, Card, Page, Route, Track},
     downloads::{DownloadError, Downloads},
+    lru::LruCache,
     queue::Queue,
     settings::{self, Settings},
     streams::{ResolvedStream, sabr::Cancel},
@@ -24,6 +25,8 @@ pub(super) const PLAYED_LIMIT: usize = 1_000;
 /// Streams resolved ahead that are kept.
 const PREFETCH_LIMIT: usize = 24;
 const NAV_HISTORY_LIMIT: usize = 64;
+/// Songs remembered as not labelled AI.
+const AI_UNLABELLED_LIMIT: usize = 512;
 
 // Drops oldest navigation history entries past `NAV_HISTORY_LIMIT`.
 fn cap_history(stack: &mut Vec<HistoryEntry>) {
@@ -363,6 +366,12 @@ pub(super) struct State {
     pub(super) song_versions_dirty: bool,
     /// In-flight video-to-song version lookups, aborted on skip or stop.
     pub(super) song_versions_looking: HashMap<String, AbortHandle>,
+    /// AI label lookups in flight by song, and the IDs a yes leaves out: the
+    /// song and any video it would play in place of.
+    pub(super) ai_label_looking: HashMap<String, AbortHandle>,
+    pub(super) ai_label_ids: HashMap<String, Vec<String>>,
+    /// Songs YouTube doesn't label AI; failures are never kept, so they're asked again.
+    pub(super) ai_unlabelled: LruCache<String, ()>,
     pub(super) history: settings::History,
     pub(super) episodes: settings::Episodes,
     /// While History shows: the generation it was opened at, which reshowing
@@ -496,6 +505,9 @@ impl State {
             song_versions: settings::SongVersionsCache::default(),
             song_versions_dirty: false,
             song_versions_looking: HashMap::new(),
+            ai_label_looking: HashMap::new(),
+            ai_label_ids: HashMap::new(),
+            ai_unlabelled: LruCache::new(AI_UNLABELLED_LIMIT),
             history: settings::History::default(),
             episodes: settings::Episodes::default(),
             history_shown: None,

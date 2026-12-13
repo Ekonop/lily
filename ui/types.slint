@@ -255,6 +255,9 @@ export global Api {
     callback track-song-block-label(section: int, index: int) -> string;
     callback track-listened-label(section: int, index: int) -> string;
     callback song-block-label(id: string) -> string;
+    /// "Mark {artist} as not AI" or "as AI" for a song Block AI music holds back, or empty.
+    callback track-spare-label(section: int, index: int) -> string;
+    callback spare-label(id: string) -> string;
     callback song-listened-label(id: string) -> string;
     callback song-action(action: string, id: string);
     callback folder-label(kind: string, id: string) -> string;

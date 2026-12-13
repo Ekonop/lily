@@ -459,16 +459,14 @@ impl App {
                             && !(app.undo.borrow().as_ref()).is_some_and(
                                 |edit| matches!(edit, Edit::Unlike { id: held, .. } if *held == id),
                             ),
-                        rating == Rating::Dislike
-                            && state.settings.skip_disliked
-                            && state.playback.picked != id,
+                        rating == Rating::Dislike && state.settings.skip_disliked,
                     )
                 };
                 if keep {
                     app.set_rating(&id, Some(rating));
                 }
                 if skip {
-                    app.leave_out_and_skip(|t| t.id == id);
+                    app.leave_out_found(std::slice::from_ref(&id));
                 }
             },
         );
@@ -481,7 +479,7 @@ impl App {
         self.show_blocked();
         if blocked {
             self.toast(tr!("Blocked {}", track.title));
-            self.leave_out_and_skip(|t| t.id == track.id);
+            self.leave_out_and_skip(|t| t.id == track.id, true);
         } else {
             self.toast(tr!("Unblocked {}", track.title));
         }

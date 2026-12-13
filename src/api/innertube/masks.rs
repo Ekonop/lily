@@ -1182,6 +1182,12 @@ pub const TIMED_LYRICS: &str = concat!(
     ")"
 );
 
+/// The song's subtitle badges from `ANDROID_MUSIC /next`, where YouTube labels AI songs.
+pub const AI_LABEL: &str = concat!(
+    "playerOverlays.playerOverlayRenderer.subtitleBadges.",
+    "musicInlineBadgeRenderer(icon.iconType,label.runs.text)"
+);
+
 /// Plain lyrics fallback from `WEB_REMIX /browse`.
 pub const PLAIN_LYRICS: &str = concat!("contents(", mask!(plain_lyrics_body), ")");
 
@@ -1312,6 +1318,7 @@ mod tests {
             ("LYRICS_NEXT", LYRICS_NEXT),
             ("LYRICS_NEXT_WITH_LENGTH", LYRICS_NEXT_WITH_LENGTH),
             ("TIMED_LYRICS", TIMED_LYRICS),
+            ("AI_LABEL", AI_LABEL),
             ("PLAIN_LYRICS", PLAIN_LYRICS),
             ("CREDITS", CREDITS),
             ("GET_ADD_TO_PLAYLIST", GET_ADD_TO_PLAYLIST),
@@ -1454,6 +1461,7 @@ mod tests {
             LYRICS_NEXT,
             LYRICS_NEXT_WITH_LENGTH,
             TIMED_LYRICS,
+            AI_LABEL,
             PLAIN_LYRICS,
             RELATED,
             CREDITS,

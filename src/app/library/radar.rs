@@ -517,7 +517,8 @@ mod tests {
         }]
         .into_iter()
         .collect();
-        blocked.set_listed(Some(["AI Singer"].into_iter().collect()));
+        blocked.hold_ai(Some(&Blocked::default()));
+        blocked.set_ai_list(["AI Singer"].into_iter().collect());
 
         assert!(artist_blocked(&blocked, Some("UCblk"), ""));
         assert!(artist_blocked(&blocked, Some("UCother"), "AI Singer"));
