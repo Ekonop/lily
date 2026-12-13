@@ -382,6 +382,8 @@ impl App {
                 return false;
             }
             let retrying = match state.ai_unlabelled.get(&song_id) {
+                // A retry that found it AI leaves its failure behind, which the tag outranks.
+                _ if found => false,
                 Some(&true) if starting => true,
                 Some(_) => return false,
                 None => false,
