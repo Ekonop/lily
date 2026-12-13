@@ -98,9 +98,10 @@ impl Output {
     pub(super) fn reset(&mut self, base_secs: f64) {
         self.samples.clear();
         self.restart_clock(base_secs);
-        // What follows a seek or load fades in, from no limiting.
+        // What follows a seek or load fades in, from no limiting, and what
+        // the limiter still held fades out rather than clicking.
         self.gain = 0.0;
-        self.limiter.reset();
+        self.limiter.cut();
         self.stereo.reset();
         // Whether or not the format change it ramped out for came.
         self.reverb.closing = false;
@@ -395,7 +396,11 @@ mod tests {
     #[test]
     fn a_seek_or_load_while_fading_out_stays_silent() {
         let shared = shared(1.0);
-        shared.output.lock().unwrap().samples = vec![1.0; 48_000].into();
+        {
+            let mut out = shared.output.lock().unwrap();
+            out.limiter.prepare(48_000, 2);
+            out.samples = vec![1.0; 48_000].into();
+        }
         shared.paused.store(true, Ordering::Relaxed);
         let mut data = vec![0.0; 960];
         fill(&shared, &mut data, 48_000);
@@ -405,12 +410,17 @@ mod tests {
             out.samples = vec![1.0; 96].into();
         }
         fill(&shared, &mut data, 48_000);
-        assert!(data.iter().all(|&s| s == 0.0));
+        // The limiter's held 2 ms fades out rather than clicking off.
+        assert!(data[0] > 0.5, "{}", data[0]);
+        assert!(data[..190].windows(2).all(|w| w[1] <= w[0]), "falling");
+        assert!(data[189] < 0.01, "{}", data[189]);
+        assert!(data[190..].iter().all(|&s| s == 0.0));
         assert_eq!(shared.output.lock().unwrap().samples.len(), 96);
 
         shared.paused.store(false, Ordering::Relaxed);
-        fill(&shared, &mut data[..8], 48_000);
-        assert!(data[0] > 0.0 && data[0] < 1e-4, "fades in from nothing");
+        fill(&shared, &mut data, 48_000);
+        assert_eq!(data[..190], [0.0; 190], "nothing left held");
+        assert!(data[190] > 0.0 && data[190] < 1e-4, "fades in from nothing");
     }
 
     #[test]

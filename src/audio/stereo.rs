@@ -1,7 +1,7 @@
 //! Crossfeed, mono and balance for headphones, run in the device callback
 //! after the equaliser and the reverb so a change is heard at once.
 
-use std::f32::consts::PI;
+use std::f32::consts::{FRAC_PI_4, PI, SQRT_2};
 
 use serde::{Deserialize, Serialize};
 
@@ -48,7 +48,7 @@ impl Crossfeed {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(super) struct Stereo {
     pub(super) crossfeed: Crossfeed,
     pub(super) mono: bool,
@@ -57,11 +57,37 @@ pub(super) struct Stereo {
     /// The feed, mono and balance heard, moving towards the settings a step
     /// a frame; all zero is idle.
     now: [f32; 3],
+    /// Each side's gain for the balance heard, worked out only as it moves.
+    gains: [f32; 2],
     /// Each side low-passed, for the crossfeed.
     lows: [f32; 2],
     /// The low-pass's coefficient, for `rate`.
     pole: f32,
     rate: u32,
+}
+
+impl Default for Stereo {
+    fn default() -> Self {
+        Self {
+            crossfeed: Crossfeed::Off,
+            mono: false,
+            balance: 0.0,
+            now: [0.0; 3],
+            gains: [1.0; 2],
+            lows: [0.0; 2],
+            pole: 0.0,
+            rate: 0,
+        }
+    }
+}
+
+/// Constant-power gains, so a sound panned keeps its loudness; sine on both
+/// sides since sin(0) is exactly 0 in f32 where cos(pi/2) isn't.
+fn sides(balance: f32) -> [f32; 2] {
+    if balance == 0.0 {
+        return [1.0; 2];
+    }
+    [1.0 - balance, 1.0 + balance].map(|x| (x * FRAC_PI_4).sin() * SQRT_2)
 }
 
 impl Stereo {
@@ -87,6 +113,7 @@ impl Stereo {
         }
         let step = 1.0 / (RAMP_SECS * rate as f32);
         for frame in samples.as_chunks_mut::<2>().0 {
+            let panning = self.now[2] != target[2];
             for (now, target) in self.now.iter_mut().zip(target) {
                 *now = if *now < target {
                     (*now + step).min(target)
@@ -95,6 +122,9 @@ impl Stereo {
                 };
             }
             let [feed, mono, balance] = self.now;
+            if panning {
+                self.gains = sides(balance);
+            }
             let [l, r] = *frame;
             for (low, x) in self.lows.iter_mut().zip([l, r]) {
                 *low += self.pole * (x - *low);
@@ -104,7 +134,7 @@ impl Stereo {
             let (l, r) = (l + shift, r - shift);
             let shift = mono * 0.5 * (r - l);
             let (l, r) = (l + shift, r - shift);
-            *frame = [l * (1.0 - balance.max(0.0)), r * (1.0 + balance.min(0.0))];
+            *frame = [l * self.gains[0], r * self.gains[1]];
         }
         for z in &mut self.lows {
             if z.abs() < DENORMAL || !z.is_finite() {
@@ -150,20 +180,36 @@ mod tests {
     }
 
     #[test]
-    fn balance_lowers_the_other_side() {
+    fn balance_moves_the_sound_and_keeps_its_power() {
         for (balance, gains) in [
             (0.0, [1.0, 1.0]),
-            (-1.0, [1.0, 0.0]),
-            (1.0, [0.0, 1.0]),
-            (0.5, [0.5, 1.0]),
-            (-0.25, [1.0, 0.75]),
+            (-1.0, [SQRT_2, 0.0]),
+            (1.0, [0.0, SQRT_2]),
         ] {
+            assert_eq!(sides(balance), gains, "{balance}");
             let mut stereo = Stereo {
                 balance,
                 ..Default::default()
             };
             assert_eq!(run(&mut stereo, [1.0, 1.0]), gains, "{balance}");
         }
+        for balance in [-0.75, -0.25, 0.5, 0.9] {
+            let [l, r] = sides(balance);
+            assert!((l * l + r * r - 2.0).abs() < 1e-5, "{balance}");
+            assert_eq!(l > r, balance < 0.0, "{balance}");
+        }
+    }
+
+    #[test]
+    fn a_settled_balance_works_its_gains_out_once() {
+        let mut stereo = Stereo {
+            balance: 0.5,
+            ..Default::default()
+        };
+        assert_eq!(run(&mut stereo, [1.0, 1.0]), sides(0.5));
+        // Left as they are, as the balance is no longer moving.
+        stereo.gains = [0.25, 0.75];
+        assert_eq!(run(&mut stereo, [1.0, 1.0]), [0.25, 0.75]);
     }
 
     #[test]

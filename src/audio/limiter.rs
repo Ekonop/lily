@@ -50,12 +50,42 @@ impl Limiter {
         self.reset();
     }
 
-    pub(super) fn reset(&mut self) {
+    fn reset(&mut self) {
         self.delay.fill(0.0);
+        self.delay_at = 0;
+        self.since_sound = self.gains.len();
+        self.reset_gain();
+    }
+
+    /// For a seek or load: what it holds fades out at the gain it had rather
+    /// than stopping mid-wave, then it limits afresh.
+    pub(super) fn cut(&mut self) {
+        let (held, channels) = (self.gains.len().saturating_sub(1), self.channels);
+        if held == 0 {
+            return self.reset();
+        }
+        let gain = (self.sum / self.gains.len() as f64) as f32;
+        let mut sound = false;
+        // Oldest first, the order they play out in.
+        for played in 0..held {
+            let at = (self.delay_at + played) % held * channels;
+            let frame = &mut self.delay[at..][..channels];
+            let peak = frame.iter().fold(0f32, |m, s| m.max(s.abs()));
+            // A peak caught mid-attack still gets its own turn-down.
+            let want = if peak > CEILING { CEILING / peak } else { 1.0 };
+            let scale = gain.min(want) * (held - played) as f32 / (held + 1) as f32;
+            frame.iter_mut().for_each(|s| *s *= scale);
+            sound |= peak > 0.0;
+        }
+        // Not drained while it holds sound, so the callback plays it out.
+        self.since_sound = if sound { 0 } else { self.gains.len() };
+        self.reset_gain();
+    }
+
+    fn reset_gain(&mut self) {
         self.gains.fill(1.0);
         self.sum = self.gains.len() as f64;
-        (self.low_len, self.delay_at, self.release) = (0, 0, 1.0);
-        (self.since_peak, self.since_sound) = (self.gains.len(), self.gains.len());
+        (self.low_len, self.release, self.since_peak) = (0, 1.0, self.gains.len());
     }
 
     /// Whether nothing of the music is still held back in the delay.
@@ -238,5 +268,29 @@ mod tests {
         let mut samples = vec![0.0; 400];
         limiter.process(&mut samples, RATE, 2);
         assert!(samples.iter().all(|&s| s == 0.0));
+    }
+
+    #[test]
+    fn a_cut_fades_out_what_it_held_then_starts_afresh() {
+        let mut limiter = limiter(1);
+        let held = limiter.delay.len();
+        let mut before = vec![4.0; 2_000];
+        before.extend([0.5; 500]);
+        limiter.process(&mut before, RATE, 1);
+        let last = before[before.len() - 1];
+        limiter.cut();
+        assert!(!limiter.drained(), "still holding the faded music");
+        let mut after = vec![0.5; 400];
+        limiter.process(&mut after, RATE, 1);
+        assert!(after[0] < last && after[0] > 0.9 * last, "{} {last}", after[0]);
+        assert!(after[..held].windows(2).all(|w| w[1] < w[0]), "falling");
+        assert!(after[held - 1] < 0.01, "{}", after[held - 1]);
+        assert!(after[held..].iter().all(|&s| s == 0.5), "no limiting after");
+
+        let mut silence = vec![0.0; held];
+        limiter.cut();
+        limiter.process(&mut silence, RATE, 1);
+        assert!(silence.iter().all(|&s| s > 0.0), "held music played out");
+        assert!(limiter.drained());
     }
 }
