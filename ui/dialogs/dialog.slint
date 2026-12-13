@@ -1,3 +1,4 @@
+import { LineEdit } from "std-widgets.slint";
 import { Icons, Theme } from "../theme.slint";
 import { IconButton, PillButton } from "../widgets/buttons.slint";
 import { Slider } from "../widgets/slider.slint";
@@ -65,12 +66,16 @@ export component Dialog inherits Rectangle {
             padding: 28px;
             spacing: 18px;
             if root.header: HorizontalLayout {
+                spacing: 12px;
                 Text {
                     text: root.title;
                     font-size: 24px;
                     font-weight: 800;
                     font-family: Theme.display-font;
                     color: Theme.text;
+                    horizontal-stretch: 1;
+                    min-width: 0px;
+                    overflow: elide;
                     vertical-alignment: center;
                 }
 
@@ -134,49 +139,91 @@ export component ConfirmDialog inherits Dialog {
     }
 }
 
-export component SettingRow inherits HorizontalLayout {
+/// The settings row to scroll to and briefly highlight after a search pick.
+export global SettingsFocus {
+    in-out property <string> id;
+    in-out property <int> seq;
+    in-out property <length> target-y: -1px;
+}
+
+export component SettingRow inherits Rectangle {
     in property <string> label;
     in property <string> detail;
     /// A detail whose height this one keeps, so a shorter one put in its
     /// place, as an error, doesn't move the rows below.
     in property <string> detail-room;
-    spacing: 24px;
-    VerticalLayout {
-        alignment: center;
-        horizontal-stretch: 1;
-        spacing: 2px;
-        // Elided, as a device's name can be long.
-        Text {
-            text: root.label;
-            overflow: elide;
-            font-size: 15px;
-            font-weight: 600;
-            color: Theme.text;
+    // id matched against SettingsFocus so search picks scroll to and highlight this row
+    in property <string> setting-id;
+    property <bool> is-focus: root.setting-id != "" && root.setting-id == SettingsFocus.id;
+    property <int> focus-tick: SettingsFocus.seq;
+    property <bool> focus-pending;
+
+    function arm-focus() {
+        if root.is-focus {
+            root.focus-pending = true;
         }
+    }
 
-        // One cell for both, so it is as tall as the taller.
-        if root.detail != "": GridLayout {
-            Text {
-                row: 0;
-                col: 0;
-                visible: false;
-                text: root.detail-room;
-                font-size: 13px;
-                wrap: word-wrap;
-            }
+    init => { root.arm-focus(); }
+    changed is-focus => { root.focus-pending = root.is-focus; }
+    changed focus-tick => { root.arm-focus(); }
 
-            Text {
-                row: 0;
-                col: 0;
-                text: root.detail;
-                font-size: 13px;
-                color: Theme.text-secondary;
-                wrap: word-wrap;
+    // waits one frame so newly mounted tabs and async rows report their laid-out y
+    Timer {
+        interval: 16ms;
+        running: root.focus-pending;
+        triggered => {
+            root.focus-pending = false;
+            if root.is-focus {
+                // window y, so a row nested in a layout still lands right
+                SettingsFocus.target-y = root.absolute-position.y + root.height / 2;
             }
         }
     }
 
-    @children
+    border-radius: 8px;
+    background: root.is-focus ? Theme.accent.with-alpha(0.14) : transparent;
+    animate background { duration: Theme.normal; }
+
+    HorizontalLayout {
+        spacing: 24px;
+        VerticalLayout {
+            alignment: center;
+            horizontal-stretch: 1;
+            spacing: 2px;
+            // elided since output device names can get long
+            Text {
+                text: root.label;
+                overflow: elide;
+                font-size: 15px;
+                font-weight: 600;
+                color: Theme.text;
+            }
+
+            // one cell for both so the row stays as tall as the taller detail
+            if root.detail != "": GridLayout {
+                Text {
+                    row: 0;
+                    col: 0;
+                    visible: false;
+                    text: root.detail-room;
+                    font-size: 13px;
+                    wrap: word-wrap;
+                }
+
+                Text {
+                    row: 0;
+                    col: 0;
+                    text: root.detail;
+                    font-size: 13px;
+                    color: Theme.text-secondary;
+                    wrap: word-wrap;
+                }
+            }
+        }
+
+        @children
+    }
 }
 
 export component ToggleRow inherits SettingRow {
@@ -217,5 +264,42 @@ export component SectionHeading inherits VerticalLayout {
         font-weight: 700;
         font-family: Theme.display-font;
         color: Theme.text;
+    }
+}
+
+/// LineEdit wrapper that focuses once the dialog is visible, even across mode swaps.
+export component FocusLineEdit inherits HorizontalLayout {
+    in-out property <string> text;
+    in property <string> placeholder-text;
+    in property <bool> active;
+    in property <bool> select-on-focus;
+    callback edited(text: string);
+    callback accepted(text: string);
+
+    function take-focus() {
+        field.focus();
+        if root.select-on-focus {
+            field.select-all();
+        }
+    }
+
+    init => {
+        if root.active {
+            root.take-focus();
+        }
+    }
+    changed active => {
+        if root.active {
+            root.take-focus();
+        }
+    }
+
+    field := LineEdit {
+        horizontal-stretch: 1;
+        text <=> root.text;
+        placeholder-text: root.placeholder-text;
+        accessible-label: root.placeholder-text;
+        edited(t) => { root.edited(t); }
+        accepted(t) => { root.accepted(t); }
     }
 }

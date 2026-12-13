@@ -1,25 +1,30 @@
 import { AboutTextDialog } from "dialogs/about-text.slint";
 import { CreditsDialog } from "dialogs/credits.slint";
-import { ConfirmDialog } from "dialogs/dialog.slint";
+import { ConfirmDialog, SettingsFocus } from "dialogs/dialog.slint";
 import { EqualiserDialog, HeadphonesDialog } from "dialogs/equaliser.slint";
 import { FolderDialog } from "dialogs/folder-dialog.slint";
 import { HistoryImport, HistoryImportDialog } from "dialogs/history-import.slint";
 import { LocalMatchDialog } from "dialogs/local-match.slint";
 import { LocaleOption, LocalePicker, LocalePickerDialog } from "dialogs/locale-picker.slint";
 import { LyricCardWindow, LyricShare, ShareLyricsDialog } from "dialogs/lyric-card.slint";
+import { LyricsSearchDialog } from "dialogs/lyrics-search.slint";
 import { CommandPalette, PaletteDialog, PaletteItem } from "dialogs/palette.slint";
 import { DeleteDialog, RenameDialog } from "dialogs/playlist-edit.slint";
 import { ImportDialog, ImportItem, PlaylistImport } from "dialogs/playlist-import.slint";
 import { PlaylistPicker } from "dialogs/playlist-picker.slint";
+import { RangeDay, ReplayRange, ReplayRangeDialog } from "dialogs/replay-range.slint";
 import { ReplayCardWindow, ReplayStory, ReplayStoryDialog, StoryRow } from "dialogs/replay-story.slint";
 import { SelfTest, SelfTestDialog, SelfTestRow } from "dialogs/self-test.slint";
-import { AnimatedArtDialog, BlockAiDialog, BlockedSongItem, CacheItem, HotkeyRow, RemoveBeatModelDialog, SettingsDialog, SettingsExtras } from "dialogs/settings.slint";
+import { AnimatedArtDialog, BlockAiDialog, BlockedSongItem, CacheItem, HiddenCardItem, HotkeyRow, OtherAccountItem, RemoveBeatModelDialog, RestoreBackupDialog, SettingSearchResult, SettingsDialog, SettingsExtras } from "dialogs/settings.slint";
 import { SignInDialog } from "dialogs/sign-in.slint";
+import { SleepTimerDialog } from "dialogs/sleep-timer.slint";
+import { StatsForNerdsDialog } from "dialogs/stats-for-nerds.slint";
 import { VersionsDialog } from "dialogs/versions.slint";
 import { NoteSection, WhatsNew, WhatsNewDialog } from "dialogs/whats-new.slint";
 import { LyricLine, LyricsClock, LyricsExtras, LyricWord } from "panel/lyrics.slint";
 import { Drag } from "panel/queue.slint";
 import { SidePanel } from "panel/side-panel.slint";
+import { CastPicker } from "shell/cast-picker.slint";
 import { FullPlayer } from "shell/full-player.slint";
 import { MiniPlayer } from "mini-player.slint";
 import { Volume } from "widgets/slider.slint";
@@ -33,10 +38,11 @@ import { Toast } from "shell/toast.slint";
 import { UpdateCard } from "shell/update-card.slint";
 import { Icons, Theme } from "theme.slint";
 import {
-    AboutTextState, AccentChoice, Api, CardItem, ChapterItem, ConfirmDedupState, CreditEntry,
-    CreditsDialogState, FolderChoice, FolderDialogState, LocalMatchChoice, LocalMatchState,
-    PageFind, PageJump, PageSelection, PlaylistChoice, PlaylistPickerExtras, QueueItem, RowItem, RowKind,
-    SeekBand, TrackItem, UploadBanner, VersionChoice, VersionsDialogState,
+    AboutTextState, AccentChoice, Api, CardItem, CastDeviceItem, CastState, ChapterItem,
+    ConfirmDedupState, CreditEntry, CreditsDialogState, FolderChoice, FolderDialogState,
+    LocalMatchChoice, LocalMatchState, LyricsSearchChoice, LyricsSearchState, PageFind, PageJump,
+    PageSelection, PlaylistChoice, PlaylistPickerExtras, QueueItem, RowItem, RowKind, SeekBand,
+    StatRow, StatsDialogState, TrackItem, UploadBanner, VersionChoice, VersionsDialogState,
 } from "types.slint";
 import { Palette } from "std-widgets.slint";
 
@@ -46,6 +52,8 @@ export {
     Api,
     BlockedSongItem,
     CacheItem,
+    CastDeviceItem,
+    CastState,
     ChapterItem,
     CommandPalette,
     ConfirmDedupState,
@@ -53,9 +61,13 @@ export {
     CreditsDialogState,
     FolderChoice,
     FolderDialogState,
+    HiddenCardItem,
     HotkeyRow,
     LocalMatchChoice,
     LocalMatchState,
+    LyricsSearchChoice,
+    LyricsSearchState,
+    OtherAccountItem,
     PageHeaderState,
     PageFind,
     PageJump,
@@ -63,6 +75,8 @@ export {
     PaletteItem,
     PlaylistPickerExtras,
     SeekBand,
+    StatRow,
+    StatsDialogState,
     UploadBanner,
     VersionChoice,
     VersionsDialogState,
@@ -79,14 +93,18 @@ export {
     LyricCardWindow,
     LyricShare,
     MilestoneTile,
+    RangeDay,
     ReplayBar,
     ReplayCardWindow,
     ReplayDay,
     ReplayExtras,
+    ReplayRange,
     ReplayStory,
     SelfTest,
     SelfTestRow,
+    SettingSearchResult,
     SettingsExtras,
+    SettingsFocus,
     StoryRow,
     Icons,
     Theme,
@@ -199,6 +217,7 @@ export component AppWindow inherits Window {
     in-out property <bool> full-player <=> root.full-screen;
     in property <bool> mini-open;
     in property <int> sleep-minutes;
+    in-out property <bool> sleep-timer-open;
     /// The queue's drawer over the full player's lyrics.
     out property <bool> queue-drawer;
     /// The pointer is on the full player's backdrop, where it may hide.
@@ -270,7 +289,7 @@ export component AppWindow inherits Window {
     in property <bool> albums-by-artist;
     // Set by the switch too, so it can be put back off.
     in-out property <bool> animated-art;
-    property <bool> animated-art-open;
+    in-out property <bool> animated-art-open;
     in property <bool> spotify-signed-in;
     in property <bool> spotify-signing-in;
     /// "System default", then each output device; the chosen one's index,
@@ -303,7 +322,7 @@ export component AppWindow inherits Window {
     // token is being checked.
     in property <string> listenbrainz-user;
     in property <bool> listenbrainz-connecting;
-    property <bool> eq-open;
+    in-out property <bool> eq-open;
     in-out property <bool> equaliser;
     in property <[float]> eq-gains;
     in property <[string]> eq-bands;
@@ -377,7 +396,7 @@ export component AppWindow inherits Window {
     callback skip-by(secs: float);
     callback seek(fraction: float);
     callback set-loop(start: float, end: float);
-    callback set-volume(value: float);
+    callback set-volume(value: float, committed: bool);
     callback toggle-mute();
     callback toggle-shuffle();
     callback cycle-repeat();
@@ -394,6 +413,7 @@ export component AppWindow inherits Window {
     callback lyric-clicked(index: int);
     callback chapter-clicked(index: int);
     callback full-player-changed();
+    callback lyrics-shown-changed();
     callback queue-drawer-changed();
     callback toggle-mini-player();
     /// Quits even when closing goes to the tray.
@@ -402,6 +422,7 @@ export component AppWindow inherits Window {
     callback sidebar-changed(collapsed: bool);
     callback np-go-artist();
     callback np-go-album();
+    callback open-stats();
     callback sign-in(cookie: string);
     callback sign-in-browser();
     callback sign-out();
@@ -488,6 +509,7 @@ export component AppWindow inherits Window {
 
     changed settings-open => {
         if root.settings-open {
+            SettingsExtras.proxy-custom = false;
             root.list-output-devices();
             root.settings-opened();
             SettingsExtras.show-launch-at-sign-in();
@@ -521,12 +543,30 @@ export component AppWindow inherits Window {
             keys.focus();
         }
     }
+    // hands focus back to the keys when a dialog that took it closes
+    property <bool> focus-dialog-open: root.sleep-timer-open || ReplayRange.open || LyricsSearchState.open;
+    changed focus-dialog-open => {
+        if !root.focus-dialog-open {
+            keys.focus();
+        }
+    }
+    // take focus off Settings' search box when a dialog without a text field opens over it
+    property <bool> keyless-over-settings: root.block-ai-open || root.animated-art-open || root.remove-beat-model-open || SettingsExtras.restore-backup-open || SelfTest.open || WhatsNew.open;
+    changed keyless-over-settings => {
+        if root.keyless-over-settings {
+            keys.focus();
+        }
+    }
 
     changed full-player => {
         root.queue-drawer = false;
         // A closed player never reports the pointer leaving its backdrop.
         root.cursor-rests = false;
         root.full-player-changed();
+    }
+
+    changed lyrics-shown => {
+        root.lyrics-shown-changed();
     }
 
     changed queue-drawer => {
@@ -559,7 +599,9 @@ export component AppWindow inherits Window {
     changed light => { Palette.color-scheme = root.light ? ColorScheme.light : ColorScheme.dark; }
     changed spotify-signed-in => { Api.spotify-signed-in = root.spotify-signed-in; }
 
-    property <bool> dialog-open: root.settings-open || root.sign-in-open || root.picker-open || root.eq-open || root.eq-naming || root.hp-open || root.rename-open || root.delete-open || root.delete-upload-open || root.clear-replay-open || root.block-ai-open || root.animated-art-open || root.remove-beat-model-open || LocalePicker.open || SelfTest.open || HistoryImport.open || LyricShare.open || PlaylistImport.open || ReplayStory.open || CreditsDialogState.open || VersionsDialogState.open || LocalMatchState.open || FolderDialogState.open || AboutTextState.open || ConfirmDedupState.open || WhatsNew.open || CommandPalette.open;
+    property <bool> dialog-open: root.settings-open || root.other-dialog-open;
+    /// Any dialog but Settings, so Settings is on top when this is off.
+    property <bool> other-dialog-open: root.sign-in-open || root.picker-open || root.eq-open || root.eq-naming || root.hp-open || root.rename-open || root.delete-open || root.delete-upload-open || root.clear-replay-open || root.block-ai-open || root.animated-art-open || root.remove-beat-model-open || SettingsExtras.restore-backup-open || root.sleep-timer-open || LocalePicker.open || SelfTest.open || HistoryImport.open || LyricShare.open || PlaylistImport.open || ReplayStory.open || ReplayRange.open || CreditsDialogState.open || VersionsDialogState.open || LocalMatchState.open || FolderDialogState.open || AboutTextState.open || ConfirmDedupState.open || WhatsNew.open || StatsDialogState.open || LyricsSearchState.open || CommandPalette.open || CastState.open;
     /// Typing and dialogs keep their keys.
     property <bool> keys-free: !TextInputInterface.text-input-focused && !root.dialog-open;
 
@@ -570,7 +612,11 @@ export component AppWindow inherits Window {
 
     settings-linger := Linger {
         open: root.settings-open;
-        closed => { root.settings-tab = 0; }
+        closed => {
+            root.settings-tab = 0;
+            SettingsExtras.hide-accounts();
+            SettingsExtras.clear-settings-search();
+        }
     }
     sign-in-linger := Linger {
         open: root.sign-in-open;
@@ -600,6 +646,18 @@ export component AppWindow inherits Window {
     story-linger := Linger {
         open: ReplayStory.open;
         closed => { ReplayStory.closed(); }
+    }
+    replay-range-linger := Linger {
+        open: ReplayRange.open;
+        closed => { ReplayRange.closed(); }
+    }
+    // hand focus to keys when Cast opens so Escape closes it even from the search box
+    property <bool> cast-open: CastState.open;
+    changed cast-open => {
+        if root.cast-open {
+            root.close-search();
+            keys.focus();
+        }
     }
     locale-picker-linger := Linger {
         open: LocalePicker.open;
@@ -661,6 +719,14 @@ export component AppWindow inherits Window {
     whats-new-linger := Linger {
         open: WhatsNew.open;
     }
+    stats-linger := Linger {
+        open: StatsDialogState.open;
+        closed => { StatsDialogState.closed(); }
+    }
+    lyrics-search-linger := Linger {
+        open: LyricsSearchState.open;
+        closed => { LyricsSearchState.closed(); }
+    }
     update-linger := Linger {
         open: root.update-prompt;
     }
@@ -672,6 +738,13 @@ export component AppWindow inherits Window {
     }
     remove-beat-model-linger := Linger {
         open: root.remove-beat-model-open;
+    }
+    restore-backup-linger := Linger {
+        open: SettingsExtras.restore-backup-open;
+        closed => { SettingsExtras.restore-backup-message = ""; }
+    }
+    sleep-timer-linger := Linger {
+        open: root.sleep-timer-open;
     }
     eq-linger := Linger {
         open: root.eq-open;
@@ -738,6 +811,10 @@ export component AppWindow inherits Window {
     forward-focus: keys;
     keys := FocusScope {
         key-pressed(ev) => {
+            if ev.text == Key.Escape && CastState.open {
+                CastState.close-picker();
+                return accept;
+            }
             // Over Settings, which stays open beneath it.
             if ev.text == Key.Escape && LocalePicker.open {
                 LocalePicker.close();
@@ -757,6 +834,15 @@ export component AppWindow inherits Window {
                 root.animated-art = false;
                 return accept;
             }
+            if ev.text == Key.Escape && SettingsExtras.restore-backup-open {
+                SettingsExtras.restore-backup-open = false;
+                SettingsExtras.cancel-restore-backup();
+                return accept;
+            }
+            if ev.text == Key.Escape && root.settings-open && SettingsExtras.search-query != "" {
+                SettingsExtras.clear-settings-search();
+                return accept;
+            }
             // Over the equaliser, which stays open beneath it.
             if ev.text == Key.Escape && (root.eq-naming || root.hp-open) {
                 root.eq-naming = false;
@@ -774,6 +860,7 @@ export component AppWindow inherits Window {
                 root.delete-open = false;
                 root.delete-upload-open = false;
                 root.clear-replay-open = false;
+                root.sleep-timer-open = false;
                 LyricShare.open = false;
                 if SelfTest.open {
                     SelfTest.close();
@@ -807,6 +894,15 @@ export component AppWindow inherits Window {
                 if ConfirmDedupState.open {
                     ConfirmDedupState.close();
                 }
+                if StatsDialogState.open {
+                    StatsDialogState.close();
+                }
+                if LyricsSearchState.open {
+                    LyricsSearchState.close();
+                }
+                if ReplayRange.open {
+                    ReplayRange.close();
+                }
                 CommandPalette.open = false;
                 ReplayStory.open = false;
                 return accept;
@@ -835,7 +931,7 @@ export component AppWindow inherits Window {
                 root.queue-remove-selected();
                 return accept;
             }
-            if ev.text == " " && !top-bar.search-focused {
+            if ev.text == " " && !top-bar.search-focused && !root.sleep-timer-open {
                 root.toggle-play();
                 return accept;
             }
@@ -861,6 +957,12 @@ export component AppWindow inherits Window {
                 }
                 return accept;
             }
+            // focuses Settings' search box while Settings is the active dialog
+            if ev.modifiers.control && !ev.modifiers.shift && !ev.modifiers.alt && ev.text.to-lowercase() == "f"
+                && root.settings-open && !root.other-dialog-open && SettingsExtras.hotkey-capturing < 0 {
+                SettingsExtras.search-focus-seq += 1;
+                return accept;
+            }
             if root.keys-free {
                 let plain = !ev.modifiers.control && !ev.modifiers.alt && !ev.modifiers.meta;
                 let key = ev.text.to-lowercase();
@@ -870,7 +972,7 @@ export component AppWindow inherits Window {
                     return accept;
                 }
                 if ev.modifiers.control && !ev.modifiers.alt && (ev.text == Key.UpArrow || ev.text == Key.DownArrow) {
-                    root.set-volume(root.volume + (ev.text == Key.UpArrow ? Volume.step : -Volume.step));
+                    root.set-volume(root.volume + (ev.text == Key.UpArrow ? Volume.step : -Volume.step), true);
                     return accept;
                 }
                 if !ev.repeat && ev.text == Key.F11 {
@@ -1099,6 +1201,7 @@ export component AppWindow inherits Window {
                 toggle-mini-player => { root.toggle-mini-player(); }
                 sleep-minutes: root.sleep-minutes;
                 set-sleep(minutes) => { root.set-sleep(minutes); }
+                custom-sleep => { root.sleep-timer-open = true; }
                 queue-active: root.queue-shown;
                 lyrics-active: root.full-player ? !root.queue-drawer : root.lyrics-shown;
                 toggle-play => { root.toggle-play(); }
@@ -1107,13 +1210,14 @@ export component AppWindow inherits Window {
                 skip-by(secs) => { root.skip-by(secs); }
                 seek(f) => { root.seek(f); }
                 set-loop(start, end) => { root.set-loop(start, end); }
-                set-volume(v) => { root.set-volume(v); }
+                set-volume(v, committed) => { root.set-volume(v, committed); }
                 toggle-mute => { root.toggle-mute(); }
                 toggle-shuffle => { root.toggle-shuffle(); }
                 cycle-repeat => { root.cycle-repeat(); }
                 np-go-artist => { root.np-go-artist(); }
                 np-go-album => { root.np-go-album(); }
                 open-panel(tab) => { root.open-panel(tab); }
+                open-stats => { root.open-stats(); }
             }
         }
 
@@ -1274,6 +1378,12 @@ export component AppWindow inherits Window {
             confirm => { SettingsExtras.remove-beat-model(); }
         }
 
+        if restore-backup-linger.shown: RestoreBackupDialog {
+            asking <=> SettingsExtras.restore-backup-open;
+            confirm => { SettingsExtras.confirm-restore-backup(); }
+            cancelled => { SettingsExtras.cancel-restore-backup(); }
+        }
+
         if locale-picker-linger.shown: LocalePickerDialog { }
 
         if self-test-linger.shown: SelfTestDialog { }
@@ -1324,6 +1434,7 @@ export component AppWindow inherits Window {
             picker-open <=> root.picker-open;
             picker-loading: root.picker-loading;
             playlist-choices: root.playlist-choices;
+            release-focus => { keys.focus(); }
         }
 
         if rename-linger.shown: RenameDialog {
@@ -1362,6 +1473,8 @@ export component AppWindow inherits Window {
 
         if story-linger.shown: ReplayStoryDialog { }
 
+        if replay-range-linger.shown: ReplayRangeDialog { }
+
         if credits-linger.shown: CreditsDialog { }
 
         if versions-linger.shown: VersionsDialog { }
@@ -1373,6 +1486,15 @@ export component AppWindow inherits Window {
         if about-text-linger.shown: AboutTextDialog { }
 
         if whats-new-linger.shown: WhatsNewDialog { }
+
+        if stats-linger.shown: StatsForNerdsDialog { }
+
+        if lyrics-search-linger.shown: LyricsSearchDialog { }
+
+        if sleep-timer-linger.shown: SleepTimerDialog {
+            sleep-open <=> root.sleep-timer-open;
+            start(minutes) => { root.set-sleep(minutes); }
+        }
 
         if confirm-dedup-linger.shown: ConfirmDialog {
             asking <=> ConfirmDedupState.open;
@@ -1399,6 +1521,9 @@ export component AppWindow inherits Window {
             sign-in(cookie) => { root.sign-in(cookie); }
             sign-in-browser() => { root.sign-in-browser(); }
         }
+
+        // over the main window and full player, still beneath toasts
+        if CastState.open: CastPicker { }
 
         // Over the dialogs, so a toast from Settings shows; it takes no input
         // but its button, and the hover that holds a toast with one.

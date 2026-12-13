@@ -1,0 +1,293 @@
+import { Icons, Theme } from "../theme.slint";
+import { IconButton, PillButton } from "../widgets/buttons.slint";
+import { Dialog } from "dialog.slint";
+
+// single numeric stepper with -/+ buttons, direct typing, and wheel support
+component TimeStepper inherits VerticalLayout {
+    in property <string> label;
+    in-out property <int> value;
+    in property <int> maximum;
+    in property <bool> enabled: true;
+    callback accepted();
+    callback cancelled();
+    callback switch-field();
+
+    // keeps the text box aligned after external resets
+    public function sync-text() {
+        input.text = "\{root.value}";
+    }
+
+    // focuses the numeric box and highlights it so typing replaces immediately
+    public function focus-input() {
+        input.focus();
+        input.select-all();
+    }
+
+    function step(delta: int) {
+        if !root.enabled {
+            return;
+        }
+        root.value = clamp(root.value + delta, 0, root.maximum);
+        input.text = "\{root.value}";
+    }
+
+    init => {
+        input.text = "\{root.value}";
+    }
+
+    spacing: 8px;
+    horizontal-stretch: 1;
+    min-width: 0px;
+
+    Text {
+        text: root.label;
+        font-size: 13px;
+        font-weight: 600;
+        color: input.has-focus ? Theme.accent : Theme.text-secondary;
+        horizontal-alignment: center;
+        overflow: elide;
+        accessible-role: none;
+    }
+
+    Rectangle {
+        height: 48px;
+        border-radius: 10px;
+        border-width: input.has-focus ? 2px : 1px;
+        border-color: input.has-focus ? Theme.accent : wheel.has-hover ? Theme.ink.with-alpha(0.25) : Theme.divider;
+        background: input.has-focus ? Theme.accent.with-alpha(0.08) : wheel.has-hover ? Theme.hover : Theme.ink.with-alpha(0.04);
+        animate background, border-color { duration: Theme.fast; }
+
+        wheel := TouchArea {
+            enabled: root.enabled;
+            clicked => { root.focus-input(); }
+            scroll-event(ev) => {
+                if !root.enabled || ev.delta-y == 0px {
+                    return reject;
+                }
+                root.step(ev.delta-y > 0px ? 1 : -1);
+                accept
+            }
+
+            HorizontalLayout {
+                padding-left: 6px;
+                padding-right: 6px;
+                spacing: 4px;
+                cross-axis-alignment: center;
+
+                IconButton {
+                    icon: Icons.remove;
+                    size: 32px;
+                    icon-size: 18px;
+                    enabled: root.enabled && root.value > 0;
+                    color: Theme.text-secondary;
+                    accessible-label: "\{root.label} \u{2212}";
+                    clicked => {
+                        root.step(-1);
+                        input.focus();
+                    }
+                }
+
+                input := TextInput {
+                    horizontal-stretch: 1;
+                    min-width: 0px;
+                    height: 40px;
+                    input-type: InputType.number;
+                    single-line: true;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                    font-size: 20px;
+                    font-weight: 700;
+                    font-family: Theme.display-font;
+                    color: Theme.text;
+                    selection-background-color: Theme.accent.with-alpha(0.45);
+                    selection-foreground-color: Theme.text;
+                    enabled: root.enabled;
+                    accessible-label: root.label;
+                    accepted => { root.accepted(); }
+                    edited => {
+                        if self.text == "" {
+                            root.value = 0;
+                        } else if !self.text.is-float() {
+                            self.text = "\{root.value}";
+                        } else {
+                            let parsed = self.text.to-float();
+                            if !(parsed >= 0) {
+                                root.value = 0;
+                                self.text = "0";
+                            } else if parsed > root.maximum {
+                                root.value = root.maximum;
+                                self.text = "\{root.maximum}";
+                            } else {
+                                let whole = floor(parsed);
+                                root.value = whole;
+                                if parsed != whole {
+                                    self.text = "\{whole}";
+                                }
+                            }
+                        }
+                    }
+                    changed has-focus => {
+                        if !self.has-focus {
+                            self.text = "\{root.value}";
+                        }
+                    }
+                    key-pressed(ev) => {
+                        if ev.text == Key.Escape {
+                            root.cancelled();
+                            return accept;
+                        }
+                        if ev.text == Key.Return {
+                            root.accepted();
+                            return accept;
+                        }
+                        // swallow Space so the numeric box never leaks play/pause behind the modal
+                        if ev.text == Key.Space || ev.text == " " {
+                            return accept;
+                        }
+                        if ev.text == Key.Tab || ev.text == Key.Backtab {
+                            root.switch-field();
+                            return accept;
+                        }
+                        let plain = !ev.modifiers.control && !ev.modifiers.alt && !ev.modifiers.meta;
+                        if plain && ev.text == Key.UpArrow {
+                            root.step(1);
+                            return accept;
+                        }
+                        if plain && ev.text == Key.DownArrow {
+                            root.step(-1);
+                            return accept;
+                        }
+                        reject
+                    }
+                }
+
+                IconButton {
+                    icon: Icons.add;
+                    size: 32px;
+                    icon-size: 18px;
+                    enabled: root.enabled && root.value < root.maximum;
+                    color: Theme.text-secondary;
+                    accessible-label: "\{root.label} +";
+                    clicked => {
+                        root.step(1);
+                        input.focus();
+                    }
+                }
+            }
+        }
+    }
+}
+
+// custom sleep timer duration dialog covering 1 minute to 12 hours
+export component SleepTimerDialog inherits Dialog {
+    in-out property <bool> sleep-open;
+    callback start(minutes: int);
+
+    property <int> hours: 1;
+    property <int> minutes: 0;
+    property <int> total: root.hours * 60 + root.minutes;
+    property <bool> valid: root.total >= 1 && root.total <= 720;
+
+    function dismiss() {
+        if root.sleep-open {
+            root.sleep-open = false;
+        }
+    }
+
+    function submit() {
+        if root.sleep-open && root.valid {
+            root.sleep-open = false;
+            root.start(root.total);
+        }
+    }
+
+    title: @tr("Sleep timer");
+    dialog-width: 360px;
+    open: root.sleep-open;
+    close => { root.dismiss(); }
+    opened => {
+        root.hours = 1;
+        root.minutes = 0;
+        hours-step.sync-text();
+        minutes-step.sync-text();
+        hours-step.focus-input();
+    }
+
+    FocusScope {
+        height: content.preferred-height;
+        key-pressed(ev) => {
+            if !root.sleep-open {
+                return reject;
+            }
+            if ev.text == Key.Escape {
+                root.dismiss();
+                return accept;
+            }
+            if ev.text == Key.Return {
+                root.submit();
+                return accept;
+            }
+            // keep Space from reaching the global play/pause shortcut behind the modal
+            if ev.text == Key.Space || ev.text == " " {
+                return accept;
+            }
+            if ev.text == Key.Tab || ev.text == Key.Backtab {
+                hours-step.focus-input();
+                return accept;
+            }
+            reject
+        }
+
+        content := VerticalLayout {
+            spacing: 18px;
+
+            HorizontalLayout {
+                spacing: 12px;
+
+                hours-step := TimeStepper {
+                    label: @tr("Hours");
+                    value <=> root.hours;
+                    maximum: 12;
+                    enabled: root.sleep-open;
+                    accepted => { root.submit(); }
+                    cancelled => { root.dismiss(); }
+                    switch-field => { minutes-step.focus-input(); }
+                }
+
+                minutes-step := TimeStepper {
+                    label: @tr("Minutes");
+                    value <=> root.minutes;
+                    maximum: 59;
+                    enabled: root.sleep-open;
+                    accepted => { root.submit(); }
+                    cancelled => { root.dismiss(); }
+                    switch-field => { hours-step.focus-input(); }
+                }
+            }
+
+            if root.hours == 12 && root.minutes > 0: Text {
+                text: @tr("Up to 12 hours");
+                font-size: 12px;
+                color: Theme.text-secondary;
+                horizontal-alignment: center;
+            }
+
+            HorizontalLayout {
+                alignment: end;
+                spacing: 12px;
+
+                PillButton {
+                    text: @tr("Cancel");
+                    clicked => { root.dismiss(); }
+                }
+
+                PillButton {
+                    text: @tr("Start");
+                    primary: true;
+                    enabled: root.valid;
+                    clicked => { root.submit(); }
+                }
+            }
+        }
+    }
+}

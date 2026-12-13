@@ -26,6 +26,7 @@ impl App {
             self.clear_selection();
             self.flush_pending_radio();
             if self.state.borrow_mut().queue.jump(index).is_some() {
+                self.wake_from_sleep_fade();
                 self.state.borrow_mut().current_chosen();
                 self.start_current();
             }

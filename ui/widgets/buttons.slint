@@ -189,8 +189,11 @@ export component PillButton {
         animate border-color { duration: Theme.fast; }
     }
 
+    // elides when a caller caps the button below its min-width
     label := Text {
+        width: min(self.preferred-width, root.width - (root.small ? 32px : 48px));
         text: root.text;
+        overflow: elide;
         font-size: root.small ? 13px : 14px;
         font-weight: 700;
         color: root.primary ? Theme.text-inverse.with-alpha(root.alpha) : Theme.text.with-alpha(root.alpha);

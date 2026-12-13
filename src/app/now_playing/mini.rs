@@ -83,15 +83,19 @@ impl App {
         mini.on_next(action(|app| app.skip()));
         mini.on_previous(action(|app| app.previous()));
         mini.on_skip_by(with_value(|app, secs| app.skip_by(f64::from(secs))));
-        // Synced at once, so quick wheel turns build on the new value.
+        // sync straight away for local seeks so quick wheel turns build on the new value
         mini.on_seek(with_value(|app, fraction| {
             app.seek_fraction(fraction);
-            app.sync_mini();
+            if !app.is_casting() {
+                app.sync_mini();
+            }
         }));
-        mini.on_set_volume(with_value(|app, volume| {
-            app.set_volume(volume);
-            app.sync_mini();
-        }));
+        let weak = Rc::downgrade(self);
+        mini.on_set_volume(move |volume, committed| {
+            if let Some(app) = weak.upgrade() {
+                app.set_volume(volume, committed);
+            }
+        });
         mini.on_like(action(|app| {
             if let Some(id) = app.playing_id() {
                 app.rate(id, Rating::Like, app.playing_rating());
@@ -235,5 +239,13 @@ impl App {
         } else {
             0.0
         });
+    }
+
+    // updates only MiniPlayer's volume fields to avoid copying every property mid-drag
+    pub(in crate::app) fn sync_mini_volume(&self, volume: f32, muted: bool) {
+        if let Some(mini) = self.mini.borrow().as_ref() {
+            mini.set_volume(volume);
+            mini.set_muted(muted);
+        }
     }
 }

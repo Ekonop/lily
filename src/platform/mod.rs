@@ -32,7 +32,10 @@ use windows_sys::{
             },
             LibraryLoader::{GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW},
             Memory::{HeapOptimizeResources, HeapSetInformation},
-            Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS},
+            Power::{
+                ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED, GetSystemPowerStatus,
+                SYSTEM_POWER_STATUS, SetThreadExecutionState,
+            },
         },
         UI::{
             Shell::{
@@ -166,5 +169,20 @@ pub fn trim_heap() {
             (&raw const info).cast(),
             size_of::<HeapOptimizeResourcesInformation>(),
         );
+    }
+}
+
+/// Keeps the display and PC awake, or lets them sleep again. The state is
+/// per thread, so call it only from the UI thread.
+pub fn keep_screen_on(on: bool) {
+    let flags = if on {
+        ES_CONTINUOUS | ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED
+    } else {
+        ES_CONTINUOUS
+    };
+    // SAFETY: plain bitmask with no pointers, only updates this thread's power state
+    let prev = unsafe { SetThreadExecutionState(flags) };
+    if prev == 0 {
+        log::warn!("SetThreadExecutionState({flags:#x}) failed");
     }
 }

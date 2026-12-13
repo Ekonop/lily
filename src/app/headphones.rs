@@ -6,20 +6,27 @@ use std::rc::Rc;
 use slint::{ModelRc, SharedString, VecModel};
 
 use super::{App, s};
-use crate::{autoeq, i18n::tr, settings::Headphones};
+use crate::{
+    autoeq,
+    i18n::tr,
+    settings::{Headphones, OutputDevice, Settings},
+};
 
 impl App {
     /// The device a correction is for: the one opened, else the one chosen;
     /// idle and following Windows' default, the latest default, as Play opens it.
     fn eq_device(&self) -> Option<String> {
-        let chosen = (self.state.borrow().settings.output_device.as_ref()).map(|d| d.id.clone());
-        let playing = self.playing_on.borrow().clone();
-        let idle = playing.is_none() || self.player.is_paused();
-        let default = || self.default_output.borrow().clone();
-        match chosen {
-            None if idle => default().or(playing),
-            chosen => playing.or(chosen),
-        }
+        let state = self.state.borrow();
+        let chosen = state.settings.output_device.as_ref().map(|d| d.id.as_str());
+        let playing = self.playing_on.borrow();
+        let default = self.default_output.borrow();
+        active_output_id(
+            chosen,
+            playing.as_deref(),
+            default.as_deref(),
+            self.player.is_paused(),
+        )
+        .map(str::to_owned)
     }
 
     /// The user's bands with the device's correction.
@@ -32,25 +39,38 @@ impl App {
     pub(super) fn output_changed(&self) {
         self.apply_equaliser();
         self.show_headphones();
+        self.refresh_stats();
+    }
+
+    /// The name of what plays: the Cast receiver while casting, never the local speakers then.
+    pub(super) fn output_device_name(&self) -> Option<String> {
+        if self.is_casting() {
+            return self.cast_device_name();
+        }
+        let device = self.eq_device()?;
+        let state = self.state.borrow();
+        let devices = self.output_devices.borrow();
+        device_name(&device, &devices, state.settings.output_device.as_ref())
+    }
+
+    /// The active AutoEq profile's name, or Off.
+    pub(super) fn headphones_summary(&self) -> String {
+        let device = self.eq_device();
+        let state = self.state.borrow();
+        headphones_summary_for(&state.settings, device.as_deref())
     }
 
     /// The device's name and its correction, for the equaliser's dialogs.
     pub(super) fn show_headphones(&self) {
         let ui = self.ui();
         let device = self.eq_device();
-        let settings = &self.state.borrow().settings;
-        let name = device.as_ref().map(|id| {
+        let state = self.state.borrow();
+        let name = device.as_deref().map(|id| {
             let devices = self.output_devices.borrow();
-            let listed = devices
-                .iter()
-                .find(|(listed, _)| listed == id)
-                .map(|(_, n)| n);
-            let chosen = (settings.output_device.iter()).find(|d| d.id == *id);
-            (listed.or(chosen.map(|d| &d.name)))
-                .map_or(tr!("This device"), |n| n)
-                .to_owned()
+            device_name(id, &devices, state.settings.output_device.as_ref())
+                .unwrap_or_else(|| tr!("This device").to_owned())
         });
-        let fix = settings.headphones(device.as_deref());
+        let fix = state.settings.headphones(device.as_deref());
         ui.set_hp_device(name.unwrap_or_default().into());
         ui.set_hp_model(fix.map(|h| s(&h.name)).unwrap_or_default());
         ui.set_hp_on(fix.is_some_and(|h| h.on));
@@ -149,5 +169,146 @@ impl App {
             }
         });
         self.output_changed();
+    }
+}
+
+/// Idle and following Windows' default, the latest default rather than the last opened.
+fn active_output_id<'a>(
+    chosen: Option<&'a str>,
+    playing: Option<&'a str>,
+    default: Option<&'a str>,
+    paused: bool,
+) -> Option<&'a str> {
+    let idle = playing.is_none() || paused;
+    match chosen {
+        None if idle => default.or(playing),
+        chosen => playing.or(chosen),
+    }
+}
+
+/// A device's name from the live list, else as saved when it was chosen.
+fn device_name(
+    id: &str,
+    listed: &[(String, String)],
+    chosen: Option<&OutputDevice>,
+) -> Option<String> {
+    let from_listed = listed
+        .iter()
+        .find(|(listed_id, _)| listed_id == id)
+        .map(|(_, name)| name.as_str())
+        .filter(|name| !name.trim().is_empty());
+    let from_chosen = chosen
+        .filter(|d| d.id == id)
+        .map(|d| d.name.as_str())
+        .filter(|name| !name.trim().is_empty());
+    from_listed.or(from_chosen).map(str::to_owned)
+}
+
+/// The device's AutoEq profile name while it is on, else Off.
+fn headphones_summary_for(settings: &Settings, device: Option<&str>) -> String {
+    settings
+        .headphones(device)
+        .filter(|fix| fix.on)
+        .map_or_else(|| tr!("Off").to_owned(), |fix| fix.name.clone())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolves_output_device_name_from_listed_or_chosen() {
+        let listed = vec![
+            ("usb-dac".into(), "USB DAC".into()),
+            ("blank".into(), "   ".into()),
+        ];
+        let chosen = OutputDevice {
+            id: "usb-dac".into(),
+            name: "Old DAC Name".into(),
+        };
+        assert_eq!(
+            device_name("usb-dac", &listed, Some(&chosen)).as_deref(),
+            Some("USB DAC")
+        );
+
+        let unplugged = OutputDevice {
+            id: "bt-1".into(),
+            name: "Sony WH-1000XM5".into(),
+        };
+        assert_eq!(
+            device_name("bt-1", &listed, Some(&unplugged)).as_deref(),
+            Some("Sony WH-1000XM5")
+        );
+        assert_eq!(device_name("other", &listed, Some(&unplugged)), None);
+
+        let blank_fallback = OutputDevice {
+            id: "blank".into(),
+            name: "Saved Name".into(),
+        };
+        assert_eq!(
+            device_name("blank", &listed, Some(&blank_fallback)).as_deref(),
+            Some("Saved Name")
+        );
+        assert_eq!(device_name("blank", &listed, None), None);
+    }
+
+    #[test]
+    fn summarises_headphones_correction() {
+        let mut settings = Settings::default();
+        assert_eq!(headphones_summary_for(&settings, None), "Off");
+        assert_eq!(headphones_summary_for(&settings, Some("dac-1")), "Off");
+
+        settings.save_headphones(Headphones {
+            device: "dac-1".into(),
+            name: "Sennheiser HD 650".into(),
+            gains: [0.0; crate::audio::eq::BANDS.len()],
+            on: false,
+        });
+        assert_eq!(headphones_summary_for(&settings, Some("dac-1")), "Off");
+
+        settings.save_headphones(Headphones {
+            device: "dac-1".into(),
+            name: "Sennheiser HD 650".into(),
+            gains: [0.0; crate::audio::eq::BANDS.len()],
+            on: true,
+        });
+        assert_eq!(
+            headphones_summary_for(&settings, Some("dac-1")),
+            "Sennheiser HD 650"
+        );
+        assert_eq!(headphones_summary_for(&settings, Some("dac-2")), "Off");
+        assert_eq!(headphones_summary_for(&settings, None), "Off");
+    }
+
+    #[test]
+    fn picks_active_output_id_for_playing_paused_and_chosen_states() {
+        // following Windows default uses the open device while playing and switches to the latest default when paused
+        assert_eq!(
+            active_output_id(None, Some("speakers"), Some("headphones"), false),
+            Some("speakers")
+        );
+        assert_eq!(
+            active_output_id(None, Some("speakers"), Some("headphones"), true),
+            Some("headphones")
+        );
+        // idle on system default falls back to the last playing device if no default is listed yet
+        assert_eq!(
+            active_output_id(None, Some("speakers"), None, true),
+            Some("speakers")
+        );
+        assert_eq!(
+            active_output_id(None, None, Some("headphones"), false),
+            Some("headphones")
+        );
+        assert_eq!(active_output_id(None, None, None, true), None);
+        // an explicit chosen device is used before playback opens, while the real open device wins during playback
+        assert_eq!(
+            active_output_id(Some("usb-dac"), None, Some("speakers"), false),
+            Some("usb-dac")
+        );
+        assert_eq!(
+            active_output_id(Some("usb-dac"), Some("fallback"), Some("speakers"), true),
+            Some("fallback")
+        );
     }
 }

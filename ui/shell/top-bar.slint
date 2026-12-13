@@ -1,6 +1,6 @@
 import { Icons, Theme } from "../theme.slint";
 import { Api } from "../types.slint";
-import { Art } from "../widgets/art.slint";
+import { AccountAvatar } from "../widgets/art.slint";
 import { Icon, IconButton } from "../widgets/buttons.slint";
 
 /// The app icon, drawn from `icons/icon.svg`.
@@ -174,7 +174,7 @@ export component SearchBox inherits Rectangle {
         background: Theme.menu;
         drop-shadow-blur: 24px;
         drop-shadow-offset-y: 8px;
-        drop-shadow-color: #000000a0;
+        drop-shadow-color: Theme.shadow;
         for choice[i] in root.choices: Rectangle {
             x: root.dropdown-padding;
             y: root.dropdown-padding + i * root.choice-height;
@@ -315,23 +315,13 @@ export component TopBar inherits Rectangle {
         border-radius: 18px;
         background: account-touch.has-hover ? Theme.control-hover : Theme.control;
         animate background { duration: Theme.fast; }
-        Rectangle {
-            width: 26px;
-            height: 26px;
-            border-radius: 13px;
-            background: Api.signed-in ? Theme.accent : Theme.ink.with-alpha(0.3);
-            Icon {
-                path: Icons.account;
-                size: 18px;
-                color: Api.signed-in ? Theme.on-colour : Theme.text;
-            }
-
-            if Api.signed-in && root.account-photo.width > 0: Art {
-                width: 100%;
-                height: 100%;
-                round: true;
-                source: root.account-photo;
-            }
+        accessible-role: button;
+        accessible-label: @tr("Settings");
+        accessible-action-default => { root.settings-open = true; }
+        AccountAvatar {
+            size: 26px;
+            signed-in: Api.signed-in;
+            photo: root.account-photo;
         }
 
         if root.update-version != "": Rectangle {

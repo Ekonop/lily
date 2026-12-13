@@ -61,6 +61,22 @@ pub fn code() -> &'static str {
     language().map_or("en", |i| CODES[i])
 }
 
+/// Language tags without repeats: the app's language, then Windows' display languages.
+pub fn preferred_languages() -> Vec<String> {
+    preferred_languages_from(code(), &windows_languages())
+}
+
+fn preferred_languages_from(active: &str, windows: &str) -> Vec<String> {
+    let mut tags: Vec<String> = Vec::new();
+    for tag in std::iter::once(active).chain(windows.split('\0')) {
+        let tag = tag.trim();
+        if !tag.is_empty() && !tags.iter().any(|seen| seen.eq_ignore_ascii_case(tag)) {
+            tags.push(tag.to_owned());
+        }
+    }
+    tags
+}
+
 /// Active app language mapped to a YouTube `hl` code.
 pub fn youtube_language() -> &'static str {
     youtube_language_for(code())
@@ -122,13 +138,21 @@ fn display_name_language() -> &'static str {
     if win.is_empty() { code() } else { win }
 }
 
+/// The primary language of a tag, as "de" of "de-AT" or "zh" of "zh_Hans".
+pub fn base_language(code: &str) -> &str {
+    let trimmed = code.trim();
+    trimmed
+        .split_once(['-', '_'])
+        .map_or(trimmed, |(base, _)| base)
+}
+
 fn capitalise_first(text: &str, lang: &str) -> String {
     let mut chars = text.chars();
     let Some(first) = chars.next() else {
         return String::new();
     };
     let mut out = String::with_capacity(text.len());
-    let base = lang.split(['-', '_']).next().unwrap_or_default();
+    let base = base_language(lang);
     if first == 'i' && (base.eq_ignore_ascii_case("tr") || base.eq_ignore_ascii_case("az")) {
         out.push('İ');
     } else {
@@ -222,7 +246,7 @@ fn windows_languages() -> String {
 fn best(preferred: &str) -> usize {
     for tag in preferred.split('\0') {
         let tag = tag.to_ascii_lowercase();
-        let base = tag.split(['-', '_']).next().unwrap_or_default();
+        let base = base_language(&tag);
         if base == "en" {
             return 0;
         }
@@ -720,6 +744,32 @@ mod tests {
         assert_eq!(best("pt-PT"), index("pt"));
         assert_eq!(best(""), 0);
         assert_eq!(best("nl-NL"), 0);
+    }
+
+    #[test]
+    fn preferred_languages_puts_active_first_and_deduplicates() {
+        assert_eq!(
+            preferred_languages_from("de", "en-GB\0de\0DE\0fr-FR\0\0"),
+            vec!["de", "en-GB", "fr-FR"]
+        );
+        assert_eq!(
+            preferred_languages_from("zh-Hans", "zh-hans\0zh-Hans-CN\0\0"),
+            vec!["zh-Hans", "zh-Hans-CN"]
+        );
+        assert_eq!(preferred_languages_from("en", ""), vec!["en"]);
+        assert_eq!(preferred_languages_from("en", "\0 \0\0"), vec!["en"]);
+        assert_eq!(preferred_languages_from("", "ja-JP\0\0"), vec!["ja-JP"]);
+
+        let live = preferred_languages();
+        assert!(!live.is_empty());
+        assert_eq!(live[0], code());
+        assert!(live.iter().all(|tag| !tag.is_empty()));
+        for (i, tag) in live.iter().enumerate() {
+            assert!(
+                !live[..i].iter().any(|prev| prev.eq_ignore_ascii_case(tag)),
+                "duplicate language tag: {tag}"
+            );
+        }
     }
 
     #[test]

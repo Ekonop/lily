@@ -8,6 +8,7 @@ mod audio;
 mod audio_cache;
 mod autoeq;
 mod beat_model;
+mod cast;
 mod downloads;
 mod google_sign_in;
 mod http;
@@ -173,6 +174,21 @@ fn watch_window_events(ui: &AppWindow, app: &Rc<App>) {
                 }
                 None
             }
+            WindowEvent::Focused(_) | WindowEvent::Occluded(_) => {
+                if let Some(app) = app.upgrade() {
+                    if matches!(
+                        event,
+                        WindowEvent::Focused(false) | WindowEvent::Occluded(true)
+                    ) {
+                        app.close_cast_picker();
+                    }
+                    // Moving to another virtual desktop cloaks the window, which only focus changes hint at.
+                    if matches!(event, WindowEvent::Focused(_)) {
+                        app.sync_keep_screen_on();
+                    }
+                }
+                None
+            }
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
                 images::set_scale(*scale_factor as f32);
                 if let Some(app) = app.upgrade() {
@@ -286,6 +302,18 @@ fn window_failed(error: slint::PlatformError) -> ! {
     start_failed(i18n::tr!("Lily couldn't open its window."), error)
 }
 
+/// `--play` with a song picks what plays itself, and a start with Windows stays quiet;
+/// a page link plays nothing, so the last song is still resumed.
+fn should_resume_on_open(command: Option<&launch::Command>) -> bool {
+    !matches!(
+        command,
+        Some(
+            launch::Command::Play(None | Some(launch::Link::Song(..)))
+                | launch::Command::Autostart(_)
+        )
+    )
+}
+
 fn main() {
     // First, so the jump list helper below writes under the same ID.
     platform::set_app_id();
@@ -320,6 +348,9 @@ fn main() {
     platform::jump_list::ensure_updated();
     // Before any client is built, as each takes it then.
     http::load_proxy();
+    // clear stale locale caches before background sweeps or startup Home reads disk
+    let (hl, gl) = settings.effective_locale();
+    settings::drop_caches_if_locale_changed(&hl, gl.as_deref());
 
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -353,15 +384,13 @@ fn main() {
     ));
     let signed_in = api.has_cookie();
 
-    // Check disk Home off-thread first; only hit YouTube on a miss.
-    let home_ahead = signed_in.then(|| {
+    // check disk Home off-thread first only when opening on Home
+    let home_ahead = (signed_in && settings.start_page == settings::StartPage::Home).then(|| {
         let api = api.clone();
-        let language = settings.content_language.clone();
-        let region = settings.content_region.clone();
         let ttl = settings::page_ttl(&api::Route::Home);
         runtime.spawn(async move {
             let disk = tokio::task::spawn_blocking(move || {
-                settings::fresh_saved_home(language.as_deref(), region.as_deref(), ttl)
+                settings::fresh_saved_home(&hl, gl.as_deref(), ttl)
             })
             .await
             .ok()
@@ -433,11 +462,7 @@ fn main() {
         if tray_start {
             start_app.start_in_tray();
         }
-        // --play picks what plays itself, and a start with Windows stays quiet.
-        if !matches!(
-            command,
-            Some(launch::Command::Play(_) | launch::Command::Autostart(_))
-        ) {
+        if should_resume_on_open(command.as_ref()) {
             start_app.resume_on_open();
         }
         if let Some(command) = command {
@@ -452,4 +477,36 @@ fn main() {
     // A staged update starts only once this copy no longer holds the lock.
     drop(instance);
     update::launch_pending();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resume_on_open_skips_song_plays_and_autostart_only() {
+        assert!(should_resume_on_open(None));
+        assert!(should_resume_on_open(Some(&launch::Command::Show)));
+        assert!(should_resume_on_open(Some(&launch::Command::Downloads)));
+        assert!(should_resume_on_open(Some(&launch::Command::Search(
+            "daft punk".into()
+        ))));
+        assert!(should_resume_on_open(Some(&launch::Command::Play(Some(
+            launch::Link::Page(api::Route::Playlist("PL123".into()))
+        )))));
+        assert!(should_resume_on_open(Some(&launch::Command::Play(Some(
+            launch::Link::Page(api::Route::Album("MPREb_123".into()))
+        )))));
+
+        assert!(!should_resume_on_open(Some(&launch::Command::Play(None))));
+        assert!(!should_resume_on_open(Some(&launch::Command::Play(Some(
+            launch::Link::Song("dQw4w9WgXcQ".into(), 0)
+        )))));
+        assert!(!should_resume_on_open(Some(&launch::Command::Autostart(
+            false
+        ))));
+        assert!(!should_resume_on_open(Some(&launch::Command::Autostart(
+            true
+        ))));
+    }
 }

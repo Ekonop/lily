@@ -29,9 +29,11 @@ mod act {
     pub const LIKE: &str = "like";
     pub const LYRICS: &str = "lyrics";
     pub const QUEUE: &str = "queue";
+    pub const CAST: &str = "cast";
     pub const MINI: &str = "mini";
     pub const FULL: &str = "full";
     pub const SLEEP: &str = "sleep";
+    pub const STATS: &str = "stats";
     pub const UPDATES: &str = "updates";
     pub const QUIT: &str = "quit";
 }
@@ -192,6 +194,36 @@ fn remember(recent: &mut Vec<String>, action: &str, id: &str) -> bool {
     true
 }
 
+// builds Cast picker and active disconnect entries for the command palette
+fn cast_items(
+    cast_icon: SharedString,
+    connected_icon: SharedString,
+    casting_to: Option<&str>,
+) -> Vec<PaletteItem> {
+    let mut items = Vec::with_capacity(1 + usize::from(casting_to.is_some()));
+    items.push(PaletteItem {
+        title: s(tr!("Cast")),
+        detail: SharedString::new(),
+        icon: cast_icon,
+        action: s(act::CAST),
+        kind: SharedString::new(),
+        id: SharedString::new(),
+        art: -1,
+    });
+    if let Some(name) = casting_to {
+        items.push(PaletteItem {
+            title: s(tr!("Stop casting to {}", name)),
+            detail: SharedString::new(),
+            icon: connected_icon,
+            action: s(act::CAST),
+            kind: SharedString::new(),
+            id: s("stop"),
+            art: -1,
+        });
+    }
+    items
+}
+
 impl App {
     pub(super) fn show_palette(self: &Rc<Self>) {
         let ui = self.ui();
@@ -218,11 +250,13 @@ impl App {
     /// Runs a pick as its key or button would, remembering it to rank first.
     pub(super) fn palette_used(self: &Rc<Self>, item: &PaletteItem) {
         let (action, id) = (item.action.as_str(), item.id.as_str());
-        {
-            let mut state = self.state.borrow_mut();
-            if remember(&mut state.settings.palette_recent, action, id) {
-                state.settings.save();
-            }
+        let save_recent = remember(
+            &mut self.state.borrow_mut().settings.palette_recent,
+            action,
+            id,
+        );
+        if save_recent {
+            self.save_settings_async();
         }
         let ui = self.ui();
         // Pages load under the full player, so leave it first.
@@ -249,9 +283,23 @@ impl App {
             }
             act::LYRICS => ui.invoke_open_panel(1),
             act::QUEUE => ui.invoke_open_panel(0),
+            act::CAST => {
+                if id == "stop" {
+                    self.stop_casting();
+                } else {
+                    self.open_cast_picker();
+                }
+            }
             act::MINI => self.toggle_mini_player(),
             act::FULL => ui.set_full_player(!ui.get_full_player()),
-            act::SLEEP => self.set_sleep(id.parse().unwrap_or(0)),
+            act::SLEEP => {
+                if id == "custom" {
+                    ui.set_sleep_timer_open(true);
+                } else {
+                    self.set_sleep(id.parse().unwrap_or(0));
+                }
+            }
+            act::STATS => self.open_stats(),
             act::UPDATES => self.check_for_update_asked(),
             act::QUIT => self.quit(),
             _ => {}
@@ -272,7 +320,7 @@ impl App {
             (state.signed_in, state.settings.hides_podcasts)
         };
         let has_track = ui.get_has_track();
-        let mut items = Vec::with_capacity(40 + self.library.row_count());
+        let mut items = Vec::with_capacity(43 + self.library.row_count());
         let mut add = |title: &str, detail: &str, icon: SharedString, action: &str, id: &str| {
             items.push(PaletteItem {
                 title: s(title),
@@ -395,6 +443,14 @@ impl App {
                 let after = trn!("{n} minute", "{n} minutes", minutes);
                 add(sleep, &after, icons.get_bedtime(), act::SLEEP, id);
             }
+            // opens the custom duration dialog from the palette too
+            add(
+                sleep,
+                tr!("Custom\u{2026}"),
+                icons.get_bedtime(),
+                act::SLEEP,
+                "custom",
+            );
             add(
                 sleep,
                 tr!("End of song"),
@@ -411,6 +467,8 @@ impl App {
                     "0",
                 );
             }
+            // keep stats reachable here when a narrow window hides the player bar's codec badge
+            add(tr!("Stats for nerds"), "", icons.get_info(), act::STATS, "");
         }
         add(
             tr!("Check for updates"),
@@ -420,6 +478,11 @@ impl App {
             "",
         );
         add(tr!("Quit"), "", icons.get_close(), act::QUIT, "");
+        items.extend(cast_items(
+            icons.get_cast(),
+            icons.get_cast_connected(),
+            self.cast_device_name().as_deref(),
+        ));
 
         let open = s(act::OPEN);
         for (row, card) in self.library.iter().enumerate() {
@@ -540,5 +603,198 @@ mod tests {
         assert_eq!(recent[..2], ["go:5", "open:PL:x"]);
         assert_eq!(recent.iter().filter(|key| *key == "go:5").count(), 1);
         assert!(is_key(&recent[1], "open", "PL:x"));
+    }
+
+    #[test]
+    fn stats_entry_ranks_and_remembers_recency() {
+        assert_eq!(act::STATS, "stats");
+        let make_items = || {
+            vec![
+                PaletteItem {
+                    title: s("Settings"),
+                    action: s(act::SETTINGS),
+                    id: s("0"),
+                    ..Default::default()
+                },
+                PaletteItem {
+                    title: s("Sleep timer"),
+                    action: s(act::SLEEP),
+                    id: s("15"),
+                    ..Default::default()
+                },
+                PaletteItem {
+                    title: s("Stats for nerds"),
+                    action: s(act::STATS),
+                    id: SharedString::new(),
+                    ..Default::default()
+                },
+            ]
+        };
+
+        let mut palette = Palette::new(make_items(), &[]);
+        assert_eq!(
+            ranked(&mut palette, ""),
+            ["Settings", "Sleep timer", "Stats for nerds"]
+        );
+        assert_eq!(ranked(&mut palette, "stats"), ["Stats for nerds"]);
+        assert_eq!(ranked(&mut palette, "sfn"), ["Stats for nerds"]);
+        assert_eq!(ranked(&mut palette, "nerds"), ["Stats for nerds"]);
+        assert_eq!(ranked(&mut palette, "nrds"), ["Stats for nerds"]);
+
+        let mut recent = Vec::new();
+        assert!(remember(&mut recent, act::STATS, ""));
+        assert!(!remember(&mut recent, act::STATS, ""));
+        assert_eq!(recent, ["stats:"]);
+        assert!(is_key(&recent[0], act::STATS, ""));
+        assert!(!is_key(&recent[0], act::STATS, "extra"));
+
+        let mut palette = Palette::new(make_items(), &recent);
+        assert_eq!(
+            ranked(&mut palette, ""),
+            ["Stats for nerds", "Settings", "Sleep timer"]
+        );
+        assert_eq!(
+            ranked(&mut palette, "s"),
+            ["Stats for nerds", "Settings", "Sleep timer"]
+        );
+    }
+
+    #[test]
+    fn cast_actions_rank_when_idle_and_casting() {
+        assert_eq!(act::CAST, "cast");
+        let base = || {
+            vec![
+                PaletteItem {
+                    title: s("Podcasts"),
+                    action: s(act::MORE),
+                    id: s("library-podcasts"),
+                    ..Default::default()
+                },
+                PaletteItem {
+                    title: s("Settings"),
+                    action: s(act::SETTINGS),
+                    id: s("0"),
+                    ..Default::default()
+                },
+            ]
+        };
+
+        let idle_cast = cast_items(s("cast-icon"), s("cast-connected-icon"), None);
+        assert_eq!(idle_cast.len(), 1);
+        assert_eq!(idle_cast[0].title.as_str(), "Cast");
+        assert_eq!(idle_cast[0].icon.as_str(), "cast-icon");
+        assert_eq!(idle_cast[0].action.as_str(), act::CAST);
+        assert_eq!(idle_cast[0].id.as_str(), "");
+        assert_eq!(idle_cast[0].art, -1);
+
+        let mut idle_items = base();
+        idle_items.extend(idle_cast);
+        let mut idle = Palette::new(idle_items, &[]);
+        assert_eq!(ranked(&mut idle, "cast"), ["Cast", "Podcasts"]);
+        assert!(ranked(&mut idle, "stop").is_empty());
+
+        let active_cast = cast_items(
+            s("cast-icon"),
+            s("cast-connected-icon"),
+            Some("Living Room"),
+        );
+        assert_eq!(active_cast.len(), 2);
+        assert_eq!(active_cast[0].title.as_str(), "Cast");
+        assert_eq!(active_cast[0].icon.as_str(), "cast-icon");
+        assert_eq!(active_cast[0].id.as_str(), "");
+        assert_eq!(active_cast[1].title.as_str(), "Stop casting to Living Room");
+        assert_eq!(active_cast[1].icon.as_str(), "cast-connected-icon");
+        assert_eq!(active_cast[1].action.as_str(), act::CAST);
+        assert_eq!(active_cast[1].id.as_str(), "stop");
+        assert_eq!(active_cast[1].art, -1);
+
+        let mut casting_items = base();
+        casting_items.extend(active_cast);
+        let mut casting = Palette::new(casting_items.clone(), &[]);
+        assert_eq!(
+            ranked(&mut casting, "cast"),
+            ["Cast", "Stop casting to Living Room", "Podcasts"]
+        );
+        assert_eq!(
+            ranked(&mut casting, "stop"),
+            ["Stop casting to Living Room"]
+        );
+        assert_eq!(
+            ranked(&mut casting, "living"),
+            ["Stop casting to Living Room"]
+        );
+        assert_eq!(
+            ranked(&mut casting, "sctl"),
+            ["Stop casting to Living Room"]
+        );
+
+        let mut recent = Vec::new();
+        assert!(remember(&mut recent, act::CAST, "stop"));
+        assert_eq!(recent, ["cast:stop"]);
+        assert!(is_key(&recent[0], act::CAST, "stop"));
+        assert!(!is_key(&recent[0], act::CAST, ""));
+
+        let mut casting_recent = Palette::new(casting_items, &recent);
+        assert_eq!(
+            ranked(&mut casting_recent, ""),
+            [
+                "Stop casting to Living Room",
+                "Podcasts",
+                "Settings",
+                "Cast"
+            ]
+        );
+        assert_eq!(
+            ranked(&mut casting_recent, "cast"),
+            ["Cast", "Stop casting to Living Room", "Podcasts"]
+        );
+
+        assert!(remember(&mut recent, act::CAST, ""));
+        assert_eq!(recent, ["cast:", "cast:stop"]);
+    }
+
+    #[test]
+    fn custom_sleep_entry_ranks_and_remembers_recency() {
+        let make_items = || {
+            vec![
+                PaletteItem {
+                    title: s("Sleep timer"),
+                    detail: s("15 minutes"),
+                    action: s(act::SLEEP),
+                    id: s("15"),
+                    ..Default::default()
+                },
+                PaletteItem {
+                    title: s("Sleep timer"),
+                    detail: s("Custom\u{2026}"),
+                    action: s(act::SLEEP),
+                    id: s("custom"),
+                    ..Default::default()
+                },
+                PaletteItem {
+                    title: s("Sleep timer"),
+                    detail: s("End of song"),
+                    action: s(act::SLEEP),
+                    id: s("-1"),
+                    ..Default::default()
+                },
+            ]
+        };
+
+        let mut recent = Vec::new();
+        assert!(remember(&mut recent, act::SLEEP, "custom"));
+        assert!(!remember(&mut recent, act::SLEEP, "custom"));
+        assert_eq!(recent, ["sleep:custom"]);
+        assert!(is_key(&recent[0], act::SLEEP, "custom"));
+        assert!(!is_key(&recent[0], act::SLEEP, "15"));
+
+        let mut palette = Palette::new(make_items(), &recent);
+        palette.rank("sleep");
+        let details: Vec<String> = palette
+            .results()
+            .into_iter()
+            .map(|item| item.detail.to_string())
+            .collect();
+        assert_eq!(details, ["Custom\u{2026}", "15 minutes", "End of song"]);
     }
 }

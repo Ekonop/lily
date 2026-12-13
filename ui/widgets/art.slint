@@ -25,3 +25,26 @@ export component Art inherits Rectangle {
         animate opacity { duration: 300ms; }
     }
 }
+
+/// Circular profile photo with fallback account glyph.
+export component AccountAvatar inherits Rectangle {
+    in property <length> size: 40px;
+    in property <bool> signed-in;
+    in property <image> photo;
+    property <bool> has-photo: root.signed-in && root.photo.width > 0;
+    width: root.size;
+    height: root.size;
+    border-radius: root.size / 2;
+    background: root.signed-in ? Theme.accent : Theme.ink.with-alpha(0.3);
+    if !root.has-photo: Icon {
+        path: Icons.account;
+        size: root.size * 0.69;
+        color: root.signed-in ? Theme.on-colour : Theme.text;
+    }
+    if root.has-photo: Art {
+        width: 100%;
+        height: 100%;
+        round: true;
+        source: root.photo;
+    }
+}

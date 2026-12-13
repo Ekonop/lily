@@ -5,7 +5,7 @@ use std::{
     collections::{HashMap, HashSet, VecDeque},
     ops::Range,
     rc::Rc,
-    sync::Arc,
+    sync::{Arc, Mutex, PoisonError},
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -14,7 +14,7 @@ use tokio::task::AbortHandle;
 use super::{account, library, now_playing, playback, session};
 use crate::{
     api::{self, Card, Page, Route, Track},
-    downloads::Downloads,
+    downloads::{DownloadError, Downloads},
     queue::Queue,
     settings::{self, Settings},
     streams::{ResolvedStream, sabr::Cancel},
@@ -118,6 +118,9 @@ pub(super) struct Playback {
     /// The generation whose play is already recorded: a free-stream retry
     /// carrying on a song, so its start is not a second play.
     pub(super) play_recorded: Option<u64>,
+    /// The song a Cast receiver had already counted when casting ended, so
+    /// playing it on here carries that play rather than counting it again.
+    pub(super) handed_back: Option<String>,
     pub(super) listening: session::Listening,
     /// The next track, queued in the player for gapless playback, and when
     /// its stream was resolved.
@@ -134,15 +137,47 @@ pub(super) struct Playback {
     pub(super) autoplay_tried_gen: Option<u64>,
     /// Seed video ID whose autoplay radio returned zero usable tracks.
     pub(super) exhausted_autoplay_seed: Option<String>,
+    // counter backing monotonic non-zero playback item IDs
+    next_item_id: u64,
+    // item ID of the track currently loaded in the audio engine (0 when unset)
+    pub(super) playing_item_id: u64,
+    // item ID of the gaplessly queued next track, if any
+    pub(super) queued_item_id: Option<u64>,
+    // true when the current play came from an in-memory replay copy
+    pub(super) playing_from_memory_copy: bool,
+    // serving client chosen on mid-stream URL refresh, keyed by playback item ID
+    pub(super) refreshed_clients: Arc<Mutex<HashMap<u64, Option<&'static str>>>>,
 }
 
 impl Playback {
+    // hand out the next non-zero playback item ID for stats tracking
+    pub(super) fn alloc_item_id(&mut self) -> u64 {
+        self.next_item_id = self.next_item_id.wrapping_add(1);
+        if self.next_item_id == 0 {
+            self.next_item_id = 1;
+        }
+        self.next_item_id
+    }
+
+    // keep only refreshed client entries for the playing and queued items
+    pub(super) fn prune_refreshed_clients(&self) {
+        let playing = self.playing_item_id;
+        let queued = self.queued_item_id.unwrap_or(0);
+        let mut clients = self
+            .refreshed_clients
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        clients.retain(|&id, _| id != 0 && (id == playing || id == queued));
+    }
+
     /// Forgets the track queued in the player, so the next one is queued
     /// afresh. The player's own copy is dropped with `Player::clear_next`.
     pub(super) fn forget_queued(&mut self) {
         self.queued = None;
+        self.queued_item_id = None;
         self.queued_failed = false;
         self.queue_tried = None;
+        self.prune_refreshed_clients();
     }
 
     /// `forget_queued`, but keeps the stream as prefetched so it isn't asked for
@@ -289,6 +324,8 @@ impl Playback {
 pub(super) struct State {
     pub(super) settings: Settings,
     pub(super) signed_in: bool,
+    // true while acting as a brand channel rather than the login's own
+    pub(super) brand_channel: bool,
     /// Bumped on every sign-in and sign-out, so a personal feed fetched for
     /// one account is never cached or saved under the next.
     pub(super) account: u64,
@@ -338,6 +375,8 @@ pub(super) struct State {
     /// Bumped as the playing song changes or is rated, so a rating fetched
     /// before then is not shown.
     pub(super) rating_generation: u64,
+    // rating generation waiting to fetch once a deferred song actually sounds
+    pub(super) owed_rating: Option<u64>,
     /// Ratings set or read fresh this session, ahead of what a row's list said.
     pub(super) ratings: Ratings,
     /// The song being saved to a playlist, and the playlists offered.
@@ -361,6 +400,12 @@ pub(super) struct State {
     pub(super) download_page: Option<Route>,
     /// Batch deletes under way; downloads wait so a late delete can't take a fresh file.
     pub(super) removing_downloads: u32,
+    /// Songs whose download failed this run, by ID.
+    pub(super) download_failed: HashMap<String, FailedDownload>,
+    /// Queued downloads wait for the network to come back.
+    pub(super) download_paused_offline: bool,
+    /// The disk filled, so queued songs wait rather than each failing.
+    pub(super) download_out_of_room: bool,
     /// The sidebar's playlists in YouTube's order; `list_library` puts the pinned first.
     pub(super) library: Vec<Card>,
     /// IDs whose save or subscribe is still being answered, so a second click
@@ -418,14 +463,103 @@ pub(super) struct State {
 }
 
 impl State {
+    /// Empty but for what's given; `App::new` fills what it loads from disk over this.
+    pub(super) fn new(
+        settings: Settings,
+        queue: Queue<Track>,
+        scrobbler: account::scrobble::Scrobbler,
+    ) -> Self {
+        Self {
+            settings,
+            signed_in: false,
+            brand_channel: false,
+            account: 0,
+            route: Route::Home,
+            back: Vec::new(),
+            forward: Vec::new(),
+            page: Rc::new(Page::default()),
+            page_generation: 0,
+            page_edits: HashMap::new(),
+            restore_scroll: None,
+            more_paused: None,
+            queue,
+            queue_generation: 0,
+            playback: Playback::default(),
+            lyrics: now_playing::lyrics::Lyrics::default(),
+            sung_spans: HashMap::new(),
+            sung_fetching: HashMap::new(),
+            sung_local_checked: HashSet::new(),
+            suggest_generation: 0,
+            page_cache: HashMap::new(),
+            page_access_seq: 0,
+            page_stamp_seq: 0,
+            song_versions: settings::SongVersionsCache::default(),
+            song_versions_dirty: false,
+            song_versions_looking: HashMap::new(),
+            history: settings::History::default(),
+            episodes: settings::Episodes::default(),
+            history_shown: None,
+            played: Played::default(),
+            searches: settings::Searches::default(),
+            smart: playback::smart_shuffle::Smart::default(),
+            rating_generation: 0,
+            owed_rating: None,
+            ratings: HashMap::new(),
+            saving: None,
+            song_library_generation: 0,
+            song_library: None,
+            artwork_accent: None,
+            scrobbler,
+            downloads: Downloads::default(),
+            download_queue: VecDeque::new(),
+            downloading: None,
+            download_total: 0,
+            download_page: None,
+            removing_downloads: 0,
+            download_failed: HashMap::new(),
+            download_paused_offline: false,
+            download_out_of_room: false,
+            library: Vec::new(),
+            library_edits: HashSet::new(),
+            library_revision: 0,
+            library_generation: 0,
+            sleep: None,
+            replay_curves: now_playing::replays::ReplayCurves::default(),
+            radar_reading: false,
+            replay: Default::default(),
+            replay_periods: Vec::new(),
+            home_chips: Vec::new(),
+            replay_story: None,
+            versions: settings::Versions::default(),
+            versions_dirty: false,
+            local_library: settings::LocalLibrary::default(),
+            local_matches: settings::local_matches::LocalMatches::default(),
+            page_selected: HashSet::new(),
+            page_select_anchor: None,
+            artists_revision: 0,
+            songs_revision: 0,
+            library_artists_ids: HashSet::new(),
+            library_artists_names: HashSet::new(),
+            library_artists_rev: None,
+            liked_artist_ids: HashSet::new(),
+            liked_artist_names: HashSet::new(),
+            liked_artists_rev: None,
+            section_scroll_rows: Vec::new(),
+            letter_index: Vec::new(),
+            dedup_pending: None,
+            segments: crate::sponsorblock::SegmentMemory::default(),
+            sponsor: playback::sponsorblock::SponsorState::default(),
+        }
+    }
+
     /// Whether History is the account's YouTube history rather than this PC's.
     pub(super) fn account_history(&self) -> bool {
         self.signed_in && self.settings.youtube_history
     }
 
-    /// Whether plays go to the account's YouTube history.
+    // skip brand channels so plays don't land in the login's own YouTube history
     pub(super) fn reports_plays(&self) -> bool {
-        self.account_history() && !self.settings.history_paused
+        self.account_history() && !self.settings.history_paused && !self.brand_channel
     }
 
     /// Starts the current episode or long track where it was left, unless
@@ -537,12 +671,14 @@ impl State {
                 .retain(|_, (_, at)| at.elapsed() < playback::PREFETCH_FRESH);
             self.playback.prefetched.shrink_to_fit();
         }
+        self.playback.prune_refreshed_clients();
         self.back.shrink_to_fit();
         self.forward.shrink_to_fit();
         self.page_edits.shrink_to_fit();
         self.sung_spans.shrink_to_fit();
         self.sung_local_checked.shrink_to_fit();
         self.download_queue.shrink_to_fit();
+        self.download_failed.shrink_to_fit();
         self.page_selected.shrink_to_fit();
     }
 
@@ -579,6 +715,24 @@ impl State {
         }
         settings::leave_out_matching(tracks, chosen, |t| self.skips_disliked(t))
     }
+
+    pub(super) fn download_failed_reason(&self, id: &str) -> Option<&'static str> {
+        self.download_failed.get(id).map(|f| f.error.short_reason())
+    }
+
+    pub(super) fn download_failed_contains(&self, id: &str) -> bool {
+        self.download_failed.contains_key(id)
+    }
+}
+
+/// A song whose download failed this run.
+pub(super) struct FailedDownload {
+    pub(super) track: Track,
+    pub(super) error: DownloadError,
+    /// When it first failed, which Downloads lists them by.
+    pub(super) at: Instant,
+    /// Hidden from Downloads until it fails again.
+    pub(super) cleared: bool,
 }
 
 /// Song ID to rating.
@@ -862,5 +1016,176 @@ mod tests {
             list.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(),
             vec!["d", "c"]
         );
+    }
+
+    #[test]
+    fn alloc_item_id_increments_monotonically_from_one() {
+        let mut playback = Playback::default();
+        assert_eq!(playback.playing_item_id, 0);
+        assert_eq!(playback.queued_item_id, None);
+        assert!(!playback.playing_from_memory_copy);
+        assert!(playback.refreshed_clients.lock().unwrap().is_empty());
+
+        assert_eq!(playback.alloc_item_id(), 1);
+        assert_eq!(playback.alloc_item_id(), 2);
+        assert_eq!(playback.alloc_item_id(), 3);
+
+        // wrapping skips 0 since 0 marks an unset item ID
+        playback.next_item_id = u64::MAX;
+        assert_eq!(playback.alloc_item_id(), 1);
+    }
+
+    #[test]
+    fn prune_refreshed_clients_retains_only_active_and_queued_ids() {
+        let mut playback = Playback::default();
+        let insert_many = |p: &Playback, entries: &[(u64, Option<&'static str>)]| {
+            let mut map = p.refreshed_clients.lock().unwrap();
+            map.clear();
+            for &(id, client) in entries {
+                map.insert(id, client);
+            }
+        };
+
+        playback.playing_item_id = 2;
+        playback.queued_item_id = Some(4);
+        insert_many(
+            &playback,
+            &[
+                (0, Some("ANDROID")),
+                (1, Some("IOS")),
+                (2, Some("WEB_REMIX")),
+                (3, None),
+                (4, None),
+                (5, Some("TV")),
+            ],
+        );
+        playback.prune_refreshed_clients();
+        {
+            let map = playback.refreshed_clients.lock().unwrap();
+            assert!(map.len() <= 2);
+            assert_eq!(map.len(), 2);
+            assert_eq!(map.get(&2), Some(&Some("WEB_REMIX")));
+            assert_eq!(map.get(&4), Some(&None));
+        }
+
+        // dropping queued_item_id keeps only the playing item
+        playback.queued_item_id = None;
+        insert_many(&playback, &[(0, Some("A")), (2, Some("B")), (4, Some("C"))]);
+        playback.prune_refreshed_clients();
+        {
+            let map = playback.refreshed_clients.lock().unwrap();
+            assert_eq!(map.len(), 1);
+            assert_eq!(map.get(&2), Some(&Some("B")));
+        }
+
+        // unset playing_item_id (0) never retains key 0
+        playback.playing_item_id = 0;
+        playback.queued_item_id = None;
+        insert_many(&playback, &[(0, Some("A")), (2, Some("B"))]);
+        playback.prune_refreshed_clients();
+        assert!(playback.refreshed_clients.lock().unwrap().is_empty());
+
+        // queued item survives on its own even if playing_item_id is unset
+        playback.queued_item_id = Some(7);
+        insert_many(
+            &playback,
+            &[(0, Some("A")), (7, Some("WEB_CREATOR")), (8, None)],
+        );
+        playback.prune_refreshed_clients();
+        {
+            let map = playback.refreshed_clients.lock().unwrap();
+            assert_eq!(map.len(), 1);
+            assert_eq!(map.get(&7), Some(&Some("WEB_CREATOR")));
+        }
+    }
+
+    #[test]
+    fn forget_queued_and_unqueue_clear_queued_item_id_and_prune() {
+        let mut playback = Playback::default();
+        let playing_id = playback.alloc_item_id();
+        let queued_id = playback.alloc_item_id();
+        let stale_id = playback.alloc_item_id();
+        playback.playing_item_id = playing_id;
+        playback.queued_item_id = Some(queued_id);
+        playback.queued = Some(("q1".into(), ResolvedStream::default(), Instant::now()));
+        playback.queued_failed = true;
+        playback.queue_tried = Some("q1".into());
+        {
+            let mut map = playback.refreshed_clients.lock().unwrap();
+            map.insert(playing_id, Some("ANDROID"));
+            map.insert(queued_id, Some("WEB_REMIX"));
+            map.insert(stale_id, None);
+        }
+
+        playback.forget_queued();
+        assert!(playback.queued.is_none());
+        assert_eq!(playback.queued_item_id, None);
+        assert!(!playback.queued_failed);
+        assert!(playback.queue_tried.is_none());
+        {
+            let map = playback.refreshed_clients.lock().unwrap();
+            assert_eq!(map.len(), 1);
+            assert_eq!(map.get(&playing_id), Some(&Some("ANDROID")));
+        }
+
+        let next_queued_id = playback.alloc_item_id();
+        playback.queued_item_id = Some(next_queued_id);
+        playback.queued = Some(("q2".into(), ResolvedStream::default(), Instant::now()));
+        {
+            let mut map = playback.refreshed_clients.lock().unwrap();
+            map.insert(next_queued_id, Some("IOS"));
+            map.insert(stale_id, Some("TV"));
+        }
+
+        playback.unqueue();
+        assert!(playback.queued.is_none());
+        assert_eq!(playback.queued_item_id, None);
+        assert!(playback.has_prefetched("q2"));
+        {
+            let map = playback.refreshed_clients.lock().unwrap();
+            assert_eq!(map.len(), 1);
+            assert_eq!(map.get(&playing_id), Some(&Some("ANDROID")));
+        }
+    }
+
+    fn test_state() -> State {
+        State::new(
+            Settings::default(),
+            Queue::with_seed(1),
+            account::scrobble::Scrobbler::default(),
+        )
+    }
+
+    #[test]
+    fn brand_channel_keeps_account_history_but_skips_reporting_plays() {
+        let mut state = test_state();
+        state.settings.youtube_history = true;
+        state.settings.history_paused = false;
+
+        // signed-out state never uses account history or reports plays
+        assert!(!state.account_history());
+        assert!(!state.reports_plays());
+
+        // signed-in own channel views history and reports plays
+        state.signed_in = true;
+        assert!(state.account_history());
+        assert!(state.reports_plays());
+
+        // brand channel still views its own YouTube history without sending play pings
+        state.brand_channel = true;
+        assert!(state.account_history());
+        assert!(!state.reports_plays());
+
+        // paused history stops play reports on both own and brand channels
+        state.brand_channel = false;
+        state.settings.history_paused = true;
+        assert!(state.account_history());
+        assert!(!state.reports_plays());
+
+        // turning YouTube history off disables both viewing and reporting
+        state.settings.youtube_history = false;
+        state.settings.history_paused = false;
+        assert!(!state.account_history());
+        assert!(!state.reports_plays());
     }
 }

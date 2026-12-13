@@ -21,7 +21,7 @@ use windows_sys::Win32::{
 
 use super::App;
 use crate::{
-    Api as ApiGlobal, AppWindow, Icons, SettingsExtras,
+    Api as ApiGlobal, AppWindow, CastState, Icons, SettingsExtras,
     api::Route,
     i18n::tr,
     images,
@@ -32,6 +32,7 @@ use crate::{
         toast,
         tray::{Action, MenuState, Tray},
     },
+    settings::KeepScreenOn,
 };
 
 /// How long the window stays minimised before the artwork cache shrinks to
@@ -67,6 +68,55 @@ fn set_animated(window: &Window, on: bool) {
 /// The taskbar buttons' icon side at the window's scale.
 fn icon_size(scale: f32) -> u32 {
     (SMALL_ICON * scale).round() as u32
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PowerTransition {
+    EnterSaver,
+    LeaveUnmetered,
+    LeaveMetered,
+}
+
+/// What Battery Saver turning on or off means; asks about a metered network only when leaving it.
+fn power_transition(
+    was_saving: bool,
+    saving: bool,
+    metered: impl FnOnce() -> bool,
+) -> Option<PowerTransition> {
+    if was_saving == saving {
+        return None;
+    }
+    Some(if saving {
+        PowerTransition::EnterSaver
+    } else if !metered() {
+        PowerTransition::LeaveUnmetered
+    } else {
+        PowerTransition::LeaveMetered
+    })
+}
+
+/// Asks DWM about cloaking only while the Cast picker is open.
+fn should_close_cast_for_cloak(picker_open: bool, cloaked: impl FnOnce() -> bool) -> bool {
+    picker_open && cloaked()
+}
+
+/// Whether to hold the display awake; asks Windows about the window only when all else says yes.
+fn want_screen_on(
+    mode: KeepScreenOn,
+    held_back: bool,
+    playing: bool,
+    full_player: bool,
+    lyrics_shown: bool,
+    shown: impl FnOnce() -> bool,
+    cloaked: impl FnOnce() -> bool,
+) -> bool {
+    let surface = match mode {
+        KeepScreenOn::Never => return false,
+        KeepScreenOn::Player => full_player,
+        KeepScreenOn::Lyrics => lyrics_shown,
+        KeepScreenOn::Both => full_player || lyrics_shown,
+    };
+    !held_back && playing && surface && shown() && !cloaked()
 }
 
 pub(super) fn is_shown(ui: &AppWindow) -> bool {
@@ -296,19 +346,30 @@ impl App {
 
     fn power_changed(self: &Rc<Self>) {
         let saving = crate::platform::battery_saver();
-        if self.saving_power.replace(saving) == saving {
+        let was_saving = self.saving_power.replace(saving);
+        let Some(transition) =
+            power_transition(was_saving, saving, crate::platform::network::metered)
+        else {
             return;
-        }
-        if saving {
-            self.stop_motion();
-            self.forget_guess();
-            self.cancel_prefetches(None);
-            self.stop_quiet_download();
-        } else {
-            self.refresh_motion();
-            self.prefetch_sung();
-            self.load_replays();
-            self.download_update_quietly();
+        };
+        self.sync_keep_screen_on();
+        match transition {
+            PowerTransition::EnterSaver => {
+                self.stop_motion();
+                self.forget_guess();
+                self.cancel_prefetches(None);
+                self.stop_quiet_download();
+            }
+            PowerTransition::LeaveUnmetered | PowerTransition::LeaveMetered => {
+                self.refresh_motion();
+                if transition == PowerTransition::LeaveUnmetered {
+                    self.prefetch_next();
+                } else {
+                    self.prefetch_sung();
+                }
+                self.load_replays();
+                self.download_update_quietly();
+            }
         }
     }
 
@@ -319,7 +380,10 @@ impl App {
             Command::Search(query) => {
                 // The full player hides the search box.
                 ui.set_full_player(false);
+                self.close_cast_picker();
                 if query.is_empty() {
+                    // No page opens, which would close the Replay range picker itself.
+                    self.dismiss_replay_range();
                     ui.invoke_focus_search();
                 } else {
                     self.search(&query);
@@ -327,11 +391,12 @@ impl App {
             }
             Command::Downloads => {
                 ui.set_full_player(false);
+                self.close_cast_picker();
                 self.navigate(Route::Downloads, true);
             }
             Command::Play(None) if !ui.get_has_track() => self.toast(tr!("Nothing is queued")),
             Command::Play(None) => {
-                if self.stopped() || self.player.is_paused() {
+                if self.stopped() || self.is_paused() {
                     self.toggle_play();
                 }
             }
@@ -346,6 +411,7 @@ impl App {
             Link::Song(id, start) => self.play_song(id, start),
             Link::Page(route) => {
                 self.ui().set_full_player(false);
+                self.close_cast_picker();
                 self.navigate(route, true);
             }
         }
@@ -361,18 +427,50 @@ impl App {
         }
     }
 
-    // Stops hidden timers, animated art, and any lyrics check without cancelling lyric card work.
+    /// Holds the display awake while the chosen surface shows a playing song;
+    /// run on each change that could flip it, never on a timer.
+    pub(crate) fn sync_keep_screen_on(&self) {
+        let mode = self.state.borrow().settings.keep_screen_on;
+        let ui = self.ui();
+        let want = want_screen_on(
+            mode,
+            self.saving_power.get() || self.hidden_paused.get(),
+            ui.global::<ApiGlobal>().get_is_playing(),
+            ui.get_full_player(),
+            ui.get_lyrics_shown(),
+            || is_shown(&ui),
+            || is_cloaked(&ui),
+        );
+        if self.screen_awake.replace(want) != want {
+            crate::platform::keep_screen_on(want);
+        }
+    }
+
+    /// Stops hidden timers, animated art, transient pickers, the wake lock and lyrics checks.
     fn pause_hidden_work(&self) {
         self.hidden_paused.set(true);
         self.lyric_timer.stop();
         self.pause_motion_hidden();
-        drop(self.stop_lyrics_pass());
+        self.stop_lyrics_pass();
         self.stop_lyric_preview();
+        self.close_cast_picker();
+        self.dismiss_replay_range();
+        self.sync_keep_screen_on();
     }
 
-    // Restarts artwork, motion, lyrics, replays, and lyric preview once when visible again.
+    /// Closes Cast discovery once DWM cloaks the window onto another virtual desktop.
+    pub(in crate::app) fn close_cast_if_cloaked(&self) {
+        let ui = self.ui();
+        if should_close_cast_for_cloak(ui.global::<CastState>().get_open(), || is_cloaked(&ui)) {
+            self.close_cast_picker();
+        }
+    }
+
+    /// Restarts artwork, motion, lyrics, replays, lyric preview and the wake lock once visible again.
     fn restore_visible_work(self: &Rc<Self>) {
-        if !self.hidden_paused.replace(false) && !self.art_hidden.get() {
+        let needs_restore = self.hidden_paused.replace(false) || self.art_hidden.get();
+        self.sync_keep_screen_on();
+        if !needs_restore {
             return;
         }
         self.hide_art(false);
@@ -417,6 +515,9 @@ impl App {
     pub fn window_resized(self: &Rc<Self>) {
         let ui = self.ui();
         let minimised = crate::is_minimized(&ui);
+        if !minimised {
+            self.close_cast_if_cloaked();
+        }
         let api = ui.global::<ApiGlobal>();
         if api.get_minimised() == minimised {
             return;
@@ -478,7 +579,7 @@ impl App {
         }
     }
 
-    // Drops idle art, caches, and helpers once hidden, then asks Windows to trim the heap.
+    /// Drops idle art, caches, transient pickers and helpers once hidden, then trims the heap.
     fn trim_hidden(self: &Rc<Self>) {
         self.art_trim_timer.stop();
         let ui = self.ui();
@@ -486,11 +587,14 @@ impl App {
             return;
         }
         self.idle_trim_timer.stop();
+        self.close_cast_picker();
         self.hide_art(true);
+        *self.channels.borrow_mut() = None;
         crate::images::trim_idle();
         self.api.trim_caches();
         self.player.trim_idle();
         crate::streams::evict_po_tokens();
+        crate::settings::Replay::drop_cached();
         self.leave_lyrics();
         let playing = ui.global::<ApiGlobal>().get_is_playing();
         self.shrink_idle_state(playing, true);
@@ -595,5 +699,200 @@ impl App {
     fn save_geometry(&self, ui: &AppWindow) {
         let window = crate::current_geometry(ui, self.state.borrow().settings.window);
         self.update_settings(|s| s.window = window);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn power_transition_ignores_unchanged_state_without_checking_network() {
+        assert_eq!(
+            power_transition(false, false, || panic!(
+                "unchanged off should not check metered"
+            )),
+            None
+        );
+        assert_eq!(
+            power_transition(true, true, || panic!(
+                "unchanged on should not check metered"
+            )),
+            None
+        );
+    }
+
+    #[test]
+    fn power_transition_entering_saver_skips_network_check() {
+        assert_eq!(
+            power_transition(false, true, || panic!(
+                "entering saver should not check metered"
+            )),
+            Some(PowerTransition::EnterSaver)
+        );
+    }
+
+    #[test]
+    fn power_transition_leaving_saver_distinguishes_metered_network() {
+        assert_eq!(
+            power_transition(true, false, || false),
+            Some(PowerTransition::LeaveUnmetered)
+        );
+        assert_eq!(
+            power_transition(true, false, || true),
+            Some(PowerTransition::LeaveMetered)
+        );
+    }
+
+    #[test]
+    fn cloak_check_skips_dwm_probe_when_cast_picker_is_closed() {
+        assert!(!should_close_cast_for_cloak(false, || panic!(
+            "closed Cast picker should not probe DWM"
+        )));
+        assert!(!should_close_cast_for_cloak(true, || false));
+        assert!(should_close_cast_for_cloak(true, || true));
+    }
+
+    #[test]
+    fn want_screen_on_truth_table_covers_all_modes_and_surfaces() {
+        let surfaces = [(false, false), (true, false), (false, true), (true, true)];
+        let cases = [
+            (KeepScreenOn::Never, [false, false, false, false]),
+            (KeepScreenOn::Player, [false, true, false, true]),
+            (KeepScreenOn::Lyrics, [false, false, true, true]),
+            (KeepScreenOn::Both, [false, true, true, true]),
+        ];
+        for (mode, expected) in cases {
+            for ((full_player, lyrics_shown), want) in surfaces.into_iter().zip(expected) {
+                assert_eq!(
+                    want_screen_on(
+                        mode,
+                        false,
+                        true,
+                        full_player,
+                        lyrics_shown,
+                        || true,
+                        || false
+                    ),
+                    want,
+                    "mode={mode:?} full_player={full_player} lyrics_shown={lyrics_shown}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn want_screen_on_respects_battery_saver_playback_visibility_and_cloaking() {
+        for mode in [
+            KeepScreenOn::Player,
+            KeepScreenOn::Lyrics,
+            KeepScreenOn::Both,
+        ] {
+            assert!(want_screen_on(
+                mode,
+                false,
+                true,
+                true,
+                true,
+                || true,
+                || false
+            ));
+            assert!(!want_screen_on(
+                mode,
+                true,
+                true,
+                true,
+                true,
+                || true,
+                || false
+            ));
+            assert!(!want_screen_on(
+                mode,
+                false,
+                false,
+                true,
+                true,
+                || true,
+                || false
+            ));
+            assert!(!want_screen_on(
+                mode,
+                false,
+                true,
+                true,
+                true,
+                || false,
+                || false
+            ));
+            assert!(!want_screen_on(
+                mode,
+                false,
+                true,
+                true,
+                true,
+                || true,
+                || true
+            ));
+        }
+    }
+
+    #[test]
+    fn want_screen_on_short_circuits_win32_and_dwm_probes() {
+        let no_shown = || -> bool { panic!("should not probe window visibility") };
+        let no_cloak = || -> bool { panic!("should not probe DWM cloak state") };
+        assert!(!want_screen_on(
+            KeepScreenOn::Never,
+            false,
+            true,
+            true,
+            true,
+            no_shown,
+            no_cloak
+        ));
+        assert!(!want_screen_on(
+            KeepScreenOn::Both,
+            true,
+            true,
+            true,
+            true,
+            no_shown,
+            no_cloak
+        ));
+        assert!(!want_screen_on(
+            KeepScreenOn::Both,
+            false,
+            false,
+            true,
+            true,
+            no_shown,
+            no_cloak
+        ));
+        assert!(!want_screen_on(
+            KeepScreenOn::Player,
+            false,
+            true,
+            false,
+            true,
+            no_shown,
+            no_cloak
+        ));
+        assert!(!want_screen_on(
+            KeepScreenOn::Lyrics,
+            false,
+            true,
+            true,
+            false,
+            no_shown,
+            no_cloak
+        ));
+        assert!(!want_screen_on(
+            KeepScreenOn::Both,
+            false,
+            true,
+            true,
+            true,
+            || false,
+            no_cloak
+        ));
     }
 }

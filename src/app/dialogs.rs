@@ -4,16 +4,27 @@
 use std::{collections::HashSet, rc::Rc};
 
 use slint::{ComponentHandle, Image, Model, ModelRc, SharedString, VecModel};
+use tokio::task::AbortHandle;
 
-use super::{App, State, s};
+use super::{
+    App, State,
+    browse::row_search::{RowQuery, filter_indices, next_gen},
+    playback::{AudioSource, PlayingDetails},
+    preferences, s,
+};
 use crate::{
     AboutTextState, AppWindow, ConfirmDedupState, CreditEntry, CreditsDialogState, FolderChoice,
-    FolderDialogState, LocalMatchChoice, LocalMatchState, VersionChoice, VersionsDialogState,
-    api::{self, Card, CardKind, Credit, Page, Route, SearchKind, Section, Track},
+    FolderDialogState, LocalMatchChoice, LocalMatchState, LyricsSearchChoice, LyricsSearchState,
+    StatRow, StatsDialogState, VersionChoice, VersionsDialogState,
+    api::{
+        self, Card, CardKind, Credit, Page, Route, SearchKind, Section, Track,
+        lyrics::search::SearchResult,
+    },
+    audio::{Crossfeed, Reverb},
     i18n::{self, tr, trn},
     images,
     settings::{
-        self,
+        self, Settings,
         local_matches::{ManualMatch, MatchOverride},
     },
 };
@@ -59,9 +70,27 @@ pub(super) struct Dialogs {
     local_match_gen: u64,
     local_match_path: Option<String>,
     local_match_results: Vec<Track>,
+    folder_session_gen: u64,
     folder_mode_target: Option<FolderTarget>,
     folder_all_items: Vec<FolderItem>,
+    folder_keys: Vec<String>,
     folder_filtered_indices: Vec<usize>,
+    lyrics_search_gen: u64,
+    lyrics_search_task: Option<AbortHandle>,
+    lyrics_search_track_id: Option<String>,
+    lyrics_search_results: Vec<SearchResult>,
+    /// Settings rows' search keys, kept while Settings is open.
+    pub(super) settings_keys: Option<Rc<[String]>>,
+}
+
+impl Dialogs {
+    /// Drops the folder list and its capacity, and anything still on its way for it.
+    fn clear_folder_items(&mut self) {
+        self.folder_session_gen = self.folder_session_gen.wrapping_add(1);
+        self.folder_all_items = Vec::new();
+        self.folder_keys = Vec::new();
+        self.folder_filtered_indices = Vec::new();
+    }
 }
 
 /// Formats YouTube's grouped credit sections for `CreditsDialog`.
@@ -116,21 +145,13 @@ fn extract_search_songs(page: Page) -> Vec<Track> {
     out
 }
 
-/// Indices into `items` matching `filter` case-insensitively on name or subtitle.
-fn filter_folder_indices(items: &[FolderItem], filter: &str) -> Vec<usize> {
-    let needle = filter.trim().to_lowercase();
-    if needle.is_empty() {
-        return (0..items.len()).collect();
+// on separate lines, so a word never runs from the name into the subtitle
+fn folder_item_text(item: &FolderItem) -> String {
+    if item.subtitle.is_empty() {
+        item.name.clone()
+    } else {
+        format!("{}\n{}", item.name, item.subtitle)
     }
-    items
-        .iter()
-        .enumerate()
-        .filter(|(_, item)| {
-            item.name.to_lowercase().contains(&needle)
-                || item.subtitle.to_lowercase().contains(&needle)
-        })
-        .map(|(i, _)| i)
-        .collect()
 }
 
 /// Collects every known YouTube playlist eligible for a folder, excluding Liked music.
@@ -188,6 +209,206 @@ fn track_heading(track: &Track) -> String {
         track.title.clone()
     } else {
         format!("{} \u{2014} {artists}", track.title)
+    }
+}
+
+fn format_khz(rate: u32) -> String {
+    let tenths = (u64::from(rate) + 50) / 100;
+    let text = if tenths.is_multiple_of(10) {
+        (tenths / 10).to_string()
+    } else {
+        i18n::decimal(format!("{}.{}", tenths / 10, tenths % 10))
+    };
+    tr!("{} kHz", text)
+}
+
+fn format_signed_db(db: f64) -> String {
+    let tenths = (db * 10.0).round() as i64;
+    if tenths == 0 {
+        return tr!("{} dB", i18n::decimal("0.0".to_owned()));
+    }
+    let abs = tenths.unsigned_abs();
+    let num = i18n::decimal(format!("{}.{}", abs / 10, abs % 10));
+    if tenths > 0 {
+        tr!("+{} dB", num)
+    } else {
+        tr!("{} dB", format!("-{num}"))
+    }
+}
+
+fn stereo_summary(settings: &Settings) -> String {
+    let mut parts: Vec<String> = Vec::with_capacity(3);
+    if settings.crossfeed != Crossfeed::Off {
+        parts.push(tr!("Crossfeed").to_owned());
+    }
+    if settings.mono {
+        parts.push(tr!("Mono").to_owned());
+    }
+    let balance = settings.balance.clamp(-1.0, 1.0);
+    let pct = (balance.abs() * 100.0).round() as u32;
+    if pct > 0 {
+        parts.push(if balance < 0.0 {
+            tr!("Left {}%", pct)
+        } else {
+            tr!("Right {}%", pct)
+        });
+    }
+    if parts.is_empty() {
+        tr!("Off").to_owned()
+    } else {
+        parts.join(", ")
+    }
+}
+
+/// Stats for nerds, without the local effects while casting, as the Cast device skips them.
+fn build_stats_rows(
+    details: Option<&PlayingDetails>,
+    speed: f32,
+    settings: &Settings,
+    headphones: &str,
+    output: Option<&str>,
+    casting: bool,
+) -> Vec<StatRow> {
+    let mut rows = Vec::with_capacity(19);
+    let mut push = |name: &str, value: &str| {
+        if !value.trim().is_empty() {
+            rows.push(StatRow {
+                name: s(name),
+                value: s(value),
+            });
+        }
+    };
+    let format = details.and_then(|d| d.format);
+    if let Some(details) = details {
+        push(tr!("Codec"), &details.codec.to_uppercase());
+        let kbps = if details.bitrate_kbps.is_finite() && details.bitrate_kbps > 0.0 {
+            details.bitrate_kbps.round() as u64
+        } else {
+            0
+        };
+        if kbps > 0 {
+            push(tr!("Bitrate"), &tr!("{} kbps", kbps));
+        }
+    }
+    if let Some(format) = format {
+        if format.sample_rate > 0 {
+            push(tr!("Sample rate"), &format_khz(format.sample_rate));
+        }
+        if let Some(bits) = format.bit_depth.filter(|&b| b > 0) {
+            push(tr!("Bit depth"), &tr!("{}-bit", bits));
+        }
+        if format.channels > 0 {
+            let channels = if format.channels == 1 {
+                tr!("Mono")
+            } else {
+                tr!("Stereo")
+            };
+            push(tr!("Channels"), channels);
+        }
+    }
+    if let Some(details) = details {
+        // keep YouTube's format identifier untranslated
+        if details.itag > 0 {
+            push("itag", &details.itag.to_string());
+        }
+        let size = if details.size > 0 {
+            details.size
+        } else {
+            format.map_or(0, |f| f.file_size)
+        };
+        if size > 0 {
+            push(tr!("File size"), &preferences::file_size_text(size));
+        }
+        if let Some(client) = details.serving_client {
+            push(tr!("Client"), client);
+        }
+        push(
+            tr!("Premium"),
+            if details.premium {
+                tr!("Yes")
+            } else {
+                tr!("No")
+            },
+        );
+    }
+    if let Some(source) = details.and_then(|d| d.source) {
+        let label = match source {
+            AudioSource::Streaming => tr!("Streaming"),
+            AudioSource::CachedCopy => tr!("Cached copy"),
+            AudioSource::Download => tr!("Downloaded"),
+            AudioSource::YourFile => tr!("Your file"),
+        };
+        push(tr!("Source"), label);
+    }
+    if let Some(db) = details
+        .and_then(|d| d.loudness_db)
+        .filter(|db| db.is_finite())
+    {
+        push(tr!("Loudness"), &format_signed_db(f64::from(db)));
+    }
+    if !casting && let Some(format) = format {
+        match format.gain {
+            Some(g) if g.is_finite() && g > 0.0 => {
+                push(
+                    tr!("Normalisation"),
+                    &format_signed_db(20.0 * f64::from(g).log10()),
+                );
+            }
+            Some(_) => {}
+            None => push(tr!("Normalisation"), tr!("Off")),
+        }
+    }
+    if !casting {
+        push(
+            tr!("Speed"),
+            &format!("{}\u{00d7}", i18n::decimal(speed.to_string())),
+        );
+        push(tr!("Equaliser"), &preferences::equaliser_summary(settings));
+        push(tr!("Headphone correction"), headphones);
+        push(tr!("Stereo"), &stereo_summary(settings));
+        let reverb = match settings.reverb {
+            Reverb::Off => tr!("Off"),
+            Reverb::Room => tr!("Room"),
+            Reverb::Hall => tr!("Hall"),
+            Reverb::Cathedral => tr!("Cathedral"),
+        };
+        push(tr!("Reverb"), reverb);
+    }
+    if let Some(name) = output {
+        push(tr!("Output"), name);
+    }
+    if !casting && let Some(rate) = format.and_then(|f| f.output_rate).filter(|&r| r > 0) {
+        push(tr!("Output sample rate"), &format_khz(rate));
+    }
+    rows
+}
+
+fn format_stats_text(rows: impl IntoIterator<Item = StatRow>) -> String {
+    let mut out = String::new();
+    for row in rows {
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str(row.name.as_str());
+        out.push_str(": ");
+        out.push_str(row.value.as_str());
+    }
+    out
+}
+
+fn format_search_detail(result: &SearchResult) -> String {
+    let source = result.source.name();
+    let kind = if result.lyrics.is_synced() {
+        tr!("Synced")
+    } else {
+        tr!("Plain")
+    };
+    match result.duration.filter(|&secs| secs > 0) {
+        Some(secs) => format!(
+            "{source} \u{00b7} {kind} \u{00b7} {}",
+            api::format_duration(secs)
+        ),
+        None => format!("{source} \u{00b7} {kind}"),
     }
 }
 
@@ -643,6 +864,106 @@ impl App {
 
     // -- Folders & new playlist naming ---------------------------------------
 
+    /// Shows the folder list once its search keys are built, which ICU may build on a worker.
+    fn open_folder_list(
+        self: &Rc<Self>,
+        target: FolderTarget,
+        items: Vec<FolderItem>,
+        mode: i32,
+        title: &str,
+        current_folder_name: &str,
+    ) {
+        next_gen(&self.folder_filter_gen);
+        let session_gen = {
+            let mut dialogs = self.dialogs.borrow_mut();
+            dialogs.clear_folder_items();
+            dialogs.folder_session_gen
+        };
+        let (title, current_folder_name) = (s(title), s(current_folder_name));
+        let texts = items.iter().map(folder_item_text).collect();
+        self.row_keys(texts, move |app, keys| {
+            let Some(keys) = keys else {
+                return;
+            };
+            let choices: Vec<FolderChoice> = {
+                let mut dialogs = app.dialogs.borrow_mut();
+                if dialogs.folder_session_gen != session_gen {
+                    return;
+                }
+                let choices = items.iter().map(FolderItem::to_choice).collect();
+                dialogs.folder_mode_target = Some(target);
+                dialogs.folder_filtered_indices = (0..items.len()).collect();
+                dialogs.folder_all_items = items;
+                dialogs.folder_keys = keys;
+                choices
+            };
+            let ui = app.ui();
+            let dialog = ui.global::<FolderDialogState>();
+            dialog.set_mode(mode);
+            dialog.set_title(title);
+            dialog.set_current_folder_name(current_folder_name);
+            dialog.set_input_text(SharedString::new());
+            dialog.set_filter(SharedString::new());
+            dialog.set_items(ModelRc::new(VecModel::from(choices)));
+            dialog.set_open(true);
+        });
+    }
+
+    /// Folds the toggled item's new subtitle into its search key.
+    fn refresh_folder_key(self: &Rc<Self>, real_index: usize) {
+        let (session_gen, id, subtitle, text) = {
+            let dialogs = self.dialogs.borrow();
+            let Some(item) = dialogs.folder_all_items.get(real_index) else {
+                return;
+            };
+            let text = folder_item_text(item);
+            (
+                dialogs.folder_session_gen,
+                item.id.clone(),
+                item.subtitle.clone(),
+                text,
+            )
+        };
+        self.row_keys(vec![text], move |app, keys| {
+            let Some(key) = keys.and_then(|keys| keys.into_iter().next()) else {
+                return;
+            };
+            let mut dialogs = app.dialogs.borrow_mut();
+            let current = dialogs
+                .folder_all_items
+                .get(real_index)
+                .is_some_and(|item| item.id == id && item.subtitle == subtitle);
+            if dialogs.folder_session_gen == session_gen
+                && current
+                && let Some(slot) = dialogs.folder_keys.get_mut(real_index)
+            {
+                *slot = key;
+            }
+        });
+    }
+
+    fn apply_folder_query(&self, session_gen: u64, filter_gen: u64, parsed: Option<&RowQuery>) {
+        if self.folder_filter_gen.get() != filter_gen {
+            return;
+        }
+        let choices = {
+            let mut dialogs = self.dialogs.borrow_mut();
+            if dialogs.folder_session_gen != session_gen {
+                return;
+            }
+            let indices = filter_indices(&dialogs.folder_keys, parsed);
+            let choices: Vec<FolderChoice> = indices
+                .iter()
+                .map(|&i| dialogs.folder_all_items[i].to_choice())
+                .collect();
+            dialogs.folder_filtered_indices = indices;
+            choices
+        };
+        self.ui()
+            .global::<FolderDialogState>()
+            .set_items(ModelRc::new(VecModel::from(choices)));
+    }
+
     pub(in crate::app) fn open_folder_picker(self: &Rc<Self>, card: Card) {
         if card.id.is_empty() || card.id == "LM" {
             return;
@@ -675,24 +996,13 @@ impl App {
                 .unwrap_or_default();
             (items, current)
         };
-        let choices: Vec<FolderChoice> = items.iter().map(FolderItem::to_choice).collect();
-        let indices: Vec<usize> = (0..items.len()).collect();
-        {
-            let mut dialogs = self.dialogs.borrow_mut();
-            dialogs.folder_mode_target = Some(FolderTarget::PickFolder(card));
-            dialogs.folder_all_items = items;
-            dialogs.folder_filtered_indices = indices;
-        }
-
-        let ui = self.ui();
-        let dialog = ui.global::<FolderDialogState>();
-        dialog.set_mode(0);
-        dialog.set_title(s(tr!("Move to folder")));
-        dialog.set_current_folder_name(s(&current_folder_name));
-        dialog.set_input_text(SharedString::new());
-        dialog.set_filter(SharedString::new());
-        dialog.set_items(ModelRc::new(VecModel::from(choices)));
-        dialog.set_open(true);
+        self.open_folder_list(
+            FolderTarget::PickFolder(card),
+            items,
+            0,
+            tr!("Move to folder"),
+            &current_folder_name,
+        );
     }
 
     pub(in crate::app) fn open_folder_fill(self: &Rc<Self>, folder_id: String) {
@@ -706,32 +1016,16 @@ impl App {
                 collect_folder_playlists(&state, &folder_id),
             )
         };
-        let choices: Vec<FolderChoice> = items.iter().map(FolderItem::to_choice).collect();
-        let indices: Vec<usize> = (0..items.len()).collect();
-        {
-            let mut dialogs = self.dialogs.borrow_mut();
-            dialogs.folder_mode_target = Some(FolderTarget::FillFolder(folder_id));
-            dialogs.folder_all_items = items;
-            dialogs.folder_filtered_indices = indices;
-        }
-
-        let ui = self.ui();
-        let dialog = ui.global::<FolderDialogState>();
-        dialog.set_mode(1);
-        dialog.set_title(s(tr!("Add playlists to \u{201c}{}\u{201d}", folder_name)));
-        dialog.set_current_folder_name(SharedString::new());
-        dialog.set_input_text(SharedString::new());
-        dialog.set_filter(SharedString::new());
-        dialog.set_items(ModelRc::new(VecModel::from(choices)));
-        dialog.set_open(true);
+        let title = tr!("Add playlists to \u{201c}{}\u{201d}", folder_name);
+        self.open_folder_list(FolderTarget::FillFolder(folder_id), items, 1, &title, "");
     }
 
     fn open_name_dialog(&self, mode: i32, title: &str, input_text: &str, target: FolderTarget) {
+        next_gen(&self.folder_filter_gen);
         {
             let mut dialogs = self.dialogs.borrow_mut();
             dialogs.folder_mode_target = Some(target);
-            dialogs.folder_all_items.clear();
-            dialogs.folder_filtered_indices.clear();
+            dialogs.clear_folder_items();
         }
         let ui = self.ui();
         let dialog = ui.global::<FolderDialogState>();
@@ -848,11 +1142,15 @@ impl App {
                     let mut dialogs = self.dialogs.borrow_mut();
                     dialogs.folder_all_items.get_mut(real_index).map(|item| {
                         item.checked = !was_checked;
+                        let retitled = item.subtitle != subtitle;
                         item.subtitle = subtitle;
-                        item.to_choice()
+                        (item.to_choice(), retitled)
                     })
                 };
-                if let Some(choice) = updated {
+                if let Some((choice, retitled)) = updated {
+                    if retitled {
+                        self.refresh_folder_key(real_index);
+                    }
                     let model = self.ui().global::<FolderDialogState>().get_items();
                     model.set_row_data(index, choice);
                 }
@@ -938,28 +1236,20 @@ impl App {
         self.open_name_dialog(3, tr!("New folder"), "", FolderTarget::NewFolder(card));
     }
 
-    pub(in crate::app) fn folder_dialog_filter(&self, text: &str) {
-        let choices: Vec<FolderChoice> = {
-            let mut dialogs = self.dialogs.borrow_mut();
-            let indices = filter_folder_indices(&dialogs.folder_all_items, text);
-            let choices = indices
-                .iter()
-                .map(|&i| dialogs.folder_all_items[i].to_choice())
-                .collect();
-            dialogs.folder_filtered_indices = indices;
-            choices
-        };
-        self.ui()
-            .global::<FolderDialogState>()
-            .set_items(ModelRc::new(VecModel::from(choices)));
+    pub(in crate::app) fn folder_dialog_filter(self: &Rc<Self>, text: &str) {
+        let filter_gen = next_gen(&self.folder_filter_gen);
+        let session_gen = self.dialogs.borrow().folder_session_gen;
+        self.row_query(text, move |app, query| {
+            app.apply_folder_query(session_gen, filter_gen, query.as_ref());
+        });
     }
 
     pub(in crate::app) fn close_folder_dialog(&self) {
+        next_gen(&self.folder_filter_gen);
         {
             let mut dialogs = self.dialogs.borrow_mut();
             dialogs.folder_mode_target = None;
-            dialogs.folder_all_items.clear();
-            dialogs.folder_filtered_indices.clear();
+            dialogs.clear_folder_items();
         }
         let ui = self.ui();
         let dialog = ui.global::<FolderDialogState>();
@@ -1043,12 +1333,206 @@ impl App {
         dialog.set_open(false);
         dialog.set_message(SharedString::new());
     }
+
+    // -- Stats for nerds -----------------------------------------------------
+
+    pub(in crate::app) fn open_stats(self: &Rc<Self>) {
+        self.ui().global::<StatsDialogState>().set_open(true);
+        self.refresh_stats();
+        self.list_output_devices();
+    }
+
+    pub(in crate::app) fn close_stats(&self) {
+        self.ui().global::<StatsDialogState>().set_open(false);
+    }
+
+    pub(in crate::app) fn stats_closed(&self) {
+        let ui = self.ui();
+        let dialog = ui.global::<StatsDialogState>();
+        if !dialog.get_open() {
+            dialog.set_rows(ModelRc::default());
+        }
+    }
+
+    pub(in crate::app) fn copy_stats(self: &Rc<Self>) {
+        let rows = self.ui().global::<StatsDialogState>().get_rows();
+        let text = format_stats_text(rows.iter());
+        if text.is_empty() {
+            return;
+        }
+        match clipboard_win::set_clipboard_string(&text) {
+            Ok(()) => self.toast(tr!("Stats copied")),
+            Err(e) => self.toast(tr!("Couldn't copy: {}", e)),
+        }
+    }
+
+    pub(in crate::app) fn refresh_stats(&self) {
+        let ui = self.ui();
+        let dialog = ui.global::<StatsDialogState>();
+        if !dialog.get_open() {
+            return;
+        }
+        let casting = self.is_casting();
+        let details = self.playing_details();
+        let headphones = if casting {
+            String::new()
+        } else {
+            self.headphones_summary()
+        };
+        let output = self.output_device_name();
+        let rows = {
+            let state = self.state.borrow();
+            build_stats_rows(
+                details.as_ref(),
+                state.speed(),
+                &state.settings,
+                &headphones,
+                output.as_deref(),
+                casting,
+            )
+        };
+        dialog.set_rows(ModelRc::new(VecModel::from(rows)));
+    }
+
+    // -- Lyrics search -------------------------------------------------------
+
+    pub(in crate::app) fn open_lyrics_search(self: &Rc<Self>) {
+        let Some(track) = self.searchable_current_track() else {
+            return;
+        };
+        let (title, artist) = api::lyrics::search::names(&track);
+        self.dialogs.borrow_mut().lyrics_search_track_id = Some(track.id);
+        let ui = self.ui();
+        let dialog = ui.global::<LyricsSearchState>();
+        dialog.set_title(s(&title));
+        dialog.set_artist(s(&artist));
+        dialog.set_open(true);
+        self.run_lyrics_search();
+    }
+
+    pub(in crate::app) fn run_lyrics_search(self: &Rc<Self>) {
+        // A search after the dialog closed would have no song to pick lyrics for.
+        if self.dialogs.borrow().lyrics_search_track_id.is_none() {
+            return;
+        }
+        let ui = self.ui();
+        let dialog = ui.global::<LyricsSearchState>();
+        let title = dialog.get_title().trim().to_owned();
+        let artist = dialog.get_artist().trim().to_owned();
+        let generation = {
+            let mut dialogs = self.dialogs.borrow_mut();
+            dialogs.lyrics_search_gen = dialogs.lyrics_search_gen.wrapping_add(1);
+            if let Some(old) = dialogs.lyrics_search_task.take() {
+                old.abort();
+            }
+            dialogs.lyrics_search_results.clear();
+            dialogs.lyrics_search_gen
+        };
+        dialog.set_searched(false);
+        dialog.set_error(SharedString::new());
+        dialog.set_results(ModelRc::default());
+        if title.is_empty() {
+            dialog.set_title(SharedString::new());
+            dialog.set_loading(false);
+            return;
+        }
+        dialog.set_loading(true);
+
+        let task = self.spawn(
+            async move { api::lyrics::search::results(&title, &artist).await },
+            move |app, result| {
+                {
+                    let mut dialogs = app.dialogs.borrow_mut();
+                    if dialogs.lyrics_search_gen != generation {
+                        return;
+                    }
+                    dialogs.lyrics_search_task = None;
+                }
+                let ui = app.ui();
+                let dialog = ui.global::<LyricsSearchState>();
+                dialog.set_loading(false);
+                match result {
+                    Ok(found) => {
+                        let model = if found.is_empty() {
+                            ModelRc::default()
+                        } else {
+                            let choices: Vec<LyricsSearchChoice> = found
+                                .iter()
+                                .map(|item| LyricsSearchChoice {
+                                    title: s(&item.title),
+                                    artist: s(&item.artist),
+                                    detail: s(format_search_detail(item)),
+                                })
+                                .collect();
+                            ModelRc::new(VecModel::from(choices))
+                        };
+                        dialog.set_searched(true);
+                        dialog.set_results(model);
+                        app.dialogs.borrow_mut().lyrics_search_results = found;
+                    }
+                    Err(e) => {
+                        dialog.set_error(s(tr!("Couldn't search for lyrics: {}", i18n::text(&e))));
+                    }
+                }
+            },
+        );
+        self.dialogs.borrow_mut().lyrics_search_task = Some(task);
+    }
+
+    pub(in crate::app) fn pick_lyrics_search(self: &Rc<Self>, index: usize) {
+        let picked = {
+            let mut dialogs = self.dialogs.borrow_mut();
+            if index >= dialogs.lyrics_search_results.len() {
+                return;
+            }
+            let Some(song_id) = dialogs.lyrics_search_track_id.take() else {
+                return;
+            };
+            let result = dialogs.lyrics_search_results.swap_remove(index);
+            (song_id, result)
+        };
+        self.close_lyrics_search();
+        self.pick_searched_lyrics(picked.0, picked.1);
+    }
+
+    pub(in crate::app) fn close_lyrics_search(&self) {
+        {
+            let mut dialogs = self.dialogs.borrow_mut();
+            dialogs.lyrics_search_gen = dialogs.lyrics_search_gen.wrapping_add(1);
+            if let Some(task) = dialogs.lyrics_search_task.take() {
+                task.abort();
+            }
+            dialogs.lyrics_search_track_id = None;
+            dialogs.lyrics_search_results.clear();
+            dialogs.lyrics_search_results.shrink_to_fit();
+        }
+        self.ui().global::<LyricsSearchState>().set_open(false);
+    }
+
+    pub(in crate::app) fn lyrics_search_closed(&self) {
+        let ui = self.ui();
+        let dialog = ui.global::<LyricsSearchState>();
+        if !dialog.get_open() {
+            dialog.set_loading(false);
+            dialog.set_searched(false);
+            dialog.set_title(SharedString::new());
+            dialog.set_artist(SharedString::new());
+            dialog.set_error(SharedString::new());
+            dialog.set_results(ModelRc::default());
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::api::QueueMode;
+    use crate::{
+        api::{
+            QueueMode,
+            lyrics::{Lyrics, Source},
+        },
+        audio::PlayingFormat,
+    };
 
     fn song(id: &str, title: &str) -> Track {
         Track {
@@ -1121,25 +1605,420 @@ mod tests {
             .collect();
         assert_eq!(ids, ["aaaaaaaaaaa", "bbbbbbbbbbb"]);
 
-        let items = vec![
-            FolderItem {
+        let item = |name: &str, subtitle: &str| FolderItem {
+            id: String::new(),
+            name: name.into(),
+            subtitle: subtitle.into(),
+            checked: false,
+            card: None,
+        };
+        let texts: Vec<String> = [
+            item("Chill Mix", "12 songs"),
+            item("Workout", "In \u{201c}Gym\u{201d}"),
+            item("BEYONC\u{00c9}", "Lounge"),
+        ]
+        .iter()
+        .map(folder_item_text)
+        .collect();
+        let keys = crate::app::browse::row_search::keys_for(&texts);
+        let search = |q: &str| filter_indices(&keys, RowQuery::new(q).as_ref());
+        assert_eq!(search("  "), [0, 1, 2]);
+        assert_eq!(search("CHILL"), [0]);
+        assert_eq!(search("gym"), [1]);
+        assert_eq!(search("beyonce lounge"), [2]);
+        assert!(
+            search("beyoncelounge").is_empty(),
+            "never across name and subtitle"
+        );
+        assert!(search("jazz").is_empty());
+    }
+
+    #[test]
+    fn clear_folder_items_releases_backing_capacity() {
+        let mut dialogs = Dialogs {
+            folder_all_items: vec![FolderItem {
                 id: "1".into(),
-                name: "Chill Mix".into(),
-                subtitle: "12 songs".into(),
+                name: "Chill".into(),
+                subtitle: String::new(),
                 checked: false,
                 card: None,
+            }],
+            folder_keys: vec!["chill".into()],
+            folder_filtered_indices: vec![0],
+            ..Dialogs::default()
+        };
+        dialogs.clear_folder_items();
+        assert_eq!(dialogs.folder_all_items.capacity(), 0);
+        assert_eq!(dialogs.folder_keys.capacity(), 0);
+        assert_eq!(dialogs.folder_filtered_indices.capacity(), 0);
+        assert_eq!(dialogs.folder_session_gen, 1);
+    }
+
+    #[test]
+    fn formats_khz_and_signed_db() {
+        assert_eq!(format_khz(48_000), "48 kHz");
+        assert_eq!(format_khz(44_100), "44.1 kHz");
+        assert_eq!(format_khz(96_000), "96 kHz");
+        assert_eq!(format_khz(88_200), "88.2 kHz");
+        assert_eq!(format_khz(22_050), "22.1 kHz");
+
+        assert_eq!(format_signed_db(1.2), "+1.2 dB");
+        assert_eq!(format_signed_db(-3.4), "-3.4 dB");
+        assert_eq!(format_signed_db(0.0), "0.0 dB");
+        assert_eq!(format_signed_db(-0.0), "0.0 dB");
+        assert_eq!(format_signed_db(-0.04), "0.0 dB");
+        assert_eq!(format_signed_db(0.04), "0.0 dB");
+        assert_eq!(format_signed_db(0.05), "+0.1 dB");
+        assert_eq!(format_signed_db(-0.05), "-0.1 dB");
+    }
+
+    #[test]
+    fn summarises_stereo_combinations() {
+        let mut settings = Settings::default();
+        assert_eq!(stereo_summary(&settings), "Off");
+
+        settings.crossfeed = Crossfeed::Light;
+        assert_eq!(stereo_summary(&settings), "Crossfeed");
+
+        settings.crossfeed = Crossfeed::Strong;
+        settings.mono = true;
+        assert_eq!(stereo_summary(&settings), "Crossfeed, Mono");
+
+        settings.balance = -0.25;
+        assert_eq!(stereo_summary(&settings), "Crossfeed, Mono, Left 25%");
+
+        settings.crossfeed = Crossfeed::Off;
+        settings.mono = false;
+        settings.balance = 0.5;
+        assert_eq!(stereo_summary(&settings), "Right 50%");
+
+        settings.balance = 0.001;
+        assert_eq!(stereo_summary(&settings), "Off");
+
+        settings.mono = true;
+        settings.balance = -1.0;
+        assert_eq!(stereo_summary(&settings), "Mono, Left 100%");
+    }
+
+    #[test]
+    fn builds_stats_rows_in_exact_order() {
+        let details = PlayingDetails {
+            codec: "flac".into(),
+            bitrate_kbps: 912.6,
+            size: 24_500_000,
+            itag: 774,
+            premium: true,
+            loudness_db: Some(-3.4),
+            format: Some(PlayingFormat {
+                sample_rate: 44_100,
+                channels: 2,
+                bit_depth: Some(24),
+                file_size: 24_500_000,
+                from_copy: false,
+                gain: Some(10.0_f32.powf(-1.2 / 20.0)),
+                output_rate: Some(48_000),
+            }),
+            source: Some(AudioSource::Streaming),
+            serving_client: Some("WEB_REMIX"),
+        };
+        let settings = Settings {
+            equaliser: true,
+            equaliser_gains: [1.0; crate::audio::eq::BANDS.len()],
+            crossfeed: Crossfeed::Medium,
+            mono: false,
+            balance: -0.2,
+            reverb: Reverb::Hall,
+            ..Settings::default()
+        };
+
+        let rows = build_stats_rows(
+            Some(&details),
+            1.25,
+            &settings,
+            "Sennheiser HD 650",
+            Some("USB DAC"),
+            false,
+        );
+        let pairs: Vec<(&str, &str)> = rows
+            .iter()
+            .map(|r| (r.name.as_str(), r.value.as_str()))
+            .collect();
+        assert_eq!(
+            pairs,
+            [
+                ("Codec", "FLAC"),
+                ("Bitrate", "913 kbps"),
+                ("Sample rate", "44.1 kHz"),
+                ("Bit depth", "24-bit"),
+                ("Channels", "Stereo"),
+                ("itag", "774"),
+                ("File size", "24.5 MB"),
+                ("Client", "WEB_REMIX"),
+                ("Premium", "Yes"),
+                ("Source", "Streaming"),
+                ("Loudness", "-3.4 dB"),
+                ("Normalisation", "-1.2 dB"),
+                ("Speed", "1.25\u{00d7}"),
+                ("Equaliser", "Custom"),
+                ("Headphone correction", "Sennheiser HD 650"),
+                ("Stereo", "Crossfeed, Left 20%"),
+                ("Reverb", "Hall"),
+                ("Output", "USB DAC"),
+                ("Output sample rate", "48 kHz"),
+            ]
+        );
+
+        let copied = format_stats_text(rows);
+        assert!(copied.starts_with("Codec: FLAC\nBitrate: 913 kbps\n"));
+        assert!(copied.ends_with("\nOutput sample rate: 48 kHz"));
+    }
+
+    #[test]
+    fn omits_unknown_stats_rows_and_falls_back_to_format_size() {
+        let settings = Settings::default();
+        let minimal = build_stats_rows(None, 1.0, &settings, "Off", None, false);
+        let pairs: Vec<(&str, &str)> = minimal
+            .iter()
+            .map(|r| (r.name.as_str(), r.value.as_str()))
+            .collect();
+        assert_eq!(
+            pairs,
+            [
+                ("Speed", "1\u{00d7}"),
+                ("Equaliser", "Off"),
+                ("Headphone correction", "Off"),
+                ("Stereo", "Off"),
+                ("Reverb", "Off"),
+            ]
+        );
+        assert_eq!(format_stats_text(Vec::new()), "");
+
+        let local_details = PlayingDetails {
+            codec: "opus".into(),
+            format: Some(PlayingFormat {
+                sample_rate: 48_000,
+                channels: 1,
+                bit_depth: None,
+                file_size: 842_000,
+                from_copy: false,
+                gain: None,
+                output_rate: None,
+            }),
+            source: Some(AudioSource::YourFile),
+            ..PlayingDetails::default()
+        };
+        let local_settings = Settings {
+            reverb: Reverb::Room,
+            ..Settings::default()
+        };
+        let local_rows = build_stats_rows(
+            Some(&local_details),
+            1.0,
+            &local_settings,
+            "Off",
+            None,
+            false,
+        );
+        let local_pairs: Vec<(&str, &str)> = local_rows
+            .iter()
+            .map(|r| (r.name.as_str(), r.value.as_str()))
+            .collect();
+        assert_eq!(
+            local_pairs,
+            [
+                ("Codec", "OPUS"),
+                ("Sample rate", "48 kHz"),
+                ("Channels", "Mono"),
+                ("File size", "842 KB"),
+                ("Premium", "No"),
+                ("Source", "Your file"),
+                ("Normalisation", "Off"),
+                ("Speed", "1\u{00d7}"),
+                ("Equaliser", "Off"),
+                ("Headphone correction", "Off"),
+                ("Stereo", "Off"),
+                ("Reverb", "Room"),
+            ]
+        );
+
+        // cached and downloaded sources, cathedral reverb and a positive loudness
+        let legacy_details = PlayingDetails {
+            codec: "aac".into(),
+            bitrate_kbps: 256.0,
+            premium: true,
+            loudness_db: Some(1.2),
+            source: Some(AudioSource::CachedCopy),
+            serving_client: Some("VISIONOS"),
+            ..PlayingDetails::default()
+        };
+        let cathedral_settings = Settings {
+            reverb: Reverb::Cathedral,
+            ..Settings::default()
+        };
+        let legacy_rows = build_stats_rows(
+            Some(&legacy_details),
+            1.0,
+            &cathedral_settings,
+            "Off",
+            None,
+            false,
+        );
+        let find = |name: &str| {
+            legacy_rows
+                .iter()
+                .find(|r| r.name == name)
+                .map(|r| r.value.as_str())
+        };
+        assert_eq!(find("Source"), Some("Cached copy"));
+        assert_eq!(find("Loudness"), Some("+1.2 dB"));
+        assert_eq!(find("Reverb"), Some("Cathedral"));
+        assert_eq!(find("Sample rate"), None);
+        assert_eq!(find("Normalisation"), None);
+
+        let download_details = PlayingDetails {
+            source: Some(AudioSource::Download),
+            ..legacy_details
+        };
+        let download_rows =
+            build_stats_rows(Some(&download_details), 1.0, &settings, "Off", None, false);
+        assert_eq!(
+            download_rows
+                .iter()
+                .find(|r| r.name == "Source")
+                .map(|r| r.value.as_str()),
+            Some("Downloaded")
+        );
+    }
+
+    #[test]
+    fn omits_local_dsp_rows_while_casting_and_keeps_cast_output() {
+        let settings = Settings {
+            equaliser: true,
+            equaliser_gains: [1.0; crate::audio::eq::BANDS.len()],
+            crossfeed: Crossfeed::Medium,
+            mono: true,
+            balance: -0.25,
+            reverb: Reverb::Hall,
+            ..Settings::default()
+        };
+
+        // casting with no local details reports only the Cast device as output
+        let cast_only = build_stats_rows(
+            None,
+            1.5,
+            &settings,
+            "Sennheiser HD 650",
+            Some("Living Room TV"),
+            true,
+        );
+        let pairs: Vec<(&str, &str)> = cast_only
+            .iter()
+            .map(|r| (r.name.as_str(), r.value.as_str()))
+            .collect();
+        assert_eq!(pairs, [("Output", "Living Room TV")]);
+
+        // unknown Cast output with no details emits no stale local DSP rows
+        assert!(build_stats_rows(None, 1.5, &settings, "Sennheiser HD 650", None, true).is_empty());
+
+        // even when details carry local format gain and output rate, all seven DSP rows stay hidden
+        let details = PlayingDetails {
+            codec: "opus".into(),
+            bitrate_kbps: 146.4,
+            itag: 251,
+            size: 4_200_000,
+            premium: false,
+            loudness_db: Some(-2.5),
+            format: Some(PlayingFormat {
+                sample_rate: 48_000,
+                channels: 2,
+                bit_depth: None,
+                file_size: 4_200_000,
+                from_copy: false,
+                gain: Some(0.5),
+                output_rate: Some(96_000),
+            }),
+            source: Some(AudioSource::Streaming),
+            serving_client: Some("ANDROID"),
+        };
+        let cast_with_details = build_stats_rows(
+            Some(&details),
+            1.5,
+            &settings,
+            "Sennheiser HD 650",
+            Some("Kitchen Speaker"),
+            true,
+        );
+        let names: Vec<&str> = cast_with_details.iter().map(|r| r.name.as_str()).collect();
+        for omitted in [
+            "Normalisation",
+            "Equaliser",
+            "Headphone correction",
+            "Stereo",
+            "Reverb",
+            "Output sample rate",
+            "Speed",
+        ] {
+            assert!(
+                !names.contains(&omitted),
+                "unexpected local DSP row {omitted}"
+            );
+        }
+        assert_eq!(
+            cast_with_details
+                .iter()
+                .find(|r| r.name == "Output")
+                .map(|r| r.value.as_str()),
+            Some("Kitchen Speaker")
+        );
+        assert!(names.contains(&"Codec"));
+    }
+
+    #[test]
+    fn formats_lyrics_search_details() {
+        let synced = SearchResult {
+            source: Source::Lrclib,
+            record: "42".into(),
+            title: "Song".into(),
+            artist: "Band".into(),
+            duration: Some(200),
+            lyrics: Lyrics {
+                lines: vec!["Line".into()],
+                starts: vec![1.0],
+                ..Lyrics::default()
             },
-            FolderItem {
-                id: "2".into(),
-                name: "Workout".into(),
-                subtitle: "In \u{201c}Gym\u{201d}".into(),
-                checked: true,
-                card: None,
-            },
-        ];
-        assert_eq!(filter_folder_indices(&items, ""), [0, 1]);
-        assert_eq!(filter_folder_indices(&items, "CHILL"), [0]);
-        assert_eq!(filter_folder_indices(&items, "gym"), [1]);
-        assert!(filter_folder_indices(&items, "jazz").is_empty());
+        };
+        assert_eq!(
+            format_search_detail(&synced),
+            "LRCLIB \u{00b7} Synced \u{00b7} 3:20"
+        );
+
+        let plain_no_len = SearchResult {
+            source: Source::NetEase,
+            record: "99".into(),
+            title: "Song".into(),
+            artist: "Band".into(),
+            duration: None,
+            lyrics: Lyrics::plain("Line", String::new()),
+        };
+        assert_eq!(
+            format_search_detail(&plain_no_len),
+            "NetEase Cloud Music \u{00b7} Plain"
+        );
+
+        let zero_len = SearchResult {
+            duration: Some(0),
+            ..synced.clone()
+        };
+        assert_eq!(format_search_detail(&zero_len), "LRCLIB \u{00b7} Synced");
+
+        let long_plain = SearchResult {
+            source: Source::Lrclib,
+            duration: Some(3725),
+            ..plain_no_len
+        };
+        assert_eq!(
+            format_search_detail(&long_plain),
+            "LRCLIB \u{00b7} Plain \u{00b7} 1:02:05"
+        );
     }
 }

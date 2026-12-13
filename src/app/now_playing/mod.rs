@@ -46,6 +46,29 @@ fn drifted(sent: f64, since: f64, position: f64) -> bool {
     since >= SETTLE_SECS && (sent + since - position).abs() > MAX_DRIFT_SECS
 }
 
+/// Discord gets no progress while a song is starting, or while a Cast receiver loads.
+fn presence_buffering(casting: bool, np_loading: bool, started: bool, paused: bool) -> bool {
+    !paused && (!started || (casting && np_loading))
+}
+
+/// The rating owed once sound starts, and whether to load it now instead.
+fn next_owed_rating(
+    owed: Option<u64>,
+    new_song: bool,
+    defer: bool,
+    signed_in: bool,
+    rating_generation: u64,
+) -> (Option<u64>, bool) {
+    if !new_song {
+        return (owed, false);
+    }
+    if defer {
+        (signed_in.then_some(rating_generation), false)
+    } else {
+        (None, true)
+    }
+}
+
 // Builds a queue row, skipping cached thumbnails while the queue panel is closed.
 fn queue_item_with_art(
     track: &Track,
@@ -87,15 +110,26 @@ pub(super) fn queue_item(
 impl App {
     /// Shows `track` as the one playing everywhere it appears, firing all requests immediately.
     pub(super) fn present(self: &Rc<Self>, track: &Track, position: f64) {
-        let _ = self.present_with(track, position, false);
+        let _ = self.present_with(track, position, false, true);
+    }
+
+    /// `present`, but a paused load doesn't flash as playing.
+    pub(super) fn present_as(self: &Rc<Self>, track: &Track, position: f64, playing: bool) {
+        let _ = self.present_with(track, position, false, playing);
     }
 
     /// Shows `track` immediately, holding back non-essential network requests until sound starts.
     pub(super) fn present_deferred(self: &Rc<Self>, track: &Track, position: f64) -> DeferredStart {
-        self.present_with(track, position, true)
+        self.present_with(track, position, true, true)
     }
 
-    fn present_with(self: &Rc<Self>, track: &Track, position: f64, defer: bool) -> DeferredStart {
+    fn present_with(
+        self: &Rc<Self>,
+        track: &Track,
+        position: f64,
+        defer: bool,
+        playing: bool,
+    ) -> DeferredStart {
         let ui = self.ui();
         // Not a song shown again, as on repeat or a retry.
         let new_song = ui.global::<ApiGlobal>().get_playing_id() != track.id.as_str();
@@ -106,7 +140,7 @@ impl App {
         self.show_track_details(&ui, track, position);
         ui.set_np_buffered(0.0);
         let had_media = self.media.borrow().is_some();
-        self.show_playing(true);
+        self.show_playing(playing);
         ui.set_np_art(images::cached_or_empty(track.thumb.as_deref(), images::ROW));
         let cached_clip = self.cached_motion_clip(&ui, track);
         let cover_deferred = self.load_player_art_inner(track, defer, Some(cached_clip.is_some()));
@@ -130,7 +164,6 @@ impl App {
             track_id: track.id.clone(),
             radio: None,
             cover: cover_deferred,
-            rating: false,
             replays: false,
             motion: false,
             lyrics: false,
@@ -140,12 +173,12 @@ impl App {
         // A retry or reopen of the same song keeps its clip going.
         if new_song {
             self.set_loop(-1.0, -1.0);
+            self.close_lyrics_search();
             self.leave_lyrics();
             self.leave_related();
             self.forget_replays();
             if defer {
                 self.reset_rating();
-                deferred.rating = self.state.borrow().signed_in;
                 if cached_clip.is_some() {
                     // Disk-cached clips cost no network and cover the static art straight away.
                     self.refresh_motion_with(cached_clip);
@@ -155,8 +188,23 @@ impl App {
                 }
             } else {
                 self.refresh_motion_with(cached_clip);
-                self.load_rating(track.id.clone());
             }
+        }
+        // A same-song retry keeps what is owed, so a stop before first sound doesn't lose it.
+        let load_rating_now = {
+            let mut state = self.state.borrow_mut();
+            let (owed, load_now) = next_owed_rating(
+                state.owed_rating,
+                new_song,
+                defer,
+                state.signed_in,
+                state.rating_generation,
+            );
+            state.owed_rating = owed;
+            load_now
+        };
+        if load_rating_now {
+            self.load_rating(track.id.clone());
         }
         if defer {
             let (replays_cached, lyrics_cached) = {
@@ -205,18 +253,18 @@ impl App {
             let generation = self.media_thumb_gen.get().wrapping_add(1);
             self.media_thumb_gen.set(generation);
         }
-        let (duration, speed) = {
+        let duration = {
             let state = self.state.borrow();
             let secs = track.seconds();
-            let duration = if secs > 0.0 {
+            if secs > 0.0 {
                 secs
             } else if state.queue.current().is_some_and(|c| c.id == track.id) {
                 state.playback.duration.max(0.0)
             } else {
                 0.0
-            };
-            (duration, f64::from(state.speed()))
+            }
         };
+        let speed = self.effective_speed();
         if let Some(media) = self.media.borrow_mut().as_mut() {
             media.set_track(
                 &track.title,
@@ -539,12 +587,13 @@ impl App {
 
     fn update_media_state_at(&self, position: f64) {
         let playing = if self.ui().get_has_track() {
-            Some(!self.player.is_paused())
+            Some(!self.is_paused())
         } else {
             None
         };
+        let speed = self.effective_speed();
         if let Some(media) = self.media.borrow_mut().as_mut() {
-            media.set_state(playing, position / self.speed());
+            media.set_state(playing, position / speed);
         }
         self.reported.set(Some((position, Instant::now())));
     }
@@ -552,7 +601,11 @@ impl App {
     /// Tells the overlay and Discord again once they've run off from the sound, as after a stall.
     pub(super) fn resync_reported(&self, position: f64) {
         if let Some((sent, at)) = self.reported.get()
-            && drifted(sent, at.elapsed().as_secs_f64() * self.speed(), position)
+            && drifted(
+                sent,
+                at.elapsed().as_secs_f64() * self.effective_speed(),
+                position,
+            )
         {
             self.report_playback_at(position);
         }
@@ -575,13 +628,16 @@ impl App {
     }
 
     fn update_presence_at(&self, position: f64) {
-        let has_track = self.ui().get_has_track();
+        let ui = self.ui();
+        let has_track = ui.get_has_track();
         let stopped = self.stopped();
-        let paused = self.player.is_paused();
+        let paused = self.is_paused();
+        let casting = self.is_casting();
+        let cast_loading = casting && ui.get_np_loading();
+        // Discord counts the time left on the clock at the active output's speed
+        let speed = self.effective_speed();
         let state = self.state.borrow();
-        // Discord counts the time left on the clock.
-        let speed = f64::from(state.speed());
-        let buffering = !state.playback.started && !paused;
+        let buffering = presence_buffering(casting, cast_loading, state.playback.started, paused);
         let (track, options) = match state.queue.current() {
             // A local file has no YouTube page to show, nor one others can see
             // an upload's; stopped or restored unplayed tracks stay quiet too.
@@ -779,5 +835,64 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(quality_label(&file), "FLAC");
+    }
+
+    #[test]
+    fn owed_rating_tracks_new_songs_and_survives_same_song_retries() {
+        // deferred new song while signed in records the bumped generation
+        assert_eq!(
+            next_owed_rating(None, true, true, true, 4),
+            (Some(4), false)
+        );
+        assert_eq!(
+            next_owed_rating(Some(1), true, true, true, 4),
+            (Some(4), false)
+        );
+        // signed-out new song drops any stale owed rating
+        assert_eq!(
+            next_owed_rating(Some(2), true, true, false, 5),
+            (None, false)
+        );
+        // non-deferred new song clears owed_rating and loads straight away
+        assert_eq!(
+            next_owed_rating(Some(3), true, false, true, 3),
+            (None, true)
+        );
+        assert_eq!(
+            next_owed_rating(Some(3), true, false, false, 3),
+            (None, true)
+        );
+        // same-song retry keeps owed_rating intact, even if rate() bumped the generation
+        assert_eq!(
+            next_owed_rating(Some(4), false, true, true, 4),
+            (Some(4), false)
+        );
+        assert_eq!(
+            next_owed_rating(Some(4), false, true, true, 5),
+            (Some(4), false)
+        );
+        assert_eq!(next_owed_rating(None, false, true, true, 6), (None, false));
+        assert_eq!(
+            next_owed_rating(Some(4), false, false, true, 4),
+            (Some(4), false)
+        );
+        assert_eq!(next_owed_rating(None, false, false, true, 4), (None, false));
+    }
+
+    #[test]
+    fn presence_buffering_tracks_local_start_and_cast_loading() {
+        // local playback buffers only before first sound while unpaused
+        assert!(presence_buffering(false, false, false, false));
+        assert!(!presence_buffering(false, false, true, false));
+        assert!(!presence_buffering(false, true, true, false));
+        assert!(!presence_buffering(false, false, false, true));
+
+        // Cast playback also buffers mid-song whenever the receiver reports loading
+        assert!(presence_buffering(true, true, false, false));
+        assert!(presence_buffering(true, true, true, false));
+        assert!(presence_buffering(true, false, false, false));
+        assert!(!presence_buffering(true, false, true, false));
+        assert!(!presence_buffering(true, true, true, true));
+        assert!(!presence_buffering(true, true, false, true));
     }
 }

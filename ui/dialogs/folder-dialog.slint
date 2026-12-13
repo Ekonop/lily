@@ -1,45 +1,8 @@
-import { LineEdit } from "std-widgets.slint";
 import { Icons, Theme } from "../theme.slint";
 import { FolderDialogState } from "../types.slint";
 import { Icon, PillButton } from "../widgets/buttons.slint";
 import { ListView } from "../widgets/list.slint";
-import { Dialog } from "dialog.slint";
-
-/// LineEdit wrapper that focuses once the dialog is visible, even across mode swaps.
-component FocusLineEdit inherits HorizontalLayout {
-    in-out property <string> text;
-    in property <string> placeholder-text;
-    in property <bool> active;
-    in property <bool> select-on-focus;
-    callback edited(text: string);
-    callback accepted(text: string);
-
-    function take-focus() {
-        field.focus();
-        if root.select-on-focus {
-            field.select-all();
-        }
-    }
-
-    init => {
-        if root.active {
-            root.take-focus();
-        }
-    }
-    changed active => {
-        if root.active {
-            root.take-focus();
-        }
-    }
-
-    field := LineEdit {
-        horizontal-stretch: 1;
-        text <=> root.text;
-        placeholder-text: root.placeholder-text;
-        edited(t) => { root.edited(t); }
-        accepted(t) => { root.accepted(t); }
-    }
-}
+import { Dialog, FocusLineEdit } from "dialog.slint";
 
 /// Shared modal for moving playlists into folders, filling folders and naming items.
 export component FolderDialog inherits Dialog {

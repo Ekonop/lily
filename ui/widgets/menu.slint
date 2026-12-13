@@ -13,7 +13,7 @@ export component PopupMenu inherits PopupWindow {
         border-color: Theme.divider;
         drop-shadow-blur: 24px;
         drop-shadow-offset-y: 8px;
-        drop-shadow-color: #000000a0;
+        drop-shadow-color: Theme.shadow;
     }
 
     VerticalLayout {
@@ -29,8 +29,18 @@ export component MenuEntry {
     in property <bool> enabled: true;
     /// Draws the icon in the accent, for what is already on.
     in property <bool> active;
+    /// One of a set of choices, so a screen reader says whether it is the one picked.
+    in property <bool> checkable;
+    /// Draws the icon and label in the danger colour, for stopping or removing.
+    in property <bool> destructive;
     callback activated();
     height: 36px;
+    accessible-role: button;
+    accessible-label: root.text;
+    accessible-enabled: root.enabled;
+    accessible-checkable: root.checkable;
+    accessible-checked: root.active;
+    accessible-action-default => { if root.enabled { root.activated(); } }
 
     Rectangle {
         border-radius: 6px;
@@ -45,7 +55,7 @@ export component MenuEntry {
             y: (parent.height - self.height) / 2;
             path: root.icon;
             size: 18px;
-            color: !root.enabled ? Theme.text-dim : root.active ? Theme.accent : touch.has-hover ? Theme.text : Theme.text-secondary;
+            color: !root.enabled ? Theme.text-dim : root.destructive ? Theme.danger : root.active ? Theme.accent : touch.has-hover ? Theme.text : Theme.text-secondary;
         }
 
         Text {
@@ -53,7 +63,8 @@ export component MenuEntry {
             overflow: elide;
             vertical-alignment: center;
             font-size: 14px;
-            color: root.enabled ? Theme.text : Theme.text-dim;
+            color: !root.enabled ? Theme.text-dim : root.destructive ? Theme.danger : Theme.text;
+            accessible-role: none;
         }
     }
 

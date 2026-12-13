@@ -15,6 +15,7 @@ mod playback;
 mod preferences;
 mod self_test;
 mod session;
+mod settings_search;
 mod state;
 mod tasks;
 mod undo;
@@ -23,7 +24,7 @@ mod window;
 
 use std::{
     cell::{Cell, OnceCell, RefCell},
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{HashMap, HashSet},
     path::PathBuf,
     rc::Rc,
     sync::{
@@ -61,7 +62,7 @@ use artwork::RowArt;
 pub(crate) use now_playing::mini::window_attributes as mini_window_attributes;
 use playback::premium_state::PremiumShared;
 use preferences::{proxy_detail, proxy_mode};
-use state::{HistoryEntry, Playback, State};
+use state::{HistoryEntry, State};
 
 const TICK: Duration = Duration::from_millis(250);
 /// In the order Settings lists them.
@@ -143,8 +144,14 @@ pub struct App {
     rows: RefCell<Rc<VecModel<RowItem>>>,
     /// The page `rows` were built for.
     rows_route: RefCell<Option<Route>>,
-    /// The rows shown while a find filters them.
-    found: RefCell<Option<Rc<browse::find::Found>>>,
+    // filtered rows currently shown while a page find is active
+    find_rows: RefCell<Option<Rc<VecModel<RowItem>>>>,
+    // active page find query so in-place page updates can re-run it
+    find_query: RefCell<String>,
+    // bumped on every find edit or close to drop stale background matches
+    find_generation: Arc<AtomicU64>,
+    // cached folded and transliterated row keys for the open page
+    row_search: Arc<Mutex<browse::row_search::RowSearchCache>>,
     library: Rc<VecModel<CardItem>>,
     queue_model: Rc<VecModel<QueueItem>>,
     eq_gains: Rc<VecModel<f32>>,
@@ -322,6 +329,43 @@ pub struct App {
     dialogs: RefCell<dialogs::Dialogs>,
     /// The command palette's entries, only while it's open.
     palette: RefCell<Option<palette::Palette>>,
+    // active mDNS browse task and discovered receivers while the Cast picker is open
+    cast_browse: Cell<Option<AbortHandle>>,
+    cast_opening: Cell<Option<AbortHandle>>,
+    casting: RefCell<Option<playback::cast::Casting>>,
+    cast_link: RefCell<Option<playback::cast::CastLink>>,
+    cast_devices: RefCell<Vec<crate::cast::CastDevice>>,
+    // per-login brand channels cache, inactive account avatars, and switcher id order
+    channels: RefCell<Option<(u64, Vec<crate::api::AccountChannel>)>>,
+    channels_load: Cell<Option<AbortHandle>>,
+    account_avatars: RefCell<HashMap<u64, slint::Image>>,
+    other_account_ids: RefCell<Vec<u64>>,
+    // Replay custom date range picker state while open
+    replay_range: RefCell<Option<library::replay::RangePickerState>>,
+    // tracks whether Win32 display wake lock is currently held by this thread
+    screen_awake: Cell<bool>,
+    // serialises YouTube rating calls with Last.fm love/unlove updates
+    rating_lock: Arc<tokio::sync::Mutex<()>>,
+    // parsed backup waiting for user confirmation before restoring
+    pending_restore: RefCell<Option<settings::ParsedBackup>>,
+    // bumped on restore picks, confirm, cancel, and Settings close to drop stale reads
+    restore_generation: Cell<u64>,
+    // prevents overlapping playlist exports while fetching or saving
+    exporting_playlist: Cell<bool>,
+    /// The wait to resume downloads paused offline.
+    download_online_wait: Cell<Option<AbortHandle>>,
+    /// Bumped as that wait is dropped, so a late wake does nothing.
+    download_online_gen: Cell<u64>,
+    /// Timed retries since the user or Windows last said go, which back off then stop.
+    download_online_tries: Cell<u32>,
+    // clears the highlighted Settings row after picking a search result
+    settings_focus_timer: Timer,
+    // bumped on every Settings search edit or close to drop stale matches
+    settings_search_gen: Cell<u64>,
+    // bumped on playlist picker open, close, or filter to drop stale matches
+    picker_filter_gen: Cell<u64>,
+    // bumped on folder dialog open, close, or filter to drop stale matches
+    folder_filter_gen: Cell<u64>,
 }
 
 /// Startup Home prefetch outcome: a fresh disk snapshot or a live YouTube fetch.
@@ -339,6 +383,22 @@ fn s(text: impl AsRef<str>) -> SharedString {
 /// The colour `0xRRGGBB`, ignoring any alpha byte.
 fn opaque(rgb: u32) -> slint::Color {
     slint::Color::from_argb_encoded(0xff00_0000 | (rgb & 0x00ff_ffff))
+}
+
+// eq bars animate only while local audio is actively playing on a visible screen
+fn eq_timer_should_run(
+    casting: bool,
+    playing_now: bool,
+    window_shown: bool,
+    full_player: bool,
+    queue_drawer: bool,
+) -> bool {
+    !casting && playing_now && window_shown && !(full_player && !queue_drawer)
+}
+
+// non-Home starts skip Home's personal-feed refresh, so refresh the account avatar directly
+fn should_refresh_account_on_start(signed_in: bool, start_route: &Route) -> bool {
+    signed_in && *start_route != Route::Home
 }
 
 /// The local date and time, or UTC when Windows will not say the offset.
@@ -422,88 +482,28 @@ impl App {
             cursor_moved: Cell::new(Instant::now()),
             cursor_hidden: Cell::new(false),
             state: RefCell::new(State {
-                settings,
-                signed_in: false,
-                route: Route::Home,
-                back: Vec::new(),
-                forward: Vec::new(),
-                page: Rc::new(Page::default()),
-                account: 0,
-                page_generation: 0,
-                page_edits: HashMap::new(),
-                restore_scroll: None,
-                more_paused: None,
-                queue,
-                queue_generation: 0,
-                playback: Playback::default(),
                 lyrics: now_playing::lyrics::Lyrics::load(),
-                sung_spans: HashMap::new(),
-                sung_fetching: HashMap::new(),
-                sung_local_checked: HashSet::new(),
-                suggest_generation: 0,
-                page_cache: HashMap::new(),
-                page_access_seq: 0,
-                page_stamp_seq: 0,
                 song_versions: settings::SongVersionsCache::load(),
-                song_versions_dirty: false,
-                song_versions_looking: HashMap::new(),
                 history: settings::History::load(),
                 episodes: settings::Episodes::load(),
-                history_shown: None,
-                played: state::Played::default(),
                 searches: settings::Searches::load(),
-                smart: playback::smart_shuffle::Smart::default(),
-                rating_generation: 0,
-                ratings: HashMap::new(),
-                saving: None,
-                song_library_generation: 0,
-                song_library: None,
-                artwork_accent: None,
-                scrobbler: account::scrobble::Scrobbler::load(),
                 downloads: Downloads::load(),
-                download_queue: VecDeque::new(),
-                downloading: None,
-                download_total: 0,
-                download_page: None,
-                removing_downloads: 0,
-                library: Vec::new(),
-                library_edits: HashSet::new(),
-                library_revision: 0,
-                library_generation: 0,
-                sleep: None,
-                replay_curves: Default::default(),
-                radar_reading: false,
-                replay: Default::default(),
-                replay_periods: Vec::new(),
-                home_chips: Vec::new(),
-                replay_story: None,
                 versions: settings::Versions::load(),
-                versions_dirty: false,
                 local_library: settings::LocalLibrary::load(),
                 local_matches: settings::local_matches::LocalMatches::load(),
-                page_selected: HashSet::new(),
-                page_select_anchor: None,
-                artists_revision: 0,
-                songs_revision: 0,
-                library_artists_ids: HashSet::new(),
-                library_artists_names: HashSet::new(),
-                library_artists_rev: None,
-                liked_artist_ids: HashSet::new(),
-                liked_artist_names: HashSet::new(),
-                liked_artists_rev: None,
-                section_scroll_rows: Vec::new(),
-                letter_index: Vec::new(),
-                dedup_pending: None,
                 segments: if sponsor_on {
                     SegmentMemory::load()
                 } else {
                     SegmentMemory::default()
                 },
-                sponsor: Default::default(),
+                ..State::new(settings, queue, account::scrobble::Scrobbler::load())
             }),
             rows: RefCell::default(),
             rows_route: RefCell::default(),
-            found: RefCell::default(),
+            find_rows: RefCell::default(),
+            find_query: RefCell::default(),
+            find_generation: Arc::new(AtomicU64::new(0)),
+            row_search: Arc::default(),
             library: Rc::new(VecModel::default()),
             queue_model: Rc::new(VecModel::default()),
             eq_gains: Rc::new(VecModel::from(vec![0.0; eq::BANDS.len()])),
@@ -609,14 +609,53 @@ impl App {
             history_import: RefCell::default(),
             dialogs: RefCell::default(),
             palette: RefCell::default(),
+            cast_browse: Cell::new(None),
+            cast_opening: Cell::new(None),
+            casting: RefCell::default(),
+            cast_link: RefCell::default(),
+            cast_devices: RefCell::default(),
+            channels: RefCell::default(),
+            channels_load: Cell::new(None),
+            account_avatars: RefCell::default(),
+            other_account_ids: RefCell::default(),
+            replay_range: RefCell::default(),
+            screen_awake: Cell::new(false),
+            rating_lock: Arc::new(tokio::sync::Mutex::new(())),
+            pending_restore: RefCell::new(None),
+            restore_generation: Cell::new(0),
+            exporting_playlist: Cell::new(false),
+            download_online_wait: Cell::new(None),
+            download_online_gen: Cell::new(0),
+            download_online_tries: Cell::new(0),
+            settings_focus_timer: Timer::default(),
+            settings_search_gen: Cell::new(0),
+            picker_filter_gen: Cell::new(0),
+            folder_filter_gen: Cell::new(0),
         });
         app.bind(ui);
+        // let the lyrics hub ask the UI thread to run a Turnstile pass check
+        let pass_ui = ui.as_weak();
+        api::lyrics::hub::set_checker(move || {
+            let _ = pass_ui.upgrade_in_event_loop(|ui| {
+                ui.invoke_player_event("check-lyrics-pass".into(), SharedString::new())
+            });
+        });
         app.attach_tray();
         app.apply_hotkeys();
         let languages: Vec<SharedString> = i18n::choices().into_iter().map(s).collect();
         ui.set_languages(ModelRc::new(VecModel::from(languages)));
         // As read at startup, which a change waits for.
         ui.set_language_shown(i18n::choice(&app.state.borrow().settings.language) as i32);
+        // highlight the configured start page on frame 0 so the sidebar never flashes Home
+        ui.set_nav_current(
+            app.state
+                .borrow()
+                .settings
+                .start_page
+                .route()
+                .nav_name()
+                .into(),
+        );
         app.apply_settings_to_ui(ui);
         let extras = ui.global::<crate::LyricsExtras>();
         let translation = app.state.borrow().settings.lyrics_translation;
@@ -710,6 +749,14 @@ impl App {
         Rc::clone(&self.rows.borrow())
     }
 
+    // returns the active filtered find model when searching, else the page's full rows
+    pub(super) fn displayed_rows(&self) -> Rc<VecModel<RowItem>> {
+        self.find_rows
+            .borrow()
+            .as_ref()
+            .map_or_else(|| self.rows(), Rc::clone)
+    }
+
     /// True while Battery Saver or a metered connection should suppress opportunistic prefetches.
     pub(super) fn skips_prefetch(&self) -> bool {
         self.saving_power.get() || crate::platform::network::metered()
@@ -780,8 +827,11 @@ impl App {
             clock.set_rate(0.0);
         }
         self.sync_mini();
-        self.wake_tick();
+        if playing && (!self.is_casting() || self.is_casting_playing()) {
+            self.wake_tick();
+        }
         self.sync_eq();
+        self.sync_keep_screen_on();
         self.arm_idle_trim();
     }
 
@@ -804,12 +854,16 @@ impl App {
         ui.set_window_title(caption);
     }
 
-    /// The playing row's bars move only while playing on screen and visible.
+    // runs the playing row's eq animation only while local playback is actively running on screen
     pub(super) fn sync_eq(&self) {
         let ui = self.ui();
-        let on = ui.global::<ApiGlobal>().get_is_playing()
-            && window::is_shown(&ui)
-            && !(ui.get_full_player() && !ui.get_queue_drawer());
+        let on = eq_timer_should_run(
+            self.is_casting(),
+            self.is_playing_now(),
+            window::is_shown(&ui),
+            ui.get_full_player(),
+            ui.get_queue_drawer(),
+        );
         if on != self.eq_timer.running() {
             if on {
                 self.eq_timer.restart();
@@ -1112,7 +1166,12 @@ impl App {
         // A stored cookie counts as signed in, so Home loads without waiting
         // for YouTube to confirm it.
         let signed_in = self.api.has_cookie();
-        self.state.borrow_mut().signed_in = signed_in;
+        let brand_channel = self.api.is_brand_channel();
+        {
+            let mut state = self.state.borrow_mut();
+            state.signed_in = signed_in;
+            state.brand_channel = brand_channel;
+        }
         self.ui().global::<ApiGlobal>().set_signed_in(signed_in);
         // Home, opened below, loads the account's picture, and the first
         // signed-in answer that comes back signed out has the cookie checked.
@@ -1120,8 +1179,7 @@ impl App {
         if signed_in {
             // Last run's playlists and picture show while fresh ones load.
             self.show_library(settings::load_library());
-            let photo = self.state.borrow().settings.account_photo.clone();
-            if let Some(url) = photo {
+            if let Some(url) = self.active_account_photo_url() {
                 self.show_account_photo(url);
             }
             self.load_library();
@@ -1134,7 +1192,11 @@ impl App {
         self.show_scrobbling();
         // Plays left over from a run that could not reach a service.
         self.send_scrobbles();
-        self.navigate(Route::Home, false);
+        let start_route = self.state.borrow().settings.start_page.route();
+        if should_refresh_account_on_start(signed_in, &start_route) {
+            self.refresh_account(false);
+        }
+        self.navigate(start_route, false);
         self.arm_idle_trim();
         // Once at startup, then again on their timers for a copy left running.
         let weak = Rc::downgrade(self);
@@ -1202,6 +1264,20 @@ impl App {
 
     fn shutdown(&self, undo_wait: Duration) {
         self.idle_trim_timer.stop();
+        self.settings_focus_timer.stop();
+        self.settings_search_gen
+            .set(self.settings_search_gen.get().wrapping_add(1));
+        self.restore_generation
+            .set(self.restore_generation.get().wrapping_add(1));
+        self.picker_filter_gen
+            .set(self.picker_filter_gen.get().wrapping_add(1));
+        self.folder_filter_gen
+            .set(self.folder_filter_gen.get().wrapping_add(1));
+        if self.screen_awake.replace(false) {
+            // always release the Win32 display wake lock before exiting
+            crate::platform::keep_screen_on(false);
+        }
+        self.disarm_downloads_online_wait();
         self.media_thumb_gen
             .set(self.media_thumb_gen.get().wrapping_add(1));
         self.media.borrow_mut().take();
@@ -1211,9 +1287,38 @@ impl App {
             crate::platform::hotkeys::unregister(tray.hwnd());
         }
         self.persist();
+        self.shutdown_cast();
         self.presence.shutdown();
         self.commit_undo_on_exit(undo_wait);
         crate::streams::evict_po_tokens();
         crate::streams::evict_solver();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn eq_timer_runs_only_for_active_local_playback_on_visible_screen() {
+        assert!(eq_timer_should_run(false, true, true, false, false));
+        assert!(eq_timer_should_run(false, true, true, true, true));
+        // stops while casting, buffering/paused/idle, hidden, or covered by full player without drawer
+        assert!(!eq_timer_should_run(true, true, true, false, false));
+        assert!(!eq_timer_should_run(false, false, true, false, false));
+        assert!(!eq_timer_should_run(false, true, false, false, false));
+        assert!(!eq_timer_should_run(false, true, true, true, false));
+    }
+
+    #[test]
+    fn start_refreshes_account_only_when_signed_in_off_home() {
+        assert!(!should_refresh_account_on_start(true, &Route::Home));
+        assert!(!should_refresh_account_on_start(false, &Route::Home));
+        assert!(!should_refresh_account_on_start(false, &Route::Library));
+        assert!(should_refresh_account_on_start(true, &Route::Explore));
+        assert!(should_refresh_account_on_start(true, &Route::Library));
+        assert!(should_refresh_account_on_start(true, &Route::History));
+        assert!(should_refresh_account_on_start(true, &Route::Downloads));
+        assert!(should_refresh_account_on_start(true, &Route::LocalFiles));
     }
 }

@@ -1,7 +1,7 @@
 import { Icons, Theme } from "theme.slint";
 import { Art } from "widgets/art.slint";
 import { Icon, IconButton, PlayButton } from "widgets/buttons.slint";
-import { Slider, Volume } from "widgets/slider.slint";
+import { Slider, Volume, WheelSettle } from "widgets/slider.slint";
 import { Spinner } from "widgets/spinner.slint";
 
 /// Its globals are its own, so Rust sets its `Theme` too.
@@ -34,7 +34,7 @@ export component MiniPlayer inherits Window {
     callback previous();
     callback skip-by(secs: float);
     callback seek(fraction: float);
-    callback set-volume(value: float);
+    callback set-volume(value: float, committed: bool);
     callback like();
     /// Back to the main window.
     callback expand();
@@ -42,9 +42,22 @@ export component MiniPlayer inherits Window {
     /// Starts moving the window with the pointer.
     callback drag();
 
-    property <float> shown-volume: root.muted ? 0 : root.volume;
-    // Over the cover, where the wheel sets the volume.
+    property <float> shown-volume: volume-wheel.wheeling ? volume-wheel.value : root.muted ? 0 : root.volume;
+    // over the cover, where the wheel sets the volume
     property <bool> over-art: touch.has-hover && touch.mouse-x >= cover.x && touch.mouse-x < cover.x + cover.width && touch.mouse-y >= cover.y && touch.mouse-y < cover.y + cover.height;
+
+    changed song => { progress-bar.cancel-wheel(); }
+    changed has-track => {
+        if !root.has-track {
+            progress-bar.cancel-wheel();
+        }
+    }
+
+    // coalesces wheel notches so Cast doesn't get flooded with volume frames
+    volume-wheel := WheelSettle {
+        settle: 200ms;
+        settled(v) => { root.set-volume(v, true); }
+    }
 
     touch := TouchArea {
         property <bool> dragged;
@@ -72,7 +85,13 @@ export component MiniPlayer inherits Window {
             if !root.over-art || ev.delta-y == 0 {
                 return reject;
             }
-            root.set-volume(root.shown-volume + (ev.delta-y > 0 ? Volume.step : -Volume.step));
+            let from = root.shown-volume;
+            let to = clamp(from + (ev.delta-y > 0 ? Volume.step : -Volume.step), 0, 1);
+            if to == from && !volume-wheel.wheeling {
+                return accept;
+            }
+            volume-wheel.push(to);
+            root.set-volume(to, false);
             accept
         }
     }
@@ -211,14 +230,15 @@ export component MiniPlayer inherits Window {
         }
     }
 
-    // Squeezed into the bottom padding, so the window keeps its height.
-    Slider {
+    // squeezed into the bottom padding so the window keeps its height
+    progress-bar := Slider {
         x: 12px;
         y: parent.height - self.height;
         width: parent.width - 24px;
         height: 15px;
         enabled: root.has-track;
         value: root.progress;
+        wheel-settle: 300ms;
         seek(f) => { root.seek(f); }
     }
 }

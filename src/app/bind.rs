@@ -4,18 +4,20 @@ use slint::ComponentHandle;
 
 use super::{App, library::replay::this_month};
 use crate::{
-    AboutTextState, Api as ApiGlobal, AppWindow, CommandPalette, ConfirmDedupState,
+    AboutTextState, Api as ApiGlobal, AppWindow, CastState, CommandPalette, ConfirmDedupState,
     CreditsDialogState, FolderDialogState, HistoryImport, LocalMatchState, LocalePicker,
-    LyricShare, LyricsExtras, PageFind, PageSelection, PlaylistImport, PlaylistPickerExtras,
-    ReplayExtras, ReplayStory, SelfTest, SettingsExtras, UploadBanner, VersionsDialogState,
-    WhatsNew,
+    LyricShare, LyricsExtras, LyricsSearchState, PageFind, PageSelection, PlaylistImport,
+    PlaylistPickerExtras, ReplayExtras, ReplayRange, ReplayStory, SelfTest, SettingsExtras,
+    StatsDialogState, UploadBanner, VersionsDialogState, WhatsNew,
     api::{Rating, ReplayPeriod, Route, Track, UploadList},
     audio::eq,
     audio_cache::AudioCache,
     http::ProxyChoice,
     platform::network,
     scrobbling::Service,
-    settings::{Accent, Look, MAX_LYRICS_OFFSET, Quality},
+    settings::{
+        Accent, KeepScreenOn, Look, MAX_LYRICS_OFFSET, Quality, SCROBBLE_PERCENTS, StartPage,
+    },
     sponsorblock::SegmentCategory,
 };
 
@@ -50,7 +52,8 @@ impl App {
             .seek_to_chapter(index as usize));
         on!(on_seek, |app, fraction| app.seek_fraction(fraction));
         on!(on_set_loop, |app, start, end| app.set_loop(start, end));
-        on!(on_set_volume, |app, volume| app.set_volume(volume));
+        on!(on_set_volume, |app, volume, committed| app
+            .set_volume(volume, committed));
         on!(on_toggle_mute, |app| app.toggle_mute());
         on!(on_toggle_shuffle, |app| app.toggle_shuffle());
         on!(on_cycle_repeat, |app| app.cycle_repeat());
@@ -81,6 +84,7 @@ impl App {
             app.load_cover();
             app.refresh_motion();
             app.sync_eq();
+            app.sync_keep_screen_on();
             let ui = app.ui();
             if ui.get_full_player() {
                 app.load_lyrics();
@@ -91,6 +95,7 @@ impl App {
                 app.show_cursor();
             }
         });
+        on!(on_lyrics_shown_changed, |app| app.sync_keep_screen_on());
         on!(on_queue_drawer_changed, |app| app.sync_eq());
         on!(on_lyric_clicked, |app, index| {
             let start = {
@@ -126,6 +131,7 @@ impl App {
                 app.navigate(Route::Album(id), true);
             }
         });
+        on!(on_open_stats, |app| app.open_stats());
         on!(on_sign_in, |app, cookie| app.sign_in(cookie.to_string()));
         on!(on_sign_in_browser, |app| app.sign_in_with_google());
         on!(on_sign_out, |app| app.sign_out());
@@ -312,6 +318,7 @@ impl App {
         });
         on!(extras.on_pick_source, |app, index| app
             .pick_lyrics_source(index));
+        on!(extras.on_open_search, |app| app.open_lyrics_search());
         on!(extras.on_set_offset, |app, tenths| app
             .set_lyrics_offset(tenths));
         let share = ui.global::<LyricShare>();
@@ -339,6 +346,16 @@ impl App {
         let replay_extras = ui.global::<ReplayExtras>();
         on!(replay_extras.on_open_import, |app| app
             .open_history_import());
+        let replay_range = ui.global::<ReplayRange>();
+        on!(replay_range.on_set_picking, |app, which| app
+            .set_replay_range_picking(which));
+        on!(replay_range.on_step_month, |app, delta| app
+            .step_replay_range_month(delta));
+        on!(replay_range.on_pick_day, |app, day| app
+            .pick_replay_range_day(day));
+        on!(replay_range.on_confirm, |app| app.confirm_replay_range());
+        on!(replay_range.on_close, |app| app.close_replay_range());
+        on!(replay_range.on_closed, |app| app.replay_range_closed());
         let history_import = ui.global::<HistoryImport>();
         on!(history_import.on_pick_files, |app| app.pick_history_files());
         on!(history_import.on_fetch_lastfm, |app, user| app
@@ -381,6 +398,8 @@ impl App {
                 },
             );
         });
+        on!(prefs.on_set_fill_censored_lyrics, |app, value| app
+            .set_fill_censored_lyrics(value));
         on!(prefs.on_set_explicit_filter, |app, index| app
             .set_explicit_filter(index));
         on!(prefs.on_set_crossfade_curve, |app, index| app
@@ -403,6 +422,44 @@ impl App {
         on!(prefs.on_show_launch_at_sign_in, |app| app.show_autostart());
         on!(prefs.on_set_launch_at_sign_in, |app, index| app
             .set_autostart(index));
+        on!(prefs.on_show_accounts, |app| app.show_accounts());
+        on!(prefs.on_hide_accounts, |app| app.hide_accounts());
+        on!(prefs.on_choose_channel, |app, index| app
+            .choose_channel(index as usize));
+        on!(prefs.on_switch_account, |app, index| app
+            .switch_account_at(index as usize));
+        on!(prefs.on_remove_account, |app, index| app
+            .remove_account_at(index as usize));
+        on!(prefs.on_set_avoid_queue_duplicates, |app, value| app
+            .update_settings(|s| s.avoid_queue_duplicates = value));
+        on!(prefs.on_set_tap_keeps_queue, |app, value| app
+            .update_settings(|s| s.tap_keeps_queue = value));
+        on!(prefs.on_set_start_page, |app, index| app.update_settings(
+            |s| s.start_page = StartPage::from_index(index)
+        ));
+        on!(prefs.on_set_keep_screen_on, |app, index| app
+            .update_settings(
+                |s| s.keep_screen_on = KeepScreenOn::from_index(index)
+            ));
+        on!(prefs.on_set_lastfm_love, |app, value| app
+            .update_settings(|s| s.lastfm_love = value));
+        on!(prefs.on_set_scrobble_percent, |app, index| {
+            if let Some(&percent) = SCROBBLE_PERCENTS.get(index as usize) {
+                app.update_settings(|s| s.scrobble_percent = percent);
+            }
+        });
+        on!(prefs.on_restore_listen_again, |app, index| app
+            .restore_listen_again_at(index as usize));
+        on!(prefs.on_confirm_restore_backup, |app| app
+            .confirm_restore_backup());
+        on!(prefs.on_cancel_restore_backup, |app| app
+            .cancel_restore_backup());
+        on!(prefs.on_search_settings, |app, query| app
+            .search_settings(&query));
+        on!(prefs.on_pick_setting, |app, id, tab| app
+            .pick_setting(&id, tab));
+        on!(prefs.on_clear_settings_search, |app| app
+            .clear_settings_search());
         let locale = ui.global::<LocalePicker>();
         on!(locale.on_search, |app, query| app.search_locale(&query));
         on!(locale.on_pick, |app, code| app.pick_locale(&code));
@@ -434,6 +491,7 @@ impl App {
         on!(on_list_output_devices, |app| app.list_output_devices());
         on!(on_settings_opened, |app| {
             app.show_blocked();
+            app.reset_backup_ticks();
             // Settings opened, whose Premium status the tick keeps.
             app.wake_tick();
         });
@@ -497,9 +555,11 @@ impl App {
                         app.previous();
                     }
                 }
-                // The overlay works in clock time.
-                "seek-by" => app.seek_to(app.position() + value as f64 * app.speed()),
-                "seek-to" => app.seek_to(value as f64 * app.speed()),
+                // The overlay works in clock time, which a Cast receiver plays at 1x.
+                "seek-by" => {
+                    app.seek_to(app.position() + f64::from(value) * app.effective_speed())
+                }
+                "seek-to" => app.seek_to(f64::from(value) * app.effective_speed()),
                 _ => {}
             }
         );
@@ -530,18 +590,15 @@ impl App {
             .scroll_letter_at(fraction));
         on!(api.on_retry_chapters, |app| app.retry_chapters());
         on!(api.on_row_art, |app, row| app
-            .on_row_art(App::load_row_art, app.page_row(row)));
+            .on_row_art(App::load_row_art, row));
         on!(api.on_queue_art, |app, row| app
             .on_row_art(App::load_queue_art, row));
         on!(api.on_related_art, |app, row| app
             .on_row_art(App::load_related_art, row));
         on!(api.on_related_song, |app, row| app
             .play_related(row as usize));
-        on!(api.on_grid_lines, |app, row, first, end| app.on_grid_lines(
-            app.page_row(row),
-            first,
-            end
-        ));
+        on!(api.on_grid_lines, |app, row, first, end| app
+            .on_grid_lines(row, first, end));
         on!(api.on_play_track, |app, section, index| app
             .play_from_section(section as usize, index as usize));
         on!(api.on_hover_track, |app, section, index, on| app
@@ -627,6 +684,8 @@ impl App {
             .create_picker_playlist(name.to_string()));
         on!(picker.on_save, |app| app.save_multi_playlist_picks());
         on!(picker.on_close, |app| app.close_playlist_picker());
+        on!(picker.on_filter_changed, |app, query| app
+            .filter_playlist_picker(&query));
 
         let credits = ui.global::<CreditsDialogState>();
         on!(credits.on_close, |app| app.close_credits());
@@ -678,11 +737,29 @@ impl App {
         on!(dedup.on_confirm, |app| app.confirm_dedup());
         on!(dedup.on_close, |app| app.close_dedup());
 
+        let stats = ui.global::<StatsDialogState>();
+        on!(stats.on_copy, |app| app.copy_stats());
+        on!(stats.on_close, |app| app.close_stats());
+        on!(stats.on_closed, |app| app.stats_closed());
+
+        let lyrics_search = ui.global::<LyricsSearchState>();
+        on!(lyrics_search.on_search, |app| app.run_lyrics_search());
+        on!(lyrics_search.on_pick, |app, index| app
+            .pick_lyrics_search(index as usize));
+        on!(lyrics_search.on_close, |app| app.close_lyrics_search());
+        on!(lyrics_search.on_closed, |app| app.lyrics_search_closed());
+
         let palette = ui.global::<CommandPalette>();
         on!(palette.on_show, |app| app.show_palette());
         on!(palette.on_edited, |app, text| app.palette_edited(&text));
         on!(palette.on_used, |app, item| app.palette_used(&item));
         on!(palette.on_closed, |app| app.palette_closed());
+
+        let cast = ui.global::<CastState>();
+        on!(cast.on_open_picker, |app| app.open_cast_picker());
+        on!(cast.on_close_picker, |app| app.close_cast_picker());
+        on!(cast.on_pick_device, |app, id| app.pick_cast_device(&id));
+        on!(cast.on_stop_casting, |app| app.stop_casting());
     }
 
     /// The sidebar's and palette's pages and actions, by name.

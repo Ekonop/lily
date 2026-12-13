@@ -10,6 +10,38 @@ export global Volume {
     }
 }
 
+/// Holds the latest wheel value and reports it once the wheel has rested for `settle`.
+export component WheelSettle {
+    in property <duration> settle;
+    out property <bool> wheeling;
+    out property <float> value;
+    property <duration> at;
+    callback settled(float);
+
+    public function cancel() {
+        root.wheeling = false;
+        timer.running = false;
+    }
+
+    public function push(to: float) {
+        root.value = to;
+        root.wheeling = true;
+        root.at = animation-tick() + root.settle;
+        timer.running = true;
+    }
+
+    timer := Timer {
+        interval: 100ms;
+        running: false;
+        triggered => {
+            if animation-tick() >= root.at {
+                root.cancel();
+                root.settled(root.value);
+            }
+        }
+    }
+}
+
 /// `changed` fires while dragging, `seek` on release.
 export component Slider {
     in property <float> value;
@@ -33,19 +65,15 @@ export component Slider {
     callback menu(float, length, length);
     property <bool> dragging;
     property <float> drag-value;
-    property <bool> wheeling;
-    property <float> wheel-value;
-    property <duration> wheel-at;
     /// Dragged or wheeled to, before it seeks.
-    out property <bool> pending: root.dragging || root.wheeling;
-    out property <float> shown: root.dragging ? root.drag-value : root.wheeling ? root.wheel-value : clamp(root.value, 0, 1);
+    out property <bool> pending: root.dragging || wheel.wheeling;
+    out property <float> shown: root.dragging ? root.drag-value : wheel.wheeling ? wheel.value : clamp(root.value, 0, 1);
     property <bool> hot: (touch.has-hover || root.dragging) && root.enabled;
     height: 16px;
 
     /// Drops a wheel seek still waiting, as when the track changes under it.
     public function cancel-wheel() {
-        root.wheeling = false;
-        wheel-timer.running = false;
+        wheel.cancel();
     }
 
     Rectangle {
@@ -115,15 +143,9 @@ export component Slider {
         animate opacity { duration: Theme.fast; }
     }
 
-    wheel-timer := Timer {
-        interval: 100ms;
-        running: false;
-        triggered => {
-            if animation-tick() >= root.wheel-at {
-                root.cancel-wheel();
-                root.seek(root.wheel-value);
-            }
-        }
+    wheel := WheelSettle {
+        settle: root.wheel-settle;
+        settled(v) => { root.seek(v); }
     }
 
     touch := TouchArea {
@@ -135,6 +157,9 @@ export component Slider {
                 root.dragging = true;
                 root.drag-value = clamp(self.mouse-x / self.width, 0, 1);
                 root.changed(root.drag-value);
+            } else if ev.kind == PointerEventKind.cancel {
+                // a drag taken away was never let go, so it seeks nowhere
+                root.dragging = false;
             } else if ev.button == PointerEventButton.left && ev.kind == PointerEventKind.up && root.dragging {
                 root.dragging = false;
                 root.seek(root.drag-value);
@@ -155,14 +180,12 @@ export component Slider {
             let from = root.shown;
             // Forward never passes the ceiling, nor pulls back from beyond it.
             let to = ev.delta-y > 0 ? max(from, min(from + root.wheel-step, root.wheel-max)) : max(0, from - root.wheel-step);
-            if to == from && !root.wheeling {
+            if to == from && !wheel.wheeling {
                 return accept;
             }
             if root.wheel-settle > 0 {
-                root.wheel-value = to;
-                root.wheeling = true;
-                root.wheel-at = animation-tick() + root.wheel-settle;
-                wheel-timer.running = true;
+                wheel.push(to);
+                root.changed(to);
             } else {
                 root.seek(to);
             }

@@ -9,6 +9,12 @@ export struct TrackItem {
     has-artist: bool,
     has-album: bool,
     downloaded: bool,
+    // true when downloading this song failed, driving retry and remove actions
+    download-failed: bool,
+    // short reason shown in Downloads when downloading this song failed, empty elsewhere
+    download-error: string,
+    // cached offline for playback rather than explicitly downloaded
+    saved-cache: bool,
     /// A file on this PC, which YouTube's actions don't apply to.
     local: bool,
     /// A podcast episode: its show in place of an artist, its date of an album.
@@ -40,7 +46,7 @@ export struct CardItem {
     icon: string,
 }
 
-export enum RowKind { greeting, header, title, columns, track, carousel, grid, chips, tiles, top, songs, replay-stats, nav-chips, card-list, empty-note }
+export enum RowKind { greeting, header, title, columns, track, carousel, grid, chips, tiles, top, songs, replay-stats, nav-chips, card-list, empty-note, artist-replay }
 
 /// One row of the virtualised page list.
 export struct RowItem {
@@ -60,12 +66,16 @@ export struct RowItem {
     compact-grid: bool,
     /// Library Playlists section title shows folder/import buttons beside +.
     action-bar: bool,
+    // failed downloads section header offers a retry all button
+    retry-downloads: bool,
     // track rows and their column header
     track: TrackItem,
     numbered: bool,
     show-album: bool,
     // card rows
     cards: [CardItem],
+    // lets home listen again cards offer removing themselves from the shelf
+    can-hide: bool,
     // Holds art only near the visible range for grids, lists, carousels, and song shelves.
     lazy-art: bool,
     /// A song shelf's songs, in columns that scroll sideways.
@@ -309,8 +319,11 @@ export global PlaylistPickerExtras {
     in property <bool> dirty;
     in property <bool> creating;
     in property <bool> local;
+    in-out property <string> filter;
+    in property <int> total-count;
     callback toggle(index: int);
     callback create(name: string);
+    callback filter-changed(query: string);
     callback save();
     callback close();
 }
@@ -423,4 +436,58 @@ export global ConfirmDedupState {
 export global PageJump {
     in-out property <int> seq;
     in-out property <length> target-y;
+}
+
+// one label/value row for the stats for nerds dialog
+export struct StatRow {
+    name: string,
+    value: string,
+}
+
+export global StatsDialogState {
+    in-out property <bool> open;
+    in property <[StatRow]> rows;
+    callback copy();
+    callback close();
+    callback closed();
+}
+
+// one match shown in the manual lyrics search dialog
+export struct LyricsSearchChoice {
+    title: string,
+    artist: string,
+    detail: string,
+}
+
+export global LyricsSearchState {
+    in-out property <bool> open;
+    in property <bool> loading;
+    in property <bool> searched;
+    in-out property <string> title;
+    in-out property <string> artist;
+    in property <string> error;
+    in property <[LyricsSearchChoice]> results;
+    callback search();
+    callback pick(index: int);
+    callback close();
+    callback closed();
+}
+
+// one Cast receiver shown in the picker
+export struct CastDeviceItem {
+    id: string,
+    name: string,
+    active: bool,
+}
+
+export global CastState {
+    in-out property <bool> open;
+    in property <bool> active;
+    in property <bool> connected;
+    in property <string> device-name;
+    in property <[CastDeviceItem]> devices;
+    callback open-picker();
+    callback close-picker();
+    callback pick-device(id: string);
+    callback stop-casting();
 }

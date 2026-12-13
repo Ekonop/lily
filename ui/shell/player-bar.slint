@@ -1,5 +1,5 @@
 import { Icons, Theme } from "../theme.slint";
-import { Api } from "../types.slint";
+import { Api, CastState } from "../types.slint";
 import { Art } from "../widgets/art.slint";
 import { IconButton, PlayButton } from "../widgets/buttons.slint";
 import { LibraryEntry, MenuDivider, MenuEntry, PopupMenu } from "../widgets/menu.slint";
@@ -51,7 +51,7 @@ export component PlayerBar inherits Rectangle {
     callback previous();
     callback skip-by(secs: float);
     callback seek(fraction: float);
-    callback set-volume(value: float);
+    callback set-volume(value: float, committed: bool);
     callback toggle-mute();
     callback toggle-shuffle();
     callback cycle-repeat();
@@ -60,8 +60,10 @@ export component PlayerBar inherits Rectangle {
     callback open-panel(tab: int);
     callback toggle-mini-player();
     callback set-sleep(minutes: int);
+    callback custom-sleep();
     callback set-show-speed(index: int);
     callback set-loop(start: float, end: float);
+    callback open-stats();
 
     pure function fmt(secs: float) -> string {
         if secs < 0 {
@@ -89,7 +91,7 @@ export component PlayerBar inherits Rectangle {
     property <Point> menu-at;
     // Too narrow for the centre to clear everything on the right, so the
     // quality badge goes and the volume slider shortens.
-    property <bool> narrow: root.width < 1270px;
+    property <bool> narrow: root.width < 1302px;
 
     property <string> block-label;
     property <string> song-block-label;
@@ -247,11 +249,16 @@ export component PlayerBar inherits Rectangle {
         x: sleep-button.absolute-position.x - root.absolute-position.x + sleep-button.width - self.width;
         y: -self.height - 4px;
         if root.sleep-minutes != 0: MenuEntry {
+            // show hours once an hour or more is left so long timers stay readable
             text: root.sleep-minutes == -1
                 ? @tr("Turn off (end of song)")
                 : root.sleep-minutes < -1
                     ? @tr("Turn off ({n} song left)" | "Turn off ({n} songs left)" % -root.sleep-minutes)
-                    : @tr("Turn off ({} min left)", root.sleep-minutes);
+                    : root.sleep-minutes < 60
+                        ? @tr("Turn off ({} min left)", root.sleep-minutes)
+                        : mod(root.sleep-minutes, 60) == 0
+                            ? @tr("Turn off ({} hr left)", floor(root.sleep-minutes / 60))
+                            : @tr("Turn off ({} hr {} min left)", floor(root.sleep-minutes / 60), mod(root.sleep-minutes, 60));
             icon: Icons.close;
             activated => { root.set-sleep(0); }
         }
@@ -259,6 +266,10 @@ export component PlayerBar inherits Rectangle {
         for minutes in [5, 15, 30, 45, 60, 90]: MenuEntry {
             text: @tr("{n} minute" | "{n} minutes" % minutes);
             activated => { root.set-sleep(minutes); }
+        }
+        MenuEntry {
+            text: @tr("Custom\u{2026}");
+            activated => { root.custom-sleep(); }
         }
         MenuDivider { }
         MenuEntry {
@@ -277,7 +288,7 @@ export component PlayerBar inherits Rectangle {
 
     TouchArea {
         x: 8px;
-        width: parent.width * 0.3;
+        width: max(0px, min(parent.width * 0.3, transport.x - 24px));
         pointer-event(ev) => {
             if ev.button == PointerEventButton.right && ev.kind == PointerEventKind.up {
                 root.open-menu(self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
@@ -357,10 +368,10 @@ export component PlayerBar inherits Rectangle {
         }
     }
 
-    VerticalLayout {
-        x: (parent.width - self.width) / 2;
-        // Narrows to clear the buttons on the right, down to what its controls need.
-        width: max(280px, min(640px, parent.width * 0.4, 2 * extras.x - parent.width - 32px));
+    transport := VerticalLayout {
+        // shifts left of extras when needed so the seek bar never hits the right controls
+        width: min(max(280px, min(640px, parent.width * 0.4, 2 * extras.x - parent.width - 32px)), max(240px, extras.x - 244px));
+        x: min((parent.width - self.width) / 2, extras.x - self.width - 16px);
         alignment: center;
         spacing: 4px;
         HorizontalLayout {
@@ -497,7 +508,7 @@ export component PlayerBar inherits Rectangle {
     extras := HorizontalLayout {
         x: parent.width - self.width - 8px;
         width: self.preferred-width;
-        spacing: 4px;
+        spacing: root.narrow ? 2px : 4px;
         cross-axis-alignment: center;
         if root.np-quality != "" && !root.narrow: Rectangle {
             width: badge.preferred-width;
@@ -505,9 +516,13 @@ export component PlayerBar inherits Rectangle {
             border-radius: 4px;
             border-width: 1px;
             border-color: root.np-premium ? Theme.accent : Theme.ink.with-alpha(0.19);
+            background: badge-ta.has-hover ? Theme.ink.with-alpha(0.06) : transparent;
+            animate background { duration: Theme.fast; }
             clip: true;
-            accessible-role: text;
+            accessible-role: button;
             accessible-label: root.np-premium ? @tr("Premium, {}", root.np-quality) : root.np-quality;
+            accessible-description: @tr("Shows stats for nerds");
+            accessible-action-default => { root.open-stats(); }
             badge := HorizontalLayout {
                 if root.np-premium: Rectangle {
                     width: tag.preferred-width + 12px;
@@ -533,8 +548,12 @@ export component PlayerBar inherits Rectangle {
                     }
                 }
             }
+            badge-ta := TouchArea {
+                mouse-cursor: pointer;
+                clicked => { root.open-stats(); }
+            }
         }
-        Rectangle {
+        if root.np-quality != "" && !root.narrow: Rectangle {
             width: 4px;
         }
 
@@ -555,6 +574,21 @@ export component PlayerBar inherits Rectangle {
         }
 
         MinorButton {
+            icon: CastState.connected ? Icons.cast-connected : Icons.cast;
+            active: CastState.active;
+            accessible-label: @tr("Cast");
+            accessible-value: CastState.active ? CastState.device-name : @tr("Off");
+            // a screen reader can still press this under the picker's backdrop
+            clicked => {
+                if CastState.open {
+                    CastState.close-picker();
+                } else {
+                    CastState.open-picker();
+                }
+            }
+        }
+
+        MinorButton {
             icon: Icons.mini-player;
             active: root.mini-open;
             accessible-label: @tr("Mini player");
@@ -568,7 +602,7 @@ export component PlayerBar inherits Rectangle {
         }
 
         Rectangle {
-            width: 8px;
+            width: root.narrow ? 4px : 8px;
         }
 
         IconButton {
@@ -592,18 +626,22 @@ export component PlayerBar inherits Rectangle {
         IconButton {
             icon: Volume.icon(root.muted ? 0 : root.volume);
             accessible-label: root.muted ? @tr("Unmute") : @tr("Mute");
-            clicked => { root.toggle-mute(); }
+            clicked => {
+                volume-slider.cancel-wheel();
+                root.toggle-mute();
+            }
         }
 
-        Slider {
+        volume-slider := Slider {
             width: root.narrow ? 60px : 100px;
             value: root.muted ? 0 : root.volume;
-            changed(v) => { root.set-volume(v); }
-            seek(v) => { root.set-volume(v); }
+            wheel-settle: 200ms;
+            changed(v) => { root.set-volume(v, false); }
+            seek(v) => { root.set-volume(v, true); }
         }
 
         Rectangle {
-            width: 8px;
+            width: root.narrow ? 4px : 8px;
         }
     }
 }

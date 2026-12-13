@@ -11,6 +11,8 @@ use crate::{app::App, i18n::tr};
 
 /// What the player bar sends for "End of song"; `-n` is `n` songs, 0 is off.
 const END_OF_SONG: i32 = -1;
+/// The longest custom timer, 12 hours.
+const MAX_SLEEP_MINUTES: i32 = 12 * 60;
 
 fn paused() -> &'static str {
     tr!("Paused by the sleep timer")
@@ -26,6 +28,7 @@ pub(in crate::app) enum Sleep {
 
 impl App {
     pub(in crate::app) fn set_sleep(self: &Rc<Self>, minutes: i32) {
+        let minutes = minutes.min(MAX_SLEEP_MINUTES);
         let sleep = sleep_from_code(minutes, Instant::now());
         let was_end = {
             let mut state = self.state.borrow_mut();
@@ -43,7 +46,12 @@ impl App {
         });
         match sleep {
             // Let the song end rather than run on.
-            Some(Sleep::EndOfSong) => self.unqueue_next(),
+            Some(Sleep::EndOfSong) => {
+                self.unqueue_next();
+                if self.is_casting() {
+                    self.cast_sync();
+                }
+            }
             Some(Sleep::At(_)) => self.check_sleep(),
             Some(Sleep::Songs(_)) | None => {}
         }
@@ -51,6 +59,14 @@ impl App {
             self.prefetch_next();
         }
         self.show_sleep(if sleep.is_some() { minutes } else { 0 });
+    }
+
+    // user transport or pick mid-fade means they're awake, so drop the timer and lift the fade
+    pub(in crate::app) fn wake_from_sleep_fade(self: &Rc<Self>) {
+        let sleep = self.state.borrow().sleep;
+        if is_sleep_fading(sleep, Instant::now()) {
+            self.set_sleep(0);
+        }
     }
 
     /// Shows the minutes left and wakes again as they change, pausing once due.
@@ -68,7 +84,7 @@ impl App {
         }
         // A song stopped offline stays stopped.
         self.forget_carry_on();
-        if !self.player.is_paused() && !self.stopped() {
+        if !self.is_paused() && !self.stopped() {
             self.set_paused(true);
             self.toast(paused());
         }
@@ -88,8 +104,11 @@ impl App {
         };
         match next {
             Some(Sleep::EndOfSong) => {
-                // Stop gapless from carrying past the last song.
+                // stop gapless and Cast lookahead from carrying past the last song
                 self.unqueue_next();
+                if self.is_casting() {
+                    self.cast_sync();
+                }
                 self.show_sleep(END_OF_SONG);
             }
             Some(Sleep::Songs(n)) => self.show_sleep(-(n as i32)),
@@ -109,22 +128,24 @@ impl App {
         if self.state.borrow().sleep != Some(Sleep::EndOfSong) {
             return false;
         }
-        // Stop first so clearing `EndOfSong` does not trigger `prefetch_next`.
-        self.stop();
+        // stop first so clearing EndOfSong won't trigger prefetch_next; Cast stays connected
+        self.teardown_playback(super::transport::CastStopMode::ParkIdle);
         self.set_sleep(0);
         let next = self.state.borrow_mut().queue.advance(false).cloned();
+        let position = next.as_ref().map_or(0.0, |track| {
+            let mut state = self.state.borrow_mut();
+            state.playback.duration = track.seconds();
+            state.resume_place();
+            drop(state);
+            self.resume_position()
+        });
+        self.cast_park_idle(position);
         if let Some(track) = next {
-            {
-                let mut state = self.state.borrow_mut();
-                state.playback.duration = track.seconds();
-                state.resume_place();
-            }
-            let position = self.resume_position();
             self.apply_speed();
-            self.present(&track, position);
-            self.show_playing(false);
+            self.present_as(&track, position, false);
             // Unknown until it plays.
             let ui = self.ui();
+            ui.set_np_loading(false);
             ui.set_np_quality(SharedString::new());
             ui.set_np_premium(false);
             self.report_playback_at(position);
@@ -147,6 +168,13 @@ fn sleep_from_code(code: i32, now: Instant) -> Option<Sleep> {
         1.. => Some(Sleep::At(now + Duration::from_mins(code as u64))),
         0 => None,
     }
+}
+
+fn is_sleep_fading(sleep: Option<Sleep>, now: Instant) -> bool {
+    matches!(
+        sleep,
+        Some(Sleep::At(at)) if at.saturating_duration_since(now) < crate::audio::SLEEP_FADE
+    )
 }
 
 /// Steps a song-count timer down; at 1 it falls through to `EndOfSong`.
@@ -220,5 +248,22 @@ mod tests {
         let at = Some(Sleep::At(Instant::now()));
         assert_eq!(count_down_song(at), at);
         assert_eq!(count_down_song(None), None);
+    }
+
+    #[test]
+    fn detects_sleep_fade_window() {
+        let now = Instant::now();
+        let secs = Duration::from_secs;
+        assert!(!is_sleep_fading(Some(Sleep::At(now + secs(31))), now));
+        assert!(!is_sleep_fading(Some(Sleep::At(now + secs(30))), now));
+        assert!(is_sleep_fading(
+            Some(Sleep::At(now + Duration::from_millis(29_900))),
+            now
+        ));
+        assert!(is_sleep_fading(Some(Sleep::At(now)), now));
+        assert!(is_sleep_fading(Some(Sleep::At(now)), now + secs(1)));
+        assert!(!is_sleep_fading(Some(Sleep::EndOfSong), now));
+        assert!(!is_sleep_fading(Some(Sleep::Songs(2)), now));
+        assert!(!is_sleep_fading(None, now));
     }
 }
