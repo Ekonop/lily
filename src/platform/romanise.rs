@@ -297,6 +297,27 @@ impl Drop for Transliterator {
     }
 }
 
+/// Whether `text` holds a letter outside Latin, the only text Any-Latin changes,
+/// so callers can skip ICU, and stay on the UI thread, for everything else.
+pub fn needs_latin(text: &str) -> bool {
+    text.chars()
+        .any(|c| u32::from(c) >= 0x250 && c.is_alphabetic())
+}
+
+thread_local! {
+    /// Opening Any-Latin is slow, so each worker keeps one until it exits.
+    static LATIN: Option<Transliterator> =
+        icu().and_then(|icu| Transliterator::new(icu, "Any-Latin"));
+}
+
+/// `text` in Latin letters, or `None` where it has nothing to change or ICU is missing.
+pub fn to_latin(text: &str) -> Option<String> {
+    if !needs_latin(text) {
+        return None;
+    }
+    LATIN.with(|latin| latin.as_ref()?.apply(text))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -389,5 +410,20 @@ mod tests {
             ["Hey! yama to kawa, ok", ""].contains(&japanese[0].as_str()),
             "{japanese:?}"
         );
+    }
+
+    #[test]
+    fn to_latin_skips_latin_and_reads_other_scripts() {
+        for text in ["", "Walking home 123", "Beyoncé Ærøskøbing", "♪ 123"] {
+            assert!(!needs_latin(text), "{text}");
+            assert_eq!(to_latin(text), None, "{text}");
+        }
+        if icu().is_none() {
+            return;
+        }
+        let fold = crate::api::lyrics::matching::folded_plain;
+        assert_eq!(fold(&to_latin("Земфира").unwrap()), "zemfira");
+        assert_eq!(fold(&to_latin("アド").unwrap()), "ado");
+        assert_eq!(fold(&to_latin("愛").unwrap()), "ai");
     }
 }

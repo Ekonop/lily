@@ -2,11 +2,12 @@ import { ScrollView } from "std-widgets.slint";
 import { LyricsExtras } from "../panel/lyrics.slint";
 import { Icons, Theme } from "../theme.slint";
 import { AccentChoice, Api } from "../types.slint";
-import { IconButton, PillButton, PillGroup } from "../widgets/buttons.slint";
+import { AccountAvatar } from "../widgets/art.slint";
+import { Icon, IconButton, PillButton, PillGroup } from "../widgets/buttons.slint";
 import { ListView } from "../widgets/list.slint";
-import { MenuEntry, PopupMenu } from "../widgets/menu.slint";
+import { MenuDivider, MenuEntry, PopupMenu } from "../widgets/menu.slint";
 import { Toggle } from "../widgets/toggle.slint";
-import { ConfirmDialog, Dialog, SectionHeading, SettingRow, SliderRow, ToggleRow } from "dialog.slint";
+import { ConfirmDialog, Dialog, SectionHeading, SettingRow, SettingsFocus, SliderRow, ToggleRow } from "dialog.slint";
 
 /// One blocked song listed under Settings > Library > Blocking.
 export struct BlockedSongItem {
@@ -28,6 +29,26 @@ export struct HotkeyRow {
 export struct CacheItem {
     name: string,
     size: string,
+}
+
+// another signed-in Google account shown under Settings > Account
+export struct OtherAccountItem {
+    name: string,
+    photo: image,
+}
+
+// one matching setting shown while searching inside Settings
+export struct SettingSearchResult {
+    id: string,
+    title: string,
+    place: string,
+    tab: int,
+}
+
+// one card hidden from Home's Listen again shelf
+export struct HiddenCardItem {
+    title: string,
+    subtitle: string,
 }
 
 /// Settings fields and callbacks added alongside the base `AppWindow` properties.
@@ -82,6 +103,33 @@ export global SettingsExtras {
     in property <string> proxy-address;
     /// Windows' proxy, none, or the user's own.
     in property <int> proxy-mode;
+    // custom proxy pill picked before an address has been submitted
+    in-out property <bool> proxy-custom;
+    in property <bool> fill-censored-lyrics: true;
+    in property <string> active-account-name;
+    in property <image> active-account-photo;
+    in property <bool> on-brand-channel;
+    in property <[string]> channel-names;
+    in property <int> channel-current: -1;
+    in property <[OtherAccountItem]> other-accounts;
+    in property <bool> avoid-queue-duplicates;
+    in property <bool> tap-keeps-queue;
+    in property <int> start-page;
+    in property <int> keep-screen-on;
+    in property <bool> lastfm-love;
+    in property <int> scrobble-percent;
+    in property <[HiddenCardItem]> hidden-listen-again;
+    in-out property <bool> backup-locals;
+    in-out property <bool> backup-replay;
+    in-out property <bool> backup-lyrics;
+    in-out property <bool> backup-versions;
+    in-out property <bool> backup-episodes;
+    in-out property <bool> restore-backup-open;
+    in-out property <string> restore-backup-message;
+    in-out property <string> search-query;
+    in property <[SettingSearchResult]> search-results;
+    in property <bool> search-pending;
+    in-out property <int> search-focus-seq;
 
     callback install-beat-model();
     callback cancel-beat-model-install();
@@ -120,6 +168,82 @@ export global SettingsExtras {
     callback set-proxy(address: string) -> string;
     /// Saves Windows' proxy (0) or none (1), answering any failure.
     callback set-proxy-mode(mode: int) -> string;
+    callback set-fill-censored-lyrics(value: bool);
+    callback show-accounts();
+    callback hide-accounts();
+    callback choose-channel(index: int);
+    callback switch-account(index: int);
+    callback remove-account(index: int);
+    callback set-avoid-queue-duplicates(value: bool);
+    callback set-tap-keeps-queue(value: bool);
+    callback set-start-page(index: int);
+    callback set-keep-screen-on(index: int);
+    callback set-lastfm-love(value: bool);
+    callback set-scrobble-percent(index: int);
+    callback restore-listen-again(index: int);
+    callback confirm-restore-backup();
+    callback cancel-restore-backup();
+    callback search-settings(query: string);
+    callback pick-setting(id: string, tab: int);
+    callback clear-settings-search();
+}
+
+component BackupMenuButton inherits Rectangle {
+    callback back-up-settings();
+    width: backup-button.preferred-width;
+    // multi-tick popup stays open while toggling categories before running Back up
+    backup-menu := PopupMenu {
+        width: 280px;
+        x: backup-button.width - self.width;
+        y: backup-button.y + backup-button.height + 4px;
+        close-policy: PopupClosePolicy.close-on-click-outside;
+        MenuEntry {
+            text: @tr("Playlists on this PC");
+            icon: SettingsExtras.backup-locals ? Icons.check : "";
+            active: SettingsExtras.backup-locals;
+            activated => { SettingsExtras.backup-locals = !SettingsExtras.backup-locals; }
+        }
+        MenuEntry {
+            text: @tr("Replay stats");
+            icon: SettingsExtras.backup-replay ? Icons.check : "";
+            active: SettingsExtras.backup-replay;
+            activated => { SettingsExtras.backup-replay = !SettingsExtras.backup-replay; }
+        }
+        MenuEntry {
+            text: @tr("Lyrics picked by hand");
+            icon: SettingsExtras.backup-lyrics ? Icons.check : "";
+            active: SettingsExtras.backup-lyrics;
+            activated => { SettingsExtras.backup-lyrics = !SettingsExtras.backup-lyrics; }
+        }
+        MenuEntry {
+            text: @tr("Versions picked by hand");
+            icon: SettingsExtras.backup-versions ? Icons.check : "";
+            active: SettingsExtras.backup-versions;
+            activated => { SettingsExtras.backup-versions = !SettingsExtras.backup-versions; }
+        }
+        MenuEntry {
+            text: @tr("Where episodes were left");
+            icon: SettingsExtras.backup-episodes ? Icons.check : "";
+            active: SettingsExtras.backup-episodes;
+            activated => { SettingsExtras.backup-episodes = !SettingsExtras.backup-episodes; }
+        }
+        MenuDivider { }
+        MenuEntry {
+            text: @tr("Back up");
+            icon: Icons.download;
+            activated => {
+                backup-menu.close();
+                root.back-up-settings();
+            }
+        }
+    }
+
+    backup-button := PillButton {
+        y: (parent.height - self.height) / 2;
+        text: @tr("Back up");
+        small: true;
+        clicked => { backup-menu.show(); }
+    }
 }
 
 component Swatch inherits Rectangle {
@@ -156,14 +280,19 @@ component ChoiceButton {
     in property <[string]> choices;
     in property <int> current;
     in property <length> menu-width: 240px;
+    in property <length> max-button-width: 0px;
     callback opening();
     callback picked(index: int);
-    width: button.min-width;
+    width: root.max-button-width > 0px ? min(button.min-width, root.max-button-width) : button.min-width;
+    min-height: 32px;
+    // What a screen reader says; the pill inside carries the role.
+    in property <string> label: root.text;
 
     button := PillButton {
         y: (parent.height - self.height) / 2;
         text: root.text;
         small: true;
+        accessible-label: root.label;
         clicked => {
             root.opening();
             menu.show();
@@ -178,6 +307,7 @@ component ChoiceButton {
             text: name;
             icon: i == root.current ? Icons.check : "";
             active: i == root.current;
+            checkable: true;
             activated => { root.picked(i); }
         }
     }
@@ -356,6 +486,46 @@ component BlockedArtistList {
     }
 }
 
+// two-line settings list row with a trailing pill button
+component TwoLineActionRow inherits HorizontalLayout {
+    in property <string> title;
+    in property <string> subtitle;
+    in property <string> action-text;
+    in property <string> action-label;
+    callback acted();
+
+    padding-right: 14px;
+    spacing: 12px;
+
+    VerticalLayout {
+        horizontal-stretch: 1;
+        min-width: 0px;
+        alignment: center;
+        spacing: 1px;
+        Text {
+            text: root.title;
+            overflow: elide;
+            font-size: 13px;
+            font-weight: 600;
+            color: Theme.text;
+        }
+        if root.subtitle != "": Text {
+            text: root.subtitle;
+            overflow: elide;
+            font-size: 12px;
+            color: Theme.text-secondary;
+        }
+    }
+
+    PillButton {
+        y: (parent.height - self.height) / 2;
+        text: root.action-text;
+        small: true;
+        accessible-label: root.action-label;
+        clicked => { root.acted(); }
+    }
+}
+
 /// Blocked songs showing title and artists with individual Unblock buttons.
 component BlockedSongList {
     in property <[BlockedSongItem]> songs;
@@ -365,45 +535,124 @@ component BlockedSongList {
     list := ListView {
         width: 100%;
         height: 100%;
-        for song[i] in root.songs: HorizontalLayout {
+        for song[i] in root.songs: TwoLineActionRow {
             width: list.visible-width;
             height: root.line;
-            padding-right: 14px;
-            spacing: 12px;
-            VerticalLayout {
-                horizontal-stretch: 1;
-                alignment: center;
-                spacing: 1px;
-                Text {
-                    text: song.title;
-                    overflow: elide;
-                    font-size: 13px;
-                    font-weight: 600;
-                    color: Theme.text;
-                }
-                if song.artists != "": Text {
-                    text: song.artists;
-                    overflow: elide;
-                    font-size: 12px;
-                    color: Theme.text-secondary;
-                }
-            }
-            PillButton {
-                y: (parent.height - self.height) / 2;
-                text: @tr("Unblock");
-                small: true;
-                accessible-label: @tr("Unblock {}", song.title);
-                clicked => { root.unblock(i); }
-            }
+            title: song.title;
+            subtitle: song.artists;
+            action-text: @tr("Unblock");
+            action-label: @tr("Unblock {}", song.title);
+            acted => { root.unblock(i); }
         }
     }
 }
 
-/// One tab's rows, every tab as tall so the dialog keeps its size between
-/// them, scrolling should the window be too short for its rows.
+// hidden Listen again cards showing title and subtitle with Restore buttons
+component HiddenListenAgainList {
+    in property <[HiddenCardItem]> items;
+    callback restore(index: int);
+    property <length> line: 48px;
+    height: min(4 * root.line, root.items.length * root.line);
+    list := ListView {
+        width: 100%;
+        height: 100%;
+        for item[i] in root.items: TwoLineActionRow {
+            width: list.visible-width;
+            height: root.line;
+            title: item.title;
+            subtitle: item.subtitle;
+            action-text: @tr("Restore");
+            action-label: @tr("Restore {}", item.title);
+            acted => { root.restore(i); }
+        }
+    }
+}
+
+// one search hit in Settings showing its title and which section holds it
+component SettingsSearchRow inherits Rectangle {
+    in property <SettingSearchResult> item;
+    in property <bool> current;
+    callback clicked();
+
+    height: 44px;
+    border-radius: 8px;
+    background: root.current || row-touch.has-hover ? Theme.hover : transparent;
+    animate background { duration: Theme.fast; }
+
+    row-touch := TouchArea {
+        mouse-cursor: pointer;
+        accessible-role: AccessibleRole.button;
+        accessible-label: root.item.title;
+        accessible-description: root.item.place;
+        accessible-action-default => { root.clicked(); }
+        clicked => { root.clicked(); }
+    }
+
+    HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 14px;
+        spacing: 12px;
+
+        Text {
+            horizontal-stretch: 1;
+            min-width: 0px;
+            text: root.item.title;
+            vertical-alignment: center;
+            overflow: elide;
+            font-size: 15px;
+            font-weight: 600;
+            color: Theme.text;
+            accessible-role: none;
+        }
+
+        // capped so a long translated section path never squeezes out the title
+        if root.item.place != "": Text {
+            max-width: root.width * 0.4;
+            text: root.item.place;
+            vertical-alignment: center;
+            overflow: elide;
+            font-size: 13px;
+            color: Theme.text-secondary;
+            accessible-role: none;
+        }
+    }
+}
+
+/// One tab's rows at a fixed height, gliding smoothly to a picked setting from search.
 component Tab {
-    ScrollView {
-        // Into the card's 28px margin, so the scroll bar sits well clear of the rows.
+    property <length> focus-y: SettingsFocus.target-y;
+    property <length> glide-from;
+    property <length> glide-to;
+    property <duration> glide-start;
+    property <bool> gliding;
+    property <float> glide-t: root.gliding ? min(1, (animation-tick() - root.glide-start) / 180ms) : 1;
+    property <length> glide-y: root.glide-from + (root.glide-to - root.glide-from) * (1 - pow(1 - root.glide-t, 3));
+
+    changed focus-y => {
+        if root.focus-y >= 0px {
+            let max-scroll = max(0px, rows.preferred-height - root.height);
+            let dest = -clamp(root.focus-y - rows.absolute-position.y - root.height / 2, 0px, max-scroll);
+            SettingsFocus.target-y = -1px;
+            if dest != scroll.content-y {
+                root.glide-from = scroll.content-y;
+                root.glide-to = dest;
+                root.glide-start = animation-tick();
+                root.gliding = true;
+            }
+        }
+    }
+
+    changed glide-t => {
+        if root.gliding {
+            scroll.content-y = root.glide-y;
+            if root.glide-t >= 1 {
+                root.gliding = false;
+            }
+        }
+    }
+
+    scroll := ScrollView {
+        // extends into the card margin so the scroll bar sits clear of the rows
         width: root.width + 22px;
         height: root.height;
         content-width: self.visible-width;
@@ -552,10 +801,49 @@ export component SettingsDialog inherits Dialog {
     /// The section shown, by its index in the tabs.
     in-out property <int> tab;
     property <string> proxy-error;
-    /// Custom picked, which saves nothing until an address is entered.
-    property <bool> proxy-custom;
-    /// Room for the tallest tab, less the card's title, tabs and padding.
-    property <length> tab-height: min(540px, root.height - 200px);
+    property <bool> accounts-shown;
+    /// Room for the tallest tab, less the card's title, search bar, tabs and padding.
+    property <length> tab-height: min(540px, root.height - 256px);
+    property <length> search-row-height: 44px;
+    // matches SectionTabs (44px) plus layout spacing (18px) plus Tab so the card never jumps
+    property <length> search-area-height: root.tab-height + 62px;
+    property <int> search-current;
+    property <length> search-list-y;
+    property <int> search-focus: SettingsExtras.search-focus-seq;
+
+    changed search-focus => {
+        search-input.focus();
+        search-input.select-all();
+    }
+
+    function step-search(by: int) {
+        let count = SettingsExtras.search-results.length;
+        if count == 0 {
+            return;
+        }
+        root.search-current = mod(root.search-current + by + count, count);
+        let top = root.search-current * root.search-row-height;
+        if top + root.search-list-y < 0px {
+            root.search-list-y = -top;
+        } else if top + root.search-row-height + root.search-list-y > root.search-area-height {
+            root.search-list-y = root.search-area-height - top - root.search-row-height;
+        }
+    }
+
+    function pick-search-hit(id: string, tab: int) {
+        root.search-current = 0;
+        root.search-list-y = 0px;
+        root.release-focus();
+        SettingsExtras.pick-setting(id, tab);
+    }
+
+    function pick-current-result() {
+        if !SettingsExtras.search-pending && SettingsExtras.search-results.length > 0 {
+            let idx = max(0, min(root.search-current, SettingsExtras.search-results.length - 1));
+            let hit = SettingsExtras.search-results[idx];
+            root.pick-search-hit(hit.id, hit.tab);
+        }
+    }
 
     changed tab => {
         root.proxy-error = "";
@@ -566,11 +854,24 @@ export component SettingsDialog inherits Dialog {
         if root.tab == 2 {
             SettingsExtras.show-storage();
         }
+        if root.tab == 4 {
+            root.accounts-shown = true;
+            SettingsExtras.show-accounts();
+        } else if root.accounts-shown {
+            root.accounts-shown = false;
+            SettingsExtras.hide-accounts();
+        }
     }
-    // The tab outlives a close, so Storage may be what opens.
+    // the tab outlives a quick close, so Storage or Account may be what opens
     opened => {
+        root.search-current = 0;
+        root.search-list-y = 0px;
         if root.tab == 2 {
             SettingsExtras.show-storage();
+        }
+        if root.tab == 4 {
+            root.accounts-shown = true;
+            SettingsExtras.show-accounts();
         }
     }
 
@@ -578,15 +879,134 @@ export component SettingsDialog inherits Dialog {
     dialog-width: 580px;
     open: root.settings-open;
     close => { root.settings-open = false; }
-    SectionTabs {
+
+    // search box above the tabs to jump straight to any visible setting
+    Rectangle {
+        height: 36px;
+        border-radius: self.height / 2;
+        background: search-input.has-focus || search-touch.has-hover ? Theme.control-hover : Theme.control;
+        border-width: 1px;
+        border-color: search-input.has-focus ? Theme.text : Theme.divider;
+        animate background, border-color { duration: Theme.fast; }
+
+        search-touch := TouchArea {
+            mouse-cursor: MouseCursor.text;
+            clicked => { search-input.focus(); }
+        }
+
+        Icon {
+            x: 12px;
+            y: (parent.height - self.height) / 2;
+            path: Icons.search;
+            size: 18px;
+            color: search-input.has-focus ? Theme.text : Theme.text-secondary;
+        }
+
+        search-input := TextInput {
+            x: 38px;
+            width: parent.width - 38px - (SettingsExtras.search-query != "" ? 34px : 14px);
+            height: 100%;
+            vertical-alignment: center;
+            single-line: true;
+            font-size: 13px;
+            color: Theme.text;
+            selection-background-color: Theme.accent.with-alpha(0.5);
+            text <=> SettingsExtras.search-query;
+            accessible-label: @tr("Search settings");
+            edited => {
+                root.search-current = 0;
+                root.search-list-y = 0px;
+                SettingsExtras.search-settings(self.text);
+            }
+            accepted => { root.pick-current-result(); }
+            key-pressed(ev) => {
+                if ev.text == Key.Escape {
+                    if SettingsExtras.search-query != "" && !SettingsExtras.restore-backup-open {
+                        SettingsExtras.clear-settings-search();
+                        root.release-focus();
+                        return accept;
+                    }
+                    root.release-focus();
+                    return reject;
+                }
+                if SettingsExtras.search-query != "" && ev.text == Key.DownArrow {
+                    root.step-search(1);
+                    return accept;
+                }
+                if SettingsExtras.search-query != "" && ev.text == Key.UpArrow {
+                    root.step-search(-1);
+                    return accept;
+                }
+                if ev.modifiers.control && (ev.text == "f" || ev.text == "F") {
+                    self.select-all();
+                    return accept;
+                }
+                reject
+            }
+        }
+
+        if SettingsExtras.search-query == "": Text {
+            x: 38px;
+            width: parent.width - 52px;
+            height: 100%;
+            overflow: elide;
+            vertical-alignment: center;
+            text: @tr("Search settings");
+            color: Theme.text-dim;
+            font-size: 13px;
+            accessible-role: none;
+        }
+
+        if SettingsExtras.search-query != "": IconButton {
+            x: parent.width - self.width - 4px;
+            y: (parent.height - self.height) / 2;
+            size: 28px;
+            icon-size: 16px;
+            icon: Icons.close;
+            accessible-label: @tr("Clear");
+            clicked => {
+                SettingsExtras.clear-settings-search();
+                search-input.focus();
+            }
+        }
+    }
+
+    if SettingsExtras.search-query != "": Rectangle {
+        height: root.search-area-height;
+        if SettingsExtras.search-results.length > 0: search-list := ListView {
+            width: 100%;
+            height: 100%;
+            content-y <=> root.search-list-y;
+            for hit[i] in SettingsExtras.search-results: SettingsSearchRow {
+                width: search-list.visible-width;
+                height: root.search-row-height;
+                item: hit;
+                current: i == root.search-current;
+                clicked => { root.pick-search-hit(hit.id, hit.tab); }
+            }
+        }
+
+        if SettingsExtras.search-results.length == 0 && !SettingsExtras.search-pending: Text {
+            width: 100%;
+            y: 24px;
+            text: @tr("No results for “{}”", SettingsExtras.search-query);
+            horizontal-alignment: center;
+            wrap: word-wrap;
+            font-size: 14px;
+            color: Theme.text-secondary;
+        }
+    }
+
+    if SettingsExtras.search-query == "": SectionTabs {
         labels: [@tr("Playback"), @tr("Sound"), @tr("Library"), @tr("Appearance"), @tr("Account")];
         current: root.tab;
         picked(i) => { root.tab = i; }
     }
 
-    if root.tab == 0: Tab {
+    if SettingsExtras.search-query == "" && root.tab == 0: Tab {
         height: root.tab-height;
         SettingRow {
+            setting-id: "audio-quality";
             label: @tr("Audio quality");
             detail: root.quality == 0 ? @tr("About 50 kbps, a third of the data of Normal.")
                 : root.quality == 1 ? @tr("About 130 kbps, as YouTube Music plays without Premium.")
@@ -610,6 +1030,7 @@ export component SettingsDialog inherits Dialog {
         }
 
         SettingRow {
+            setting-id: "speed";
             label: @tr("Speed");
             detail: @tr("Faster or slower, keeping the pitch.");
             ChoiceButton {
@@ -626,6 +1047,7 @@ export component SettingsDialog inherits Dialog {
         }
 
         ToggleRow {
+            setting-id: "automix";
             label: @tr("Automix");
             detail: @tr("Blends each track into the next as a DJ would: over a fade-out or a quiet intro, on the beat when tempos agree, one bass at a time. Tracks of an album played in order still run straight on.");
             checked: root.automix;
@@ -634,6 +1056,7 @@ export component SettingsDialog inherits Dialog {
 
         // Kept while Automix is off if a download can be cancelled or a model removed.
         if root.automix || root.beat-model-state != 0: SettingRow {
+            setting-id: "beat-detection";
             label: @tr("Beat detection");
             detail: root.beat-model-error != "" ? root.beat-model-error
                 : @tr("Finds beats and bars with a neural network on this PC, for tighter blends. A one-time {} download.", SettingsExtras.beat-model-size);
@@ -680,6 +1103,7 @@ export component SettingsDialog inherits Dialog {
 
         // Automix blends in its place.
         if !root.automix: SettingRow {
+            setting-id: "crossfade";
             label: @tr("Crossfade");
             detail: @tr("Fades each track into the next. Tracks of an album played in order still run straight on.");
             if root.crossfade: ChoiceButton {
@@ -697,6 +1121,7 @@ export component SettingsDialog inherits Dialog {
         }
 
         if !root.automix && root.crossfade: SettingRow {
+            setting-id: "crossfade-curve";
             label: @tr("Crossfade curve");
             detail: @tr("How one song's volume gives way to the next's.");
             ChoiceButton {
@@ -709,6 +1134,7 @@ export component SettingsDialog inherits Dialog {
         }
 
         ToggleRow {
+            setting-id: "fade-on-skip";
             label: @tr("Fade on skip");
             detail: @tr("Blends briefly into the next or previous song, rather than cutting.");
             checked: root.fade-on-skip;
@@ -716,6 +1142,7 @@ export component SettingsDialog inherits Dialog {
         }
 
         ToggleRow {
+            setting-id: "skip-silence";
             label: @tr("Skip silence");
             detail: @tr("Cuts the silence before a song starts and after it ends, never within it.");
             checked: SettingsExtras.skip-silence;
@@ -727,6 +1154,7 @@ export component SettingsDialog inherits Dialog {
         }
 
         ToggleRow {
+            setting-id: "pause-on-unplug";
             label: @tr("Pause when unplugged");
             detail: @tr("Pauses when the device playing is unplugged.");
             checked: root.pause-on-unplug;
@@ -734,10 +1162,31 @@ export component SettingsDialog inherits Dialog {
         }
 
         SectionHeading {
+            title: @tr("Queue");
+        }
+
+        ToggleRow {
+            setting-id: "avoid-queue-duplicates";
+            label: @tr("Avoid duplicates in the queue");
+            detail: @tr("Add to queue skips songs already waiting in the queue, and Play next moves them up rather than adding them twice.");
+            checked: SettingsExtras.avoid-queue-duplicates;
+            toggled(v) => { SettingsExtras.set-avoid-queue-duplicates(v); }
+        }
+
+        ToggleRow {
+            setting-id: "tap-keeps-queue";
+            label: @tr("Clicking a song keeps the queue");
+            detail: @tr("A song you click in a list plays at once, put in after the one playing, and the rest of the queue stays as it was.");
+            checked: SettingsExtras.tap-keeps-queue;
+            toggled(v) => { SettingsExtras.set-tap-keeps-queue(v); }
+        }
+
+        SectionHeading {
             title: @tr("Radio and autoplay");
         }
 
         ToggleRow {
+            setting-id: "autoplay";
             label: @tr("Autoplay");
             detail: @tr("Keeps playing similar music when the queue ends.");
             checked: root.autoplay;
@@ -745,6 +1194,7 @@ export component SettingsDialog inherits Dialog {
         }
 
         SettingRow {
+            setting-id: "radios";
             label: @tr("Radios");
             detail: @tr("What radios and autoplay add to the queue.");
             ChoiceButton {
@@ -769,6 +1219,7 @@ export component SettingsDialog inherits Dialog {
         }
 
         ToggleRow {
+            setting-id: "sb-music-offtopic";
             label: @tr("Non-music parts");
             detail: @tr("Skips talking, skits and other parts of music videos that aren't the song.");
             checked: SettingsExtras.sponsor-music-offtopic;
@@ -776,6 +1227,7 @@ export component SettingsDialog inherits Dialog {
         }
 
         ToggleRow {
+            setting-id: "sb-sponsor";
             label: @tr("Sponsors");
             detail: @tr("Paid promotions in podcast episodes.");
             checked: SettingsExtras.sponsor-sponsor;
@@ -783,6 +1235,7 @@ export component SettingsDialog inherits Dialog {
         }
 
         ToggleRow {
+            setting-id: "sb-selfpromo";
             label: @tr("Self-promotion");
             detail: @tr("Plugs for the host's own merchandise, channels or memberships in episodes.");
             checked: SettingsExtras.sponsor-selfpromo;
@@ -790,6 +1243,7 @@ export component SettingsDialog inherits Dialog {
         }
 
         ToggleRow {
+            setting-id: "sb-interaction";
             label: @tr("Interaction reminders");
             detail: @tr("Asks to like, subscribe or follow in episodes.");
             checked: SettingsExtras.sponsor-interaction;
@@ -797,6 +1251,7 @@ export component SettingsDialog inherits Dialog {
         }
 
         ToggleRow {
+            setting-id: "sb-intro";
             label: @tr("Intros");
             detail: @tr("Opening animations and title cards in episodes.");
             checked: SettingsExtras.sponsor-intro;
@@ -804,6 +1259,7 @@ export component SettingsDialog inherits Dialog {
         }
 
         ToggleRow {
+            setting-id: "sb-outro";
             label: @tr("Outros");
             detail: @tr("End cards and credits in episodes.");
             checked: SettingsExtras.sponsor-outro;
@@ -811,6 +1267,7 @@ export component SettingsDialog inherits Dialog {
         }
 
         SettingRow {
+            setting-id: "sb-about";
             label: @tr("Parts from SponsorBlock");
             detail: @tr("Its volunteers mark them, shared under CC BY-NC-SA 4.0. Only the start of a scrambled form of the video's ID is sent.");
             PillButton {
@@ -826,6 +1283,7 @@ export component SettingsDialog inherits Dialog {
         }
 
         SettingRow {
+            setting-id: "blocked-artists";
             label: @tr("Blocked artists");
             detail: root.blocked-artists.length == 0
                 ? @tr("Their songs are left out of what plays unless you pick one yourself. Block an artist from a song's or artist's menu.")
@@ -838,6 +1296,7 @@ export component SettingsDialog inherits Dialog {
         }
 
         SettingRow {
+            setting-id: "blocked-songs";
             label: @tr("Blocked songs");
             detail: SettingsExtras.blocked-songs.length == 0
                 ? @tr("They are left out of what plays unless you pick one yourself. Block a song from its menu.")
@@ -849,7 +1308,21 @@ export component SettingsDialog inherits Dialog {
             unblock(i) => { SettingsExtras.unblock-song(i); }
         }
 
+        SettingRow {
+            setting-id: "hidden-listen-again";
+            label: @tr("Hidden from Listen again");
+            detail: SettingsExtras.hidden-listen-again.length == 0
+                ? @tr("Cards you remove from Listen again stay off Home until you restore them.")
+                : @tr("Cards you remove from Listen again stay off Home. Restore one here to bring it back.");
+        }
+
+        if SettingsExtras.hidden-listen-again.length > 0: HiddenListenAgainList {
+            items: SettingsExtras.hidden-listen-again;
+            restore(i) => { SettingsExtras.restore-listen-again(i); }
+        }
+
         ToggleRow {
+            setting-id: "block-ai";
             label: @tr("Block AI music");
             detail: @tr("Experimental. Leaves out songs by artists on a community list.");
             // Two-way, so a cancelled popup can put it back off.
@@ -864,6 +1337,7 @@ export component SettingsDialog inherits Dialog {
         }
 
         SettingRow {
+            setting-id: "explicit-filter";
             label: @tr("Explicit songs");
             detail: @tr("Skip leaves songs YouTube marks explicit out of what plays unless you pick one yourself. Hide takes them off pages too.");
             PillGroup {
@@ -876,9 +1350,10 @@ export component SettingsDialog inherits Dialog {
         }
     }
 
-    if root.tab == 1: Tab {
+    if SettingsExtras.search-query == "" && root.tab == 1: Tab {
         height: root.tab-height;
         SettingRow {
+            setting-id: "output-device";
             label: @tr("Output device");
             detail: root.output-detail;
             ChoiceButton {
@@ -894,6 +1369,7 @@ export component SettingsDialog inherits Dialog {
         }
 
         SettingRow {
+            setting-id: "normalise";
             label: @tr("Normalise volume");
             // All three two lines long, so the rows below don't move on a pick.
             detail: root.normalise == 0 ? @tr("Plays every track as it was mastered, leaving loud ones loud and quiet ones quiet.")
@@ -909,6 +1385,7 @@ export component SettingsDialog inherits Dialog {
         }
 
         SettingRow {
+            setting-id: "equaliser";
             label: @tr("Equaliser");
             detail: root.correction == "" ? (root.equaliser ? root.eq-preset-name : @tr("Off"))
                 : root.equaliser ? root.eq-preset-name + " · " + root.correction
@@ -925,6 +1402,7 @@ export component SettingsDialog inherits Dialog {
         }
 
         SettingRow {
+            setting-id: "reverb";
             label: @tr("Reverb");
             detail: @tr("Plays the music as if in a room, a hall or a cathedral.");
             ChoiceButton {
@@ -937,6 +1415,7 @@ export component SettingsDialog inherits Dialog {
         }
 
         if root.reverb != 0: SliderRow {
+            setting-id: "reverb-mix";
             label: @tr("Reverb mix");
             detail: @tr("{}%", round(SettingsExtras.reverb-mix * 100));
             value: SettingsExtras.reverb-mix;
@@ -948,6 +1427,7 @@ export component SettingsDialog inherits Dialog {
         }
 
         SliderRow {
+            setting-id: "balance";
             label: @tr("Balance");
             detail: root.balance == 0 ? @tr("Centre")
                 : root.balance < 0 ? @tr("Left {}%", round(abs(root.balance) * 100))
@@ -957,6 +1437,7 @@ export component SettingsDialog inherits Dialog {
         }
 
         SettingRow {
+            setting-id: "crossfeed";
             label: @tr("Crossfeed");
             detail: @tr("For headphones: blends a little of each side into the other, as speakers do.");
             ChoiceButton {
@@ -969,6 +1450,7 @@ export component SettingsDialog inherits Dialog {
         }
 
         ToggleRow {
+            setting-id: "mono";
             label: @tr("Mono");
             detail: @tr("Both sides in each ear, for listening with one earbud.");
             checked: root.mono;
@@ -976,9 +1458,10 @@ export component SettingsDialog inherits Dialog {
         }
     }
 
-    if root.tab == 2: Tab {
+    if SettingsExtras.search-query == "" && root.tab == 2: Tab {
         height: root.tab-height;
         SettingRow {
+            setting-id: "local-files";
             label: @tr("Local files");
             detail: root.local-folders.length == 0
                 ? @tr("Plays your own music from folders on this PC, under Local files.")
@@ -997,6 +1480,7 @@ export component SettingsDialog inherits Dialog {
         }
 
         if root.local-folders.length > 0: ToggleRow {
+            setting-id: "own-flacs";
             label: @tr("Play your own audio files");
             detail: @tr("Plays matching FLAC and M4A files from your folders instead of streaming.");
             checked: root.own-flacs;
@@ -1008,6 +1492,7 @@ export component SettingsDialog inherits Dialog {
         }
 
         SettingRow {
+            setting-id: "audio-cache";
             label: @tr("Audio cache");
             detail: root.audio-cache-detail;
             ChoiceButton {
@@ -1038,6 +1523,7 @@ export component SettingsDialog inherits Dialog {
         }
 
         if SettingsExtras.caches.length > 0: SettingRow {
+            setting-id: "all-caches";
             label: @tr("All caches");
             detail: SettingsExtras.caches-total;
             PillButton {
@@ -1049,9 +1535,10 @@ export component SettingsDialog inherits Dialog {
         }
     }
 
-    if root.tab == 3: Tab {
+    if SettingsExtras.search-query == "" && root.tab == 3: Tab {
         height: root.tab-height;
         SettingRow {
+            setting-id: "theme";
             label: @tr("Theme");
             PillGroup {
                 y: (parent.height - self.height) / 2;
@@ -1063,6 +1550,7 @@ export component SettingsDialog inherits Dialog {
         }
 
         SettingRow {
+            setting-id: "accent";
             label: @tr("Accent colour");
             detail: root.accents[root.accent-choice].artwork ? @tr("Follows the artwork of the song playing.") : root.accents[root.accent-choice].name;
             HorizontalLayout {
@@ -1079,6 +1567,7 @@ export component SettingsDialog inherits Dialog {
         }
 
         ToggleRow {
+            setting-id: "animated-art";
             label: @tr("Animated artwork");
             detail: @tr("The full player plays the song's Spotify Canvas once signed in below, or else its album's Apple Music or Tidal motion cover.");
             // Two-way, so cancelling turns it off.
@@ -1094,6 +1583,7 @@ export component SettingsDialog inherits Dialog {
 
         // Hidden while the popup asks.
         if root.animated-art && !root.animated-art-open: SettingRow {
+            setting-id: "spotify";
             label: "Spotify Canvas";
             detail: root.spotify-signed-in ? @tr("Signed in: songs with a Canvas show it.")
                 : root.spotify-signing-in ? @tr("Sign in on Spotify's page.")
@@ -1117,6 +1607,7 @@ export component SettingsDialog inherits Dialog {
         }
 
         if Api.signed-in: ToggleRow {
+            setting-id: "rating-buttons";
             label: @tr("Like and dislike buttons");
             detail: @tr("Shows them beside the song playing. Liking adds a song to your Liked music; disliking steers your recommendations away from it.");
             checked: root.rating-buttons;
@@ -1124,6 +1615,7 @@ export component SettingsDialog inherits Dialog {
         }
 
         if Api.signed-in: ToggleRow {
+            setting-id: "skip-disliked";
             label: @tr("Skip disliked songs");
             detail: @tr("Songs you've disliked are skipped when they come up, unless you play one yourself.");
             checked: SettingsExtras.skip-disliked;
@@ -1131,6 +1623,7 @@ export component SettingsDialog inherits Dialog {
         }
 
         SliderRow {
+            setting-id: "lyrics-timing";
             label: @tr("Lyrics timing");
             detail: SettingsExtras.lyrics-offset == 0 ? @tr("Moves every song's lyrics earlier or later, as wireless headphones play a moment behind.")
                 : @tr("{} s for every song, on top of its own timing.", LyricsExtras.seconds(SettingsExtras.lyrics-offset));
@@ -1138,11 +1631,48 @@ export component SettingsDialog inherits Dialog {
             moved(v, released) => { SettingsExtras.set-lyrics-offset(v, released); }
         }
 
+        ToggleRow {
+            setting-id: "fill-censored-lyrics";
+            label: @tr("Fill in censored words");
+            detail: @tr("Fills in words shown with asterisks, such as f**k, from another lyrics site with the same lines.");
+            checked: SettingsExtras.fill-censored-lyrics;
+            toggled(v) => { SettingsExtras.set-fill-censored-lyrics(v); }
+        }
+
+        SettingRow {
+            setting-id: "keep-screen-on";
+            label: @tr("Keep screen on");
+            detail: @tr("While music plays with the full player or lyrics open. Not in Battery Saver.");
+            ChoiceButton {
+                text: self.choices[self.current];
+                label: @tr("Keep screen on") + ", " + self.choices[self.current];
+                choices: [@tr("Never"), @tr("Full player"), @tr("Lyrics"), @tr("Both")];
+                current: SettingsExtras.keep-screen-on;
+                menu-width: 150px;
+                picked(i) => { SettingsExtras.set-keep-screen-on(i); }
+            }
+        }
+
         SectionHeading {
             title: @tr("Browsing");
         }
 
+        SettingRow {
+            setting-id: "start-page";
+            label: @tr("Start page");
+            detail: @tr("The page Lily opens on.");
+            ChoiceButton {
+                text: self.choices[self.current];
+                label: @tr("Start page") + ", " + self.choices[self.current];
+                choices: [@tr("Home"), @tr("Explore"), @tr("Library"), @tr("History"), @tr("Downloads"), @tr("Local files")];
+                current: SettingsExtras.start-page;
+                menu-width: 160px;
+                picked(i) => { SettingsExtras.set-start-page(i); }
+            }
+        }
+
         ToggleRow {
+            setting-id: "albums-by-artist";
             label: @tr("Albums first on artist pages");
             detail: @tr("Artist pages show albums before songs.");
             checked: root.albums-by-artist;
@@ -1150,6 +1680,7 @@ export component SettingsDialog inherits Dialog {
         }
 
         SettingRow {
+            setting-id: "library-layout";
             label: @tr("Library layout");
             detail: @tr("Compact and List show the first rows of each list, with More for the rest.");
             PillGroup {
@@ -1162,6 +1693,7 @@ export component SettingsDialog inherits Dialog {
         }
 
         ToggleRow {
+            setting-id: "hides-podcasts";
             label: @tr("Hide podcasts");
             detail: @tr("Takes shows and episodes off Home, Library and search. History and Replay keep what you've played.");
             checked: SettingsExtras.hides-podcasts;
@@ -1169,6 +1701,7 @@ export component SettingsDialog inherits Dialog {
         }
 
         SettingRow {
+            setting-id: "content-language";
             label: @tr("Music language");
             detail: @tr("Song titles, artist names and descriptions from YouTube Music.");
             PillButton {
@@ -1180,6 +1713,7 @@ export component SettingsDialog inherits Dialog {
         }
 
         SettingRow {
+            setting-id: "content-region";
             label: @tr("Music region");
             detail: @tr("Charts, new releases and regional search results.");
             PillButton {
@@ -1195,6 +1729,7 @@ export component SettingsDialog inherits Dialog {
         }
 
         SettingRow {
+            setting-id: "language";
             label: @tr("Language");
             detail: root.language-choice == root.language-shown ? @tr("Lily's own words. Songs, artists and albums keep the names YouTube gives them.")
                 : @tr("Applies from Lily's next start.");
@@ -1208,6 +1743,7 @@ export component SettingsDialog inherits Dialog {
         }
 
         ToggleRow {
+            setting-id: "close-to-tray";
             label: @tr("Close to the system tray");
             detail: @tr("Closing the window keeps the music playing, with Lily's icon in the system tray to bring it back or quit.");
             checked: root.close-to-tray;
@@ -1215,6 +1751,7 @@ export component SettingsDialog inherits Dialog {
         }
 
         SettingRow {
+            setting-id: "launch-at-sign-in";
             label: @tr("Open at sign-in");
             detail: @tr("Starts Lily as you sign in to Windows.");
             ChoiceButton {
@@ -1227,6 +1764,7 @@ export component SettingsDialog inherits Dialog {
         }
 
         if !SettingsExtras.portable: ToggleRow {
+            setting-id: "song-notifications";
             label: @tr("Song notifications");
             detail: @tr("A silent notification names each new song while Lily is out of sight.");
             checked: SettingsExtras.song-notifications;
@@ -1234,6 +1772,7 @@ export component SettingsDialog inherits Dialog {
         }
 
         ToggleRow {
+            setting-id: "resume-on-open";
             label: @tr("Resume on open");
             detail: @tr("Opening Lily plays the last song from where it stopped.");
             checked: SettingsExtras.resume-on-open;
@@ -1244,7 +1783,8 @@ export component SettingsDialog inherits Dialog {
             title: @tr("Global shortcuts");
         }
 
-        for row[i] in SettingsExtras.hotkeys: SettingRow {
+        for row[i] in SettingsExtras.hotkeys: hotkey-row := SettingRow {
+            setting-id: i == 0 ? "hotkeys" : "";
             property <bool> capturing: SettingsExtras.hotkey-capturing == i;
             label: row.name;
             detail: self.capturing ? @tr("Press the keys, or Esc to cancel.")
@@ -1252,10 +1792,10 @@ export component SettingsDialog inherits Dialog {
                 : row.keys != "" ? row.keys : @tr("Works even while Lily isn't in front.");
             PillButton {
                 y: (parent.height - self.height) / 2;
-                text: parent.capturing ? @tr("Cancel") : row.keys != "" ? @tr("Change") : @tr("Set keys");
+                text: hotkey-row.capturing ? @tr("Cancel") : row.keys != "" ? @tr("Change") : @tr("Set keys");
                 small: true;
                 accessible-label: @tr("Keys for {}", row.name);
-                clicked => { SettingsExtras.capture-hotkey(parent.capturing ? -1 : i); }
+                clicked => { SettingsExtras.capture-hotkey(hotkey-row.capturing ? -1 : i); }
             }
 
             Toggle {
@@ -1266,22 +1806,104 @@ export component SettingsDialog inherits Dialog {
         }
     }
 
-    if root.tab == 4: Tab {
+    if SettingsExtras.search-query == "" && root.tab == 4: Tab {
         height: root.tab-height;
-        SettingRow {
-            label: Api.signed-in ? @tr("Signed in") : @tr("Not signed in");
-            detail: Api.signed-in ? @tr("Your library and history come from your YouTube account.") : @tr("Sign in to see your library and history.");
+        HorizontalLayout {
+            spacing: 12px;
+            if Api.signed-in: AccountAvatar {
+                y: (parent.height - self.height) / 2;
+                size: 40px;
+                signed-in: true;
+                photo: SettingsExtras.active-account-photo;
+            }
+            SettingRow {
+                setting-id: "account";
+                horizontal-stretch: 1;
+                label: Api.signed-in
+                    ? (SettingsExtras.active-account-name != "" ? SettingsExtras.active-account-name : @tr("Signed in"))
+                    : @tr("Not signed in");
+                detail: Api.signed-in ? @tr("Your library and history come from your YouTube account.") : @tr("Sign in to see your library and history.");
+                PillButton {
+                    y: (parent.height - self.height) / 2;
+                    text: Api.signed-in ? @tr("Sign out") : @tr("Sign in");
+                    small: true;
+                    clicked => {
+                        if Api.signed-in {
+                            root.sign-out();
+                        } else {
+                            root.settings-open = false;
+                            root.sign-in-open = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        if Api.signed-in && SettingsExtras.channel-names.length > 1: channel-row := SettingRow {
+            setting-id: "channel";
+            property <string> picked-channel: SettingsExtras.channel-current >= 0 && SettingsExtras.channel-current < SettingsExtras.channel-names.length
+                ? SettingsExtras.channel-names[SettingsExtras.channel-current] : "";
+            label: @tr("Channel");
+            detail: @tr("Your library, playlists and likes are this channel's.");
+            ChoiceButton {
+                text: channel-row.picked-channel != "" ? channel-row.picked-channel : @tr("Choose");
+                label: channel-row.picked-channel != "" ? @tr("Channel") + ", " + channel-row.picked-channel : @tr("Channel");
+                choices: SettingsExtras.channel-names;
+                current: SettingsExtras.channel-current;
+                max-button-width: 220px;
+                menu-width: 280px;
+                picked(i) => { SettingsExtras.choose-channel(i); }
+            }
+        }
+
+        if Api.signed-in && SettingsExtras.other-accounts.length > 0: VerticalLayout {
+            spacing: 18px;
+            for other[i] in SettingsExtras.other-accounts: other-row := HorizontalLayout {
+                property <string> account-name: other.name != "" ? other.name : @tr("another account");
+                spacing: 12px;
+                AccountAvatar {
+                    y: (parent.height - self.height) / 2;
+                    size: 40px;
+                    signed-in: true;
+                    photo: other.photo;
+                }
+                SettingRow {
+                    horizontal-stretch: 1;
+                    label: other-row.account-name;
+                    HorizontalLayout {
+                        horizontal-stretch: 0;
+                        spacing: 8px;
+                        PillButton {
+                            y: (parent.height - self.height) / 2;
+                            text: @tr("Switch");
+                            small: true;
+                            accessible-label: @tr("Switch to {}", other-row.account-name);
+                            clicked => { SettingsExtras.switch-account(i); }
+                        }
+                        PillButton {
+                            y: (parent.height - self.height) / 2;
+                            text: @tr("Remove");
+                            small: true;
+                            accessible-label: @tr("Remove {}", other-row.account-name);
+                            clicked => { SettingsExtras.remove-account(i); }
+                        }
+                    }
+                }
+            }
+        }
+
+        if Api.signed-in: SettingRow {
+            setting-id: "add-account";
+            label: @tr("Add account");
+            detail: @tr("Sign in to another Google account to switch between them here.");
             PillButton {
                 y: (parent.height - self.height) / 2;
-                text: Api.signed-in ? @tr("Sign out") : @tr("Sign in");
+                text: @tr("Add");
                 small: true;
+                accessible-label: @tr("Add account");
                 clicked => {
-                    if Api.signed-in {
-                        root.sign-out();
-                    } else {
-                        root.settings-open = false;
-                        root.sign-in-open = true;
-                    }
+                    root.settings-open = false;
+                    root.sign-in-open = true;
                 }
             }
         }
@@ -1291,6 +1913,7 @@ export component SettingsDialog inherits Dialog {
         }
 
         SettingRow {
+            setting-id: "history";
             label: @tr("History");
             detail: root.history-paused ? @tr("Paused: songs you play aren't kept, here or on YouTube. Last.fm and ListenBrainz still get them.")
                 : Api.signed-in ? @tr("A play reaches Listen again once heard this long, or half a shorter song.")
@@ -1311,9 +1934,13 @@ export component SettingsDialog inherits Dialog {
 
         // Paused, nothing goes there.
         if Api.signed-in && !root.history-paused: ToggleRow {
+            setting-id: "youtube-history";
             label: @tr("YouTube history");
-            detail: @tr("Adds songs played here to your YouTube Music history, so your recommendations and Listen again reflect them.");
+            detail: SettingsExtras.on-brand-channel
+                ? @tr("YouTube doesn't take plays from here for a brand channel, so its history isn't changed.")
+                : @tr("Adds songs played here to your YouTube Music history, so your recommendations and Listen again reflect them.");
             checked: root.youtube-history;
+            enabled: !SettingsExtras.on-brand-channel;
             toggled(v) => { root.set-youtube-history(v); }
         }
 
@@ -1322,6 +1949,7 @@ export component SettingsDialog inherits Dialog {
         }
 
         SettingRow {
+            setting-id: "lastfm";
             label: "Last.fm";
             detail: !root.lastfm-available ? @tr("Not available in this build.")
                 : root.lastfm-connecting ? @tr("Allow access on the Last.fm page in your browser.")
@@ -1341,7 +1969,16 @@ export component SettingsDialog inherits Dialog {
             }
         }
 
+        if root.lastfm-available && root.lastfm-user != "": ToggleRow {
+            setting-id: "lastfm-love";
+            label: @tr("Love liked songs on Last.fm");
+            detail: @tr("Liking a song loves it on Last.fm, and removing the like unloves it.");
+            checked: SettingsExtras.lastfm-love;
+            toggled(v) => { SettingsExtras.set-lastfm-love(v); }
+        }
+
         SettingRow {
+            setting-id: "listenbrainz";
             label: "ListenBrainz";
             detail: root.listenbrainz-connecting ? @tr("Checking the token.")
                 : root.listenbrainz-user != "" ? @tr("Scrobbling what you play as {}.", root.listenbrainz-user)
@@ -1364,11 +2001,25 @@ export component SettingsDialog inherits Dialog {
             }
         }
 
+        SettingRow {
+            setting-id: "scrobble-after";
+            label: @tr("Scrobble after");
+            detail: @tr("How much of a song must play before it's scrobbled. Four minutes is always enough.");
+            PillGroup {
+                y: (parent.height - self.height) / 2;
+                height: self.preferred-height;
+                labels: [@tr("{}%", 50), @tr("{}%", 75), @tr("{}%", 90)];
+                current: SettingsExtras.scrobble-percent;
+                picked(i) => { SettingsExtras.set-scrobble-percent(i); }
+            }
+        }
+
         SectionHeading {
             title: "Discord";
         }
 
         ToggleRow {
+            setting-id: "discord";
             label: @tr("Discord Rich Presence");
             detail: @tr("Shows what you are listening to on Discord. Local files and uploads are never shared.");
             checked: root.discord;
@@ -1376,6 +2027,7 @@ export component SettingsDialog inherits Dialog {
         }
 
         if root.discord: SettingRow {
+            setting-id: "discord-display";
             label: @tr("Status display");
             detail: root.discord-display == 1 ? @tr("Shows “Listening to” followed by the artist.")
                 : root.discord-display == 2 ? @tr("Shows “Listening to” followed by Lily.")
@@ -1391,6 +2043,7 @@ export component SettingsDialog inherits Dialog {
         }
 
         if root.discord: ToggleRow {
+            setting-id: "discord-show-paused";
             label: @tr("Show when paused");
             detail: @tr("Keeps the track on your Discord status while paused for up to 10 minutes.");
             checked: root.discord-show-paused;
@@ -1398,6 +2051,7 @@ export component SettingsDialog inherits Dialog {
         }
 
         if root.discord: ToggleRow {
+            setting-id: "discord-show-button";
             label: @tr("Show YouTube Music button");
             detail: @tr("Adds a button to open the song on YouTube Music.");
             checked: root.discord-show-button;
@@ -1405,6 +2059,7 @@ export component SettingsDialog inherits Dialog {
         }
 
         if root.discord: ToggleRow {
+            setting-id: "discord-hide-episodes";
             label: @tr("Hide podcast episodes");
             detail: @tr("Keeps podcast episodes off your Discord status.");
             checked: root.discord-hide-episodes;
@@ -1416,6 +2071,7 @@ export component SettingsDialog inherits Dialog {
         }
 
         SettingRow {
+            setting-id: "proxy";
             label: @tr("Proxy");
             detail: root.proxy-error != "" ? root.proxy-error : SettingsExtras.proxy-detail;
             detail-room: SettingsExtras.proxy-detail;
@@ -1423,9 +2079,9 @@ export component SettingsDialog inherits Dialog {
                 y: (parent.height - self.height) / 2;
                 height: self.preferred-height;
                 labels: [@tr("Windows"), @tr("Off"), @tr("Custom")];
-                current: root.proxy-custom ? 2 : SettingsExtras.proxy-mode;
+                current: SettingsExtras.proxy-custom ? 2 : SettingsExtras.proxy-mode;
                 picked(i) => {
-                    root.proxy-custom = i == 2;
+                    SettingsExtras.proxy-custom = i == 2;
                     if i != 2 {
                         root.proxy-error = SettingsExtras.set-proxy-mode(i);
                     }
@@ -1433,7 +2089,8 @@ export component SettingsDialog inherits Dialog {
             }
         }
 
-        if root.proxy-custom || SettingsExtras.proxy-mode == 2: SettingRow {
+        if SettingsExtras.proxy-custom || SettingsExtras.proxy-mode == 2: SettingRow {
+            setting-id: "proxy-address";
             label: @tr("Proxy address");
             AddressField {
                 y: (parent.height - self.height) / 2;
@@ -1452,13 +2109,11 @@ export component SettingsDialog inherits Dialog {
         }
 
         SettingRow {
+            setting-id: "backup";
             label: @tr("Settings backup");
-            detail: @tr("Saves your settings to a file, or restores them from one. Sign-ins and the proxy stay out of it.");
-            PillButton {
-                y: (parent.height - self.height) / 2;
-                text: @tr("Back up");
-                small: true;
-                clicked => { root.back-up-settings(); }
+            detail: @tr("Saves your settings, and anything you tick, to a file, or restores them from one. Sign-ins and the proxy stay out of it.");
+            BackupMenuButton {
+                back-up-settings => { root.back-up-settings(); }
             }
 
             PillButton {
@@ -1474,6 +2129,7 @@ export component SettingsDialog inherits Dialog {
         }
 
         SettingRow {
+            setting-id: "updates";
             label: @tr("Updates");
             detail: root.update-status;
             if root.update-version != "" && SettingsExtras.update-notes: PillButton {
@@ -1497,6 +2153,7 @@ export component SettingsDialog inherits Dialog {
         }
 
         ToggleRow {
+            setting-id: "auto-download-updates";
             label: @tr("Download updates automatically");
             detail: @tr("Gets a new version in the background and installs it when you quit Lily. Not on a metered connection or in Battery Saver.");
             checked: SettingsExtras.auto-download-updates;
@@ -1505,6 +2162,7 @@ export component SettingsDialog inherits Dialog {
         }
 
         SettingRow {
+            setting-id: "self-test";
             label: @tr("Is playback working?");
             detail: @tr("Tests YouTube's streams, the Premium player and the lyrics hub from this PC, to share with a bug report.");
             PillButton {
@@ -1516,6 +2174,7 @@ export component SettingsDialog inherits Dialog {
         }
 
         SettingRow {
+            setting-id: "log";
             label: @tr("Log");
             detail: @tr("Lily's log is in its data folder, to send with a problem report.");
             PillButton {
@@ -1566,4 +2225,11 @@ export component RemoveBeatModelDialog inherits ConfirmDialog {
     title: @tr("Remove beat detection?");
     message: @tr("Automix will fall back to its built-in tempo analysis until you download beat detection again.");
     action: @tr("Remove");
+}
+
+// asks before restoring settings and any ticked data from a backup file
+export component RestoreBackupDialog inherits ConfirmDialog {
+    title: @tr("Restore settings?");
+    message: SettingsExtras.restore-backup-message;
+    action: @tr("Restore");
 }
