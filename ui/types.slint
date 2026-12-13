@@ -246,6 +246,8 @@ export global Api {
     /// The side panel's Related tab for the song playing, and whether it is on its way.
     in property <[RelatedItem]> related;
     in property <bool> related-loading;
+    in property <string> related-error;
+    callback retry-related();
 
     callback track-select(section: int, index: int, shift: bool);
     callback section-sort(target: string, index: int);

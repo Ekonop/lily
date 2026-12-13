@@ -11,8 +11,13 @@ export component RenameDialog inherits Dialog {
     in property <string> description;
     callback rename(name: string, description: string);
     property <string> notes;
+    // A name of only spaces would be dropped, so it can't be saved at all.
+    property <bool> blank: field.text.replace-all(" ", "").is-empty;
 
     function save() {
+        if root.blank {
+            return;
+        }
         root.rename-open = false;
         root.rename(field.text, root.notes);
     }
@@ -52,6 +57,7 @@ export component RenameDialog inherits Dialog {
         PillButton {
             text: @tr("Save");
             primary: true;
+            enabled: !root.blank;
             clicked => { root.save(); }
         }
     }

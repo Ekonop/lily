@@ -1,6 +1,6 @@
 import { Icons, Theme } from "../theme.slint";
 import { Api, RelatedItem } from "../types.slint";
-import { Icon } from "../widgets/buttons.slint";
+import { Icon, PillButton } from "../widgets/buttons.slint";
 import { ListView } from "../widgets/list.slint";
 import { ListPlaceholder } from "../widgets/skeleton.slint";
 import { PanelRowBody } from "queue.slint";
@@ -95,10 +95,18 @@ export component RelatedList inherits Rectangle {
             color: Theme.text-dim;
         }
         Text {
-            text: @tr("Nothing related to show");
+            text: Api.related-error != "" ? Api.related-error : @tr("Nothing related to show");
             horizontal-alignment: center;
             wrap: word-wrap;
             color: Theme.text-secondary;
+        }
+        if Api.related-error != "": HorizontalLayout {
+            alignment: center;
+            PillButton {
+                text: @tr("Try again");
+                small: true;
+                clicked => { Api.retry-related(); }
+            }
         }
     }
 }

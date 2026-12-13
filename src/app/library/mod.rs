@@ -721,7 +721,12 @@ impl App {
 
     /// Liked music, the "LM" playlist, and Library's songs show afresh when next opened.
     pub(in crate::app) fn ratings_changed(&self) {
-        self.state.borrow_mut().songs_revision += 1;
+        {
+            let mut state = self.state.borrow_mut();
+            state.songs_revision += 1;
+            // A like saves the song too, so the menu asks afresh rather than offer to save it.
+            state.song_library = None;
+        }
         self.forget_page(&Route::Playlist("LM".into()));
         self.forget_page(&Route::LibrarySongs);
         self.forget_page(&Route::Library);

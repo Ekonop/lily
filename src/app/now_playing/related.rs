@@ -9,22 +9,47 @@ use super::super::{App, s, window};
 use crate::{
     Api as ApiGlobal, AppWindow, RelatedItem,
     api::{CardKind, Section, Track},
+    i18n::{self, tr},
+    lru::LruCache,
+    settings::Settings,
 };
 
+/// Recent songs' answers, so going back to one asks nothing.
+const CACHE_LIMIT: usize = 8;
+
 /// What the tab shows, for the song it was asked for.
-#[derive(Default)]
 pub(in crate::app) struct Related {
     /// The song shown or on its way, and its ask, so a late answer is dropped.
     for_id: Option<String>,
     ask: u64,
     rows: Vec<Row>,
+    cache: LruCache<Key, Shown>,
+}
+
+impl Default for Related {
+    fn default() -> Self {
+        Self {
+            for_id: None,
+            ask: 0,
+            rows: Vec::new(),
+            cache: LruCache::new(CACHE_LIMIT),
+        }
+    }
 }
 
 /// A row's artwork and, for a song, the song itself.
 type Row = (Option<String>, Option<Track>);
+type Shown = (Vec<RelatedItem>, Vec<Row>);
+/// Content language, region and song, so a locale change never serves the old language.
+type Key = (String, Option<String>, String);
+
+fn cache_key(settings: &Settings, id: String) -> Key {
+    let (hl, gl) = settings.effective_locale();
+    (hl, gl, id)
+}
 
 /// The rows for `sections`, each shelf's first carrying its title.
-fn rows(sections: Vec<Section>) -> (Vec<RelatedItem>, Vec<Row>) {
+fn rows(sections: Vec<Section>) -> Shown {
     let mut items = Vec::new();
     let mut rows = Vec::new();
     for section in sections {
@@ -72,13 +97,13 @@ impl App {
         ui.get_related_shown() && window::is_shown(ui)
     }
 
-    /// Asks for the playing song's Related tab while it is open, unless shown or on its way.
+    /// Asks for the playing song's Related tab while it is open, unless shown, on its way or kept.
     pub(in crate::app) fn load_related(self: &Rc<Self>) {
         let ui = self.ui();
         if !self.related_visible(&ui) {
             return;
         }
-        let id = {
+        let (fetch, (items, cached_rows)) = {
             let state = self.state.borrow();
             let track = state.queue.current().filter(|t| t.seeds_radio());
             let mut related = self.related.borrow_mut();
@@ -92,31 +117,49 @@ impl App {
             }
             related.for_id.clone_from(&id);
             related.ask += 1;
-            id.map(|id| (id, related.ask))
+            match id.map(|id| cache_key(&state.settings, id)) {
+                None => (None, Shown::default()),
+                Some(key) => match related.cache.get(&key) {
+                    Some(hit) => (None, hit.clone()),
+                    None => (Some((key, related.ask)), Shown::default()),
+                },
+            }
         };
-        self.show_related(Vec::new(), Vec::new());
-        ui.global::<ApiGlobal>().set_related_loading(id.is_some());
-        let Some((id, ask)) = id else {
+        self.show_related(items, cached_rows);
+        ui.global::<ApiGlobal>().set_related_loading(fetch.is_some());
+        let Some((key, ask)) = fetch else {
             return;
         };
         let api = self.api.clone();
+        let id = key.2.clone();
         self.spawn(async move { api.related(&id).await }, move |app, result| {
+            let shown = result.map(|sections| {
+                let shown = rows(sections);
+                // Kept even when the song has moved on, for going back to it.
+                app.related.borrow_mut().cache.set(key, shown.clone());
+                shown
+            });
             if app.related.borrow().ask != ask {
                 return;
             }
             app.ui().global::<ApiGlobal>().set_related_loading(false);
-            match result {
-                Ok(sections) => {
-                    let (items, rows) = rows(sections);
-                    app.show_related(items, rows);
-                }
+            match shown {
+                Ok((items, rows)) => app.show_related(items, rows),
+                // `for_id` stays, so only Try again or another song asks again.
                 Err(e) => {
                     log::warn!("related failed: {e}");
-                    // Asked again when next opened.
-                    app.related.borrow_mut().for_id = None;
+                    app.ui()
+                        .global::<ApiGlobal>()
+                        .set_related_error(tr!("Couldn't load: {}", i18n::text(&e)).into());
                 }
             }
         });
+    }
+
+    /// Asks again for the playing song's Related tab after a failure.
+    pub(in crate::app) fn retry_related(self: &Rc<Self>) {
+        self.related.borrow_mut().for_id = None;
+        self.load_related();
     }
 
     /// Drops the song left's rows; while open, the tab waits on the new song's.
@@ -133,6 +176,9 @@ impl App {
     }
 
     fn show_related(&self, items: Vec<RelatedItem>, rows: Vec<Row>) {
+        self.ui()
+            .global::<ApiGlobal>()
+            .set_related_error(Default::default());
         self.related.borrow_mut().rows = rows;
         self.related_model.set_vec(items);
         self.related_art.reset();
@@ -222,5 +268,31 @@ mod tests {
         assert!(rows[0].1.is_some() && rows[0].0.is_some());
         assert_eq!(items[2].kind, "artist");
         assert!(items[2].round && rows[2].1.is_none());
+    }
+
+    #[test]
+    fn cache_answers_per_locale_and_keeps_the_last_eight() {
+        let japanese = Settings {
+            content_language: Some("ja".into()),
+            content_region: Some("JP".into()),
+            ..Default::default()
+        };
+        let english = Settings {
+            content_language: Some("en".into()),
+            ..Default::default()
+        };
+        let mut related = Related::default();
+        related
+            .cache
+            .set(cache_key(&japanese, "song".into()), Shown::default());
+        assert!(related.cache.get(&cache_key(&japanese, "song".into())).is_some());
+        assert!(related.cache.get(&cache_key(&english, "song".into())).is_none());
+        for i in 0..CACHE_LIMIT {
+            related
+                .cache
+                .set(cache_key(&english, i.to_string()), Shown::default());
+        }
+        assert!(related.cache.get(&cache_key(&japanese, "song".into())).is_none());
+        assert_eq!(related.cache.len(), CACHE_LIMIT);
     }
 }

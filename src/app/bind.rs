@@ -609,6 +609,7 @@ impl App {
             .on_row_art(App::load_related_art, row));
         on!(api.on_related_song, |app, row| app
             .play_related(row as usize));
+        on!(api.on_retry_related, |app| app.retry_related());
         on!(api.on_grid_lines, |app, row, first, end| app
             .on_grid_lines(row, first, end));
         on!(api.on_play_track, |app, section, index| app
