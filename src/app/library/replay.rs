@@ -40,6 +40,8 @@ struct ReplayData {
     year: Option<(i32, [u64; 12])>,
     days: Option<(ReplayMonth, Vec<u64>)>,
     clock: Option<[u64; 24]>,
+    week: Option<[u64; 7]>,
+    change: Option<(f64, u32)>,
     milestones: Milestones,
 }
 
@@ -146,8 +148,9 @@ fn month_bars(months: &[u64; 12]) -> Option<(Vec<ReplayBar>, String, u64)> {
     Some((bars, month_name(best_idx as u8 + 1), peak))
 }
 
-fn clock_bars(hours: &[u64; 24]) -> Option<(Vec<ReplayBar>, String, u64)> {
-    let (best_idx, peak) = hours
+/// Unlabelled bars against the busiest, the first of a tie, with its index and minutes.
+fn peak_bars(minutes: &[u64]) -> Option<(Vec<ReplayBar>, usize, u64)> {
+    let (best_idx, peak) = minutes
         .iter()
         .copied()
         .enumerate()
@@ -158,7 +161,7 @@ fn clock_bars(hours: &[u64; 24]) -> Option<(Vec<ReplayBar>, String, u64)> {
     if peak == 0 {
         return None;
     }
-    let bars = hours
+    let bars = minutes
         .iter()
         .enumerate()
         .map(|(i, &m)| ReplayBar {
@@ -167,7 +170,31 @@ fn clock_bars(hours: &[u64; 24]) -> Option<(Vec<ReplayBar>, String, u64)> {
             label: SharedString::new(),
         })
         .collect();
-    Some((bars, tr!("Most around {}", format_hour(best_idx)), peak))
+    Some((bars, best_idx, peak))
+}
+
+fn clock_bars(hours: &[u64; 24]) -> Option<(Vec<ReplayBar>, String, u64)> {
+    let (bars, best, peak) = peak_bars(hours)?;
+    Some((bars, tr!("Most around {}", format_hour(best)), peak))
+}
+
+/// Monday first, as Lily's calendar is.
+fn weekday_name(index: usize) -> &'static str {
+    match index {
+        0 => tr!("Monday"),
+        1 => tr!("Tuesday"),
+        2 => tr!("Wednesday"),
+        3 => tr!("Thursday"),
+        4 => tr!("Friday"),
+        5 => tr!("Saturday"),
+        _ => tr!("Sunday"),
+    }
+}
+
+/// Unlabelled, as the page gives them the calendar's day letters.
+fn week_bars(week: &[u64; 7]) -> Option<(Vec<ReplayBar>, String, u64)> {
+    let (bars, best, peak) = peak_bars(week)?;
+    Some((bars, weekday_name(best).into(), peak))
 }
 
 fn milestone_tiles(milestones: &Milestones) -> Vec<MilestoneTile> {
@@ -196,6 +223,17 @@ fn milestone_tiles(milestones: &Milestones) -> Vec<MilestoneTile> {
             label: song.track.title.as_str().into(),
         });
     }
+    if let Some((name, months)) = &milestones.artist_run {
+        tiles.push(MilestoneTile {
+            value: name.as_str().into(),
+            label: trn!(
+                "Top artist {n} month running",
+                "Top artist {n} months running",
+                u64::from(*months)
+            )
+            .into(),
+        });
+    }
     for top in &milestones.top_artists {
         tiles.push(MilestoneTile {
             value: top.artist.title.as_str().into(),
@@ -203,6 +241,20 @@ fn milestone_tiles(milestones: &Milestones) -> Vec<MilestoneTile> {
         });
     }
     tiles
+}
+
+/// A signed whole percent, so no change reads "+0%".
+fn change_tile((change, days): (f64, u32)) -> MilestoneTile {
+    let percent = format!("{:+}", (change * 100.0).round() as i64);
+    MilestoneTile {
+        value: tr!("{}%", percent).into(),
+        label: trn!(
+            "Against the {n} day before",
+            "Against the {n} days before",
+            u64::from(days)
+        )
+        .into(),
+    }
 }
 
 fn month_of_date(date: time::Date) -> ReplayMonth {
@@ -679,7 +731,8 @@ impl App {
 
     pub(in crate::app) fn show_replay(self: &Rc<Self>, period: ReplayPeriod, generation: u64) {
         self.flush_unsaved_replay();
-        let today = local_now().date();
+        let now = local_now();
+        let today = now.date();
         let read = self.rt.spawn_blocking(move || {
             let replay = Replay::load().map_err(|e| e.to_string())?;
             let empty = replay.is_empty();
@@ -695,9 +748,12 @@ impl App {
                 }
                 _ => None,
             };
-            let clock = (!empty)
-                .then(|| replay.minutes_by_hour(period))
-                .filter(|h| h.iter().any(|&m| m > 0));
+            let times = (!empty).then(|| replay.period_times(period, now));
+            let clock = times.map(|t| t.hours).filter(|h| h.iter().any(|&m| m > 0));
+            // One busy day would only repeat the summary.
+            let week = times
+                .map(|t| t.week)
+                .filter(|w| w.iter().filter(|&&m| m > 0).count() > 1);
             let milestones = if empty {
                 Milestones::default()
             } else {
@@ -709,6 +765,8 @@ impl App {
                 year,
                 days,
                 clock,
+                week,
+                change: times.and_then(|t| t.change),
                 milestones,
             })
         });
@@ -716,7 +774,7 @@ impl App {
             if app.state.borrow().page_generation != generation {
                 return;
             }
-            let data = match read.map_err(|e| e.to_string()).flatten() {
+            let mut data = match read.map_err(|e| e.to_string()).flatten() {
                 Ok(read) => read,
                 Err(e) => {
                     log::warn!("could not read Replay: {e}");
@@ -733,17 +791,15 @@ impl App {
                     months,
                 });
             let mut state = app.state.borrow_mut();
-            state.replay_periods = if empty { Vec::new() } else { data.periods };
+            state.replay_periods = if empty {
+                Vec::new()
+            } else {
+                std::mem::take(&mut data.periods)
+            };
             state.replay_story = story;
             drop(state);
             app.show_replay_periods(period);
-            app.apply_replay_extras(
-                empty,
-                data.days,
-                data.year.map(|(_, months)| months),
-                data.clock,
-                &data.milestones,
-            );
+            app.apply_replay_extras(empty, &data);
             let shown = data
                 .summary
                 .map(|summary| page(period, today, summary))
@@ -768,22 +824,15 @@ impl App {
         });
     }
 
-    fn apply_replay_extras(
-        &self,
-        empty: bool,
-        days: Option<(ReplayMonth, Vec<u64>)>,
-        months: Option<[u64; 12]>,
-        clock: Option<[u64; 24]>,
-        milestones: &Milestones,
-    ) {
+    fn apply_replay_extras(&self, empty: bool, data: &ReplayData) {
         let ui = self.ui();
         let extras = ui.global::<ReplayExtras>();
         extras.set_empty(empty);
         extras.set_empty_message(tr!("Play some music and your Replay builds here.").into());
 
-        if let Some((cells, rows, peak, peak_mins)) =
-            days.and_then(|(month, mins)| calendar_grid(month, &mins))
-        {
+        let calendar = (data.days.as_ref())
+            .and_then(|(month, mins)| calendar_grid(*month, mins));
+        if let Some((cells, rows, peak, peak_mins)) = calendar {
             extras.set_has_calendar(true);
             extras.set_calendar_peak(peak.into());
             extras.set_calendar_peak_minutes(
@@ -799,7 +848,7 @@ impl App {
             extras.set_calendar_rows(0);
         }
 
-        if let Some((bars, peak, peak_mins)) = months.and_then(|m| month_bars(&m)) {
+        if let Some((bars, peak, peak_mins)) = data.year.and_then(|(_, m)| month_bars(&m)) {
             extras.set_has_months(true);
             extras.set_months_peak(peak.into());
             extras.set_months_peak_minutes(
@@ -813,7 +862,7 @@ impl App {
             extras.set_months(ModelRc::default());
         }
 
-        if let Some((bars, peak, peak_mins)) = clock.and_then(|h| clock_bars(&h)) {
+        if let Some((bars, peak, peak_mins)) = data.clock.and_then(|h| clock_bars(&h)) {
             extras.set_has_clock(true);
             extras.set_clock_peak(peak.into());
             extras.set_clock_peak_minutes(
@@ -827,7 +876,22 @@ impl App {
             extras.set_clock_hours(ModelRc::default());
         }
 
-        let tiles = milestone_tiles(milestones);
+        if let Some((bars, peak, peak_mins)) = data.week.and_then(|w| week_bars(&w)) {
+            extras.set_has_week(true);
+            extras.set_week_peak(peak.into());
+            extras.set_week_peak_minutes(
+                trn!("{n} minute listened", "{n} minutes listened", peak_mins).into(),
+            );
+            extras.set_week_days(ModelRc::new(VecModel::from(bars)));
+        } else {
+            extras.set_has_week(false);
+            extras.set_week_peak(SharedString::new());
+            extras.set_week_peak_minutes(SharedString::new());
+            extras.set_week_days(ModelRc::default());
+        }
+
+        let mut tiles = milestone_tiles(&data.milestones);
+        tiles.extend(data.change.map(change_tile));
         extras.set_milestones(ModelRc::new(VecModel::from(tiles)));
     }
 
@@ -1903,17 +1967,36 @@ mod tests {
                 },
                 plays: 100,
             }],
+            artist_run: Some(("Tame Impala".into(), 3)),
             top_artists: vec![crate::settings::MilestoneYear {
                 year: 2026,
                 artist: api::Card::bare(api::CardKind::Artist, "UC1", "Tame Impala"),
             }],
         };
         let tiles = milestone_tiles(&milestones);
-        assert_eq!(tiles.len(), 5);
+        assert_eq!(tiles.len(), 6);
         assert_eq!(tiles[0].value, "50 hours");
         assert_eq!(tiles[1].value, "4 days");
         assert_eq!(tiles[2].value, "10 days");
         assert_eq!(tiles[3].label, "Let It Happen");
         assert_eq!(tiles[4].value, "Tame Impala");
+        assert_eq!(tiles[4].label, "Top artist 3 months running");
+        assert_eq!(tiles[5].label, "Top artist of 2026");
+    }
+
+    #[test]
+    fn builds_week_bars_and_change_tiles() {
+        let (bars, peak_day, peak) = week_bars(&[0, 30, 0, 0, 60, 60, 0]).unwrap();
+        assert_eq!(bars.len(), 7);
+        assert!(bars[4].best && !bars[5].best, "the first of a tie");
+        assert!((bars[1].share - 0.5).abs() < 1e-6);
+        assert_eq!((peak_day.as_str(), peak), ("Friday", 60));
+        assert!(week_bars(&[0; 7]).is_none());
+
+        let tile = change_tile((0.5, 30));
+        assert_eq!(tile.value, "+50%");
+        assert_eq!(tile.label, "Against the 30 days before");
+        assert_eq!(change_tile((-0.083, 14)).value, "-8%");
+        assert_eq!(change_tile((-0.004, 7)).value, "+0%");
     }
 }

@@ -37,7 +37,12 @@ const SPAN_GAP: i64 = 86_400;
 /// Other apps time the same play slightly apart.
 const SPAN_SLACK: i64 = 300;
 
-const PLAY_STEPS: [u32; 9] = [10, 25, 50, 100, 250, 500, 1000, 2500, 5000];
+/// Fewer days than this say little against the days before.
+const CHANGE_MIN_DAYS: i64 = 7;
+/// Less than half an hour before makes any change look huge.
+const CHANGE_MIN_MS: u64 = 30 * 60_000;
+
+const PLAY_STEPS: [u32; 9] =[10, 25, 50, 100, 250, 500, 1000, 2500, 5000];
 const HOUR_STEPS: [u64; 9] = [10, 24, 50, 100, 250, 500, 1000, 2500, 5000];
 
 /// Saves and reads go one at a time; holds the file as artist pages last
@@ -363,8 +368,21 @@ pub struct Milestones {
     pub longest_streak: u32,
     /// Most played first.
     pub songs: Vec<MilestoneSong>,
+    /// The latest month's top artist and how many months in a row they've topped, from 2.
+    pub artist_run: Option<(String, u32)>,
     /// Each year's top artist, newest first.
     pub top_artists: Vec<MilestoneYear>,
+}
+
+/// A period's charts and change, read in one pass over the months.
+#[derive(Debug, Clone, Copy)]
+pub struct PeriodTimes {
+    /// Midnight first; all zero for plays from before hours were tracked.
+    pub hours: [u64; 24],
+    /// Monday first, from the days kept.
+    pub week: [u64; 7],
+    /// Against as many whole days just before, with that count of days.
+    pub change: Option<(f64, u32)>,
 }
 
 fn path() -> PathBuf {
@@ -411,9 +429,26 @@ fn local_time(at: i64, offset_at: OffsetAt) -> Option<time::OffsetDateTime> {
 }
 
 fn month_of(dt: time::OffsetDateTime) -> ReplayMonth {
+    month_of_date(dt.date())
+}
+
+fn month_of_date(date: time::Date) -> ReplayMonth {
     ReplayMonth {
-        year: dt.year(),
-        month: u8::from(dt.month()),
+        year: date.year(),
+        month: u8::from(date.month()),
+    }
+}
+
+fn month_before(month: ReplayMonth) -> ReplayMonth {
+    match month.month {
+        1 => ReplayMonth {
+            year: month.year - 1,
+            month: 12,
+        },
+        m => ReplayMonth {
+            year: month.year,
+            month: m.saturating_sub(1),
+        },
     }
 }
 
@@ -1130,15 +1165,144 @@ impl Replay {
         ms.map(minutes)
     }
 
-    /// Twenty-four hours, midnight first; all zero for plays from before hours were tracked.
+    #[cfg(test)]
     pub fn minutes_by_hour(&self, period: ReplayPeriod) -> [u64; 24] {
-        let mut ms = [0u64; 24];
-        for month in self.months.iter().filter(|m| period.contains(m.month)) {
-            for (dst, src) in ms.iter_mut().zip(&month.hours) {
-                *dst = dst.saturating_add(src.ms);
+        self.period_times(period, time::OffsetDateTime::UNIX_EPOCH).hours
+    }
+
+    /// Minutes by hour and by weekday, and the change against the days just before.
+    pub fn period_times(&self, period: ReplayPeriod, now: time::OffsetDateTime) -> PeriodTimes {
+        let mut hours = [0u64; 24];
+        let mut week = [0u64; 7];
+        // A day range counts only its own days; other periods take whole months.
+        let range = match period {
+            ReplayPeriod::Days(days) => Some((days.from(), days.through())),
+            _ => None,
+        };
+        let window = self.change_window(period, now);
+        let (mut before, mut during, mut whole) = (0u64, 0u64, true);
+        for month in &self.months {
+            let in_period = period.contains(month.month);
+            if in_period {
+                for (dst, src) in hours.iter_mut().zip(&month.hours) {
+                    *dst = dst.saturating_add(src.ms);
+                }
+            }
+            let year = month.month.year;
+            let Ok(m) = time::Month::try_from(month.month.month) else {
+                continue;
+            };
+            let (Ok(first), Ok(last)) = (
+                time::Date::from_calendar_date(year, m, 1),
+                time::Date::from_calendar_date(year, m, m.length(year)),
+            ) else {
+                continue;
+            };
+            let in_range = range.is_some_and(|(from, through)| first <= through && last >= from);
+            let in_window =
+                window.is_some_and(|(earlier, _, until)| first < until && last >= earlier);
+            if !(in_period || in_range || in_window) {
+                continue;
+            }
+            let mut kept = 0u64;
+            for (&day, tally) in &month.days {
+                kept = kept.saturating_add(tally.ms);
+                let Ok(date) = time::Date::from_calendar_date(year, m, day) else {
+                    continue;
+                };
+                if in_period
+                    || range.is_some_and(|(from, through)| (from..=through).contains(&date))
+                {
+                    let at = &mut week[usize::from(date.weekday().number_days_from_monday())];
+                    *at = at.saturating_add(tally.ms);
+                }
+                if let Some((earlier, start, until)) = window {
+                    if (earlier..start).contains(&date) {
+                        before = before.saturating_add(tally.ms);
+                    } else if (start..until).contains(&date) {
+                        during = during.saturating_add(tally.ms);
+                    }
+                }
+            }
+            // Time from before days were tracked would hide in the total.
+            if in_window && kept < month.total.ms {
+                whole = false;
             }
         }
-        ms.map(minutes)
+        let change = window
+            .filter(|_| whole && before >= CHANGE_MIN_MS && during > 0)
+            .map(|(earlier, start, _)| {
+                let days = (start - earlier).whole_days() as u32;
+                ((during as f64 - before as f64) / before as f64, days)
+            });
+        PeriodTimes {
+            hours: hours.map(minutes),
+            week: week.map(minutes),
+            change,
+        }
+    }
+
+    /// `(earlier, start, until)`: the period's whole days up to yesterday and as many
+    /// just before, when Lily's own plays cover them all, as imported spans can't prove it.
+    fn change_window(
+        &self,
+        period: ReplayPeriod,
+        now: time::OffsetDateTime,
+    ) -> Option<(time::Date, time::Date, time::Date)> {
+        let (start, end) = match period {
+            ReplayPeriod::Month(month) => {
+                let m = time::Month::try_from(month.month).ok()?;
+                let start = time::Date::from_calendar_date(month.year, m, 1).ok()?;
+                let length = time::Duration::days(m.length(month.year).into());
+                (start, start.checked_add(length)?)
+            }
+            ReplayPeriod::Year(year) => (
+                time::Date::from_calendar_date(year, time::Month::January, 1).ok()?,
+                time::Date::from_calendar_date(year.checked_add(1)?, time::Month::January, 1)
+                    .ok()?,
+            ),
+            ReplayPeriod::Days(days) => (days.from(), days.through().next_day()?),
+            ReplayPeriod::AllTime => return None,
+        };
+        // Today isn't over yet, so it would read as a drop.
+        let until = end.min(now.date());
+        let days = (until - start).whole_days();
+        if days < CHANGE_MIN_DAYS {
+            return None;
+        }
+        let earlier = start.checked_sub(time::Duration::days(days))?;
+        let opened = earlier.midnight().assume_offset(now.offset()).unix_timestamp();
+        // At the cap the oldest months went, and the earlier days with them.
+        let gone = self.months.len() >= MONTHS_KEPT
+            && self.months.last().is_some_and(|m| m.month > month_of_date(earlier));
+        (self.since? <= opened && !gone).then_some((earlier, start, until))
+    }
+
+    /// Counts back from the latest month, which must be this one or the last.
+    fn top_artist_run(&self, today: time::Date) -> Option<(String, u32)> {
+        let current = month_of_date(today);
+        let newest = self.months.first()?.month;
+        if newest != current && newest != month_before(current) {
+            return None;
+        }
+        // By name, as the ranking groups an artist's channels.
+        let top = |month| {
+            let summary = self.summary(ReplayPeriod::Month(month), 1);
+            summary.artists.into_iter().next().map(|artist| artist.title)
+        };
+        let name = top(newest)?;
+        let key = name.to_lowercase();
+        let mut run = 1u32;
+        for pair in self.months.windows(2) {
+            let (newer, older) = (pair[0].month, pair[1].month);
+            if older != month_before(newer)
+                || !top(older).is_some_and(|t| eq_lowercased(&t, &key))
+            {
+                break;
+            }
+            run += 1;
+        }
+        (run > 1).then_some((name, run))
     }
 
     /// Day 1 at index 0 up to the last recorded day in `month`; empty if none recorded.
@@ -1270,6 +1434,7 @@ impl Replay {
             streak,
             longest_streak,
             songs,
+            artist_run: self.top_artist_run(today),
             top_artists,
         }
     }
@@ -2341,6 +2506,88 @@ mod tests {
         assert_eq!(quiet_summary.plays, 0);
         assert_eq!(quiet_summary.minutes, 0);
         assert!(quiet_summary.songs.is_empty());
+    }
+
+    #[test]
+    fn weekdays_are_monday_first_in_local_time() {
+        let mut replay = Replay::default();
+        let a = song("a", &[], None);
+        // At UTC+2 these are 23:00 on Sunday 29 Nov and midnight starting Monday 30 Nov.
+        let east = time::UtcOffset::from_hms(2, 0, 0).unwrap();
+        let sunday = moment(2026, 11, 29, 21).to_offset(east);
+        let monday = moment(2026, 11, 29, 22).to_offset(east);
+        replay.record(&a, Duration::from_secs(120), sunday);
+        replay.record(&a, Duration::from_secs(180), monday);
+        replay.record(&a, Duration::from_secs(240), moment(2026, 12, 1, 9));
+        let week = |period| replay.period_times(period, moment(2026, 12, 13, 12)).week;
+        assert_eq!(week(ReplayPeriod::AllTime), [3, 4, 0, 0, 0, 0, 2]);
+        assert_eq!(week(ReplayPeriod::Month(NOVEMBER)), [3, 0, 0, 0, 0, 0, 2]);
+        let range = ReplayDays::new(date(2026, 11, 30), date(2026, 12, 1));
+        assert_eq!(week(ReplayPeriod::Days(range)), [3, 4, 0, 0, 0, 0, 0]);
+        assert_eq!(week(ReplayPeriod::Year(2025)), [0; 7]);
+    }
+
+    #[test]
+    fn top_artist_run_breaks_on_a_gap() {
+        let x = song("a", &[(Some("UCx"), "X")], None);
+        let other_x = song("b", &[(Some("UCx2"), "x")], None);
+        let y = song("c", &[(Some("UCy"), "Y")], None);
+        let a = song("d", &[(Some("UCa"), "A")], None);
+        let run = |replay: &Replay, m| replay.top_artist_run(date(2026, m, 15));
+
+        let mut replay = Replay::default();
+        for m in [1, 2, 4] {
+            play(&mut replay, &x, 2, 60, month(2026, m));
+        }
+        assert_eq!(run(&replay, 4), None, "a single month is no run");
+        play(&mut replay, &other_x, 2, 60, month(2026, 5));
+        assert_eq!(run(&replay, 5), Some(("x".into(), 2)), "by name, broken by March");
+        assert_eq!(run(&replay, 6), Some(("x".into(), 2)), "last month still counts");
+        assert_eq!(run(&replay, 7), None, "the latest month is too old");
+        play(&mut replay, &x, 2, 60, month(2026, 3));
+        assert_eq!(run(&replay, 5), Some(("x".into(), 5)), "the gap filled");
+
+        // A tie goes the way the ranking orders it, by name.
+        let mut tied = replay.clone();
+        play(&mut tied, &x, 2, 60, month(2026, 6));
+        play(&mut tied, &y, 2, 60, month(2026, 6));
+        assert_eq!(run(&tied, 6), Some(("X".into(), 6)));
+        play(&mut replay, &a, 2, 60, month(2026, 6));
+        play(&mut replay, &x, 2, 60, month(2026, 6));
+        assert_eq!(run(&replay, 6), None, "A ties and ranks first");
+        play(&mut replay, &y, 3, 60, month(2026, 7));
+        assert_eq!(run(&replay, 7), None, "a new top artist");
+    }
+
+    #[test]
+    fn change_needs_a_whole_earlier_period() {
+        let a = song("a", &[], None);
+        let mut replay = Replay::default();
+        replay.record(&a, Duration::from_secs(3600), moment(2026, 10, 10, 12));
+        replay.record(&a, Duration::from_secs(5400), moment(2026, 11, 10, 12));
+        let now = moment(2026, 12, 15, 12);
+        let change = |replay: &Replay, period| replay.period_times(period, now).change;
+        let nov = ReplayPeriod::Month(NOVEMBER);
+        assert_eq!(change(&replay, nov), None, "Lily's first play came after 2 Oct");
+        replay.record(&a, Duration::from_secs(60), moment(2026, 9, 20, 12));
+        assert_eq!(change(&replay, nov), Some((0.5, 30)));
+        assert_eq!(change(&replay, ReplayPeriod::AllTime), None);
+        let last_week = ReplayDays::new(date(2026, 11, 25), date(2026, 11, 30));
+        assert_eq!(change(&replay, ReplayPeriod::Days(last_week)), None, "under a week");
+        // December so far is 14 days, against 17 Nov to 30 Nov.
+        replay.record(&a, Duration::from_secs(600), moment(2026, 12, 5, 12));
+        let dec = ReplayPeriod::Month(month(2026, 12));
+        assert_eq!(change(&replay, dec), None, "nothing before");
+
+        // Without Lily's own first play, as with only imported history.
+        let mut imported = Replay::default();
+        play(&mut imported, &a, 1, 3600, month(2026, 10));
+        play(&mut imported, &a, 1, 5400, NOVEMBER);
+        assert_eq!(change(&imported, nov), None);
+
+        // Time in no day may have fallen in either period.
+        play(&mut replay, &a, 1, 600, NOVEMBER);
+        assert_eq!(change(&replay, nov), None);
     }
 
     #[test]

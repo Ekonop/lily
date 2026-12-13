@@ -47,6 +47,22 @@ export global ReplayExtras {
     in property <string> clock-peak-minutes;
     in property <[ReplayBar]> clock-hours;
 
+    in property <bool> has-week;
+    in property <string> week-peak;
+    in property <string> week-peak-minutes;
+    /// Monday first.
+    in property <[ReplayBar]> week-days;
+    /// Heads the calendar's columns and labels the week's bars.
+    out property <[string]> day-letters: [
+        @tr("Monday" => "M"),
+        @tr("Tuesday" => "T"),
+        @tr("Wednesday" => "W"),
+        @tr("Thursday" => "T"),
+        @tr("Friday" => "F"),
+        @tr("Saturday" => "S"),
+        @tr("Sunday" => "S"),
+    ];
+
     in property <[MilestoneTile]> milestones;
 
     callback open-import();
@@ -84,6 +100,13 @@ export global ReplayExtras {
         return 60px + 36px + 126px;
     }
 
+    public pure function week-height() -> length {
+        if !self.has-week {
+            return 0px;
+        }
+        return 60px + 36px + 126px;
+    }
+
     public pure function milestones-height(inner: length) -> length {
         if self.milestones.length == 0 {
             return 0px;
@@ -98,6 +121,7 @@ export global ReplayExtras {
         return self.calendar-height(inner)
             + self.months-height()
             + self.clock-height()
+            + self.week-height()
             + self.milestones-height(inner)
             + 112px;
     }
@@ -154,6 +178,8 @@ component BarChart inherits VerticalLayout {
     in property <[ReplayBar]> bars;
     in property <length> bar-spacing: 3px;
     in property <bool> show-bar-labels: true;
+    /// Overrides each bar's own label when given.
+    in property <[string]> labels;
     height: 126px;
     spacing: 6px;
     HorizontalLayout {
@@ -175,9 +201,9 @@ component BarChart inherits VerticalLayout {
     if root.show-bar-labels: HorizontalLayout {
         height: 20px;
         spacing: root.bar-spacing;
-        for bar in root.bars: Text {
+        for bar[i] in root.bars: Text {
             horizontal-stretch: 1;
-            text: bar.label;
+            text: i < root.labels.length ? root.labels[i] : bar.label;
             horizontal-alignment: center;
             vertical-alignment: center;
             font-size: 11px;
@@ -241,15 +267,7 @@ export component ReplayExtrasView inherits VerticalLayout {
             HorizontalLayout {
                 height: 18px;
                 spacing: 4px;
-                for symbol in [
-                    @tr("Monday" => "M"),
-                    @tr("Tuesday" => "T"),
-                    @tr("Wednesday" => "W"),
-                    @tr("Thursday" => "T"),
-                    @tr("Friday" => "F"),
-                    @tr("Saturday" => "S"),
-                    @tr("Sunday" => "S"),
-                ]: Text {
+                for symbol in ReplayExtras.day-letters: Text {
                     width: root.cell;
                     text: symbol;
                     horizontal-alignment: center;
@@ -322,6 +340,28 @@ export component ReplayExtrasView inherits VerticalLayout {
             bars: ReplayExtras.clock-hours;
             bar-spacing: 3px;
             show-bar-labels: false;
+            accessible-role: none;
+        }
+    }
+
+    if !ReplayExtras.empty && ReplayExtras.has-week: VerticalLayout {
+        height: ReplayExtras.week-height();
+        spacing: 0px;
+        alignment: start;
+        ReplayHeading {
+            title: @tr("Days of the week");
+        }
+
+        PeakLine {
+            headline: ReplayExtras.week-peak;
+            minutes: ReplayExtras.week-peak-minutes;
+        }
+
+        BarChart {
+            bars: ReplayExtras.week-days;
+            labels: ReplayExtras.day-letters;
+            bar-spacing: 8px;
+            show-bar-labels: true;
             accessible-role: none;
         }
     }
