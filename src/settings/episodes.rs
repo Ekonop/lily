@@ -263,10 +263,11 @@ impl Episodes {
         changed
     }
 
-    /// Keeps where `id` got to; reaching within `END_SECS` of a known
-    /// `length > END_SECS` forgets its place and, for an episode, marks it listened.
+    /// Keeps where `id` got to; reaching within `END_SECS` of a known length (its last
+    /// second at `END_SECS` or less) forgets its place and, for an episode, marks it listened.
     pub fn leave(&mut self, id: &str, position: f64, length: f64, episode: bool) -> bool {
-        let ended = length > END_SECS && position >= START_SECS && position > length - END_SECS;
+        let tail = if length > END_SECS { END_SECS } else { 1.0 };
+        let ended = length > 0.0 && position >= START_SECS && position > length - tail;
         let marked = if episode && ended && !self.is_listened(id) {
             set_listened_entry(&mut self.listened, id, true)
         } else {
@@ -384,6 +385,14 @@ mod tests {
         assert!(episodes.leave("full", 580.0, 600.0, true));
         assert!(episodes.is_listened("full"));
         assert_eq!(episodes.place("full"), None);
+
+        // One of 30 s or less ends only in its last second.
+        assert!(episodes.leave("brief", 15.0, 25.0, true));
+        assert_eq!(episodes.place("brief"), Some(15.0));
+        assert!(!episodes.is_listened("brief"));
+        assert!(episodes.leave("brief", 24.5, 25.0, true));
+        assert_eq!(episodes.place("brief"), None);
+        assert!(episodes.is_listened("brief"));
     }
 
     #[test]
