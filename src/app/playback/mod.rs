@@ -15,7 +15,7 @@ mod transport;
 
 use std::{
     cell::Cell,
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::Path,
     rc::Rc,
     sync::PoisonError,
@@ -1371,12 +1371,35 @@ impl App {
                             *entries = Some(first..end);
                         }
                     }
-                    Err(e) => log::warn!("autoplay radio failed: {e}"),
+                    Err(e) => {
+                        log::warn!("autoplay radio failed: {e}");
+                        if !replaced {
+                            app.queue_downloads_offline();
+                        }
+                    }
                 }
                 // A skip that waited on it and was not taken would fire later.
                 app.state.borrow_mut().playback.skip_waits = None;
             },
         );
+    }
+
+    /// Offline, autoplay plays on through the downloads not yet queued,
+    /// shuffled, in place of a radio that couldn't load.
+    pub(super) fn queue_downloads_offline(self: &Rc<Self>) {
+        let tracks = {
+            let mut state = self.state.borrow_mut();
+            if !state.settings.autoplay || !crate::platform::network::offline() {
+                return;
+            }
+            let mut tracks = state.downloads.tracks();
+            let queued: HashSet<&str> = state.queue.items().map(|t| t.id.as_str()).collect();
+            tracks.retain(|t| !queued.contains(t.id.as_str()));
+            state.filter_queue_tracks(&mut tracks, None);
+            state.queue.shuffle(&mut tracks);
+            tracks
+        };
+        self.append_filtered(tracks);
     }
 
     /// Drops the radio on its way to carry the queue on, so the queue's end

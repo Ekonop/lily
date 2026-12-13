@@ -116,7 +116,10 @@ impl App {
                                         Some(seed);
                                 }
                             }
-                            Err(e) => log::warn!("autoplay radio failed: {e}"),
+                            Err(e) => {
+                                log::warn!("autoplay radio failed: {e}");
+                                app.queue_downloads_offline();
+                            }
                         }
                         if app.state.borrow_mut().queue.advance(true).is_some() {
                             if count_sleep {

@@ -18,6 +18,13 @@ impl<T: Clone + Spread> Queue<T> {
         (self.random() % n.max(1) as u64) as usize
     }
 
+    /// A plain Fisher-Yates shuffle from the queue's own generator.
+    pub fn shuffle<U>(&mut self, items: &mut [U]) {
+        for i in (1..items.len()).rev() {
+            items.swap(i, self.random_below(i + 1));
+        }
+    }
+
     /// Uniform in [0, 1).
     fn unit(&mut self) -> f64 {
         (self.random() >> 11) as f64 / (1u64 << 53) as f64
@@ -53,9 +60,7 @@ impl<T: Clone + Spread> Queue<T> {
     fn spread(&mut self, items: &[&T], keys: &[fn(&T) -> &str]) -> Vec<usize> {
         let Some((key, keys)) = keys.split_first() else {
             let mut order: Vec<usize> = (0..items.len()).collect();
-            for i in (1..order.len()).rev() {
-                order.swap(i, self.random_below(i + 1));
-            }
+            self.shuffle(&mut order);
             return order;
         };
         // Groups in order of first appearance, as a map's order would make the

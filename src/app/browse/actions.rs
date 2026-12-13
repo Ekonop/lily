@@ -779,7 +779,7 @@ impl App {
         self.append_filtered(tracks);
     }
 
-    fn append_filtered(self: &Rc<Self>, tracks: Vec<Track>) {
+    pub(in crate::app) fn append_filtered(self: &Rc<Self>, tracks: Vec<Track>) {
         if tracks.is_empty() {
             return;
         }
