@@ -33,6 +33,8 @@ image = { version = "0.25.10", default-features = false, features = ["jpeg", "pn
 log = "0.4.34"
 # Last.fm signs its API calls with MD5.
 md-5 = "0.10"
+# Already built for reqwest; TLS to Cast devices on the local network.
+native-tls = "0.2"
 oxc_allocator = "0.155"
 oxc_ast = "0.155"
 oxc_ast_visit = "0.155"
@@ -51,15 +53,19 @@ serde_json = { version = "1.0", features = ["raw_value"] }
 sha1 = "0.10"
 sha2 = "0.10"
 slint = { version = "1.19.0", default-features = false, features = ["std", "backend-winit", "renderer-skia", "accessibility", "compat-1-2", "raw-window-handle-06", "unstable-winit-030"] }
+# Already built for tokio; multicast UDP sockets to find Cast devices over mDNS.
+socket2 = "0.6"
 # Local files bring the other formats. Never `id3v1` or `ape`: their readers
 # look at the end of the file, which a stream only has once fully downloaded.
 symphonia = { version = "0.6.1", default-features = false, features = ["mkv", "isomp4", "aac", "alac", "flac", "id3v2", "mp3", "ogg", "pcm", "vorbis", "wav"] }
 time = { version = "0.3.55", features = ["local-offset"] }
-tokio = { version = "1.54.0", features = ["rt-multi-thread", "macros", "sync", "time"] }
+tokio = { version = "1.54.0", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time"] }
+# Already built for reqwest; async TLS for the Cast protocol.
+tokio-native-tls = "0.3"
 unsafe-libopus = "0.2.0"
 url = "2.5"
 # Win32_System_Registry is only there because SHELLEXECUTEINFOW carries an HKEY.
-windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Globalization", "Win32_Graphics_Dwm", "Win32_NetworkManagement_IpHelper", "Win32_Networking_WinSock", "Win32_System_Com", "Win32_System_DataExchange", "Win32_System_Diagnostics_Debug", "Win32_System_Kernel", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_System_Pipes", "Win32_System_Power", "Win32_System_ProcessStatus", "Win32_System_Registry", "Win32_System_Threading", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging", "Win32_Security", "Win32_Security_Cryptography", "Win32_Storage_FileSystem"] }
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Globalization", "Win32_Graphics_Dwm", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_Networking_WinSock", "Win32_System_Com", "Win32_System_DataExchange", "Win32_System_Diagnostics_Debug", "Win32_System_Kernel", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_System_Pipes", "Win32_System_Power", "Win32_System_ProcessStatus", "Win32_System_Registry", "Win32_System_Threading", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging", "Win32_Security", "Win32_Security_Cryptography", "Win32_Storage_FileSystem"] }
 wry = { version = "0.57", default-features = false }
 # Already built for reqwest's system proxy; reads Windows' light or dark mode and the Run key.
 windows-registry = "0.6"

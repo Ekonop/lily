@@ -1,0 +1,82 @@
+import { Icons, Theme } from "../theme.slint";
+import { CastState } from "../types.slint";
+import { MenuDivider, MenuEntry } from "../widgets/menu.slint";
+
+/// In-window popover so click-outside always tells Rust to stop mDNS sockets.
+export component CastPicker inherits Rectangle {
+    // right edge of the player bar's Cast button from the window's right edge
+    property <length> right-inset: root.width - 2 * Theme.gap < 1302px ? 252px : 316px;
+
+    TouchArea {
+        clicked => { CastState.close-picker(); }
+    }
+
+    card := Rectangle {
+        width: 300px;
+        height: min(content.preferred-height + 12px, 360px);
+        x: clamp(root.width - root.right-inset - self.width, 12px, max(12px, root.width - self.width - 12px));
+        y: clamp(root.height - Theme.player-bar - self.height - 4px, 12px, max(12px, root.height - self.height - 12px));
+        border-radius: 10px;
+        background: Theme.menu;
+        border-width: 1px;
+        border-color: Theme.divider;
+        drop-shadow-blur: 24px;
+        drop-shadow-offset-y: 8px;
+        drop-shadow-color: Theme.shadow;
+
+        // swallows stray clicks inside the card so the backdrop doesn't dismiss it
+        TouchArea { }
+
+        flick := Flickable {
+            x: 6px;
+            y: 6px;
+            width: parent.width - 12px;
+            height: parent.height - 12px;
+            content-width: self.width;
+            content-height: content.preferred-height;
+
+            content := VerticalLayout {
+                width: flick.width;
+                alignment: start;
+
+                if CastState.active: MenuEntry {
+                    text: @tr("Stop casting to {}", CastState.device-name);
+                    icon: Icons.close;
+                    destructive: true;
+                    activated => {
+                        CastState.stop-casting();
+                        CastState.close-picker();
+                    }
+                }
+
+                if CastState.active && CastState.devices.length > 0: MenuDivider { }
+
+                for device in CastState.devices: MenuEntry {
+                    text: device.name;
+                    icon: device.active && CastState.connected ? Icons.cast-connected : Icons.cast;
+                    active: device.active;
+                    checkable: true;
+                    activated => {
+                        if !device.active {
+                            CastState.pick-device(device.id);
+                        }
+                        CastState.close-picker();
+                    }
+                }
+
+                if CastState.devices.length == 0: VerticalLayout {
+                    padding-left: 10px;
+                    padding-right: 12px;
+                    padding-top: 8px;
+                    padding-bottom: 8px;
+                    Text {
+                        text: @tr("Looking for Cast devices on this network…");
+                        wrap: word-wrap;
+                        font-size: 13px;
+                        color: Theme.text-secondary;
+                    }
+                }
+            }
+        }
+    }
+}
