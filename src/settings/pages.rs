@@ -10,7 +10,7 @@ use std::{
         LazyLock, Mutex, PoisonError,
         atomic::{AtomicU64, Ordering},
     },
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::Duration,
 };
 
 use serde::{Deserialize, Serialize};
@@ -33,7 +33,7 @@ struct Kept {
     /// Unix seconds when fetched; absent in legacy files (treated as stale).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     fetched_at: Option<u64>,
-    /// Content language override active when fetched (`None` = app default).
+    /// The `hl` asked with; absent in legacy files, which then load as stale.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     language: Option<String>,
     /// Content region override active when fetched (`None` = system default).
@@ -42,8 +42,8 @@ struct Kept {
 }
 
 struct SaveOpts<'a> {
-    fetched_at: Option<u64>,
-    language: Option<&'a str>,
+    fetched_at: u64,
+    language: &'a str,
     region: Option<&'a str>,
 }
 
@@ -54,17 +54,11 @@ impl Kept {
         Self {
             header,
             sections: page.sections,
-            fetched_at: opts.fetched_at,
-            language: opts.language.map(str::to_owned),
+            fetched_at: Some(opts.fetched_at),
+            language: Some(opts.language.to_owned()),
             region: opts.region.map(str::to_owned),
         }
     }
-}
-
-fn unix_now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs())
 }
 
 /// How long a cached copy of `route` stays fresh before background revalidation.
@@ -376,18 +370,19 @@ pub fn page_ticket(route: &Route) -> u64 {
 /// or different-locale copies, which callers should revalidate).
 pub fn load_page_with_age(
     route: &Route,
-    language: Option<&str>,
+    language: &str,
     region: Option<&str>,
 ) -> Option<(Page, Option<u64>)> {
     load_in(&pages_dir(), route, language, region)
 }
 
-/// Saves `page` with its fetch timestamp and locale.
+/// Saves `page` with when it was first fetched, so a re-save never makes it look fresh.
 pub fn save_page(
     route: &Route,
     page: Option<Page>,
     ticket: u64,
-    language: Option<&str>,
+    fetched_at: u64,
+    language: &str,
     region: Option<&str>,
 ) {
     save_in(
@@ -396,7 +391,7 @@ pub fn save_page(
         page,
         ticket,
         SaveOpts {
-            fetched_at: Some(unix_now()),
+            fetched_at,
             language,
             region,
         },
@@ -416,7 +411,7 @@ pub fn sweep_pages() {
 fn load_in(
     dir: &Path,
     route: &Route,
-    language: Option<&str>,
+    language: &str,
     region: Option<&str>,
 ) -> Option<(Page, Option<u64>)> {
     let name = file_name(route)?;
@@ -433,7 +428,8 @@ fn load_in(
     let kept: Kept = read_json(&path)?;
     // mtime tracks LRU eviction only; freshness uses the stored `fetched_at`.
     touch(&path);
-    let same_locale = kept.language.as_deref() == language && kept.region.as_deref() == region;
+    let same_locale =
+        kept.language.as_deref() == Some(language) && kept.region.as_deref() == region;
     let fetched_at = kept.fetched_at.filter(|_| same_locale);
     Some((
         Page {
@@ -572,6 +568,8 @@ fn sweep_in(dir: &Path) {
 
 #[cfg(test)]
 mod tests {
+    use std::time::SystemTime;
+
     use super::*;
     use crate::api::QueueMode;
 
@@ -600,8 +598,8 @@ mod tests {
 
     fn opts(fetched_at: u64) -> SaveOpts<'static> {
         SaveOpts {
-            fetched_at: Some(fetched_at),
-            language: None,
+            fetched_at,
+            language: "en",
             region: None,
         }
     }
@@ -617,7 +615,7 @@ mod tests {
     }
 
     fn title(dir: &Path, route: &Route) -> Option<String> {
-        Some(load_in(dir, route, None, None)?.0.header?.title)
+        Some(load_in(dir, route, "en", None)?.0.header?.title)
     }
 
     #[test]
@@ -653,7 +651,7 @@ mod tests {
         let (mine, theirs) = (Route::Playlist("PLa".into()), Route::Playlist("PLA".into()));
 
         save(&dir, &mine, page("Mine", 1));
-        let (saved, fetched_at) = load_in(&dir, &mine, None, None).unwrap();
+        let (saved, fetched_at) = load_in(&dir, &mine, "en", None).unwrap();
         assert_eq!(fetched_at, Some(1_000));
         let header = saved.header.as_ref().unwrap();
         assert_eq!(header.title, "Mine");
@@ -711,7 +709,7 @@ mod tests {
             "sections": page("Legacy", 1).sections,
         });
         fs::write(&legacy_path, serde_json::to_vec(&legacy_json).unwrap()).unwrap();
-        let (loaded, age) = load_in(&dir, &legacy_route, None, None).unwrap();
+        let (loaded, age) = load_in(&dir, &legacy_route, "en", None).unwrap();
         assert_eq!(loaded.header.unwrap().title, "Legacy");
         assert_eq!(age, None, "legacy files load with no timestamp");
 
@@ -724,7 +722,7 @@ mod tests {
             opts(10_000),
         );
         assert_eq!(
-            load_in(&dir, &legacy_route, None, None).unwrap().1,
+            load_in(&dir, &legacy_route, "en", None).unwrap().1,
             Some(10_000)
         );
         let t2 = page_ticket(&legacy_route);
@@ -736,12 +734,12 @@ mod tests {
             opts(20_000),
         );
         assert_eq!(
-            load_in(&dir, &legacy_route, None, None).unwrap().1,
+            load_in(&dir, &legacy_route, "en", None).unwrap().1,
             Some(20_000),
             "unchanged refresh still advances fetched_at on disk"
         );
 
-        // Locale mismatch forces revalidation (`fetched_at = None`), while matching locale stays fresh.
+        // locale mismatches force revalidation while exact hl and region matches stay fresh
         let jp_artist = Route::Artist("UC_jp".into());
         let tjp = page_ticket(&jp_artist);
         save_in(
@@ -750,32 +748,37 @@ mod tests {
             Some(page("JP", 1)),
             tjp,
             SaveOpts {
-                fetched_at: Some(60_000),
-                language: Some("ja"),
+                fetched_at: 60_000,
+                language: "ja",
                 region: Some("JP"),
             },
         );
         assert_eq!(
-            load_in(&dir, &jp_artist, Some("ja"), Some("JP")).unwrap().1,
+            load_in(&dir, &jp_artist, "ja", Some("JP")).unwrap().1,
             Some(60_000)
         );
         assert_eq!(
-            load_in(&dir, &jp_artist, Some("en"), Some("JP")).unwrap().1,
+            load_in(&dir, &jp_artist, "en", Some("JP")).unwrap().1,
             None,
             "language mismatch forces revalidation"
         );
         assert_eq!(
-            load_in(&dir, &jp_artist, Some("ja"), Some("GB")).unwrap().1,
+            load_in(&dir, &jp_artist, "ja", Some("GB")).unwrap().1,
             None,
             "region mismatch forces revalidation"
         );
         assert_eq!(
-            load_in(&dir, &jp_artist, None, None).unwrap().1,
+            load_in(&dir, &jp_artist, "ja", None).unwrap().1,
+            None,
+            "default region does not reuse overridden-region cache"
+        );
+        assert_eq!(
+            load_in(&dir, &jp_artist, "en", None).unwrap().1,
             None,
             "default locale does not reuse overridden-locale cache"
         );
 
-        // An older own-playlist file updates cleanly.
+        // legacy files without a language field load once as stale even when fetched_at is set
         let own = Route::Playlist("PLown_legacy".into());
         let own_path = dir.join(file_name(&own).unwrap());
         let pre_w7 = serde_json::json!({
@@ -784,12 +787,31 @@ mod tests {
             "fetched_at": 1_000,
         });
         fs::write(&own_path, serde_json::to_vec(&pre_w7).unwrap()).unwrap();
+        let (legacy_own, legacy_own_at) = load_in(&dir, &own, "en", None).unwrap();
+        assert_eq!(legacy_own.header.as_ref().unwrap().title, "Old own");
+        assert_eq!(
+            legacy_own_at, None,
+            "legacy file with missing language loads as stale for en"
+        );
+
+        // re-saving an edited page keeps the caller's custom fetched_at intact
         let town = page_ticket(&own);
         save_in(&dir, &own, Some(page("Renamed own", 2)), town, opts(70_000));
-        let (updated_own, own_at) = load_in(&dir, &own, None, None).unwrap();
+        let (updated_own, own_at) = load_in(&dir, &own, "en", None).unwrap();
         assert_eq!(updated_own.header.as_ref().unwrap().title, "Renamed own");
         assert!(!updated_own.header.as_ref().unwrap().editable);
         assert_eq!(own_at, Some(70_000));
+
+        let tedit = page_ticket(&own);
+        save_in(&dir, &own, Some(page("Edited own", 3)), tedit, opts(70_000));
+        let (edited_own, edited_at) = load_in(&dir, &own, "en", None).unwrap();
+        assert_eq!(edited_own.header.as_ref().unwrap().title, "Edited own");
+        assert_eq!(edited_own.header_tracks().len(), 3);
+        assert_eq!(
+            edited_at,
+            Some(70_000),
+            "edited re-save preserves custom fetched_at"
+        );
 
         fs::write(stale_mark(&dir), []).unwrap();
         assert_eq!(title(&dir, &theirs), None, "the last account's");

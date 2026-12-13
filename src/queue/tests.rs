@@ -12,6 +12,14 @@ impl Spread for u32 {
     }
 }
 
+impl Identity for u32 {
+    type Id<'a> = u32;
+
+    fn id(&self) -> u32 {
+        *self
+    }
+}
+
 /// An artist and an album, by index into `NAMES`.
 impl Spread for (usize, usize) {
     fn artist(&self) -> &str {
@@ -682,4 +690,143 @@ fn pruning_removals_shrinks_unshuffled_order() {
     let order = q.unshuffled.as_ref().unwrap();
     assert_eq!(order.len(), q.len());
     assert!(order.capacity() <= 64);
+}
+
+#[test]
+fn add_to_queue_leaves_out_songs_already_waiting() {
+    let mut q = queue(3);
+    assert_eq!(q.enqueue_unique([1, 4, 4], false), (1..2, false));
+    assert_eq!(items(&q), [0, 4, 1, 2]);
+    assert_eq!(q.queued().collect::<Vec<_>>(), [1]);
+
+    // skips everything without bumping revision when every song is already waiting
+    let revision = q.revision();
+    assert_eq!(q.enqueue_unique([4, 2, 1], false), (0..0, false));
+    assert_eq!(items(&q), [0, 4, 1, 2]);
+    assert_eq!(q.revision(), revision);
+}
+
+#[test]
+fn play_next_moves_waiting_song_up() {
+    let mut q = queue(3);
+    assert_eq!(q.enqueue_unique([2], true), (1..2, true));
+    assert_eq!(items(&q), [0, 2, 1]);
+    assert_eq!(q.queued().collect::<Vec<_>>(), [1]);
+    assert_eq!(q.current_index(), Some(0));
+}
+
+#[test]
+fn playing_song_is_not_waiting() {
+    let mut q = queue(2);
+    assert_eq!(q.enqueue_unique([0], false), (1..2, false));
+    assert_eq!(items(&q), [0, 0, 1]);
+
+    // played history before the current track is not treated as waiting either
+    let mut q = queue(3);
+    q.jump(1);
+    assert_eq!(q.enqueue_unique([0, 1], false), (2..4, false));
+    assert_eq!(items(&q), [0, 1, 0, 1, 2]);
+
+    let mut q = queue(3);
+    q.jump(1);
+    assert_eq!(q.enqueue_unique([0, 1], true), (2..4, false));
+    assert_eq!(items(&q), [0, 1, 0, 1, 2]);
+}
+
+#[test]
+fn play_next_removes_multiple_waiting_duplicates() {
+    let mut q = Queue::with_seed(42);
+    q.set(vec![2, 0, 2, 1, 2, 3, 1], 1, false);
+    assert_eq!(q.enqueue_unique([2, 1, 2], true), (2..4, true));
+    assert_eq!(items(&q), [2, 0, 2, 1, 3]);
+    assert_eq!(q.current_index(), Some(1));
+    assert_eq!(q.current(), Some(&0));
+    assert_eq!(q.queued().collect::<Vec<_>>(), [2, 3]);
+}
+
+#[test]
+fn play_next_unique_preserves_unshuffle_anchor() {
+    let mut q = queue(8);
+    q.jump(2);
+    q.set_shuffle(true);
+    let moved = items(&q)[6];
+    assert_eq!(q.enqueue_unique([moved], true), (3..4, true));
+    assert_eq!(q.peek_next(), Some(&moved));
+    assert_eq!(q.queued().collect::<Vec<_>>(), [3]);
+
+    q.set_shuffle(false);
+    let mut expected = vec![0, 1, 2, moved];
+    expected.extend((3..8).filter(|&i| i != moved));
+    assert_eq!(items(&q), expected);
+    assert_eq!(q.current(), Some(&2));
+}
+
+#[test]
+fn empty_queue_deduplicates_incoming_batch() {
+    let mut q: Queue<u32> = Queue::with_seed(1);
+    assert_eq!(q.enqueue_unique([], false), (0..0, false));
+    assert_eq!(q.revision(), 0);
+
+    assert_eq!(q.enqueue_unique([5, 6, 5, 7, 6], false), (0..3, false));
+    assert_eq!(items(&q), [5, 6, 7]);
+    assert_eq!(q.current(), Some(&5));
+    assert_eq!(q.current_index(), Some(0));
+    assert_eq!(q.queued().collect::<Vec<_>>(), [1, 2]);
+
+    let mut q: Queue<u32> = Queue::with_seed(1);
+    assert_eq!(q.enqueue_unique([8, 8, 9], true), (0..2, false));
+    assert_eq!(items(&q), [8, 9]);
+    assert_eq!(q.current(), Some(&8));
+    assert_eq!(q.queued().collect::<Vec<_>>(), [1]);
+}
+
+#[test]
+fn tap_keeps_queue_with_avoid_duplicates_moves_and_clears_queued_flag() {
+    let mut q = queue(5);
+    q.push(10);
+    // queue is [0, 10, 1, 2, 3, 4] with 0 playing and 10 queued
+    let current = q.current_index().unwrap();
+    assert_eq!(
+        q.enqueue_unique([3], true),
+        (current + 1..current + 2, true)
+    );
+    assert_eq!(q.jump(current + 1), Some(&3));
+    assert_eq!(items(&q), [0, 3, 10, 1, 2, 4]);
+    assert_eq!(q.current_index(), Some(1));
+    assert!(!q.is_queued(1));
+    assert_eq!(q.queued().collect::<Vec<_>>(), [2]);
+    // starting a fresh list carries the untouched queued song, not the jumped-to one
+    q.set(vec![99], 0, false);
+    assert_eq!(items(&q), [99, 10]);
+}
+
+#[test]
+fn entries_after_keep_their_uids_through_moves() {
+    let mut q = queue(4);
+    let uids: Vec<u64> = q.entries.iter().map(|e| e.uid).collect();
+    let after = |q: &Queue<u32>, i| -> Vec<(u64, u32)> {
+        q.entries_after_with_uid(i).map(|(u, &t)| (u, t)).collect()
+    };
+    assert_eq!(after(&q, 1), [(uids[2], 2), (uids[3], 3)]);
+    assert!(q.move_to(3, 1));
+    assert_eq!(after(&q, 0), [(uids[3], 3), (uids[1], 1), (uids[2], 2)]);
+    assert!(after(&q, 3).is_empty());
+    assert!(after(&q, usize::MAX).is_empty());
+}
+
+#[test]
+fn enqueue_unique_deduplicates_tracks_by_borrowed_id() {
+    let track = |id: &str| crate::api::Track {
+        id: id.into(),
+        ..Default::default()
+    };
+    let mut q = Queue::with_seed(1);
+    q.set(vec![track("a"), track("b"), track("c")], 0, false);
+    assert_eq!(
+        q.enqueue_unique([track("b"), track("d"), track("d")], false),
+        (1..2, false)
+    );
+    assert_eq!(q.enqueue_unique([track("c")], true), (1..2, true));
+    let ids: Vec<&str> = q.items().map(|t| t.id.as_str()).collect();
+    assert_eq!(ids, ["a", "c", "d", "b"]);
 }

@@ -141,12 +141,32 @@ export component TrackRow inherits Rectangle {
             activated => { Api.track-action("radio", root.section, root.index); }
         }
 
-        if !root.track.local: MenuEntry {
-            text: root.track.downloaded ? @tr("Remove download") : @tr("Download");
-            icon: root.track.downloaded ? Icons.delete : Icons.download;
+        // download or retry a failed one on online tracks
+        if !root.track.local && (!root.track.downloaded || root.track.download-failed): MenuEntry {
+            text: root.track.download-failed ? @tr("Retry download") : @tr("Download");
+            icon: Icons.download;
+            activated => { Api.track-action("download", root.section, root.index); }
+        }
+
+        if !root.track.local && (root.track.downloaded || root.track.download-failed): MenuEntry {
+            text: @tr("Remove download");
+            icon: Icons.delete;
             activated => {
-                Api.track-action(root.track.downloaded ? "remove-download" : "download", root.section, root.index);
+                Api.track-action(root.track.downloaded ? "remove-download" : "remove-failed-download", root.section, root.index);
             }
+        }
+
+        if root.track.download-error != "": MenuEntry {
+            text: @tr("Clear, try again later");
+            icon: Icons.close;
+            activated => { Api.track-action("clear-download-failure", root.section, root.index); }
+        }
+
+        // hide live while playing so we don't delete an open cache file
+        if root.track.saved-cache && !root.playing: MenuEntry {
+            text: @tr("Remove from saved");
+            icon: Icons.delete;
+            activated => { Api.track-action("remove-saved", root.section, root.index); }
         }
 
         if root.listened-label != "": MenuEntry {
@@ -409,6 +429,17 @@ export component TrackRow inherits Rectangle {
                         path: Icons.downloaded;
                         size: 14px;
                         color: Theme.accent;
+                    }
+                    // short reason badge ahead of the artist name when a download failed
+                    if root.track.download-error != "": Text {
+                        max-width: self.preferred-width;
+                        min-width: 0px;
+                        text: root.track.artists != "" ? "\{root.track.download-error} •" : root.track.download-error;
+                        overflow: elide;
+                        font-size: 13px;
+                        font-weight: 500;
+                        color: Theme.danger;
+                        vertical-alignment: center;
                     }
                     Link {
                         max-width: self.preferred-width;

@@ -16,19 +16,29 @@ use std::{
     cell::RefCell,
     collections::HashSet,
     rc::Rc,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
-use slint::{ComponentHandle, Model, ModelRc, VecModel};
+use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 
-use super::{App, browse::actions::find_song, state::PageStamp, undo::Edit};
+use super::{
+    App,
+    browse::{
+        actions::find_song,
+        row_search::{RowQuery, filter_indices, next_gen},
+    },
+    state::{PageStamp, Ratings},
+    undo::Edit,
+};
 use crate::{
-    Api as ApiGlobal, PageHeaderState, PlaylistChoice, PlaylistPickerExtras,
+    Api as ApiGlobal, AppWindow, PageHeaderState, PlaylistChoice, PlaylistPickerExtras,
     api::{
         self, Card, Header, LibraryList, LibrarySort, More, Page, PlaylistOption, Rating, Route,
         Section, Track,
     },
     i18n::{self, tr, trn},
+    settings,
 };
 use local_library::created_playlist_card;
 
@@ -42,8 +52,70 @@ struct PickerSession {
     ids: Vec<String>,
     initial_contains: HashSet<String>,
     selected: HashSet<String>,
+    keys: Vec<String>,
+    parsed_filter: Option<RowQuery>,
+    filtered_indices: Vec<usize>,
     local: bool,
     account: u64,
+}
+
+impl PickerSession {
+    fn load_options(&mut self, keys: Vec<String>, initial: HashSet<String>) {
+        self.initial_contains.clone_from(&initial);
+        self.selected = initial;
+        self.keys = keys;
+        self.parsed_filter = None;
+        self.filtered_indices = (0..self.keys.len()).collect();
+    }
+
+    fn apply_filter(&mut self, parsed: Option<RowQuery>) {
+        self.parsed_filter = parsed;
+        self.rebuild_filtered();
+    }
+
+    fn rebuild_filtered(&mut self) {
+        self.filtered_indices = filter_indices(&self.keys, self.parsed_filter.as_ref());
+    }
+
+    /// Flips the check on the row shown at `visible_index`, saying whether it is now checked.
+    fn toggle_visible(&mut self, offered: &[PlaylistOption], visible_index: usize) -> Option<bool> {
+        let orig = *self.filtered_indices.get(visible_index)?;
+        let id = offered.get(orig)?.id.clone();
+        if !self.selected.remove(&id) {
+            self.selected.insert(id);
+            Some(true)
+        } else {
+            Some(false)
+        }
+    }
+
+    /// Checks a new playlist, putting its key first to match where it goes in the list.
+    fn insert_option(&mut self, id: String, key: Option<String>) {
+        if let Some(key) = key {
+            self.keys.insert(0, key);
+        }
+        self.selected.insert(id);
+        self.rebuild_filtered();
+    }
+
+    fn set_key(&mut self, index: usize, key: String) -> bool {
+        let Some(slot) = self.keys.get_mut(index) else {
+            return false;
+        };
+        *slot = key;
+        true
+    }
+
+    /// Empties the session and hands its memory back.
+    fn clear(&mut self) {
+        self.tracks = Vec::new();
+        self.ids = Vec::new();
+        self.initial_contains = HashSet::new();
+        self.selected = HashSet::new();
+        self.keys = Vec::new();
+        self.parsed_filter = None;
+        self.filtered_indices = Vec::new();
+    }
 }
 
 thread_local! {
@@ -95,16 +167,12 @@ async fn remove_ids_from_playlist(
     playlist_id: &str,
     video_ids: &[String],
 ) -> api::Result<usize> {
-    let mut page = api
+    let page = api
         .page(&Route::Playlist(playlist_id.to_owned()), true)
         .await?;
-    while page.more.is_some() {
-        let (next, whole) = api.complete(page).await;
-        page = next;
-        if !whole {
-            return Err(tr!("Could not load the whole playlist").to_owned());
-        }
-    }
+    let (page, true) = crate::app::browse::navigation::complete_all(api, page).await else {
+        return Err(tr!("Could not load the whole playlist").to_owned());
+    };
     let wanted: HashSet<&str> = video_ids.iter().map(String::as_str).collect();
     let matching: Vec<Track> = page
         .into_header_tracks()
@@ -120,16 +188,29 @@ async fn remove_ids_from_playlist(
 
 fn picker_choices_model(
     offered: &[PlaylistOption],
+    indices: &[usize],
     selected: &HashSet<String>,
 ) -> ModelRc<PlaylistChoice> {
-    let choices: Vec<PlaylistChoice> = offered
+    let choices: Vec<PlaylistChoice> = indices
         .iter()
+        .filter_map(|&i| offered.get(i))
         .map(|p| PlaylistChoice {
             title: p.title.as_str().into(),
             contains: selected.contains(&p.id),
         })
         .collect();
     ModelRc::new(VecModel::from(choices))
+}
+
+fn reset_picker_ui(ui: &AppWindow) {
+    ui.set_picker_open(false);
+    ui.set_picker_loading(false);
+    ui.set_playlist_choices(ModelRc::default());
+    let extras = ui.global::<PlaylistPickerExtras>();
+    extras.set_dirty(false);
+    extras.set_creating(false);
+    extras.set_filter(SharedString::new());
+    extras.set_total_count(0);
 }
 
 fn album_year(meta: &str) -> Option<&str> {
@@ -237,6 +318,45 @@ fn patch_cached_library(
     true
 }
 
+fn reset_rating_state(rating_generation: &mut u64, owed_rating: &mut Option<u64>) {
+    *rating_generation += 1;
+    *owed_rating = None;
+}
+
+fn clear_rating_state(
+    ratings: &mut Ratings,
+    rating_generation: &mut u64,
+    owed_rating: &mut Option<u64>,
+) {
+    ratings.clear();
+    ratings.shrink_to_fit();
+    reset_rating_state(rating_generation, owed_rating);
+}
+
+/// Starts a rating fetch, saying which generation it answers for, or `None` signed out.
+fn begin_rating_load(
+    rating_generation: &mut u64,
+    owed_rating: &mut Option<u64>,
+    signed_in: bool,
+) -> Option<u64> {
+    reset_rating_state(rating_generation, owed_rating);
+    signed_in.then_some(*rating_generation)
+}
+
+/// Whether a confirmed rating should love or unlove the song on Last.fm. A dislike of a song
+/// we never saw rated sends nothing, as an unlove there would only be a guess.
+fn should_sync_lastfm_love(
+    rating: Rating,
+    before: Rating,
+    known_before: bool,
+    unlike_held: bool,
+) -> bool {
+    rating == Rating::Like
+        || before == Rating::Like
+        || unlike_held
+        || (!known_before && rating != Rating::Dislike)
+}
+
 impl App {
     pub(super) fn playing_id(&self) -> Option<String> {
         self.state.borrow().queue.current().map(|t| t.id.clone())
@@ -275,10 +395,13 @@ impl App {
     /// Forgets every rating, as they were another account's, and any lookup on its way.
     pub(super) fn clear_ratings(&self) {
         {
-            let mut state = self.state.borrow_mut();
-            state.ratings.clear();
-            state.ratings.shrink_to_fit();
-            state.rating_generation += 1;
+            let mut guard = self.state.borrow_mut();
+            let state = &mut *guard;
+            clear_rating_state(
+                &mut state.ratings,
+                &mut state.rating_generation,
+                &mut state.owed_rating,
+            );
         }
         self.redraw_ratings();
     }
@@ -293,14 +416,20 @@ impl App {
 
     /// Drops a rating lookup still on its way, as the song changed.
     pub(super) fn reset_rating(&self) {
-        self.state.borrow_mut().rating_generation += 1;
+        let mut guard = self.state.borrow_mut();
+        let state = &mut *guard;
+        reset_rating_state(&mut state.rating_generation, &mut state.owed_rating);
     }
 
     pub(super) fn load_rating(self: &Rc<Self>, id: String) {
         let generation = {
-            let mut state = self.state.borrow_mut();
-            state.rating_generation += 1;
-            state.signed_in.then_some(state.rating_generation)
+            let mut guard = self.state.borrow_mut();
+            let state = &mut *guard;
+            begin_rating_load(
+                &mut state.rating_generation,
+                &mut state.owed_rating,
+                state.signed_in,
+            )
         };
         let Some(generation) = generation else {
             return;
@@ -373,18 +502,32 @@ impl App {
             return self.toast_acted();
         }
         let mut held = None;
+        let mut held_track = None;
         if rating != Rating::None
-            && let Some(Edit::Unlike { was, .. }) = self.take_undo_if(unliked)
+            && let Some(Edit::Unlike { was, track, .. }) = self.take_undo_if(unliked)
         {
             self.drop_toast_action();
             held = Some(was);
+            held_track = track;
         }
-        let undo = {
+        // A held unlike taken here is still liked there, so a refusal counts it back.
+        let unlike_held = held.is_some();
+        let (undo, track, known_before, account, serialize_rating) = {
             let mut state = self.state.borrow_mut();
+            let track = find_song(&state, &id).cloned().or(held_track);
+            let known_before = state.queue.current().is_some_and(|t| t.id == id)
+                || state.ratings.contains_key(&id);
             // A lookup on its way would show the old rating.
             state.rating_generation += 1;
             // A refusal puts back what YouTube still has, not the held unlike.
-            held.unwrap_or_else(|| state.ratings.get(&id).copied())
+            let undo = held.unwrap_or_else(|| state.ratings.get(&id).copied());
+            (
+                undo,
+                track,
+                known_before,
+                state.account,
+                state.settings.lastfm_love,
+            )
         };
         self.set_rating(&id, Some(rating));
         if rating == Rating::Dislike {
@@ -398,23 +541,39 @@ impl App {
         if (before, rating) == (Rating::Like, Rating::None) {
             self.recount_in_sidebar("LM", -1, None);
             let message = tr!("Removed from your liked songs").into();
-            return self.offer_undo(message, Edit::Unlike { id, was: undo });
+            return self.offer_undo(
+                message,
+                Edit::Unlike {
+                    id,
+                    was: undo,
+                    track,
+                },
+            );
         }
         let api = self.api.clone();
         let rated = id.clone();
-        let account = self.state.borrow().account;
         // Liked music gains or loses the song.
         let liked = i64::from(rating == Rating::Like) - i64::from(before == Rating::Like);
-        // A held unlike taken here is still liked there, so a refusal counts it back.
-        let unlike_held = held.is_some();
+        let rating_lock = serialize_rating.then(|| Arc::clone(&self.rating_lock));
         self.spawn(
-            async move { api.rate(&rated, rating).await },
+            async move {
+                let _guard = match rating_lock {
+                    Some(lock) => Some(lock.lock_owned().await),
+                    None => None,
+                };
+                api.rate(&rated, rating).await
+            },
             move |app, result| match result {
                 Ok(()) => {
                     if app.state.borrow().account == account {
                         app.recount_in_sidebar("LM", liked, None);
                     }
                     app.ratings_changed();
+                    if let Some(track) = &track
+                        && should_sync_lastfm_love(rating, before, known_before, unlike_held)
+                    {
+                        app.scrobble_love(track, rating == Rating::Like);
+                    }
                     app.toast(match (rating, before) {
                         (Rating::Like, _) => tr!("Added to your liked songs"),
                         (Rating::Dislike, _) => tr!("Disliked"),
@@ -529,9 +688,10 @@ impl App {
                             .cloned()
                             .collect();
                         drop(state);
-                        for route in stale.iter().chain([&Route::LibrarySongs]) {
+                        for route in stale.iter().chain([&Route::LibrarySongs, &Route::Library]) {
                             app.forget_page(route);
                         }
+                        app.drop_library_artists_disk();
                         app.toast(if saved {
                             tr!("Removed from your library")
                         } else {
@@ -556,11 +716,24 @@ impl App {
         );
     }
 
+    /// Removes the saved library artists, taking a save ticket so an older write cannot bring them back.
+    pub(in crate::app) fn drop_library_artists_disk(&self) {
+        let ticket = settings::LIBRARY_ARTISTS_SAVES.ticket();
+        self.rt.spawn_blocking(move || {
+            settings::LIBRARY_ARTISTS_SAVES.save_with(ticket, || {
+                settings::LibraryArtistsDisk::remove();
+                true
+            });
+        });
+    }
+
     /// Liked music, the "LM" playlist, and Library's songs show afresh when next opened.
     pub(in crate::app) fn ratings_changed(&self) {
         self.state.borrow_mut().songs_revision += 1;
         self.forget_page(&Route::Playlist("LM".into()));
         self.forget_page(&Route::LibrarySongs);
+        self.forget_page(&Route::Library);
+        self.drop_library_artists_disk();
     }
 
     /// An unlike undone, or refused: back as it was, unless rated again since.
@@ -669,6 +842,9 @@ impl App {
                                 state.artists_revision += 1;
                                 state.songs_revision += 1;
                             }
+                        }
+                        if subscribe || matches!(route, Route::Album(_)) {
+                            app.drop_library_artists_disk();
                         }
                         let list = if subscribe {
                             Some(LibraryList::Artists)
@@ -813,11 +989,14 @@ impl App {
         if ids.is_empty() {
             return;
         }
+        next_gen(&self.picker_filter_gen);
         let ui = self.ui();
         let extras = ui.global::<PlaylistPickerExtras>();
         extras.set_dirty(false);
         extras.set_creating(false);
         extras.set_local(!signed_in);
+        extras.set_filter(SharedString::new());
+        extras.set_total_count(0);
         ui.set_playlist_choices(ModelRc::default());
         ui.set_picker_loading(true);
         ui.set_picker_open(true);
@@ -830,6 +1009,9 @@ impl App {
                 ids: ids.clone(),
                 initial_contains: HashSet::new(),
                 selected: HashSet::new(),
+                keys: Vec::new(),
+                parsed_filter: None,
+                filtered_indices: Vec::new(),
                 local: !signed_in,
                 account,
             };
@@ -840,65 +1022,17 @@ impl App {
 
         if !signed_in {
             let playlists = self.state.borrow().local_library.options(&ids);
-            let initial: HashSet<String> = playlists
-                .iter()
-                .filter(|p| p.contains)
-                .map(|p| p.id.clone())
-                .collect();
-            PICKER.with_borrow_mut(|session| {
-                if session.generation == generation {
-                    session.initial_contains.clone_from(&initial);
-                    session.selected = initial.clone();
-                }
-            });
-            ui.set_playlist_choices(picker_choices_model(&playlists, &initial));
-            ui.set_picker_loading(false);
-            if let Some((_, offered)) = self
-                .state
-                .borrow_mut()
-                .saving
-                .as_mut()
-                .filter(|(saving, _)| *saving == key)
-            {
-                *offered = playlists;
-            }
+            self.key_picker_playlists(generation, account, key, playlists);
             return;
         }
 
         let api = self.api.clone();
         self.spawn(
             async move { api.playlists_for(&ids).await },
-            move |app, result| {
-                let ui = app.ui();
-                let mut state = app.state.borrow_mut();
-                if state.account != account {
-                    return;
-                }
-                let Some((_, offered)) = state.saving.as_mut().filter(|(saving, _)| *saving == key)
-                else {
-                    return;
-                };
-                match result {
-                    Ok(playlists) => {
-                        let initial: HashSet<String> = playlists
-                            .iter()
-                            .filter(|p| p.contains)
-                            .map(|p| p.id.clone())
-                            .collect();
-                        PICKER.with_borrow_mut(|session| {
-                            if session.generation == generation {
-                                session.initial_contains.clone_from(&initial);
-                                session.selected = initial.clone();
-                            }
-                        });
-                        let choices = picker_choices_model(&playlists, &initial);
-                        *offered = playlists;
-                        drop(state);
-                        ui.set_playlist_choices(choices);
-                        ui.set_picker_loading(false);
-                    }
-                    Err(e) => {
-                        drop(state);
+            move |app, result| match result {
+                Ok(playlists) => app.key_picker_playlists(generation, account, key, playlists),
+                Err(e) => {
+                    if app.is_picker_active(account, &key) {
                         app.close_playlist_picker();
                         app.toast(tr!("Couldn't load your playlists: {}", e));
                     }
@@ -907,26 +1041,122 @@ impl App {
         );
     }
 
+    /// Shows the picker's playlists once their search keys are built.
+    fn key_picker_playlists(
+        self: &Rc<Self>,
+        generation: u64,
+        account: u64,
+        key: String,
+        playlists: Vec<PlaylistOption>,
+    ) {
+        let titles = playlists.iter().map(|p| p.title.clone()).collect();
+        self.row_keys(titles, move |app, keys| match keys {
+            Some(keys) => app.finish_picker_load(generation, account, &key, playlists, keys),
+            None => {
+                if app.is_picker_active(account, &key) {
+                    app.close_playlist_picker();
+                }
+            }
+        });
+    }
+
+    fn is_picker_active(&self, account: u64, key: &str) -> bool {
+        let state = self.state.borrow();
+        state.account == account
+            && state
+                .saving
+                .as_ref()
+                .is_some_and(|(saving, _)| saving == key)
+    }
+
+    fn finish_picker_load(
+        &self,
+        generation: u64,
+        account: u64,
+        key: &str,
+        playlists: Vec<PlaylistOption>,
+        keys: Vec<String>,
+    ) {
+        let mut state = self.state.borrow_mut();
+        if state.account != account {
+            return;
+        }
+        let Some((_, offered)) = state.saving.as_mut().filter(|(saving, _)| saving == key) else {
+            return;
+        };
+        let initial: HashSet<String> = playlists
+            .iter()
+            .filter(|p| p.contains)
+            .map(|p| p.id.clone())
+            .collect();
+        let total = playlists.len() as i32;
+        let choices = PICKER.with_borrow_mut(|session| {
+            if session.generation != generation {
+                return None;
+            }
+            session.load_options(keys, initial);
+            Some(picker_choices_model(
+                &playlists,
+                &session.filtered_indices,
+                &session.selected,
+            ))
+        });
+        let Some(choices) = choices else {
+            return;
+        };
+        *offered = playlists;
+        drop(state);
+        next_gen(&self.picker_filter_gen);
+        let ui = self.ui();
+        let extras = ui.global::<PlaylistPickerExtras>();
+        extras.set_total_count(total);
+        extras.set_filter(SharedString::new());
+        ui.set_playlist_choices(choices);
+        ui.set_picker_loading(false);
+    }
+
+    pub(in crate::app) fn filter_playlist_picker(self: &Rc<Self>, query: &str) {
+        let filter_gen = next_gen(&self.picker_filter_gen);
+        if self.state.borrow().saving.is_none() {
+            return;
+        }
+        let picker_gen = PICKER.with_borrow(|session| session.generation);
+        self.row_query(query, move |app, parsed| {
+            if app.picker_filter_gen.get() == filter_gen
+                && PICKER.with_borrow(|session| session.generation == picker_gen)
+            {
+                app.apply_picker_query(parsed);
+            }
+        });
+    }
+
+    fn apply_picker_query(&self, parsed: Option<RowQuery>) {
+        let state = self.state.borrow();
+        let Some((_, offered)) = state.saving.as_ref() else {
+            return;
+        };
+        let choices = PICKER.with_borrow_mut(|session| {
+            session.apply_filter(parsed);
+            picker_choices_model(offered, &session.filtered_indices, &session.selected)
+        });
+        drop(state);
+        self.ui().set_playlist_choices(choices);
+    }
+
     /// Toggles selection of the playlist at `index` in the open picker and returns its checked state.
     pub(in crate::app) fn toggle_playlist_pick(&self, index: usize) -> bool {
-        let playlist_id = {
+        let checked = {
             let state = self.state.borrow();
             let Some((_, offered)) = state.saving.as_ref() else {
                 return false;
             };
-            let Some(playlist) = offered.get(index) else {
+            let Some(checked) =
+                PICKER.with_borrow_mut(|session| session.toggle_visible(offered, index))
+            else {
                 return false;
             };
-            playlist.id.clone()
+            checked
         };
-        let checked = PICKER.with_borrow_mut(|session| {
-            if !session.selected.remove(&playlist_id) {
-                session.selected.insert(playlist_id);
-                true
-            } else {
-                false
-            }
-        });
         let ui = self.ui();
         let choices = ui.get_playlist_choices();
         if let Some(mut choice) = choices.row_data(index) {
@@ -1001,62 +1231,95 @@ impl App {
         );
     }
 
-    fn insert_picker_playlist(&self, generation: u64, id: String, title: String) {
+    fn insert_picker_playlist(self: &Rc<Self>, generation: u64, id: String, title: String) {
         let key = generation.to_string();
-        let mut state = self.state.borrow_mut();
-        let Some((_, offered)) = state.saving.as_mut().filter(|(saving, _)| *saving == key) else {
+        let (inserted, total, model) = {
+            let mut state = self.state.borrow_mut();
+            let Some((_, offered)) = state.saving.as_mut().filter(|(saving, _)| *saving == key)
+            else {
+                return;
+            };
+            let inserted = !offered.iter().any(|p| p.id == id);
+            if inserted {
+                offered.insert(
+                    0,
+                    PlaylistOption {
+                        id: id.clone(),
+                        title: title.clone(),
+                        contains: false,
+                    },
+                );
+            }
+            let total = offered.len() as i32;
+            let model = PICKER.with_borrow_mut(|session| {
+                if session.generation != generation {
+                    return None;
+                }
+                // Keyed below, so a filter shows it once its key is in.
+                session.insert_option(id.clone(), inserted.then(String::new));
+                Some(picker_choices_model(
+                    offered,
+                    &session.filtered_indices,
+                    &session.selected,
+                ))
+            });
+            (inserted, total, model)
+        };
+        let Some(model) = model else {
             return;
         };
-        if !offered.iter().any(|p| p.id == id) {
-            offered.insert(
-                0,
-                PlaylistOption {
-                    id: id.clone(),
-                    title,
-                    contains: false,
-                },
-            );
-        }
-        let model = PICKER.with_borrow_mut(|session| {
-            if session.generation == generation {
-                session.selected.insert(id);
-            }
-            picker_choices_model(offered, &session.selected)
-        });
-        drop(state);
         let ui = self.ui();
+        let extras = ui.global::<PlaylistPickerExtras>();
+        extras.set_total_count(total);
         ui.set_playlist_choices(model);
-        ui.global::<PlaylistPickerExtras>()
-            .set_dirty(self.picker_has_changes());
+        extras.set_dirty(self.picker_has_changes());
+        if !inserted {
+            return;
+        }
+        self.row_keys(vec![title], move |app, keys| {
+            let Some(computed_key) = keys.and_then(|keys| keys.into_iter().next()) else {
+                return;
+            };
+            let model = {
+                let state = app.state.borrow();
+                let Some((_, offered)) = state.saving.as_ref().filter(|(saving, _)| *saving == key)
+                else {
+                    return;
+                };
+                let Some(pos) = offered.iter().position(|p| p.id == id) else {
+                    return;
+                };
+                PICKER.with_borrow_mut(|session| {
+                    if session.generation != generation || !session.set_key(pos, computed_key) {
+                        return None;
+                    }
+                    session.parsed_filter.is_some().then(|| {
+                        session.rebuild_filtered();
+                        picker_choices_model(offered, &session.filtered_indices, &session.selected)
+                    })
+                })
+            };
+            if let Some(model) = model {
+                app.ui().set_playlist_choices(model);
+            }
+        });
     }
 
     /// Closes the playlist picker and clears any unsaved selection state.
     pub(in crate::app) fn close_playlist_picker(&self) {
-        let ui = self.ui();
-        ui.set_picker_open(false);
-        ui.set_picker_loading(false);
-        ui.set_playlist_choices(ModelRc::default());
-        let extras = ui.global::<PlaylistPickerExtras>();
-        extras.set_dirty(false);
-        extras.set_creating(false);
+        next_gen(&self.picker_filter_gen);
+        reset_picker_ui(&self.ui());
         self.state.borrow_mut().saving = None;
         PICKER.with_borrow_mut(|session| {
             session.generation = session.generation.wrapping_add(1);
-            session.tracks.clear();
-            session.ids.clear();
-            session.initial_contains.clear();
-            session.selected.clear();
+            session.clear();
         });
     }
 
     /// Commits every checked addition and unchecked removal from the picker in parallel.
     pub(in crate::app) fn save_multi_playlist_picks(self: &Rc<Self>) {
-        let ui = self.ui();
-        ui.set_picker_open(false);
-        ui.set_playlist_choices(ModelRc::default());
-        let extras = ui.global::<PlaylistPickerExtras>();
-        extras.set_dirty(false);
-        extras.set_creating(false);
+        next_gen(&self.picker_filter_gen);
+        reset_picker_ui(&self.ui());
         let Some((_, offered)) = self.state.borrow_mut().saving.take() else {
             return;
         };
@@ -1066,6 +1329,7 @@ impl App {
             let ids = std::mem::take(&mut session.ids);
             let initial = std::mem::take(&mut session.initial_contains);
             let selected = std::mem::take(&mut session.selected);
+            session.clear();
             (
                 tracks,
                 ids,
@@ -1161,6 +1425,7 @@ impl App {
                     }
                 }
                 if same_account && (!added_ok.is_empty() || !removed_ok.is_empty()) {
+                    app.forget_page(&Route::Library);
                     app.forget_page(&Route::LibraryPlaylists);
                 }
                 app.toast_picker_summary(&added_ok, &removed_ok, &failed, first_error.as_deref());
@@ -1387,5 +1652,178 @@ mod tests {
             true,
         ));
         assert_eq!(entry.1.version, 4);
+    }
+
+    #[test]
+    fn owed_rating_tracks_generation_and_clears_on_reset_or_load() {
+        let mut ratings = Ratings::from([("song-a".into(), Rating::Like)]);
+        let mut rating_generation = 0;
+        let mut owed_rating = None;
+
+        // deferring a new song bumps the generation and starts with no stale owed lookup
+        reset_rating_state(&mut rating_generation, &mut owed_rating);
+        assert_eq!(rating_generation, 1);
+        assert_eq!(owed_rating, None);
+
+        // before a manual rate() bump, the owed generation still matches the active one
+        owed_rating = Some(rating_generation);
+        assert_eq!(owed_rating, Some(rating_generation));
+        assert_eq!(owed_rating.take(), Some(rating_generation));
+        assert_eq!(owed_rating, None);
+
+        // after a manual rate() bump, the previously owed generation fails to match
+        owed_rating = Some(rating_generation);
+        rating_generation += 1;
+        assert_ne!(owed_rating, Some(rating_generation));
+        assert_ne!(owed_rating.take(), Some(rating_generation));
+        assert_eq!(owed_rating, None);
+
+        // explicit load_rating() clears any pending owed_rating whether signed in or out
+        owed_rating = Some(rating_generation);
+        assert_eq!(
+            begin_rating_load(&mut rating_generation, &mut owed_rating, true),
+            Some(3)
+        );
+        assert_eq!(rating_generation, 3);
+        assert_eq!(owed_rating, None);
+
+        owed_rating = Some(rating_generation);
+        assert_eq!(
+            begin_rating_load(&mut rating_generation, &mut owed_rating, false),
+            None
+        );
+        assert_eq!(rating_generation, 4);
+        assert_eq!(owed_rating, None);
+
+        // clear_ratings() wipes cached ratings, bumps the generation, and drops owed_rating
+        owed_rating = Some(rating_generation);
+        clear_rating_state(&mut ratings, &mut rating_generation, &mut owed_rating);
+        assert!(ratings.is_empty());
+        assert_eq!(rating_generation, 5);
+        assert_eq!(owed_rating, None);
+
+        // switching songs via reset_rating() drops any leftover owed_rating too
+        owed_rating = Some(rating_generation);
+        reset_rating_state(&mut rating_generation, &mut owed_rating);
+        assert_eq!(rating_generation, 6);
+        assert_eq!(owed_rating, None);
+    }
+
+    #[test]
+    fn picker_session_filters_remaps_toggles_and_preserves_checks_across_edits() {
+        let mut offered = vec![
+            option("PL0", "Caf\u{00e9} Chill", false),
+            option("PL1", "Road Trip", false),
+            option("PL2", "Gym Hits", true),
+            option("PL3", "Late Night Jazz", false),
+        ];
+        let titles: Vec<String> = offered.iter().map(|p| p.title.clone()).collect();
+        let keys = crate::app::browse::row_search::keys_for(&titles);
+        let initial = HashSet::from(["PL2".to_owned()]);
+        let mut session = PickerSession::default();
+        session.load_options(keys, initial);
+        assert_eq!(session.filtered_indices, [0, 1, 2, 3]);
+
+        // diacritic-folded query narrows to Cafe Chill at visible index 0
+        session.apply_filter(RowQuery::new("cafe"));
+        assert_eq!(session.filtered_indices, [0]);
+        assert_eq!(session.toggle_visible(&offered, 0), Some(true));
+        assert_eq!(session.toggle_visible(&offered, 1), None);
+        assert!(session.selected.contains("PL0"));
+        assert!(session.selected.contains("PL2"));
+
+        // switching filters remaps visible index 0 to Gym Hits and unchecks it
+        session.apply_filter(RowQuery::new("gym"));
+        assert_eq!(session.filtered_indices, [2]);
+        assert_eq!(session.toggle_visible(&offered, 0), Some(false));
+        assert!(session.selected.contains("PL0"));
+        assert!(!session.selected.contains("PL2"));
+
+        // inline creation inserts at index 0, checks it, and respects the active filter
+        let created_key = RowQuery::key("Gym Warmup");
+        offered.insert(0, option("PLnew", "Gym Warmup", false));
+        session.insert_option("PLnew".into(), Some(created_key));
+        assert_eq!(session.filtered_indices, [0, 3]);
+        assert!(session.selected.contains("PLnew"));
+
+        // a placeholder key hides the new row from the filter until its key comes in
+        offered.insert(0, option("PLnonascii", "Gym \u{00e9}tude", false));
+        session.insert_option("PLnonascii".into(), Some(String::new()));
+        assert_eq!(session.filtered_indices, [1, 4]);
+        assert!(session.set_key(0, RowQuery::key("Gym \u{00e9}tude")));
+        session.rebuild_filtered();
+        assert_eq!(session.filtered_indices, [0, 1, 4]);
+
+        session.apply_filter(RowQuery::new("   "));
+        assert_eq!(session.filtered_indices, [0, 1, 2, 3, 4, 5]);
+        let (to_add, to_remove) =
+            picker_diff(&offered, &session.initial_contains, &session.selected);
+        assert_eq!(
+            to_add.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(),
+            ["PLnonascii", "PLnew", "PL0"]
+        );
+        assert_eq!(
+            to_remove.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(),
+            ["PL2"]
+        );
+
+        session.clear();
+        assert_eq!(session.keys.capacity(), 0);
+        assert_eq!(session.filtered_indices.capacity(), 0);
+        assert_eq!(session.tracks.capacity(), 0);
+        assert_eq!(session.ids.capacity(), 0);
+        assert!(session.parsed_filter.is_none());
+    }
+
+    #[test]
+    fn lastfm_love_sync_decision_respects_known_before_and_held_unlike() {
+        assert!(should_sync_lastfm_love(
+            Rating::Like,
+            Rating::None,
+            true,
+            false
+        ));
+        assert!(should_sync_lastfm_love(
+            Rating::Like,
+            Rating::Dislike,
+            true,
+            false
+        ));
+        assert!(should_sync_lastfm_love(
+            Rating::Dislike,
+            Rating::Like,
+            true,
+            false
+        ));
+        assert!(!should_sync_lastfm_love(
+            Rating::Dislike,
+            Rating::None,
+            true,
+            false
+        ));
+        assert!(!should_sync_lastfm_love(
+            Rating::None,
+            Rating::Dislike,
+            true,
+            false
+        ));
+        assert!(!should_sync_lastfm_love(
+            Rating::Dislike,
+            Rating::None,
+            false,
+            false
+        ));
+        assert!(should_sync_lastfm_love(
+            Rating::None,
+            Rating::None,
+            false,
+            false
+        ));
+        assert!(should_sync_lastfm_love(
+            Rating::Dislike,
+            Rating::None,
+            true,
+            true
+        ));
     }
 }

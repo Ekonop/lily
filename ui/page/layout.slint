@@ -1,5 +1,5 @@
 import { Icons } from "../theme.slint";
-import { RowItem, RowKind } from "../types.slint";
+import { PageFind, RowItem, RowKind } from "../types.slint";
 
 // Singleton state for the open page's header, hoisted out of per-row RowItem.
 export global PageHeaderState {
@@ -17,10 +17,13 @@ export global PageHeaderState {
     in property <bool> can-shuffle;
     in property <bool> can-radio;
     in property <bool> can-story;
+    in property <bool> can-choose-dates;
     in property <bool> can-clear;
     in property <bool> can-download;
     in property <bool> can-share;
     in property <bool> downloaded;
+    // true when every missing song in this collection failed to download
+    in property <bool> download-incomplete;
     /// How far the downloads have got, as "Downloading 3 of 12", or none.
     in property <string> download-progress;
     in property <bool> can-save;
@@ -29,7 +32,7 @@ export global PageHeaderState {
     in property <bool> subscribed;
     in property <string> description;
     in property <bool> can-dedup;
-    /// A YouTube playlist with songs, which its menu writes to a file.
+    /// A playlist with songs, which its menu writes to a file.
     in property <bool> can-export;
     in property <bool> can-upload;
     in property <bool> can-create-playlist;
@@ -132,17 +135,20 @@ export global Layout {
 
     public pure function header-buttons() -> bool {
         return PageHeaderState.can-play || PageHeaderState.can-radio || PageHeaderState.can-story
-            || PageHeaderState.can-clear || PageHeaderState.can-share || PageHeaderState.can-save
-            || PageHeaderState.can-subscribe || PageHeaderState.can-dedup || PageHeaderState.can-upload
-            || PageHeaderState.can-create-playlist || PageHeaderState.can-save-to-youtube
-            || PageHeaderState.can-manage-folder || PageHeaderState.can-manage-local
-            || PageHeaderState.is-podcast-show || PageHeaderState.download-progress != "";
+            || PageHeaderState.can-choose-dates || PageHeaderState.can-clear || PageHeaderState.can-share
+            || PageHeaderState.can-save || PageHeaderState.can-subscribe || PageHeaderState.can-dedup
+            || PageHeaderState.can-export || PageHeaderState.can-upload || PageHeaderState.can-create-playlist
+            || PageHeaderState.can-save-to-youtube || PageHeaderState.can-manage-folder
+            || PageHeaderState.can-manage-local || PageHeaderState.is-podcast-show
+            || PageHeaderState.download-progress != "" || PageFind.available;
     }
 
-    // Whether the page header's buttons fit beside the artwork under the title.
+    // whether the page header's buttons fit beside the artwork under the title
     public pure function header-inline(inner: length) -> bool {
         return self.header-buttons() && self.has-art()
-            && inner >= (PageHeaderState.is-podcast-show || PageHeaderState.can-save-to-youtube ? 920px : self.inline-actions-from);
+            && inner >= (PageHeaderState.is-podcast-show || PageHeaderState.can-save-to-youtube
+                || PageHeaderState.can-choose-dates || PageHeaderState.can-story
+                ? 920px : self.inline-actions-from);
     }
 
     // Whether the page header puts its row of buttons below the artwork.
@@ -217,6 +223,9 @@ export global Rows {
         }
         if row.kind == RowKind.empty-note {
             return Layout.empty-note-height;
+        }
+        if row.kind == RowKind.artist-replay {
+            return 36px;
         }
         return ceil(row.cards.length / Layout.chip-columns(inner)) * (Layout.chip-height + Layout.chip-gap);
     }

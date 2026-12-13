@@ -21,6 +21,7 @@ use crate::{
     api::{self, Api, Rating, Route, Track},
     i18n::tr,
     queue::Taken,
+    settings,
 };
 
 /// How long quitting, signing in or out, or opening a page waits on YouTube.
@@ -31,12 +32,15 @@ pub(super) enum Edit {
     History(Box<Removal>),
     Queue(Taken<Track>),
     Songs(Removed),
-    /// `was`, the session's rating before, for putting back.
+    /// `was`, the session's rating before, for putting back; `track` to unlove
+    /// on Last.fm once YouTube took it.
     Unlike {
         id: String,
         was: Option<Rating>,
+        track: Option<Track>,
     },
     Delete(Deleted),
+    HideListenAgain(settings::HiddenCard),
 }
 
 /// What YouTube is told, owned so it can go to a worker.
@@ -50,11 +54,22 @@ enum Request {
 
 impl Request {
     /// Flags `sent` on success, for an exit that never hears the answer.
-    async fn send(self, api: Api, sent: Arc<AtomicBool>) -> api::Result<()> {
+    async fn send(
+        self,
+        api: Api,
+        sent: Arc<AtomicBool>,
+        rating_lock: Option<Arc<tokio::sync::Mutex<()>>>,
+    ) -> api::Result<()> {
         let result = match self {
             Request::History(token) => api.remove_from_history(&token).await,
             Request::Songs(id, tracks) => api.remove_from_playlist(&id, &tracks).await,
-            Request::Unlike(id) => api.rate(&id, Rating::None).await,
+            Request::Unlike(id) => {
+                let _guard = match rating_lock {
+                    Some(lock) => Some(lock.lock_owned().await),
+                    None => None,
+                };
+                api.rate(&id, Rating::None).await
+            }
             Request::Delete(id) => api.delete_playlist(&id).await,
         };
         sent.store(result.is_ok(), Ordering::Release);
@@ -86,7 +101,7 @@ impl Edit {
     fn request(&self) -> Option<Request> {
         match self {
             Edit::History(removal) => removal.track.set_video_id.clone().map(Request::History),
-            Edit::Queue(_) => None,
+            Edit::Queue(_) | Edit::HideListenAgain(_) => None,
             // Cloned, as a refusal puts them back.
             Edit::Songs(removed) => Some(Request::Songs(
                 removed.target.id.clone(),
@@ -138,9 +153,16 @@ impl App {
             Edit::History(removal) => self.put_back_play(*removal),
             Edit::Queue(taken) => self.put_back_queue(taken),
             Edit::Songs(removed) => self.put_back_songs(&removed),
-            Edit::Unlike { id, was } => self.put_back_like(&id, was),
+            Edit::Unlike { id, was, .. } => self.put_back_like(&id, was),
             Edit::Delete(deleted) => self.put_back_playlist(deleted),
+            Edit::HideListenAgain(card) => self.restore_listen_again(&card),
         }
+    }
+
+    /// Serialises an unlike with other ratings while Last.fm loves follow them.
+    fn rating_lock_for(&self, request: &Request) -> Option<Arc<tokio::sync::Mutex<()>>> {
+        (matches!(request, Request::Unlike(_)) && self.state.borrow().settings.lastfm_love)
+            .then(|| Arc::clone(&self.rating_lock))
     }
 
     /// Tells YouTube of the held edit, under the account it was made in.
@@ -158,11 +180,15 @@ impl App {
         let Some(request) = edit.request() else {
             return self.edit_sent(edit);
         };
+        let rating_lock = self.rating_lock_for(&request);
         let sent = Arc::new(AtomicBool::new(false));
         let key = Arc::clone(&sent);
-        let send = self.spawn(request.send(api, Arc::clone(&sent)), move |app, result| {
-            app.edit_answered(&key, result);
-        });
+        let send = self.spawn(
+            request.send(api, Arc::clone(&sent), rating_lock),
+            move |app, result| {
+                app.edit_answered(&key, result);
+            },
+        );
         let account = self.state.borrow().account;
         self.undo_send.borrow_mut().push(Sending {
             send,
@@ -237,9 +263,12 @@ impl App {
         if let Some(edit) = held {
             match edit.request() {
                 Some(request) => {
+                    let rating_lock = self.rating_lock_for(&request);
                     let sent = Arc::new(AtomicBool::new(false));
                     let api = self.edit_api.borrow().pinned();
-                    let task = self.rt.spawn(request.send(api, Arc::clone(&sent)));
+                    let task = self
+                        .rt
+                        .spawn(request.send(api, Arc::clone(&sent), rating_lock));
                     self.undo_send.borrow_mut().push(Sending {
                         send: task.abort_handle(),
                         sent,
@@ -300,16 +329,23 @@ impl App {
 
     fn edit_sent(self: &Rc<Self>, edit: Edit) {
         self.edit_settled(&edit);
-        if let Edit::Delete(deleted) = &edit {
-            self.playlist_gone(deleted);
+        match edit {
+            Edit::Unlike {
+                track: Some(track), ..
+            } => self.scrobble_love(&track, false),
+            Edit::Delete(deleted) => self.playlist_gone(&deleted),
+            _ => {}
         }
     }
 
     /// What follows once YouTube took the edit, or will never hear of it again.
     fn edit_settled(&self, edit: &Edit) {
         match edit {
-            Edit::History(_) | Edit::Queue(_) => {}
-            Edit::Songs(_) => self.forget_page(&Route::LibraryPlaylists),
+            Edit::History(_) | Edit::Queue(_) | Edit::HideListenAgain(_) => {}
+            Edit::Songs(_) => {
+                self.forget_page(&Route::Library);
+                self.forget_page(&Route::LibraryPlaylists);
+            }
             Edit::Unlike { .. } => self.ratings_changed(),
             Edit::Delete(deleted) => self.playlist_deleted(deleted),
         }
@@ -324,7 +360,7 @@ impl App {
                 removal.track.title,
                 e
             ),
-            Edit::Queue(_) => return,
+            Edit::Queue(_) | Edit::HideListenAgain(_) => return,
             Edit::Songs(removed) => {
                 if removed.dedup {
                     tr!("Couldn't remove the duplicates: {}", e)
@@ -367,6 +403,7 @@ mod tests {
         let unlike = Edit::Unlike {
             id: "v1".into(),
             was: None,
+            track: None,
         };
         assert_eq!(unlike.request(), Some(Request::Unlike("v1".into())));
         assert!(unlike.touches(&Route::Playlist("LM".into())));
@@ -378,5 +415,16 @@ mod tests {
         let cleared = Edit::Queue(queue.clear_upcoming().unwrap());
         assert_eq!(cleared.request(), None, "the queue is this PC's alone");
         assert!(!cleared.touches(&Route::History));
+
+        let hidden = Edit::HideListenAgain(settings::HiddenCard {
+            kind: api::CardKind::Song,
+            id: "v1".into(),
+            title: "Song".into(),
+            subtitle: "Artist".into(),
+        });
+        assert_eq!(hidden.request(), None);
+        assert!(!hidden.touches(&Route::Home));
+        assert!(!hidden.touches(&Route::Library));
+        assert!(!hidden.touches(&Route::History));
     }
 }

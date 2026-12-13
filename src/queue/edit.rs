@@ -3,7 +3,7 @@
 
 use std::collections::HashSet;
 
-use super::{Entry, Queue, Spread};
+use super::{Entry, Identity, Queue, Spread};
 
 impl<T: Clone + Spread> Queue<T> {
     /// The uid the next entry put in gets, so two reads bound the entries
@@ -19,6 +19,16 @@ impl<T: Clone + Spread> Queue<T> {
 
     pub fn find_uid(&self, uid: u64) -> Option<usize> {
         self.entries.iter().position(|e| e.uid == uid)
+    }
+
+    /// With their uids, which stay theirs as entries move.
+    pub fn entries_after_with_uid(&self, index: usize) -> impl Iterator<Item = (u64, &T)> {
+        index
+            .checked_add(1)
+            .and_then(|start| self.entries.get(start..))
+            .into_iter()
+            .flatten()
+            .map(|e| (e.uid, &e.item))
     }
 
     /// The entries put in within `uids`, with Smart Shuffle's put in since
@@ -119,10 +129,12 @@ impl<T: Clone + Spread> Queue<T> {
         }
     }
 
+    #[cfg(test)]
     pub fn play_next(&mut self, item: T) {
         self.enqueue([item], true);
     }
 
+    #[cfg(test)]
     pub fn push(&mut self, item: T) {
         self.enqueue([item], false);
     }
@@ -349,6 +361,71 @@ impl<T: Clone + Spread> Queue<T> {
             unshuffled,
             revision: self.revision,
         })
+    }
+}
+
+impl<T: Clone + Spread + Identity> Queue<T> {
+    /// Add to queue leaves out songs already waiting; Play next moves them up instead.
+    /// Returns where the songs went and whether any were moved.
+    pub fn enqueue_unique(
+        &mut self,
+        items: impl IntoIterator<Item = T>,
+        next: bool,
+    ) -> (std::ops::Range<usize>, bool) {
+        let mut items: Vec<T> = items.into_iter().collect();
+        if items.is_empty() {
+            return (0..0, false);
+        }
+        let mut keep = Vec::with_capacity(items.len());
+        let dupes: Vec<usize> = {
+            let waiting: &[Entry<T>] = self.current.map_or(&[], |c| &self.entries[c + 1..]);
+            let mut seen = HashSet::with_capacity(items.len());
+            for item in &items {
+                keep.push(seen.insert(item.id()));
+            }
+            if next && let Some(current) = self.current {
+                waiting
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(offset, e)| {
+                        seen.contains(&e.item.id()).then_some(current + 1 + offset)
+                    })
+                    .collect()
+            } else {
+                let mut dropped = false;
+                for e in waiting {
+                    dropped |= seen.remove(&e.item.id());
+                    if seen.is_empty() {
+                        return (0..0, false);
+                    }
+                }
+                if dropped {
+                    for (item, kept) in items.iter().zip(&mut keep) {
+                        if *kept && !seen.contains(&item.id()) {
+                            *kept = false;
+                        }
+                    }
+                }
+                Vec::new()
+            }
+        };
+        let mut keep = keep.into_iter();
+        items.retain(|_| keep.next().unwrap_or(false));
+        if items.is_empty() {
+            return (0..0, false);
+        }
+        let removed = !dupes.is_empty();
+        if removed {
+            self.remove_many(dupes);
+        }
+        let at = if next {
+            self.current.map_or(self.entries.len(), |c| c + 1)
+        } else {
+            self.queued_end()
+        };
+        let added = items.len();
+        self.enqueue(items, next);
+        (at..at + added, removed)
     }
 }
 

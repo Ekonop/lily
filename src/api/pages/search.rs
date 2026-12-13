@@ -13,7 +13,7 @@ use crate::api::{
     err,
     innertube::{Query, masks},
     is_song_version,
-    lyrics::matching::{bare_title, same_album, same_name},
+    lyrics::matching::{bare_title, same_album, song_title},
     parse::{
         ContinuationContents, Item, List, ListItem, Navigation, Runs, Tabs, ThumbnailRenderer,
         browse_card_in, each,
@@ -322,26 +322,6 @@ pub(super) async fn other_versions(q: &Query, track: &Track) -> Result<Vec<Track
         track,
         songs.into_iter().chain(videos),
     ))
-}
-
-/// Strips a music video's leading `"Artist - "` prefix when the artist matches.
-fn song_title(track: &Track) -> &str {
-    if !track.video {
-        return &track.title;
-    }
-    let Some((lead, rest)) = [" - ", " – ", " — "]
-        .into_iter()
-        .find_map(|sep| track.title.split_once(sep))
-    else {
-        return &track.title;
-    };
-    // Reuses `matching`'s credit splitting, "- Topic" stripping, and diacritic folding.
-    let rest = rest.trim();
-    if !rest.is_empty() && same_name(track, &track.title, lead) {
-        rest
-    } else {
-        &track.title
-    }
 }
 
 fn filter_other_versions(track: &Track, candidates: impl IntoIterator<Item = Track>) -> Vec<Track> {

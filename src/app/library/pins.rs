@@ -4,9 +4,8 @@
 
 use std::rc::Rc;
 
-use slint::{Model, ModelRc, SharedString};
+use slint::{Model, ModelRc, SharedString, VecModel};
 
-use crate::CardItem;
 use crate::api::{Card, CardKind, Route, Section};
 use crate::app::{
     App, State,
@@ -14,6 +13,7 @@ use crate::app::{
 };
 use crate::i18n::tr;
 use crate::settings::Pins;
+use crate::{CardItem, RowItem};
 
 /// Library's Pinned row's `section`, as its cards are the pins, not the page's.
 pub(in crate::app) const PINNED: i32 = -1;
@@ -45,6 +45,38 @@ pub(in crate::app) fn pinned_cards(pins: &Pins, sections: &[Section]) -> Vec<Car
         })
         .cloned()
         .collect()
+}
+
+// walks both base and filtered rows, skipping Library's own Pinned shelf
+fn pin_models<'a>(
+    rows: &'a VecModel<RowItem>,
+    find_rows: Option<&'a VecModel<RowItem>>,
+) -> impl Iterator<Item = (ModelRc<CardItem>, usize)> + 'a {
+    rows.iter()
+        .chain(find_rows.into_iter().flat_map(|r| r.iter()))
+        .filter(|r| r.section != PINNED)
+        .map(|r| (r.cards, 0))
+}
+
+// collects pinned flag flips before mutating models so the state borrow drops first
+fn collect_pin_marks(
+    pins: &Pins,
+    models: impl Iterator<Item = (ModelRc<CardItem>, usize)>,
+) -> Vec<(ModelRc<CardItem>, usize, CardItem)> {
+    let mut marks = Vec::new();
+    for (cards, from) in models {
+        for i in from..cards.row_count() {
+            let Some(mut card) = cards.row_data(i) else {
+                continue;
+            };
+            let pinned = card_kind(&card.kind).is_some_and(|kind| pins.has(kind, &card.id));
+            if card.pinned != pinned {
+                card.pinned = pinned;
+                marks.push((cards.clone(), i, card));
+            }
+        }
+    }
+    marks
 }
 
 impl App {
@@ -135,14 +167,11 @@ impl App {
         self.mark_pins();
     }
 
-    /// Marks Library's pinned cards, but for the Pinned row's own.
+    // updates pinned flags on both base rows and any active find rows
     pub(in crate::app) fn mark_pins(&self) {
         let rows = self.rows();
-        self.mark_cards(
-            (rows.iter())
-                .filter(|r| r.section != PINNED)
-                .map(|r| (r.cards, 0)),
-        );
+        let find_rows = self.find_rows.borrow().clone();
+        self.mark_cards(pin_models(&rows, find_rows.as_deref()));
     }
 
     /// Marks which of Library's cards are pinned, in each model from the index given.
@@ -153,22 +182,7 @@ impl App {
         if self.rows_route.borrow().as_ref() != Some(&Route::Library) {
             return;
         }
-        let mut marks = Vec::new();
-        {
-            let pins = &self.state.borrow().settings.pinned;
-            for (cards, from) in models {
-                for i in from..cards.row_count() {
-                    let Some(mut card) = cards.row_data(i) else {
-                        continue;
-                    };
-                    let pinned = card_kind(&card.kind).is_some_and(|kind| pins.has(kind, &card.id));
-                    if card.pinned != pinned {
-                        card.pinned = pinned;
-                        marks.push((cards.clone(), i, card));
-                    }
-                }
-            }
-        }
+        let marks = collect_pin_marks(&self.state.borrow().settings.pinned, models);
         for (cards, i, card) in marks {
             cards.set_row_data(i, card);
         }
@@ -220,5 +234,51 @@ mod tests {
             .collect();
         assert!(pinned_cards(&untitled, &sections).is_empty());
         assert!(pinned_cards(&Pins::default(), &sections).is_empty());
+    }
+
+    #[test]
+    fn pin_models_updates_base_and_find_rows_without_touching_pinned_shelf() {
+        let card = |id: &str, pinned: bool| CardItem {
+            kind: "album".into(),
+            id: id.into(),
+            pinned,
+            ..Default::default()
+        };
+        let make_rows = || {
+            let pinned_shelf = ModelRc::new(VecModel::from(vec![card("a", false)]));
+            let albums = ModelRc::new(VecModel::from(vec![card("a", false), card("b", true)]));
+            let rows = VecModel::from(vec![
+                RowItem {
+                    section: PINNED,
+                    cards: pinned_shelf.clone(),
+                    ..Default::default()
+                },
+                RowItem {
+                    section: 0,
+                    cards: albums.clone(),
+                    ..Default::default()
+                },
+            ]);
+            (rows, pinned_shelf, albums)
+        };
+
+        let (base_rows, base_pinned, base_albums) = make_rows();
+        let (find_rows, find_pinned, find_albums) = make_rows();
+        let pins: Pins = [Card::bare(CardKind::Album, "a", "Album A")]
+            .into_iter()
+            .collect();
+
+        for (cards, i, updated) in
+            collect_pin_marks(&pins, pin_models(&base_rows, Some(&find_rows)))
+        {
+            cards.set_row_data(i, updated);
+        }
+
+        assert!(!base_pinned.row_data(0).unwrap().pinned);
+        assert!(base_albums.row_data(0).unwrap().pinned);
+        assert!(!base_albums.row_data(1).unwrap().pinned);
+        assert!(!find_pinned.row_data(0).unwrap().pinned);
+        assert!(find_albums.row_data(0).unwrap().pinned);
+        assert!(!find_albums.row_data(1).unwrap().pinned);
     }
 }

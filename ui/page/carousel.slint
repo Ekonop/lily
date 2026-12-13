@@ -19,6 +19,8 @@ export component Carousel {
     in property <[CardItem]> cards;
     in property <int> page-row;
     in property <bool> lazy;
+    // lets Listen again cards offer hiding from the shelf
+    in property <bool> can-hide;
     property <length> step: Layout.card-width + Layout.card-gap;
     property <length> content-width: root.cards.length * root.step - Layout.card-gap;
     property <length> max-offset: max(0px, root.content-width - root.width);
@@ -101,6 +103,7 @@ export component Carousel {
                         x: 0;
                         y: 0;
                         card: card;
+                        can-hide: root.can-hide;
                         dragged(dx) => {
                             if !root.dragging {
                                 root.dragging = true;

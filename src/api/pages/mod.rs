@@ -617,20 +617,10 @@ impl Api {
         next::radio(&self.query(), radio_id).await
     }
 
+    // starts a song's radio on the song itself and caches its Lyrics tab ID when harvested
     pub async fn track_radio(&self, video_id: &str) -> Result<Vec<Track>> {
         let generation = self.cache.generation();
-        let (tracks, lyrics_id) = next::track_radio(&self.query(), video_id, false).await?;
-        if let Some(lyrics_id) = lyrics_id {
-            self.cache
-                .store_lyrics_browse_id(video_id, lyrics_id, generation);
-        }
-        Ok(tracks)
-    }
-
-    /// The song itself, then its radio.
-    pub async fn song_radio(&self, video_id: &str) -> Result<Vec<Track>> {
-        let generation = self.cache.generation();
-        let (tracks, lyrics_id) = next::track_radio(&self.query(), video_id, true).await?;
+        let (tracks, lyrics_id) = next::track_radio(&self.query(), video_id).await?;
         if let Some(lyrics_id) = lyrics_id {
             self.cache
                 .store_lyrics_browse_id(video_id, lyrics_id, generation);
@@ -742,7 +732,14 @@ impl Api {
                 let id = self.resolve_lyrics_browse_id(q, &track.id).await?;
                 self.youtube_lyrics(q, id).await
             };
-            return lyrics::find_with_existing(track, own, existing, excluding).await;
+            return lyrics::find_with_existing(
+                track,
+                own,
+                || lyrics::captions::fetch(self, &track.id),
+                existing,
+                excluding,
+            )
+            .await;
         }
         // Home's rows lack duration, so ask `/next` for both length and the Lyrics tab first.
         let generation = self.cache.generation();
@@ -754,7 +751,14 @@ impl Api {
             ..track.clone()
         };
         let own = self.youtube_lyrics(q, details.lyrics_id);
-        lyrics::find_with_existing(&track, own, existing, excluding).await
+        lyrics::find_with_existing(
+            &track,
+            own,
+            || lyrics::captions::fetch(self, &track.id),
+            existing,
+            excluding,
+        )
+        .await
     }
 
     /// Where a song is sung, by YouTube's timed lyrics; never the hub, so a

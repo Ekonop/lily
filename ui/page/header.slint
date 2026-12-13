@@ -96,6 +96,11 @@ component HeaderActions inherits HorizontalLayout {
         text: @tr("Your story");
         clicked => { Api.header-action("story"); }
     }
+    if PageHeaderState.can-choose-dates: ActionPill {
+        icon: Icons.calendar;
+        text: @tr("Choose dates");
+        clicked => { Api.header-action("choose-dates"); }
+    }
     if PageHeaderState.can-clear: HeaderIcon {
         icon: Icons.delete;
         accessible-label: @tr("Clear Replay");
@@ -106,10 +111,11 @@ component HeaderActions inherits HorizontalLayout {
         accessible-label: @tr("Start radio");
         clicked => { Api.header-action("radio"); }
     }
+    // incomplete batches show the downloaded glyph muted so failed tracks stand out
     if PageHeaderState.can-download: HeaderIcon {
-        icon: PageHeaderState.downloaded ? Icons.downloaded : Icons.download;
+        icon: (PageHeaderState.downloaded || PageHeaderState.download-incomplete) ? Icons.downloaded : Icons.download;
         active: PageHeaderState.downloaded;
-        accessible-label: @tr("Download");
+        accessible-label: PageHeaderState.download-incomplete ? @tr("Retry download") : @tr("Download");
         clicked => { Api.header-action("download"); }
     }
     if PageHeaderState.download-progress != "": Text {
@@ -180,10 +186,10 @@ component HeaderActions inherits HorizontalLayout {
     if PageFind.available: HeaderIcon {
         icon: Icons.search;
         active: PageFind.open;
-        accessible-label: @tr("Find in songs");
+        accessible-label: @tr("Find on this page");
         clicked => { PageFind.show(); }
     }
-    if PageHeaderState.can-share || PageHeaderState.can-dedup || Api.local-playlist: HeaderIcon {
+    if PageHeaderState.can-share || PageHeaderState.can-dedup || PageHeaderState.can-export || Api.local-playlist: HeaderIcon {
         icon: Icons.more;
         accessible-label: @tr("More");
         clicked => { root.more({ x: self.absolute-position.x, y: self.absolute-position.y + self.height }); }
@@ -240,6 +246,12 @@ export component PageHeader {
             text: @tr("Export as CSV");
             icon: Icons.download;
             activated => { Api.header-action("export-csv"); }
+        }
+
+        if PageHeaderState.can-export: MenuEntry {
+            text: @tr("Export as M3U8");
+            icon: Icons.download;
+            activated => { Api.header-action("export-m3u8"); }
         }
 
         if PageHeaderState.can-export: MenuEntry {

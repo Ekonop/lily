@@ -4,6 +4,29 @@ use super::convert::{CARD_THUMB, HEADER_THUMB, join_artists, resize_thumb};
 use crate::i18n::tr_noop;
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Account {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handle: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub photo: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccountChannel {
+    pub account: Account,
+    pub page: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SignedInAccount {
+    pub id: u64,
+    pub account: Option<Account>,
+    pub page: Option<String>,
+    pub is_active: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ArtistRef {
     pub id: Option<String>,
     pub name: String,
@@ -81,6 +104,14 @@ impl crate::queue::Spread for Track {
 
     fn album(&self) -> &str {
         self.album_name()
+    }
+}
+
+impl crate::queue::Identity for Track {
+    type Id<'a> = &'a str;
+
+    fn id(&self) -> &str {
+        &self.id
     }
 }
 
@@ -646,11 +677,43 @@ pub struct ReplayMonth {
     pub month: u8,
 }
 
+// inclusive calendar-day range, normalised so from <= through
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ReplayDays {
+    from: time::Date,
+    through: time::Date,
+}
+
+impl ReplayDays {
+    pub fn new(a: time::Date, b: time::Date) -> Self {
+        Self {
+            from: a.min(b),
+            through: a.max(b),
+        }
+    }
+
+    pub fn single(day: time::Date) -> Self {
+        Self {
+            from: day,
+            through: day,
+        }
+    }
+
+    pub fn from(self) -> time::Date {
+        self.from
+    }
+
+    pub fn through(self) -> time::Date {
+        self.through
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ReplayPeriod {
     Month(ReplayMonth),
     Year(i32),
     AllTime,
+    Days(ReplayDays),
 }
 
 impl ReplayPeriod {
@@ -659,6 +722,7 @@ impl ReplayPeriod {
             Self::Month(only) => month == only,
             Self::Year(year) => month.year == year,
             Self::AllTime => true,
+            Self::Days(_) => false,
         }
     }
 }
@@ -811,6 +875,27 @@ impl Route {
                 | Route::LibrarySongs
                 | Route::Podcast(_)
                 | Route::Search(_, Some(_))
+        )
+    }
+
+    // pages where ctrl+shift+f narrows the loaded tracks and cards in place
+    pub fn searches_rows(&self) -> bool {
+        matches!(
+            self,
+            Route::Library
+                | Route::LibraryPlaylists
+                | Route::LibraryAlbums
+                | Route::LibraryArtists
+                | Route::LibrarySongs
+                | Route::LibraryPodcasts
+                | Route::History
+                | Route::Downloads
+                | Route::LocalFiles
+                | Route::Folder(_)
+                | Route::LocalPlaylist(_)
+                | Route::Playlist(_)
+                | Route::Uploads(_)
+                | Route::Album(_)
         )
     }
 
@@ -1084,5 +1169,95 @@ mod tests {
             name: "Other".into()
         }]));
         assert!(!t.is_by_any(&[]));
+    }
+
+    #[test]
+    fn account_omits_empty_optional_fields_in_json() {
+        let minimal = Account {
+            name: "Alex".into(),
+            handle: None,
+            photo: None,
+        };
+        let raw = serde_json::to_string(&minimal).unwrap();
+        assert!(!raw.contains("handle") && !raw.contains("photo"));
+        assert_eq!(serde_json::from_str::<Account>(&raw).unwrap(), minimal);
+    }
+
+    #[test]
+    fn replay_days_normalises_order_and_never_matches_whole_months() {
+        let oct31 = time::Date::from_calendar_date(2026, time::Month::October, 31).unwrap();
+        let nov01 = time::Date::from_calendar_date(2026, time::Month::November, 1).unwrap();
+        let forward = ReplayDays::new(oct31, nov01);
+        let reversed = ReplayDays::new(nov01, oct31);
+        assert_eq!(forward, reversed);
+        assert_eq!(forward.from(), oct31);
+        assert_eq!(forward.through(), nov01);
+
+        let one = ReplayDays::single(nov01);
+        assert_eq!((one.from(), one.through()), (nov01, nov01));
+
+        let oct = ReplayMonth {
+            year: 2026,
+            month: 10,
+        };
+        let nov = ReplayMonth {
+            year: 2026,
+            month: 11,
+        };
+        assert!(!ReplayPeriod::Days(forward).contains(oct));
+        assert!(!ReplayPeriod::Days(forward).contains(nov));
+        assert!(ReplayPeriod::Month(nov).contains(nov));
+        assert!(!ReplayPeriod::Month(nov).contains(oct));
+        assert!(ReplayPeriod::Year(2026).contains(nov));
+        assert!(ReplayPeriod::AllTime.contains(oct));
+    }
+
+    #[test]
+    fn route_searches_rows_matches_searchable_pages_and_track_identity() {
+        use crate::queue::Identity;
+
+        let track = Track {
+            id: "v1".into(),
+            ..Default::default()
+        };
+        assert_eq!(track.id(), "v1");
+
+        let searchable = [
+            Route::Library,
+            Route::LibraryPlaylists,
+            Route::LibraryAlbums,
+            Route::LibraryArtists,
+            Route::LibrarySongs,
+            Route::LibraryPodcasts,
+            Route::History,
+            Route::Downloads,
+            Route::LocalFiles,
+            Route::Folder("f1".into()),
+            Route::LocalPlaylist("lp1".into()),
+            Route::Playlist("PL1".into()),
+            Route::Uploads(UploadList::Songs),
+            Route::Uploads(UploadList::Albums),
+            Route::Uploads(UploadList::Artists),
+            Route::Album("MPREb_1".into()),
+        ];
+        for route in &searchable {
+            assert!(route.searches_rows(), "{route:?} should search rows");
+        }
+
+        let not_searchable = [
+            Route::Home,
+            Route::HomeMood("chill".into()),
+            Route::Explore,
+            Route::ReleaseRadar,
+            Route::Replay(ReplayPeriod::AllTime),
+            Route::Search("x".into(), None),
+            Route::Search("x".into(), Some(SearchKind::Songs)),
+            Route::Artist("UC1".into()),
+            Route::Genre("g1".into()),
+            Route::Podcast("PLshow".into()),
+        ];
+        for route in &not_searchable {
+            assert!(!route.searches_rows(), "{route:?} should not search rows");
+        }
     }
 }

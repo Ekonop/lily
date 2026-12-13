@@ -13,7 +13,7 @@ use slint::{ComponentHandle, Model};
 use super::local_library::created_playlist_card;
 use crate::app::{
     App, HistoryEntry,
-    browse::{items::track_row_with, page::sorted_here},
+    browse::{items::track_row_for, page::sorted_here},
     s,
     undo::Edit,
 };
@@ -331,9 +331,7 @@ impl App {
         api.set_own_playlist(header.is_some());
         // Dragging only makes sense with the songs in YouTube's order, all shown.
         api.set_can_reorder(
-            header.is_some()
-                && !sorted_here(&state.route, &state.settings)
-                && self.found.borrow().is_none(),
+            header.is_some() && !sorted_here(&state.route, &state.settings) && !self.finding(),
         );
         api.set_own_songs(state.page.header_tracks().len() as i32);
         api.set_own_privacy(match header.and_then(|h| h.privacy) {
@@ -376,7 +374,7 @@ impl App {
         }
     }
 
-    pub(in crate::app) fn header_changed(&self) {
+    pub(in crate::app) fn header_changed(self: &Rc<Self>) {
         self.offer_edits();
         self.refresh_header();
         self.offer_find();
@@ -446,17 +444,7 @@ impl App {
             let state = self.state.borrow();
             restored
                 .iter()
-                .map(|(at, track)| {
-                    track_row_with(
-                        track,
-                        *at,
-                        false,
-                        0,
-                        &state.downloads,
-                        &state.episodes,
-                        &state.page_selected,
-                    )
-                })
+                .map(|(at, track)| track_row_for(track, *at, false, 0, &state, false, false))
                 .collect()
         };
         for ((at, _), row) in restored.iter().zip(rows) {

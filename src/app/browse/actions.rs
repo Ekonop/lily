@@ -4,15 +4,19 @@ use slint::{Model, SharedString};
 
 use super::items::track_select_key;
 use crate::RowKind;
-use crate::api::{self, ArtistRef, Card, CardKind, Page, QueueMode, Route, Section, Track};
+use crate::api::{self, ArtistRef, Card, CardKind, More, Page, QueueMode, Route, Section, Track};
 use crate::app::{
     App, State,
-    library::pins::{find_card, shown_cards},
+    library::{
+        import::ExportFormat,
+        offline::page_download_incomplete,
+        pins::{find_card, shown_cards},
+    },
     playback::DeferredRadio,
-    state::Played,
+    state::{Played, Ratings, leaves_out},
 };
 use crate::i18n::{tr, trn};
-use crate::settings::Settings;
+use crate::settings::{Episodes, Settings};
 
 // Extracts tracks from a completed page's first section without cloning when uniquely owned.
 fn take_section_tracks(page: Rc<Page>, from: usize) -> Vec<Track> {
@@ -27,6 +31,160 @@ fn take_section_tracks(page: Rc<Page>, from: usize) -> Vec<Track> {
             _ => Vec::new(),
         },
     }
+}
+
+fn filter_listened(tracks: &mut Vec<Track>, episodes: &Episodes, hiding_listened: bool) {
+    if hiding_listened {
+        tracks.retain(|t| !episodes.is_listened(&t.id));
+    }
+}
+
+fn take_batch_tracks(
+    page: Rc<Page>,
+    from: usize,
+    episodes: &Episodes,
+    hiding_listened: bool,
+) -> Vec<Track> {
+    let mut tracks = take_section_tracks(page, from);
+    filter_listened(&mut tracks, episodes, hiding_listened);
+    tracks
+}
+
+/// Where `shown` ends in the unfiltered list, past hidden ones right after it,
+/// so later batches neither repeat nor skip a song.
+fn unfiltered_slice_offset(
+    source: &[Track],
+    shown: &[Track],
+    is_hidden: impl Fn(&Track) -> bool,
+) -> Option<usize> {
+    let mut cursor = 0;
+    for track in shown {
+        let rel = source[cursor..].iter().position(|u| u.id == track.id)?;
+        cursor += rel + 1;
+    }
+    while cursor < source.len() && is_hidden(&source[cursor]) {
+        cursor += 1;
+    }
+    Some(cursor)
+}
+
+struct Continuation {
+    page: Rc<Page>,
+    queued: usize,
+    hiding_listened: bool,
+    from_cache: bool,
+}
+
+/// Steps from the unfiltered cached copy when it covers what shows, else from `page`.
+fn continuation_source(
+    state: &State,
+    route: &Route,
+    page: &Rc<Page>,
+    shown: &[Track],
+    hiding_listened: bool,
+) -> Option<Continuation> {
+    let cached = state.page_cache.get(route).map(|(cached, _)| cached);
+    continuation_from_cached(
+        cached,
+        route,
+        page,
+        shown,
+        &state.settings,
+        &state.episodes,
+        hiding_listened,
+    )
+}
+
+fn continuation_from_cached(
+    cached: Option<&Rc<Page>>,
+    route: &Route,
+    page: &Rc<Page>,
+    shown: &[Track],
+    settings: &Settings,
+    episodes: &Episodes,
+    hiding_listened: bool,
+) -> Option<Continuation> {
+    let picked = cached.and_then(|cached| {
+        if Rc::ptr_eq(cached, page) {
+            return Some((Rc::clone(cached), cached.header_tracks().len()));
+        }
+        let unfiltered = cached.header_tracks();
+        if unfiltered.len() < shown.len() {
+            return None;
+        }
+        let hiding_explicit = super::page::hides_explicit_on(route, cached, settings);
+        let queued = unfiltered_slice_offset(unfiltered, shown, |track| {
+            (hiding_listened && episodes.is_listened(&track.id))
+                || (hiding_explicit && track.explicit)
+        })?;
+        Some((Rc::clone(cached), queued))
+    });
+    let from_cache = picked.is_some();
+    let (source, queued) = picked.unwrap_or_else(|| (Rc::clone(page), page.header_tracks().len()));
+    (queued > 0).then_some(Continuation {
+        page: source,
+        queued,
+        hiding_listened,
+        from_cache,
+    })
+}
+
+/// A newer cached copy stands in only for a continuation that started from the cache,
+/// as its offsets count the unfiltered list.
+fn queue_rest_step<'a>(
+    page: &Rc<Page>,
+    from_cache: bool,
+    cached: impl FnOnce() -> Option<(&'a Rc<Page>, u64)>,
+) -> (Option<u64>, Page) {
+    let picked = from_cache
+        .then(cached)
+        .flatten()
+        .filter(|(c, _)| c.header_tracks().len() >= page.header_tracks().len());
+    let taken = picked.map(|(_, version)| version);
+    let page = (**picked.map_or(page, |(c, _)| c)).clone();
+    (taken, page)
+}
+
+fn all_batch_excluded(
+    tracks: &[Track],
+    settings: &Settings,
+    ratings: &Ratings,
+    episodes: &Episodes,
+    hiding_listened: bool,
+) -> bool {
+    tracks.iter().all(|t| {
+        leaves_out(settings, ratings, t) || (hiding_listened && episodes.is_listened(&t.id))
+    })
+}
+
+fn export_format(action: &str) -> Option<ExportFormat> {
+    match action {
+        "export-csv" => Some(ExportFormat::Csv),
+        "export-m3u8" => Some(ExportFormat::M3u8),
+        "export-json" => Some(ExportFormat::Json),
+        _ => None,
+    }
+}
+
+/// What Play and Shuffle take, which on Downloads is never the failed ones.
+pub(super) fn header_tracks_for<'a>(route: &Route, page: &'a Page) -> &'a [Track] {
+    if *route != Route::Downloads {
+        return page.header_tracks();
+    }
+    if page.header.is_none() {
+        return &[];
+    }
+    page.sections
+        .iter()
+        .find_map(|s| match s {
+            Section::Tracks { title, tracks, .. }
+                if !super::page::is_failed_downloads(route, title) && !tracks.is_empty() =>
+            {
+                Some(tracks.as_slice())
+            }
+            _ => None,
+        })
+        .unwrap_or(&[])
 }
 
 pub(in crate::app) fn card_kind(kind: &str) -> Option<CardKind> {
@@ -262,39 +420,70 @@ impl App {
     fn enqueue_selected(self: &Rc<Self>, next: bool) {
         let tracks = self.selected_page_tracks();
         self.clear_page_selection();
-        let count = tracks.len();
-        if count == 0 {
+        self.enqueue_tracks(tracks, next);
+    }
+
+    /// Play next or Add to queue, leaving out songs already waiting when the setting asks.
+    fn enqueue_tracks(self: &Rc<Self>, tracks: Vec<Track>, next: bool) {
+        if tracks.is_empty() {
             return;
         }
-        let first_title = tracks[0].title.clone();
-        let first_id = tracks[0].id.clone();
-        let empty = {
+        let (empty, range, removed, first_title) = {
             let mut state = self.state.borrow_mut();
             let empty = state.queue.is_empty();
-            state.queue.enqueue(tracks, next);
-            if empty {
+            let (range, removed) = if state.settings.avoid_queue_duplicates {
+                state.queue.enqueue_unique(tracks, next)
+            } else {
+                let at = if next {
+                    state
+                        .queue
+                        .current_index()
+                        .map_or(state.queue.len(), |c| c + 1)
+                } else {
+                    state.queue.queued_end()
+                };
+                let count = tracks.len();
+                state.queue.enqueue(tracks, next);
+                (at..at + count, false)
+            };
+            if range.is_empty() {
+                drop(state);
+                self.toast(tr!("Already in the queue"));
+                return;
+            }
+            let (first_id, first_title) = match state.queue.get(range.start) {
+                Some(track) => (empty.then(|| track.id.clone()), track.title.clone()),
+                None => (None, String::new()),
+            };
+            if let Some(first_id) = first_id {
                 state.playback.chosen(&first_id);
             }
-            empty
+            (empty, range, removed, first_title)
         };
         if empty {
+            self.wake_from_sleep_fade();
             self.start_current();
+            return;
+        }
+        let count = range.len();
+        if !removed && count == 1 {
+            self.queue_inserted(range.start);
         } else {
             self.refresh_queue();
             self.drop_stale_next();
             self.persist_soon();
             self.prefetch_next();
-            self.toast(match (next, count) {
-                (true, 1) => tr!("\u{201c}{}\u{201d} plays next", first_title),
-                (false, 1) => tr!("Added \u{201c}{}\u{201d} to the queue", first_title),
-                (true, n) => trn!("{n} song plays next", "{n} songs play next", n as u64),
-                (false, n) => trn!(
-                    "Added {n} song to the queue",
-                    "Added {n} songs to the queue",
-                    n as u64
-                ),
-            });
         }
+        self.toast(match (next, count) {
+            (true, 1) => tr!("\u{201c}{}\u{201d} plays next", first_title),
+            (false, 1) => tr!("Added \u{201c}{}\u{201d} to the queue", first_title),
+            (true, n) => trn!("{n} song plays next", "{n} songs play next", n as u64),
+            (false, n) => trn!(
+                "Added {n} song to the queue",
+                "Added {n} songs to the queue",
+                n as u64
+            ),
+        });
     }
 
     pub(in crate::app) fn page_select_play_next(self: &Rc<Self>) {
@@ -371,8 +560,51 @@ impl App {
     }
 
     pub(in crate::app) fn play_from_section(self: &Rc<Self>, section: usize, index: usize) {
+        enum SectionPlay {
+            Section(Vec<Track>, Option<(Route, Continuation)>),
+            Radio(Track),
+        }
+
+        // With "tap keeps queue", a tapped song plays next in the queue there is.
+        let keep_target = {
+            let state = self.state.borrow();
+            state
+                .settings
+                .tap_keeps_queue
+                .then(|| state.queue.current_index())
+                .flatten()
+                .and_then(|current| {
+                    row_track(&state, section, index)
+                        .cloned()
+                        .map(|track| (current, track))
+                })
+        };
+        if let Some((current, track)) = keep_target {
+            // a double-click's second tap lands on the song it just started, so it adds no copy
+            if self.is_current(&track.id) {
+                return;
+            }
+            {
+                let mut state = self.state.borrow_mut();
+                if state.settings.avoid_queue_duplicates {
+                    state.queue.enqueue_unique([track], true);
+                } else {
+                    state.queue.enqueue([track], true);
+                }
+                state.queue.jump(current + 1);
+                state.playback.reopen = None;
+                state.playback.resume = None;
+                state.current_chosen();
+            }
+            self.flush_pending_radio();
+            self.wake_from_sleep_fade();
+            self.refresh_queue();
+            self.start_current();
+            return;
+        }
+
         // Only a section played whole is copied; a radio seed is one track.
-        let (track, whole) = {
+        let plan = {
             let state = self.state.borrow();
             let Some(Section::Tracks { tracks, mode, .. }) = state.page.sections.get(section)
             else {
@@ -382,20 +614,48 @@ impl App {
                 return;
             };
             match mode {
-                QueueMode::Section => (track.clone(), Some(tracks.clone())),
-                QueueMode::Radio => (track.clone(), None),
+                QueueMode::Section => {
+                    let continuation = if section == 0
+                        && matches!(state.page.more, Some(More::Tracks(_)))
+                    {
+                        let hiding_listened =
+                            super::page::hides_listened_on(&state.route, &state.settings);
+                        continuation_source(
+                            &state,
+                            &state.route,
+                            &state.page,
+                            tracks,
+                            hiding_listened,
+                        )
+                        .filter(|rest| {
+                            !super::page::sorts_locally(&state.route, &rest.page, &state.settings)
+                        })
+                        .map(|rest| (state.route.clone(), rest))
+                    } else {
+                        None
+                    };
+                    SectionPlay::Section(tracks.clone(), continuation)
+                }
+                QueueMode::Radio => SectionPlay::Radio(track.clone()),
             }
         };
-        match whole {
-            Some(tracks) => self.play_queue(tracks, Some(index)),
-            None => self.play_with_radio(track),
+        match plan {
+            SectionPlay::Section(tracks, continuation) => {
+                if self.play_queue(tracks, Some(index))
+                    && let Some((route, rest)) = continuation
+                {
+                    self.queue_rest(route, rest, false);
+                }
+            }
+            SectionPlay::Radio(track) => self.play_with_radio(track),
         }
     }
 
     /// Alone for a local file, upload or episode, which have no radio.
     pub(in crate::app) fn play_with_radio(self: &Rc<Self>, track: Track) {
         if !track.seeds_radio() {
-            return self.play_queue(vec![track], Some(0));
+            self.play_queue(vec![track], Some(0));
+            return;
         }
         let seed = track.id.clone();
         let (queue_generation, radio_generation) = {
@@ -409,6 +669,7 @@ impl App {
             state.playback.radio_generation += 1;
             (state.queue_generation, state.playback.radio_generation)
         };
+        self.wake_from_sleep_fade();
         self.start_current_with_radio(Some(DeferredRadio {
             seed,
             queue_generation,
@@ -455,11 +716,21 @@ impl App {
     /// A song known by its video ID alone, as a launch names it, with its
     /// radio after.
     pub(in crate::app) fn play_song(self: &Rc<Self>, id: String, start: u32) {
+        // Bound first, as an `if let` scrutinee's borrow would outlive into the body.
+        let downloaded = self.state.borrow().downloads.track(&id);
+        if let Some(track) = downloaded {
+            self.play_with_radio(track);
+            // Before it sounds, so it starts there; unless the queue was refused.
+            if start > 0 && self.is_current(&id) {
+                self.seek_to(f64::from(start));
+            }
+            return;
+        }
         let queue_generation = self.state.borrow().queue_generation;
         let api = self.api.clone();
         let seed = id.clone();
         self.spawn(
-            async move { api.song_radio(&seed).await },
+            async move { api.track_radio(&seed).await },
             move |app, result| {
                 // A queue chosen meanwhile stands.
                 if app.state.borrow().queue_generation != queue_generation {
@@ -533,9 +804,9 @@ impl App {
         self.play_queue(tracks, None);
     }
 
-    /// `None` starts randomly if shuffling, else at the first; `start` plays
-    /// even if blocked or explicit, while the rest drop blocked and skipped tracks.
-    fn play_queue(self: &Rc<Self>, mut tracks: Vec<Track>, start: Option<usize>) {
+    /// `None` starts randomly if shuffling, else at the first; `start` plays even if blocked
+    /// or explicit, the rest drop blocked and skipped ones. False when nothing started.
+    fn play_queue(self: &Rc<Self>, mut tracks: Vec<Track>, start: Option<usize>) -> bool {
         let all_artist = {
             let state = self.state.borrow();
             tracks.iter().all(|t| state.settings.blocked_artists.has(t))
@@ -548,7 +819,7 @@ impl App {
                 tr!("Every song here is blocked or filtered out")
             };
             self.toast(message);
-            return;
+            return false;
         }
         {
             let mut state = self.state.borrow_mut();
@@ -560,7 +831,9 @@ impl App {
             };
             state.set_queue(tracks, start, shuffle);
         }
+        self.wake_from_sleep_fade();
         self.start_current();
+        true
     }
 
     fn play_radio(self: &Rc<Self>, radio_id: String) {
@@ -576,7 +849,9 @@ impl App {
                 match result {
                     Ok(tracks) if tracks.is_empty() => app.play_tracks(tracks, false),
                     // Only blocking empties it, which `play_queue` says.
-                    Ok(tracks) => app.play_queue(app.radio_picks(tracks, false), None),
+                    Ok(tracks) => {
+                        app.play_queue(app.radio_picks(tracks, false), None);
+                    }
                     Err(e) => app.toast(tr!("Couldn't start the radio: {}", e)),
                 }
             },
@@ -608,6 +883,9 @@ impl App {
         if action == "story" {
             return self.open_replay_story();
         }
+        if action == "choose-dates" {
+            return self.open_replay_range();
+        }
         if action == "clear-replay" {
             return self.ui().set_clear_replay_open(true);
         }
@@ -627,8 +905,8 @@ impl App {
         if action == "upload" {
             return self.pick_and_upload_songs();
         }
-        if let "export-csv" | "export-json" = action {
-            return self.export_playlist(action == "export-csv");
+        if let Some(format) = export_format(action) {
+            return self.export_playlist(format);
         }
         if action == "new-playlist" {
             return self.open_new_playlist_dialog();
@@ -684,16 +962,17 @@ impl App {
             let Some(header) = &state.page.header else {
                 return;
             };
-            // A long playlist whose rest is still loading.
-            let unloaded = match (&state.route, &state.page.more) {
-                (Route::Playlist(id) | Route::Podcast(id), Some(_)) => Some(id.clone()),
-                _ => None,
-            };
+            // A long list whose rest is still loading.
+            let unloaded = state.page.more.is_some()
+                && matches!(
+                    state.route,
+                    Route::Playlist(_) | Route::Podcast(_) | Route::LibrarySongs
+                );
             // A search led by an artist, whose Play and Shuffle take their top songs.
             let led_by =
                 (header.artist_id.clone()).filter(|_| matches!(state.route, Route::Search(..)));
             (
-                state.page.header_tracks().to_vec(),
+                header_tracks_for(&state.route, &state.page).to_vec(),
                 header.shuffle_playlist.clone(),
                 unloaded,
                 header.radio_id.clone(),
@@ -702,7 +981,7 @@ impl App {
         };
         match action {
             // Played from what has loaded, with the rest queued as it arrives.
-            "play" | "shuffle" if unloaded.is_some() || led_by.is_some() => {
+            "play" | "shuffle" if unloaded || led_by.is_some() => {
                 if action == "shuffle" && !self.state.borrow().settings.shuffle {
                     self.update_settings(|s| s.set_shuffle(true));
                 }
@@ -724,10 +1003,21 @@ impl App {
             "shuffle" => self.with_all_tracks(tracks, shuffle_playlist, |app, tracks| {
                 app.play_tracks(tracks, true);
             }),
-            "download" if unloaded.is_some() => self.download_open_playlist(),
+            "download" if unloaded => self.download_open_playlist(),
             "download" => {
-                let route = self.state.borrow().route.clone();
-                self.download_page(tracks, route);
+                let (route, retry) = {
+                    let state = self.state.borrow();
+                    let retry =
+                        page_download_incomplete(&state, &state.route, &tracks).then(|| {
+                            tracks
+                                .iter()
+                                .filter(|t| state.download_failed_contains(&t.id))
+                                .cloned()
+                                .collect()
+                        });
+                    (state.route.clone(), retry)
+                };
+                self.download_page(retry.unwrap_or(tracks), route);
             }
             "radio" => {
                 if let Some(radio) = radio_id {
@@ -782,6 +1072,7 @@ impl App {
             "delete" if kind == "folder" => self.delete_folder(id),
             "rename" if kind == "local-playlist" => self.ask_edit_local_playlist(id, true),
             "delete" if kind == "local-playlist" => self.ask_edit_local_playlist(id, false),
+            "hide-listen-again" => self.hide_from_listen_again(kind, id),
             "credits" | "versions" | "block-song" | "listened" => self.song_action(action, id),
             _ => {}
         }
@@ -896,19 +1187,7 @@ impl App {
         };
         let api = self.api.clone();
         self.spawn(
-            async move {
-                let mut page = page;
-                let mut all = true;
-                while page.more.is_some() {
-                    let whole;
-                    (page, whole) = api.complete(page).await;
-                    if !whole {
-                        all = false;
-                        break;
-                    }
-                }
-                (page, all)
-            },
+            async move { super::navigation::complete_all(&api, page).await },
             move |app, (page, whole)| {
                 let page = app.store_completed_page(&route, account, edits, taken, page, whole);
                 let tracks = match Rc::try_unwrap(page) {
@@ -1088,38 +1367,57 @@ impl App {
     /// once, and queues the rest of a long playlist as it arrives.
     fn play_page(self: &Rc<Self>, route: Route, page: Rc<Page>, radio: bool) {
         let more = page.more.is_some() && !radio;
-        let tracks = match page.sections.first() {
+        let mut tracks = match page.sections.first() {
             Some(Section::Tracks { tracks, .. }) => tracks.clone(),
             Some(Section::Cards { .. }) | None => Vec::new(),
         };
-        let shown = tracks.len();
-        // A first page with every track filtered out starts once the rest is in.
-        let waits = more && shown > 0 && {
+        let (continuation, waits) = {
             let state = self.state.borrow();
-            tracks.iter().all(|t| state.leaves_out(t))
+            let hiding_listened = super::page::hides_listened_on(&route, &state.settings);
+            let continuation = if more {
+                continuation_source(&state, &route, &page, &tracks, hiding_listened)
+            } else {
+                None
+            };
+            filter_listened(&mut tracks, &state.episodes, hiding_listened);
+            // A first page with every track filtered out starts once the rest is in.
+            let waits = continuation.is_some()
+                && all_batch_excluded(
+                    &tracks,
+                    &state.settings,
+                    &state.ratings,
+                    &state.episodes,
+                    hiding_listened,
+                );
+            (continuation, waits)
         };
         if !waits {
             self.play_card_tracks(tracks, radio);
         }
-        if more && shown > 0 {
-            self.queue_rest(route, page, shown, waits);
+        if let Some(rest) = continuation {
+            self.queue_rest(route, rest, waits);
         }
     }
 
-    /// Fetches a long playlist's next step and queues its songs past the
-    /// `queued` first, then the step after, for as long as the queue is this one.
-    fn queue_rest(self: &Rc<Self>, route: Route, page: Rc<Page>, queued: usize, waits: bool) {
+    /// Fetches a long list's next step and queues its songs past the `queued`
+    /// first, then the step after, for as long as the queue is this one.
+    fn queue_rest(self: &Rc<Self>, route: Route, rest: Continuation, waits: bool) {
+        let Continuation {
+            page,
+            queued,
+            hiding_listened,
+            from_cache,
+        } = rest;
         // Read once the queue is set, so it is this queue's.
         let (queue_generation, account, edits, taken, page) = {
             let state = self.state.borrow();
             let edits = state.page_edits.get(&route).copied();
-            // Steps from the cached copy when it's as far on, so the open page's steps are shared.
-            let cached = state
-                .page_cache
-                .get(&route)
-                .filter(|(c, _)| c.header_tracks().len() >= page.header_tracks().len());
-            let taken = cached.map(|(_, stamp)| stamp.version);
-            let page = (**cached.map_or(&page, |(c, _)| c)).clone();
+            let (taken, page) = queue_rest_step(&page, from_cache, || {
+                state
+                    .page_cache
+                    .get(&route)
+                    .map(|(c, stamp)| (c, stamp.version))
+            });
             (state.queue_generation, state.account, edits, taken, page)
         };
         let api = self.api.clone();
@@ -1134,26 +1432,60 @@ impl App {
                 let len = tracks.len();
                 let all_out = waits && {
                     let state = app.state.borrow();
-                    tracks.iter().all(|t| state.leaves_out(t))
+                    all_batch_excluded(
+                        tracks,
+                        &state.settings,
+                        &state.ratings,
+                        &state.episodes,
+                        hiding_listened,
+                    )
                 };
                 let next = (whole && page.more.is_some()).then(|| Rc::clone(&page));
                 if all_out {
                     // Every song filtered, it says so only once the whole list is in.
-                    match next {
-                        Some(next) => app.queue_rest(route, next, 0, true),
-                        None if !whole => app.toast(tr!("Couldn't load the rest of this playlist")),
-                        None => app.play_tracks(take_section_tracks(page, 0), false),
+                    if let Some(next) = next {
+                        app.queue_rest(
+                            route,
+                            Continuation {
+                                page: next,
+                                queued: 0,
+                                hiding_listened,
+                                from_cache,
+                            },
+                            true,
+                        );
+                        return;
                     }
-                    return;
+                    if !whole {
+                        app.toast(tr!("Couldn't load the rest of this playlist"));
+                        return;
+                    }
                 }
                 if waits {
-                    app.play_tracks(take_section_tracks(page, 0), false);
+                    let batch =
+                        take_batch_tracks(page, 0, &app.state.borrow().episodes, hiding_listened);
+                    app.play_tracks(batch, false);
                 } else if len > queued {
+                    let batch = take_batch_tracks(
+                        page,
+                        queued,
+                        &app.state.borrow().episodes,
+                        hiding_listened,
+                    );
                     // Not deduplicated, as a playlist may list a song twice.
-                    app.append(take_section_tracks(page, queued));
+                    app.append(batch);
                 }
                 if let Some(next) = next {
-                    app.queue_rest(route, next, len, false);
+                    app.queue_rest(
+                        route,
+                        Continuation {
+                            page: next,
+                            queued: len,
+                            hiding_listened,
+                            from_cache,
+                        },
+                        false,
+                    );
                 }
             },
         );
@@ -1207,34 +1539,13 @@ impl App {
             return;
         };
         match action {
-            "next" | "queue" => {
-                let empty = self.state.borrow().queue.is_empty();
-                let at = {
-                    let mut state = self.state.borrow_mut();
-                    if action == "next" {
-                        state.queue.play_next(track.clone());
-                        state.queue.current_index().map_or(0, |c| c + 1)
-                    } else {
-                        let at = state.queue.queued_end();
-                        state.queue.push(track.clone());
-                        at
-                    }
-                };
-                if empty {
-                    self.state.borrow_mut().playback.chosen(&track.id);
-                    self.start_current();
-                } else {
-                    self.queue_inserted(at);
-                    self.toast(if action == "next" {
-                        tr!("\u{201c}{}\u{201d} plays next", track.title)
-                    } else {
-                        tr!("Added \u{201c}{}\u{201d} to the queue", track.title)
-                    });
-                }
-            }
+            "next" | "queue" => self.enqueue_tracks(vec![track], action == "next"),
             "radio" => self.play_with_radio(track),
             "download" => self.download(vec![track]),
             "remove-download" => self.remove_download(&track.id),
+            "remove-failed-download" => self.remove_failed_download(&track.id),
+            "clear-download-failure" => self.clear_download_failure(&track.id),
+            "remove-saved" => self.remove_saved(track.id),
             // An episode's show, in place of an artist.
             "artist" => {
                 if let Some(route) = track.artist_route() {
@@ -1387,5 +1698,455 @@ mod tests {
         assert_eq!(ids(radio_tracks(radio, &played, &settings)), ["song"]);
         let radio = radio_tracks(vec![episode], &played, &settings);
         assert!(radio.is_empty(), "never kept as the fallback");
+    }
+
+    fn episode(id: &str) -> Track {
+        Track {
+            episode: Some(Default::default()),
+            ..track(id)
+        }
+    }
+
+    fn track_page(tracks: Vec<Track>) -> Rc<Page> {
+        Rc::new(Page {
+            header: Some(api::Header::default()),
+            sections: vec![Section::Tracks {
+                title: String::new(),
+                tracks,
+                mode: QueueMode::Section,
+                numbered: false,
+            }],
+            ..Default::default()
+        })
+    }
+
+    #[test]
+    fn unfiltered_slice_offset_handles_hidden_listened_and_cached_batches() {
+        let mut episodes = Episodes::default();
+        episodes.set_listened("e1", true);
+        episodes.set_listened("e3", true);
+        episodes.set_listened("e4", true);
+        episodes.set_listened("e6", true);
+
+        let batch1 = vec![episode("e1"), episode("e2"), episode("e3"), episode("e5")];
+        let shown = vec![episode("e2"), episode("e5")];
+        assert_eq!(
+            unfiltered_slice_offset(&batch1, &shown, |t| episodes.is_listened(&t.id)),
+            Some(4)
+        );
+
+        // trailing listened episodes in batch 1 advance the offset so they never duplicate
+        let trailing_hidden = vec![episode("e1"), episode("e2"), episode("e3"), episode("e4")];
+        let shown_one = vec![episode("e2")];
+        assert_eq!(
+            unfiltered_slice_offset(&trailing_hidden, &shown_one, |t| episodes
+                .is_listened(&t.id)),
+            Some(4)
+        );
+
+        // an already-cached batch 2 stays past the offset instead of getting skipped
+        let with_cached_batch2 = vec![
+            episode("e1"),
+            episode("e2"),
+            episode("e3"),
+            episode("e5"),
+            episode("e6"),
+            episode("e7"),
+        ];
+        assert_eq!(
+            unfiltered_slice_offset(&with_cached_batch2, &shown_one, |t| {
+                episodes.is_listened(&t.id)
+            }),
+            Some(3)
+        );
+
+        // all-listened batch 1 advances across the hidden prefix only
+        let all_listened_then_new = vec![episode("e1"), episode("e3"), episode("e5")];
+        assert_eq!(
+            unfiltered_slice_offset(&all_listened_then_new, &[], |t| episodes.is_listened(&t.id)),
+            Some(2)
+        );
+
+        // duplicate tracks in an unfiltered playlist stop right after batch 1
+        let dupes = vec![track("a"), track("b"), track("a"), track("c"), track("a")];
+        let shown_dupes = vec![track("a"), track("b"), track("a")];
+        assert_eq!(
+            unfiltered_slice_offset(&dupes, &shown_dupes, |_| false),
+            Some(3)
+        );
+
+        // diverged cache returns none so continuation_source falls back to the open page
+        assert_eq!(
+            unfiltered_slice_offset(&[track("a"), track("b")], &[track("z")], |_| false),
+            None
+        );
+    }
+
+    #[test]
+    fn continuation_source_falls_back_when_page_cache_is_stale_or_diverged() {
+        let route = Route::Playlist("VLPLtest".into());
+        let mut settings = Settings::default();
+        let episodes = Episodes::default();
+
+        // stale 2-track cache behind a 4-track open page must fall back to the open page
+        let stale_cache = track_page(vec![track("t1"), track("t2")]);
+        let open_tracks = vec![track("t1"), track("t2"), track("t3"), track("t4")];
+        let open_page = track_page(open_tracks.clone());
+        let cont = continuation_from_cached(
+            Some(&stale_cache),
+            &route,
+            &open_page,
+            &open_tracks,
+            &settings,
+            &episodes,
+            false,
+        )
+        .unwrap();
+        assert!(Rc::ptr_eq(&cont.page, &open_page));
+        assert_eq!(cont.queued, 4);
+        assert!(!cont.from_cache);
+
+        // same-length diverged cache missing a shown track also falls back to the open page
+        let diverged_cache = track_page(vec![track("t1"), track("t2"), track("x3"), track("x4")]);
+        let cont = continuation_from_cached(
+            Some(&diverged_cache),
+            &route,
+            &open_page,
+            &open_tracks,
+            &settings,
+            &episodes,
+            false,
+        )
+        .unwrap();
+        assert!(Rc::ptr_eq(&cont.page, &open_page));
+        assert_eq!(cont.queued, 4);
+        assert!(!cont.from_cache);
+
+        // matching unfiltered cache is reused with the offset past hidden items
+        let mut hidden_explicit = track("t2");
+        hidden_explicit.explicit = true;
+        settings.explicit_filter = crate::settings::ExplicitFilter::Hide;
+        let unfiltered_cache = track_page(vec![track("t1"), hidden_explicit, track("t3")]);
+        let shown = vec![track("t1"), track("t3")];
+        let filtered_page = track_page(shown.clone());
+        let cont = continuation_from_cached(
+            Some(&unfiltered_cache),
+            &route,
+            &filtered_page,
+            &shown,
+            &settings,
+            &episodes,
+            false,
+        )
+        .unwrap();
+        assert!(Rc::ptr_eq(&cont.page, &unfiltered_cache));
+        assert_eq!(cont.queued, 3);
+        assert!(cont.from_cache);
+    }
+
+    #[test]
+    fn queue_rest_step_keeps_filtered_fallback_page_over_larger_stale_cache() {
+        let podcast = Route::Podcast("MPSPPtest".into());
+        let mut episodes = Episodes::default();
+        let mut batch1_raw = Vec::with_capacity(100);
+        let mut shown_90 = Vec::with_capacity(90);
+        for i in 0..100 {
+            let id = format!("ep{i:03}");
+            if i < 60 {
+                episodes.set_listened(&id, true);
+            } else {
+                shown_90.push(episode(&id));
+            }
+            batch1_raw.push(episode(&id));
+        }
+        for i in 100..150 {
+            shown_90.push(episode(&format!("ep{i:03}")));
+        }
+
+        // stale batch-1 cache has 100 raw tracks while filtered page has 90 shown tracks across batches 1+2
+        let stale_cache = track_page(batch1_raw);
+        let filtered_page = track_page(shown_90.clone());
+        let settings = Settings {
+            hides_listened: true,
+            ..Default::default()
+        };
+
+        let cont = continuation_from_cached(
+            Some(&stale_cache),
+            &podcast,
+            &filtered_page,
+            &shown_90,
+            &settings,
+            &episodes,
+            true,
+        )
+        .unwrap();
+        assert!(Rc::ptr_eq(&cont.page, &filtered_page));
+        assert_eq!(cont.queued, 90);
+        assert!(!cont.from_cache);
+
+        let mut looked_up = false;
+        let (taken, step_page) = queue_rest_step(&cont.page, cont.from_cache, || {
+            looked_up = true;
+            Some((&stale_cache, 7))
+        });
+        assert!(!looked_up);
+        assert_eq!(taken, None);
+        assert_eq!(
+            ids(step_page.header_tracks().to_vec()),
+            ids(shown_90.clone())
+        );
+
+        // completing from the fallback page appends only batch 3 without duplicating batches 1 or 2
+        let mut batch3_page = step_page.header_tracks().to_vec();
+        episodes.set_listened("ep150", true);
+        batch3_page.push(episode("ep150"));
+        batch3_page.push(episode("ep151"));
+        let appended = take_batch_tracks(track_page(batch3_page), cont.queued, &episodes, true);
+        assert_eq!(ids(appended), vec!["ep151"]);
+
+        // same fallback protection applies when a playlist hides explicit tracks
+        let playlist = Route::Playlist("VLPLfiltered".into());
+        let mut pl_batch1_raw = Vec::with_capacity(100);
+        let mut pl_shown_90 = Vec::with_capacity(90);
+        for i in 0..100 {
+            let mut t = track(&format!("pl{i:03}"));
+            if i < 60 {
+                t.explicit = true;
+            } else {
+                pl_shown_90.push(t.clone());
+            }
+            pl_batch1_raw.push(t);
+        }
+        for i in 100..150 {
+            pl_shown_90.push(track(&format!("pl{i:03}")));
+        }
+        let pl_stale_cache = track_page(pl_batch1_raw);
+        let pl_filtered_page = track_page(pl_shown_90.clone());
+        let pl_settings = Settings {
+            explicit_filter: crate::settings::ExplicitFilter::Hide,
+            ..Default::default()
+        };
+        let pl_cont = continuation_from_cached(
+            Some(&pl_stale_cache),
+            &playlist,
+            &pl_filtered_page,
+            &pl_shown_90,
+            &pl_settings,
+            &episodes,
+            false,
+        )
+        .unwrap();
+        assert!(Rc::ptr_eq(&pl_cont.page, &pl_filtered_page));
+        assert_eq!(pl_cont.queued, 90);
+        assert!(!pl_cont.from_cache);
+        let (pl_taken, pl_step) = queue_rest_step(&pl_cont.page, pl_cont.from_cache, || {
+            Some((&pl_stale_cache, 9))
+        });
+        assert_eq!(pl_taken, None);
+        assert_eq!(ids(pl_step.header_tracks().to_vec()), ids(pl_shown_90));
+
+        // cache-backed continuations still step from an equally long or newer cached page
+        let advanced_cache = track_page((0..120).map(|i| track(&format!("pl{i:03}"))).collect());
+        let (taken, step) = queue_rest_step(&pl_stale_cache, true, || Some((&advanced_cache, 11)));
+        assert_eq!(taken, Some(11));
+        assert_eq!(step.header_tracks().len(), 120);
+
+        let shorter_cache = track_page(vec![track("pl000")]);
+        let (taken, step) = queue_rest_step(&pl_stale_cache, true, || Some((&shorter_cache, 12)));
+        assert_eq!(taken, None);
+        assert_eq!(step.header_tracks().len(), 100);
+    }
+
+    #[test]
+    fn take_batch_tracks_drops_listened_from_later_batches_without_duplicating_batch_one() {
+        let mut episodes = Episodes::default();
+        episodes.set_listened("e1", true);
+        episodes.set_listened("e3", true);
+        episodes.set_listened("e5", true);
+
+        let batch1_unfiltered = vec![episode("e1"), episode("e2"), episode("e3"), episode("e4")];
+        let batch1_shown = vec![episode("e2"), episode("e4")];
+        let queued = unfiltered_slice_offset(&batch1_unfiltered, &batch1_shown, |t| {
+            episodes.is_listened(&t.id)
+        })
+        .unwrap();
+        assert_eq!(queued, 4);
+
+        let completed = track_page(vec![
+            episode("e1"),
+            episode("e2"),
+            episode("e3"),
+            episode("e4"),
+            episode("e5"),
+            episode("e6"),
+        ]);
+        let appended = take_batch_tracks(Rc::clone(&completed), queued, &episodes, true);
+        assert_eq!(ids(appended), vec!["e6"]);
+
+        // when not hiding listened, later batches keep listened episodes untouched
+        let kept = take_batch_tracks(Rc::clone(&completed), queued, &episodes, false);
+        assert_eq!(ids(kept), vec!["e5", "e6"]);
+
+        // uniquely owned page takes from 0 and filters listened for the `waits` start path
+        let waited = take_batch_tracks(completed, 0, &episodes, true);
+        assert_eq!(ids(waited), vec!["e2", "e4", "e6"]);
+    }
+
+    #[test]
+    fn all_batch_excluded_combines_listened_and_queue_filters() {
+        let mut episodes = Episodes::default();
+        episodes.set_listened("e1", true);
+        episodes.set_listened("e2", true);
+        let mut ratings = Ratings::new();
+        let mut settings = Settings::default();
+
+        let all_listened = vec![episode("e1"), episode("e2")];
+        assert!(all_batch_excluded(
+            &all_listened,
+            &settings,
+            &ratings,
+            &episodes,
+            true
+        ));
+        assert!(!all_batch_excluded(
+            &all_listened,
+            &settings,
+            &ratings,
+            &episodes,
+            false
+        ));
+
+        // one unplayed episode makes the batch playable
+        let mixed = vec![episode("e1"), episode("e3")];
+        assert!(!all_batch_excluded(
+            &mixed, &settings, &ratings, &episodes, true
+        ));
+
+        // listened plus explicit-skipped or disliked counts as all excluded when hiding listened
+        let mut explicit_ep = episode("e3");
+        explicit_ep.explicit = true;
+        settings.explicit_filter = crate::settings::ExplicitFilter::Skip;
+        let listened_and_explicit = vec![episode("e1"), explicit_ep];
+        assert!(all_batch_excluded(
+            &listened_and_explicit,
+            &settings,
+            &ratings,
+            &episodes,
+            true
+        ));
+        assert!(!all_batch_excluded(
+            &listened_and_explicit,
+            &settings,
+            &ratings,
+            &episodes,
+            false
+        ));
+
+        settings.explicit_filter = crate::settings::ExplicitFilter::Off;
+        settings.skip_disliked = true;
+        ratings.insert("e4".into(), api::Rating::Dislike);
+        let listened_and_disliked = vec![episode("e1"), episode("e4")];
+        assert!(all_batch_excluded(
+            &listened_and_disliked,
+            &settings,
+            &ratings,
+            &episodes,
+            true
+        ));
+    }
+
+    #[test]
+    fn export_format_maps_header_actions() {
+        assert!(matches!(
+            export_format("export-csv"),
+            Some(ExportFormat::Csv)
+        ));
+        assert!(matches!(
+            export_format("export-m3u8"),
+            Some(ExportFormat::M3u8)
+        ));
+        assert!(matches!(
+            export_format("export-json"),
+            Some(ExportFormat::Json)
+        ));
+        assert!(export_format("export-txt").is_none());
+        assert!(export_format("").is_none());
+    }
+
+    #[test]
+    fn filter_listened_drops_only_listened_episodes_when_hiding() {
+        let mut episodes = Episodes::default();
+        episodes.set_listened("e1", true);
+        episodes.set_listened("e3", true);
+
+        let mut kept = vec![episode("e1"), episode("e2"), episode("e3"), episode("e4")];
+        filter_listened(&mut kept, &episodes, false);
+        assert_eq!(ids(kept), vec!["e1", "e2", "e3", "e4"]);
+
+        let mut filtered = vec![episode("e1"), episode("e2"), episode("e3"), episode("e4")];
+        filter_listened(&mut filtered, &episodes, true);
+        assert_eq!(ids(filtered), vec!["e2", "e4"]);
+    }
+
+    #[test]
+    fn header_tracks_for_skips_failed_downloads_section() {
+        let section = |title: &str, tracks: Vec<Track>| Section::Tracks {
+            title: title.into(),
+            tracks,
+            mode: QueueMode::Section,
+            numbered: false,
+        };
+        let failed = tr!("Couldn't download");
+        let saved = tr!("Saved while playing");
+
+        // downloaded songs win over failed and saved sections
+        let all_three = Page {
+            header: Some(api::Header::default()),
+            sections: vec![
+                section("", vec![track("d1")]),
+                section(failed, vec![track("f1")]),
+                section(saved, vec![track("s1")]),
+            ],
+            ..Default::default()
+        };
+        assert_eq!(
+            ids(header_tracks_for(&Route::Downloads, &all_three).to_vec()),
+            vec!["d1"]
+        );
+
+        // when only failed and saved exist, play falls through to saved and skips failed
+        let failed_and_saved = Page {
+            header: Some(api::Header::default()),
+            sections: vec![
+                section(failed, vec![track("f1")]),
+                section(saved, vec![track("s1"), track("s2")]),
+            ],
+            ..Default::default()
+        };
+        assert_eq!(
+            ids(header_tracks_for(&Route::Downloads, &failed_and_saved).to_vec()),
+            vec!["s1", "s2"]
+        );
+
+        // failed-only downloads page exposes nothing for header play or shuffle
+        let failed_only = Page {
+            header: Some(api::Header::default()),
+            sections: vec![section(failed, vec![track("f1")])],
+            ..Default::default()
+        };
+        assert!(header_tracks_for(&Route::Downloads, &failed_only).is_empty());
+
+        // headerless page and non-Downloads routes keep standard header_tracks behaviour
+        let headerless = Page {
+            header: None,
+            sections: vec![section(saved, vec![track("s1")])],
+            ..Default::default()
+        };
+        assert!(header_tracks_for(&Route::Downloads, &headerless).is_empty());
+        assert_eq!(
+            ids(header_tracks_for(&Route::Playlist("PL1".into()), &failed_only).to_vec()),
+            vec!["f1"]
+        );
     }
 }

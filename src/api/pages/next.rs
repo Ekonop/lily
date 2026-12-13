@@ -42,21 +42,23 @@ pub(super) async fn radio(q: &Query, playlist_id: &str) -> Result<Vec<Track>> {
     ask(&q, body).await?.tracks_in(&lang)
 }
 
-/// Returns the track's radio and, when the first queue item is `id`, any harvested Lyrics tab ID.
+fn track_radio_body(id: &str) -> Value {
+    json!({
+        "videoId": id,
+        "playlistId": format!("RDAMVM{id}"),
+        "params": RADIO,
+    })
+}
+
+/// Returns the track's radio, which starts with the song itself, and any harvested Lyrics tab ID.
 pub(super) async fn track_radio(
     q: &Query,
     id: &str,
-    with_song: bool,
 ) -> Result<(Vec<Track>, Option<Option<String>>)> {
     let q = q.pinned().field_mask(masks::radio(false));
     let lang = q.hl();
     let id = video_id(id)?;
-    let mut body = json!({ "playlistId": format!("RDAMVM{id}"), "params": RADIO });
-    // Asked with its video, the radio starts with the song itself.
-    if with_song {
-        body["videoId"] = id.into();
-    }
-    let next = ask(&q, body).await?;
+    let next = ask(&q, track_radio_body(id)).await?;
     let tracks = next.tracks_in(&lang)?;
     let lyrics_id = tracks
         .first()
@@ -592,5 +594,13 @@ mod tests {
             {"searchSuggestionsSectionRenderer":{"contents":[{"musicResponsiveListItemRenderer":{}}]}}]}"#;
         assert_eq!(terms(json), ["aespa", "aespa lemonade"]);
         assert!(terms("not json").is_empty());
+    }
+
+    #[test]
+    fn track_radio_request_always_includes_video_id_and_radio_params() {
+        let body = track_radio_body("dQw4w9WgXcQ");
+        assert_eq!(body["videoId"], "dQw4w9WgXcQ");
+        assert_eq!(body["playlistId"], "RDAMVMdQw4w9WgXcQ");
+        assert_eq!(body["params"], RADIO);
     }
 }

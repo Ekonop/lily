@@ -5,24 +5,41 @@ import { Icon, PillButton } from "../widgets/buttons.slint";
 import { ListView } from "../widgets/list.slint";
 import { ListPlaceholder } from "../widgets/skeleton.slint";
 import { Spinner } from "../widgets/spinner.slint";
-import { Dialog } from "dialog.slint";
+import { Dialog, FocusLineEdit } from "dialog.slint";
 
 /// Multi-select playlist picker with inline creation and Save/Cancel footer.
 export component PlaylistPicker inherits Dialog {
     in-out property <bool> picker-open;
     in property <bool> picker-loading;
     in property <[PlaylistChoice]> playlist-choices;
+    callback release-focus();
 
     property <bool> adding;
     property <string> new-name;
+    property <bool> ready;
+
+    changed picker-open => {
+        if !root.picker-open {
+            root.ready = false;
+        }
+    }
 
     function reset-inline() {
         root.adding = false;
         root.new-name = "";
+        PlaylistPickerExtras.filter = "";
+        if PlaylistPickerExtras.total-count == 0 {
+            root.release-focus();
+        }
     }
 
     function submit-new() {
         if !PlaylistPickerExtras.creating && root.new-name != "" {
+            // clear any active filter on the rust side too so the new playlist shows up
+            if PlaylistPickerExtras.filter != "" {
+                PlaylistPickerExtras.filter = "";
+                PlaylistPickerExtras.filter-changed("");
+            }
             PlaylistPickerExtras.create(root.new-name);
             root.reset-inline();
         }
@@ -37,7 +54,10 @@ export component PlaylistPicker inherits Dialog {
     title: @tr("Save to playlist");
     dialog-width: 440px;
     open: root.picker-open;
-    opened => { root.reset-inline(); }
+    opened => {
+        root.reset-inline();
+        root.ready = true;
+    }
     close => { root.dismiss(); }
 
     if PlaylistPickerExtras.local: Text {
@@ -109,6 +129,7 @@ export component PlaylistPicker inherits Dialog {
             horizontal-stretch: 1;
             text <=> root.new-name;
             placeholder-text: @tr("Playlist name");
+            accessible-label: @tr("Playlist name");
             accepted => { root.submit-new(); }
         }
 
@@ -124,8 +145,17 @@ export component PlaylistPicker inherits Dialog {
 
     if root.picker-loading: ListPlaceholder { }
 
+    if !root.picker-loading && PlaylistPickerExtras.total-count > 0: FocusLineEdit {
+        text <=> PlaylistPickerExtras.filter;
+        placeholder-text: @tr("Filter playlists");
+        active: root.ready && !root.adding;
+        edited(text) => { PlaylistPickerExtras.filter-changed(text); }
+    }
+
     if !root.picker-loading && root.playlist-choices.length == 0: Text {
-        text: PlaylistPickerExtras.local ? @tr("You have no playlists on this PC yet.") : @tr("You have no playlists of your own yet.");
+        text: PlaylistPickerExtras.total-count > 0 ? @tr("No matching playlists.")
+            : PlaylistPickerExtras.local ? @tr("You have no playlists on this PC yet.")
+            : @tr("You have no playlists of your own yet.");
         wrap: word-wrap;
         color: Theme.text-secondary;
     }

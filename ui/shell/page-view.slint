@@ -90,6 +90,9 @@ export component PageView inherits Rectangle {
     changed jump-seq => { list.scroll-to(PageJump.target-y); }
     property <length> banner-height: UploadBanner.running ? 48px : 0px;
     property <bool> has-nav-chips: root.rows.length > 0 && root.rows[0].kind == RowKind.nav-chips;
+    property <bool> show-library-more: root.has-nav-chips && Api.signed-in && !root.page-loading && root.page-error == "";
+    // a header or a leading section title holds its own find button
+    property <bool> show-page-find: PageFind.available && !PageFind.open && root.rows.length > 0 && root.rows[0].kind != RowKind.header && root.rows[0].kind != RowKind.title && !root.page-loading && root.page-error == "";
     property <bool> dragging: Api.can-reorder && PageDrag.from >= 0;
     // A song dragged under the sticky title, or near the bottom, scrolls the page;
     // not once off it, as a release there would miss the takeover below.
@@ -169,6 +172,7 @@ export component PageView inherits Rectangle {
     Rectangle {
         y: root.banner-height + root.rows-top;
         height: root.height - root.banner-height - root.rows-top;
+        clip: true;
 
         content := Rectangle {
             property <bool> hidden: root.page-loading || root.page-error != "";
@@ -198,6 +202,28 @@ export component PageView inherits Rectangle {
                     content-width: list.visible-width;
                 }
             }
+
+            // find button on headerless pages like Library, beside More
+            if root.show-page-find: IconButton {
+                size: root.has-nav-chips ? 40px : 32px;
+                icon-size: root.has-nav-chips ? 24px : 20px;
+                x: root.width - self.width - Theme.page-padding + (root.has-nav-chips ? (root.show-library-more ? -36px : 8px) : 0px);
+                y: root.page-scroll + (root.has-nav-chips ? 4px : 24px);
+                icon: Icons.search;
+                accessible-label: @tr("Find on this page");
+                clicked => { PageFind.show(); }
+            }
+
+            // library More button sits top-right over nav chips and scrolls with the rows
+            if root.show-library-more: IconButton {
+                x: root.width - self.width - Theme.page-padding + 8px;
+                y: root.page-scroll + 4px;
+                size: 40px;
+                icon-size: 24px;
+                icon: Icons.more;
+                accessible-label: @tr("More");
+                clicked => { library-menu.show(); }
+            }
         }
     }
 
@@ -216,7 +242,7 @@ export component PageView inherits Rectangle {
         picked(i) => { Api.pick-filter(i); }
     }
 
-    // Find in the song list, over the rows as the filters are, so typing never loses its field.
+    // page find bar pinned over the rows so typing never loses focus
     find-bar := Rectangle {
         x: Theme.page-padding;
         y: root.banner-height + root.pills-height + 8px;
@@ -236,7 +262,8 @@ export component PageView inherits Rectangle {
             cross-axis-alignment: center;
             find-field := LineEdit {
                 horizontal-stretch: 1;
-                placeholder-text: @tr("Find in songs");
+                placeholder-text: @tr("Find on this page");
+                accessible-label: @tr("Find on this page");
                 edited(text) => { PageFind.search(text); }
             }
 
@@ -257,19 +284,9 @@ export component PageView inherits Rectangle {
         }
     }
 
-    // Library's More menu, at the top right of its rows and scrolling with them.
-    if root.rows.length > 0 && root.rows[0].kind == RowKind.nav-chips && Api.signed-in && !root.page-loading && root.page-error == "": IconButton {
-        x: root.width - self.width - Theme.page-padding + 8px;
-        y: root.banner-height + root.page-scroll + (root.has-nav-chips ? 4px : 18px);
-        size: 40px;
-        icon-size: 24px;
-        icon: Icons.more;
-        accessible-label: @tr("More");
-        clicked => { library-menu.show(); }
-    }
     library-menu := PopupMenu {
         x: root.width - self.width - Theme.page-padding;
-        y: root.banner-height + root.page-scroll + (root.has-nav-chips ? 48px : 62px);
+        y: root.banner-height + root.rows-top + root.page-scroll + 48px;
         MenuEntry {
             text: @tr("New playlist");
             icon: Icons.add;
@@ -497,7 +514,7 @@ export component PageView inherits Rectangle {
         border-color: Theme.divider;
         drop-shadow-blur: 24px;
         drop-shadow-offset-y: 8px;
-        drop-shadow-color: #000000a0;
+        drop-shadow-color: Theme.shadow;
         TouchArea { }
 
         sel-bar := HorizontalLayout {

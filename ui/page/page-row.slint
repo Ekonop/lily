@@ -1,5 +1,5 @@
 import { Icons, Theme } from "../theme.slint";
-import { Api, CardItem, RowItem, RowKind } from "../types.slint";
+import { Api, CardItem, PageFind, RowItem, RowKind } from "../types.slint";
 import { Icon, IconButton, PillButton } from "../widgets/buttons.slint";
 import { MenuEntry, PopupMenu } from "../widgets/menu.slint";
 import { CardGrid, CardList, GenreGrid } from "cards.slint";
@@ -13,6 +13,7 @@ import { Columns, TrackRow } from "track-row.slint";
 component SectionTitle inherits Rectangle {
     in property <RowItem> data;
     in property <bool> home;
+    in property <bool> show-find;
     height: 68px;
 
     property <Point> sort-at;
@@ -63,6 +64,14 @@ component SectionTitle inherits Rectangle {
             vertical-alignment: center;
         }
 
+        if root.show-find: IconButton {
+            icon: Icons.search;
+            size: 32px;
+            icon-size: 20px;
+            accessible-label: @tr("Find on this page");
+            clicked => { PageFind.show(); }
+        }
+
         if root.data.action-bar: IconButton {
             icon: Icons.add;
             size: 32px;
@@ -109,6 +118,12 @@ component SectionTitle inherits Rectangle {
                 };
                 sort-menu.show();
             }
+        }
+
+        if root.data.retry-downloads: PillButton {
+            small: true;
+            text: @tr("Retry all");
+            clicked => { Api.section-more("retry-downloads"); }
         }
 
         if root.data.more-route != "": PillButton {
@@ -277,6 +292,7 @@ export component PageRow {
         width: root.inner;
         data: root.data;
         home: root.home;
+        show-find: root.index == 0 && PageFind.available && !PageFind.open;
     }
     if root.data.kind == RowKind.columns: Columns {
         x: Theme.page-padding;
@@ -299,6 +315,7 @@ export component PageRow {
         cards: root.data.cards;
         page-row: root.index;
         lazy: root.data.lazy-art;
+        can-hide: root.data.can-hide;
     }
     if root.data.kind == RowKind.songs: SongShelf {
         x: Theme.page-padding;
@@ -349,7 +366,9 @@ export component PageRow {
     if root.data.kind == RowKind.nav-chips: NavChipsStrip {
         x: Theme.page-padding;
         y: 0;
-        width: root.index == 0 && Api.signed-in ? max(0px, root.inner - 44px) : root.inner;
+        width: root.index == 0
+            ? max(0px, root.inner - (Api.signed-in ? 44px : 0px) - (PageFind.available && !PageFind.open ? 44px : 0px))
+            : root.inner;
         cards: root.data.cards;
     }
     if root.data.kind == RowKind.card-list: CardList {
@@ -375,6 +394,36 @@ export component PageRow {
             color: Theme.text-secondary;
             vertical-alignment: center;
             wrap: word-wrap;
+        }
+    }
+    if root.data.kind == RowKind.artist-replay: HorizontalLayout {
+        x: Theme.page-padding;
+        y: 0;
+        width: root.inner;
+        height: 36px;
+        padding-bottom: 8px;
+        alignment: start;
+        spacing: 0;
+        Text {
+            text: root.data.label;
+            font-size: 14px;
+            font-weight: 700;
+            color: Theme.text;
+            vertical-alignment: center;
+        }
+        if root.data.label != "" && root.data.title != "": Text {
+            text: "  •  ";
+            font-size: 14px;
+            color: Theme.text-secondary;
+            vertical-alignment: center;
+        }
+        if root.data.title != "": Text {
+            min-width: 0px;
+            text: root.data.title;
+            font-size: 14px;
+            color: Theme.text-secondary;
+            overflow: elide;
+            vertical-alignment: center;
         }
     }
 }

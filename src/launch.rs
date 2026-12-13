@@ -1,12 +1,14 @@
 //! What a launch asks for, from the jump list, a command line or a `lily://` link.
 //! A second launch hands its arguments to the running copy, which reads them here too.
 
+use std::borrow::Cow;
+
 use url::Url;
 
-use crate::api::{Route, id_chars, is_video_id};
+use crate::api::{Route, UPLOADED_ALBUM, UPLOADED_ARTIST, id_chars, is_video_id};
 
 /// The most a launch's arguments may hold, in bytes, joined by `SEPARATOR`.
-pub const MAX_LEN: usize = 1024;
+pub const MAX_LEN: usize = 2048;
 /// What Windows' Run key starts Lily with at sign-in.
 pub const AUTOSTART: &str = "--autostart";
 /// After `AUTOSTART`, starts in the tray rather than with the window open.
@@ -17,6 +19,8 @@ const SEPARATOR: char = '\0';
 const MAX_QUERY: usize = 200;
 /// Far past any playlist or channel ID.
 const MAX_ID: usize = 64;
+/// Uploaded albums' and artists' browse IDs grow with their title.
+const MAX_UPLOAD_ID: usize = 1024;
 /// Hosts whose watch links name a video.
 const WATCH_HOSTS: &[&str] = &[
     "music.youtube.com",
@@ -48,46 +52,123 @@ pub enum Link {
 }
 
 impl Link {
-    /// None for anything but an https link to a song or page on YouTube.
+    /// A web link may come without its scheme, as pasted ones often do.
     pub fn parse(text: &str) -> Option<Self> {
-        let url = Url::parse(text.trim())
-            .ok()
-            .filter(|url| url.scheme() == "https")?;
-        let query = |key: &str| {
-            url.query_pairs()
-                .find_map(|(k, value)| (k == key).then_some(value))
-        };
-        let start = || query("t").and_then(|t| start_time(&t)).unwrap_or(0);
-        let host = url.host_str()?;
-        if host == "youtu.be" {
-            let id = url.path().strip_prefix('/')?;
-            return is_video_id(id).then(|| Self::Song(id.to_owned(), start()));
-        }
-        if !WATCH_HOSTS.contains(&host) {
-            return None;
-        }
-        match url.path() {
-            "/watch" => {
-                let id = query("v")?;
-                is_video_id(&id).then(|| Self::Song(id.into_owned(), start()))
-            }
-            "/playlist" => {
-                playlist_id(&query("list")?).map(|id| Self::Page(Route::Playlist(id.to_owned())))
-            }
-            path => {
-                let (kind, id) = path.strip_prefix('/')?.split_once('/')?;
-                let id = page_id(id)?;
-                let route = match kind {
-                    "channel" if id.starts_with("UC") => Route::Artist(id.to_owned()),
-                    "browse" if id.starts_with("UC") => Route::Artist(id.to_owned()),
-                    "browse" if id.starts_with("MPREb_") => Route::Album(id.to_owned()),
-                    "browse" => Route::Playlist(playlist_id(id.strip_prefix("VL")?)?.to_owned()),
-                    _ => return None,
-                };
-                Some(Self::Page(route))
-            }
-        }
+        parse_link(text.trim(), true)
     }
+
+    /// Never a `lily://` link, so an imported file or `lily://open` can't nest one.
+    pub fn parse_web(text: &str) -> Option<Self> {
+        parse_link(text.trim(), false)
+    }
+}
+
+fn parse_link(text: &str, allow_lily: bool) -> Option<Link> {
+    if text.is_empty() || text.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return None;
+    }
+    // pasted links often come without a scheme, so try https:// when it looks like a host
+    let url = match Url::parse(text) {
+        Ok(url) => url,
+        Err(_)
+            if !text.contains("://")
+                && text.as_bytes().first().is_some_and(u8::is_ascii_alphabetic) =>
+        {
+            Url::parse(&format!("https://{text}")).ok()?
+        }
+        Err(_) => return None,
+    };
+    parse_url(&url, allow_lily)
+}
+
+fn parse_url(url: &Url, allow_lily: bool) -> Option<Link> {
+    if !url.username().is_empty() || url.password().is_some() {
+        return None;
+    }
+    let host = url.host_str()?;
+    let mut parts = url.path().split('/').filter(|s| !s.is_empty());
+    let first = parts.next();
+    let second = parts.next();
+    if parts.next().is_some() {
+        return None;
+    }
+    match url.scheme() {
+        "http" | "https" => {
+            if host == "youtu.be" {
+                let id = first.filter(|_| second.is_none())?;
+                return is_video_id(id).then(|| Link::Song(id.to_owned(), start(url)));
+            }
+            if !WATCH_HOSTS.contains(&host) {
+                return None;
+            }
+            parse_destination(first?, second, url)
+        }
+        "lily" if allow_lily => match (host, first, second) {
+            ("open", None, None) => match parse_link(&query(url, "url")?, false)? {
+                // an unencoded inner link leaves its &t= on the outer query
+                Link::Song(id, 0) => Some(Link::Song(id, start(url))),
+                link => Some(link),
+            },
+            ("play", Some(id), None) => {
+                is_video_id(id).then(|| Link::Song(id.to_owned(), start(url)))
+            }
+            (kind, id, None) => parse_destination(kind, id, url),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn parse_destination(kind: &str, id: Option<&str>, url: &Url) -> Option<Link> {
+    match (kind, id) {
+        ("watch", None) => {
+            let id = query(url, "v")?;
+            is_video_id(&id).then(|| Link::Song(id.into_owned(), start(url)))
+        }
+        ("playlist", None) => {
+            playlist_id(&query(url, "list")?).map(|id| Link::Page(Route::Playlist(id.to_owned())))
+        }
+        ("channel", Some(id)) if id.starts_with("UC") => {
+            page_id(id).map(|id| Link::Page(Route::Artist(id.to_owned())))
+        }
+        ("browse", Some(id)) => parse_browse(id).map(Link::Page),
+        _ => None,
+    }
+}
+
+fn parse_browse(id: &str) -> Option<Route> {
+    if let Some(id) = upload_id(id, UPLOADED_ALBUM) {
+        return Some(Route::Album(id.to_owned()));
+    }
+    if let Some(id) = upload_id(id, UPLOADED_ARTIST) {
+        return Some(Route::Artist(id.to_owned()));
+    }
+    let id = page_id(id)?;
+    if id.starts_with("MPRE") {
+        Some(Route::Album(id.to_owned()))
+    } else if id.starts_with("UC") {
+        Some(Route::Artist(id.to_owned()))
+    } else if let Some(rest) = id.strip_prefix("VL") {
+        playlist_id(rest).map(|id| Route::Playlist(id.to_owned()))
+    } else if let Some(rest) = id.strip_prefix("MPSP") {
+        page_id(rest).map(|id| Route::Podcast(id.to_owned()))
+    } else {
+        None
+    }
+}
+
+fn query<'a>(url: &'a Url, key: &str) -> Option<Cow<'a, str>> {
+    url.query_pairs()
+        .find_map(|(k, value)| (k == key).then_some(value))
+}
+
+fn start(url: &Url) -> u32 {
+    query(url, "t").and_then(|t| start_time(&t)).unwrap_or(0)
+}
+
+fn upload_id<'a>(id: &'a str, prefix: &str) -> Option<&'a str> {
+    let rest = id.strip_prefix(prefix)?;
+    (!rest.is_empty() && id.len() <= MAX_UPLOAD_ID && id_chars(id)).then_some(id)
 }
 
 /// A playlist, album or channel ID, as only YouTube's characters may reach a request.
@@ -168,30 +249,19 @@ impl Command {
 
     /// A `lily://` link, the only argument the shell passes with one.
     fn link(link: &str) -> Option<Self> {
+        if link.chars().any(|c| c.is_whitespace() || c.is_control()) {
+            return None;
+        }
         let url = Url::parse(link).ok().filter(|url| url.scheme() == "lily")?;
-        // Windows can add a slash to a bare link.
-        let path = url.path().strip_suffix('/').unwrap_or(url.path());
-        let link = match (url.host_str()?, path) {
-            ("show", "") => return Some(Self::Show),
-            ("play", id) => id
-                .strip_prefix('/')
-                .filter(|id| is_video_id(id))
-                .map(|id| Link::Song(id.to_owned(), 0)),
-            ("open", "") => {
-                let query =
-                    |key: &str| url.query_pairs().find_map(|(k, v)| (k == key).then_some(v));
-                match Link::parse(&query("url")?)? {
-                    // An unencoded inner link leaves its `&t=` out here.
-                    Link::Song(id, 0) => {
-                        let start = query("t").and_then(|t| start_time(&t)).unwrap_or(0);
-                        Some(Link::Song(id, start))
-                    }
-                    link => Some(link),
-                }
-            }
-            _ => None,
-        };
-        link.map(|link| Self::Play(Some(link)))
+        // Windows can add a trailing slash to a bare lily://show link
+        if url.username().is_empty()
+            && url.password().is_none()
+            && url.host_str() == Some("show")
+            && matches!(url.path(), "" | "/")
+        {
+            return Some(Self::Show);
+        }
+        parse_url(&url, true).map(|link| Self::Play(Some(link)))
     }
 }
 
@@ -220,9 +290,16 @@ mod tests {
         for link in [
             "https://music.youtube.com/watch?v=dQw4w9WgXcQ&list=RDAMVM",
             "https://www.youtube.com/watch?feature=share&v=dQw4w9WgXcQ",
+            "http://music.youtube.com/watch?v=dQw4w9WgXcQ",
+            "http://www.youtube.com/watch?feature=share&v=dQw4w9WgXcQ",
+            "m.youtube.com/watch?v=dQw4w9WgXcQ",
+            "https://music.youtube.com/watch/?v=dQw4w9WgXcQ",
             "https://youtu.be/dQw4w9WgXcQ?si=x",
+            "youtu.be/dQw4w9WgXcQ",
+            "youtu.be/dQw4w9WgXcQ/",
         ] {
             assert_eq!(Link::parse(link), song(0), "{link}");
+            assert_eq!(Link::parse_web(link), song(0), "{link}");
             assert_eq!(parse(&["--play", link]), Some(Command::Play(song(0))));
         }
         let page = |route| Some(Command::Play(Some(Link::Page(route))));
@@ -241,13 +318,18 @@ mod tests {
             "dQw4w9WgXc",
             "dQw4w9WgXcQ/",
             "../../x/yz12",
-            "http://music.youtube.com/watch?v=dQw4w9WgXcQ",
+            "ftp://music.youtube.com/watch?v=dQw4w9WgXcQ",
             "https://music.youtube.com.evil.com/watch?v=dQw4w9WgXcQ",
             "https://music.youtube.com@evil.com/watch?v=dQw4w9WgXcQ",
+            "https://evil.com@music.youtube.com/watch?v=dQw4w9WgXcQ",
             "https://evil.com/watch?v=dQw4w9WgXcQ",
             "https://music.youtube.com/browse?v=dQw4w9WgXcQ",
             "https://music.youtube.com/watch?v=dQw4w9WgXcQx",
+            "https://music.youtube.com/watch?v=dQw4w9WgXc%3F",
+            "https://music.youtube.com/watch/extra?v=dQw4w9WgXcQ",
             "https://youtu.be/dQw4w9WgXcQ/x",
+            "//music.youtube.com/watch?v=dQw4w9WgXcQ",
+            "/music.youtube.com/watch?v=dQw4w9WgXcQ",
             "file:///C:/dQw4w9WgXcQ",
         ] {
             assert_eq!(parse(&["--play", song]), None, "{song}");
@@ -279,18 +361,38 @@ mod tests {
             "lily://play/dQw4w9WgXcQ",
             "lily://play/dQw4w9WgXcQ/",
             "LILY://play/dQw4w9WgXcQ",
+            "lily://watch?v=dQw4w9WgXcQ",
+            "lily://watch/?v=dQw4w9WgXcQ",
             "lily://open?url=https%3A%2F%2Fmusic.youtube.com%2Fwatch%3Fv%3DdQw4w9WgXcQ",
             "lily://open?url=https://music.youtube.com/watch?v=dQw4w9WgXcQ&list=RDAMVM",
             "lily://open/?url=https://youtu.be/dQw4w9WgXcQ",
         ] {
             assert_eq!(parse(&[link]), play, "{link}");
+            assert_eq!(Link::parse_web(link), None, "web rejects {link}");
         }
-        assert_eq!(
-            parse(&["lily://open?url=https://music.youtube.com/playlist?list=PLx"]),
-            Some(Command::Play(Some(Link::Page(Route::Playlist(
-                "PLx".into()
-            )))))
-        );
+        for (link, route) in [
+            (
+                "lily://open?url=https://music.youtube.com/playlist?list=PLx",
+                Route::Playlist("PLx".into()),
+            ),
+            (
+                "lily://playlist?list=PLabc",
+                Route::Playlist("PLabc".into()),
+            ),
+            ("lily://browse/UCabc", Route::Artist("UCabc".into())),
+            ("lily://browse/UCabc/", Route::Artist("UCabc".into())),
+            ("lily://channel/UCabc", Route::Artist("UCabc".into())),
+            ("lily://browse/MPRE123", Route::Album("MPRE123".into())),
+            ("lily://browse/MPSPPLshow", Route::Podcast("PLshow".into())),
+        ] {
+            let expected = Link::Page(route);
+            assert_eq!(
+                parse(&[link]),
+                Some(Command::Play(Some(expected.clone()))),
+                "{link}"
+            );
+            assert_eq!(Link::parse(link), Some(expected), "{link}");
+        }
         assert_eq!(parse(&["lily://show"]), Some(Command::Show));
         assert_eq!(parse(&["lily://show/"]), Some(Command::Show));
         for link in [
@@ -299,11 +401,18 @@ mod tests {
             "lily://play/dQw4w9WgXc",
             "lily://play/dQw4w9WgXcQ/x",
             "lily://play/%64Qw4w9WgXcQ",
+            "lily://play/dQw4\nw9WgXcQ",
             "lily://play",
+            "lily://watch/extra?v=dQw4w9WgXcQ",
+            "lily://browse/MPREb_a/b",
             "lily://open?url=https://evil.com/watch?v=dQw4w9WgXcQ",
+            "lily://open?url=lily%3A%2F%2Fwatch%3Fv%3DdQw4w9WgXcQ",
+            "lily://open?url=lily://play/dQw4w9WgXcQ",
+            "lily://open?url=lily://open?url=https://youtu.be/dQw4w9WgXcQ",
             "lily://open?url=dQw4w9WgXcQx",
             "lily://open/x?url=https://youtu.be/dQw4w9WgXcQ",
             "lily://open",
+            "lily://settings",
             "lily://quit",
             "lily:play/dQw4w9WgXcQ",
             "https://music.youtube.com/watch?v=dQw4w9WgXcQ",
@@ -314,7 +423,9 @@ mod tests {
         assert_eq!(parse(&["lily://show", "--downloads"]), None);
         assert!(is_bad_link("LILY://quit"));
         assert!(is_bad_link("lily://show\0--downloads"));
+        assert!(is_bad_link("lily://open?url=lily://watch?v=dQw4w9WgXcQ"));
         assert!(!is_bad_link("lily://show"));
+        assert!(!is_bad_link("lily://watch?v=dQw4w9WgXcQ"));
         assert!(!is_bad_link("--downloads"));
         assert!(!is_bad_link("lil"));
     }
@@ -329,6 +440,7 @@ mod tests {
                 " https://music.youtube.com/watch?v=dQw4w9WgXcQ&t=1h0m5s ",
                 3605,
             ),
+            ("lily://watch?v=dQw4w9WgXcQ&t=45", 45),
             ("https://youtu.be/dQw4w9WgXcQ?t=junk", 0),
             ("https://youtu.be/dQw4w9WgXcQ?t=99999999999", 0),
         ] {
@@ -351,6 +463,14 @@ mod tests {
                 Route::Album("MPREb_abc".into()),
             ),
             (
+                "music.youtube.com/browse/MPREb_K8qWMWVqXGi",
+                Route::Album("MPREb_K8qWMWVqXGi".into()),
+            ),
+            (
+                "https://music.youtube.com/browse/MPRE123/",
+                Route::Album("MPRE123".into()),
+            ),
+            (
                 "https://music.youtube.com/channel/UCabc",
                 Route::Artist("UCabc".into()),
             ),
@@ -363,8 +483,16 @@ mod tests {
                 Route::Playlist("PLabc".into()),
             ),
             (
+                "https://music.youtube.com/browse/MPSPPLshow",
+                Route::Podcast("PLshow".into()),
+            ),
+            (
                 "https://www.youtube.com/playlist?list=OLAK5uy_x",
                 Route::Playlist("OLAK5uy_x".into()),
+            ),
+            (
+                "https://music.youtube.com/playlist/?list=PLx",
+                Route::Playlist("PLx".into()),
             ),
             (
                 "https://music.youtube.com/playlist?list=RDCLAK5uy_x",
@@ -381,18 +509,48 @@ mod tests {
         ] {
             assert_eq!(Link::parse(link), page(route), "{link}");
         }
+        let upload_album = format!(
+            "{UPLOADED_ALBUM}b_po_CICr2crg7OWpchIQSGFyYm91ciBMaWdodHMaDFRoZSBMYW50ZXJucyIDZ3BtIGRlbHV4ZQ"
+        );
+        let upload_artist = format!("{UPLOADED_ARTIST}a_po_x");
+        for route in [
+            Route::Album("MPREb_x".into()),
+            Route::Album(upload_album),
+            Route::Playlist("PLx".into()),
+            Route::Artist("UCx".into()),
+            Route::Artist(upload_artist),
+        ] {
+            let url = route.link().unwrap();
+            assert_eq!(Link::parse(&url), page(route.clone()), "{url}");
+            assert_eq!(Link::parse_web(&url), page(route), "{url}");
+        }
+        let too_long_upload = format!(
+            "https://music.youtube.com/browse/{UPLOADED_ALBUM}{}",
+            "a".repeat(MAX_UPLOAD_ID)
+        );
+        let bare_upload = format!("https://music.youtube.com/browse/{UPLOADED_ALBUM}");
+        let bad_upload = format!("https://music.youtube.com/browse/{UPLOADED_ALBUM}bad%20id");
         for link in [
+            "",
             "dQw4w9WgXcQ",
             "daft punk",
+            "music.youtube.com",
+            "https://music.youtube.com/watch",
+            "https://music.youtube.com/watch?v=dQw4w9WgXcQ extra",
             "https://music.youtube.com/playlist?list=RDAMVMx",
             "https://music.youtube.com/browse/VLRDAMVMx",
             "https://music.youtube.com/playlist?list=PL%22x",
+            "https://music.youtube.com/playlist?list=PL%20x",
             "https://music.youtube.com/browse/VL",
+            "https://music.youtube.com/browse/MPSP",
             "https://music.youtube.com/browse/FEmusic_home",
             "https://music.youtube.com/channel/abc",
             "https://music.youtube.com/browse/MPREb_a/b",
             "https://ytimg.com/watch?v=dQw4w9WgXcQ",
             "https://m.youtube.com.evil.com/playlist?list=PLx",
+            too_long_upload.as_str(),
+            bare_upload.as_str(),
+            bad_upload.as_str(),
         ] {
             assert_eq!(Link::parse(link), None, "{link}");
         }

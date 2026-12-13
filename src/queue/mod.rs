@@ -44,6 +44,14 @@ pub trait Spread {
     fn album(&self) -> &str;
 }
 
+/// What makes two entries the same song, for leaving out duplicates.
+pub trait Identity {
+    type Id<'a>: Eq + std::hash::Hash
+    where
+        Self: 'a;
+    fn id(&self) -> Self::Id<'_>;
+}
+
 #[derive(Debug, Clone)]
 struct Entry<T> {
     uid: u64,

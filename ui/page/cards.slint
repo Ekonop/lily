@@ -52,6 +52,8 @@ component CardMenuEntries inherits VerticalLayout {
     in property <string> song-listened-label;
     in property <string> pin-label;
     in property <string> folder-label;
+    // shows the Listen again remove action when true
+    in property <bool> can-hide;
     property <bool> is-folder: root.card.kind == "folder";
     property <bool> is-local-playlist: root.card.kind == "local-playlist";
     property <bool> standard: !self.is-folder && !self.is-local-playlist;
@@ -170,11 +172,18 @@ component CardMenuEntries inherits VerticalLayout {
         icon: Icons.block;
         activated => { Api.card-action("block-song", root.card.kind, root.card.id); }
     }
+
+    if root.can-hide: MenuEntry {
+        text: @tr("Remove from Listen again");
+        icon: Icons.close;
+        activated => { Api.card-action("hide-listen-again", root.card.kind, root.card.id); }
+    }
 }
 
 export component Card {
     in property <CardItem> card;
     in property <bool> compact;
+    in property <bool> can-hide;
     /// The pointer dragged sideways by `dx` since it pressed, for a carousel
     /// to scroll by; a release after a drag is not a click.
     callback dragged(dx: length);
@@ -203,6 +212,7 @@ export component Card {
             song-listened-label: root.song-listened-label;
             pin-label: root.pin-label;
             folder-label: root.folder-label;
+            can-hide: root.can-hide;
         }
     }
 

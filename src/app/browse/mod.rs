@@ -6,3 +6,4 @@ pub(super) mod find;
 pub(super) mod items;
 pub(super) mod navigation;
 pub(super) mod page;
+pub(in crate::app) mod row_search;
