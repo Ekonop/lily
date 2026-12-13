@@ -700,7 +700,7 @@ fn sort_tracks(tracks: &mut [Track], sort: LibrarySort) {
         LibrarySort::Album => {
             tracks.sort_by_cached_key(|t| {
                 let album = t.album_name();
-                (album.is_empty(), api::sort_key(album), t.track_nr)
+                (album.is_empty(), api::sort_key(album), t.track_nr.is_none(), t.track_nr)
             });
         }
         LibrarySort::Duration => tracks.sort_by_key(|t| (t.duration.is_none(), t.duration)),
@@ -2250,6 +2250,7 @@ impl App {
             sel.set_can_download(false);
             sel.set_can_save(false);
             sel.set_all_downloaded(false);
+            sel.set_all_selected(false);
         }
     }
 
@@ -2270,12 +2271,16 @@ impl App {
             can_download,
             can_save,
             all_downloaded,
+            all_selected,
         ) = {
             let state = self.state.borrow();
             let mut row_updates = Vec::new();
             let mut shelf_updates = Vec::new();
+            // Over what's on show (a find's rows while finding), as Select all takes.
+            let (mut any_shown, mut all_selected) = (false, true);
 
-            for rows in &models {
+            for (m, rows) in models.iter().enumerate() {
+                let shown = m == models.len() - 1;
                 for i in 0..rows.row_count() {
                     let Some(mut row) = rows.row_data(i) else {
                         continue;
@@ -2285,14 +2290,19 @@ impl App {
                     }
                     match row.kind {
                         RowKind::Track => {
-                            let selected = match state.page.sections.get(row.section as usize) {
+                            let track = match state.page.sections.get(row.section as usize) {
                                 Some(Section::Tracks { tracks, .. }) => {
-                                    tracks.get(row.index as usize).is_some_and(|t| {
-                                        state.page_selected.contains(track_select_key(t))
-                                    })
+                                    tracks.get(row.index as usize)
                                 }
-                                _ => false,
+                                _ => None,
                             };
+                            let selected = track.is_some_and(|t| {
+                                state.page_selected.contains(track_select_key(t))
+                            });
+                            if shown && track.is_some() {
+                                any_shown = true;
+                                all_selected &= selected;
+                            }
                             if row.track.selected != selected {
                                 row.track.selected = selected;
                                 row_updates.push((Rc::clone(rows), i, row));
@@ -2306,9 +2316,14 @@ impl App {
                                     let Some(mut item) = row.tracks.row_data(j) else {
                                         continue;
                                     };
-                                    let selected = tracks.get(j).is_some_and(|t| {
+                                    let track = tracks.get(j);
+                                    let selected = track.is_some_and(|t| {
                                         state.page_selected.contains(track_select_key(t))
                                     });
+                                    if shown && track.is_some() {
+                                        any_shown = true;
+                                        all_selected &= selected;
+                                    }
                                     if item.selected != selected {
                                         item.selected = selected;
                                         shelf_updates.push((row.tracks.clone(), j, item));
@@ -2371,6 +2386,7 @@ impl App {
                 can_download,
                 can_save,
                 all_downloaded,
+                any_shown && all_selected,
             )
         };
 
@@ -2388,6 +2404,7 @@ impl App {
         sel.set_can_download(can_download);
         sel.set_can_save(can_save);
         sel.set_all_downloaded(all_downloaded);
+        sel.set_all_selected(all_selected);
     }
 
     fn load_header_art(self: &Rc<Self>, thumb: Option<String>, edge: u32, generation: u64) {
@@ -3718,21 +3735,29 @@ mod tests {
             track("b", None, None),
             track("c", Some(("alpha", 1)), Some(100)),
             track("d", Some(("Beta", 1)), Some(200)),
+            Track {
+                track_nr: None,
+                ..track("e", Some(("Beta", 0)), Some(300))
+            },
         ];
         let order = |sort, reversed| {
             let mut tracks = tracks.to_vec();
             sort_list(&mut tracks, (sort, reversed));
             tracks.iter().map(|t| t.id.as_str()).collect::<String>()
         };
-        assert_eq!(order(LibrarySort::Added, false), "abcd");
-        assert_eq!(order(LibrarySort::Added, true), "dcba");
-        assert_eq!(order(LibrarySort::Album, false), "cdab");
+        assert_eq!(order(LibrarySort::Added, false), "abcde");
+        assert_eq!(order(LibrarySort::Added, true), "edcba");
+        assert_eq!(
+            order(LibrarySort::Album, false),
+            "cdaeb",
+            "no track number goes after the album's numbered songs"
+        );
         assert_eq!(
             order(LibrarySort::Duration, false),
-            "cadb",
+            "cadeb",
             "ties keep the list's order"
         );
-        assert_eq!(order(LibrarySort::Duration, true), "bdac");
+        assert_eq!(order(LibrarySort::Duration, true), "bedac");
     }
 
     #[test]

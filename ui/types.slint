@@ -280,7 +280,11 @@ export global PageSelection {
     in property <bool> can-download;
     in property <bool> can-save;
     in property <bool> all-downloaded;
+    /// Every song on show is picked, so Select all reads Deselect all.
+    in property <bool> all-selected;
     callback cancel();
+    callback play(shuffle: bool);
+    callback select-all();
     callback play-next();
     callback queue();
     callback download();

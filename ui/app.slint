@@ -1009,6 +1009,11 @@ export component AppWindow inherits Window {
                     root.settings-open = true;
                     return accept;
                 }
+                // Alt too is AltGr, which types a letter.
+                if ev.modifiers.control && !ev.modifiers.alt && ev.text.to-lowercase() == "a" {
+                    PageSelection.select-all();
+                    return accept;
+                }
             }
             // A page's filters in turn, as a browser's tabs; once a press.
             if ev.modifiers.control && (ev.text == Key.Tab || ev.text == Key.Backtab) && !ev.repeat

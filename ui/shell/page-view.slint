@@ -538,15 +538,21 @@ export component PageView inherits Rectangle {
             }
 
             SelectionAction {
-                icon: Icons.play-next;
-                text: @tr("Play next");
-                clicked => { PageSelection.play-next(); }
+                icon: Icons.play;
+                text: @tr("Play");
+                clicked => { PageSelection.play(false); }
             }
 
             SelectionAction {
-                icon: Icons.add-to-queue;
-                text: @tr("Queue");
-                clicked => { PageSelection.queue(); }
+                icon: Icons.shuffle;
+                text: @tr("Shuffle");
+                clicked => { PageSelection.play(true); }
+            }
+
+            SelectionAction {
+                icon: Icons.checklist;
+                text: PageSelection.all-selected ? @tr("Deselect all") : @tr("Select all");
+                clicked => { PageSelection.select-all(); }
             }
 
             if PageSelection.can-download: SelectionAction {
@@ -568,12 +574,37 @@ export component PageView inherits Rectangle {
             }
 
             IconButton {
+                icon: Icons.more;
+                size: 32px;
+                icon-size: 18px;
+                accessible-label: @tr("More");
+                clicked => { selection-menu.show(); }
+            }
+
+            IconButton {
                 icon: Icons.close;
                 size: 32px;
                 icon-size: 18px;
                 accessible-label: @tr("Cancel");
                 clicked => { PageSelection.cancel(); }
             }
+        }
+    }
+
+    // Outside the bar, which goes as these end the selection; opens just above it.
+    selection-menu := PopupMenu {
+        x: (root.width - self.width) / 2;
+        y: root.height - self.height - 80px;
+        MenuEntry {
+            text: @tr("Play next");
+            icon: Icons.play-next;
+            activated => { PageSelection.play-next(); }
+        }
+
+        MenuEntry {
+            text: @tr("Add to queue");
+            icon: Icons.add-to-queue;
+            activated => { PageSelection.queue(); }
         }
     }
 }

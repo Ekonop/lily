@@ -219,6 +219,50 @@ fn row_track(state: &State, section: usize, index: usize) -> Option<&Track> {
     }
 }
 
+/// Selection keys of the songs `rows` show, shelves included, so a find takes
+/// only its matches and a list still loading only what's in.
+fn shown_select_keys(
+    sections: &[Section],
+    rows: &impl Model<Data = crate::RowItem>,
+) -> HashSet<String> {
+    let mut keys = HashSet::new();
+    for row in rows.iter() {
+        let Some(Section::Tracks { tracks, .. }) =
+            usize::try_from(row.section).ok().and_then(|s| sections.get(s))
+        else {
+            continue;
+        };
+        match row.kind {
+            RowKind::Track => keys.extend(
+                usize::try_from(row.index)
+                    .ok()
+                    .and_then(|i| tracks.get(i))
+                    .map(|t| track_select_key(t).to_owned()),
+            ),
+            RowKind::Songs => keys.extend(
+                tracks
+                    .iter()
+                    .take(row.tracks.row_count())
+                    .map(|t| track_select_key(t).to_owned()),
+            ),
+            _ => {}
+        }
+    }
+    keys
+}
+
+/// Picks every song on show, or clears the lot once they're all picked.
+fn toggle_all(selected: &mut HashSet<String>, shown: HashSet<String>) {
+    if shown.is_empty() {
+        return;
+    }
+    if shown.is_subset(selected) {
+        selected.clear();
+    } else {
+        *selected = shown;
+    }
+}
+
 fn block_song_label(state: &State, track: &Track) -> SharedString {
     if track.is_episode() {
         return SharedString::new();
@@ -492,6 +536,24 @@ impl App {
 
     pub(in crate::app) fn page_select_queue(self: &Rc<Self>) {
         self.enqueue_selected(false);
+    }
+
+    /// With no start, so the first song doesn't count as picked by hand.
+    pub(in crate::app) fn page_select_play(self: &Rc<Self>, shuffle: bool) {
+        let tracks = self.selected_page_tracks();
+        self.clear_page_selection();
+        self.play_tracks(tracks, shuffle);
+    }
+
+    pub(in crate::app) fn page_select_all(&self) {
+        let rows = self.displayed_rows();
+        {
+            let mut state = self.state.borrow_mut();
+            let shown = shown_select_keys(&state.page.sections, &*rows);
+            toggle_all(&mut state.page_selected, shown);
+            state.page_select_anchor = None;
+        }
+        self.refresh_page_selection_ui();
     }
 
     pub(in crate::app) fn page_select_download(self: &Rc<Self>) {
@@ -2153,5 +2215,60 @@ mod tests {
             ids(header_tracks_for(&Route::Playlist("PL1".into()), &failed_only).to_vec()),
             vec!["f1"]
         );
+    }
+
+    #[test]
+    fn select_all_takes_only_the_songs_on_show() {
+        use crate::{RowItem, TrackItem};
+        use slint::{ModelRc, VecModel};
+
+        let section = |ids: &[&str]| Section::Tracks {
+            title: Default::default(),
+            tracks: ids.iter().map(|&id| track(id)).collect(),
+            mode: QueueMode::Section,
+            numbered: false,
+        };
+        // A list still loading holds only its first batch, and the shelf shows two of three.
+        let sections = [section(&["a", "b", "c"]), section(&["s1", "s2", "s3"])];
+        let row = |kind, section, index| RowItem {
+            kind,
+            section,
+            index,
+            ..Default::default()
+        };
+        let shelf = RowItem {
+            tracks: ModelRc::new(VecModel::from(vec![TrackItem::default(); 2])),
+            ..row(RowKind::Songs, 1, 0)
+        };
+        let page = VecModel::from(vec![
+            row(RowKind::Title, 0, 0),
+            row(RowKind::Track, 0, 0),
+            row(RowKind::Track, 0, 1),
+            row(RowKind::Track, 0, 2),
+            row(RowKind::Track, 0, 9),
+            row(RowKind::Track, -1, 0),
+            shelf,
+        ]);
+        let keys = |rows: &VecModel<RowItem>| {
+            let mut keys: Vec<String> = shown_select_keys(&sections, rows).into_iter().collect();
+            keys.sort();
+            keys
+        };
+        assert_eq!(keys(&page), ["a", "b", "c", "s1", "s2"]);
+        // A find narrowed to one match takes only that one.
+        let found = VecModel::from(vec![row(RowKind::Track, 0, 1)]);
+        assert_eq!(keys(&found), ["b"]);
+    }
+
+    #[test]
+    fn select_all_picks_every_shown_song_then_clears_them() {
+        let set = |keys: &[&str]| keys.iter().map(|&k| k.to_owned()).collect::<HashSet<_>>();
+        let mut selected = set(&["a", "hidden"]);
+        toggle_all(&mut selected, set(&["a", "b"]));
+        assert_eq!(selected, set(&["a", "b"]), "songs out of a find drop out");
+        toggle_all(&mut selected, set(&["a", "b"]));
+        assert!(selected.is_empty());
+        toggle_all(&mut selected, HashSet::new());
+        assert!(selected.is_empty(), "nothing on show changes nothing");
     }
 }

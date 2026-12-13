@@ -540,6 +540,7 @@ impl App {
             let model = Rc::new(VecModel::from(rows));
             *self.find_rows.borrow_mut() = Some(Rc::clone(&model));
             ui.set_rows(ModelRc::from(model));
+            self.refresh_selection_on_show();
             ui.global::<ApiGlobal>().set_letter_scroller(false);
             self.mark_pins();
             FIND.with_borrow_mut(|find| find.shown = Some((sources, matches, shown)));
@@ -583,11 +584,19 @@ impl App {
             self.find_rows.borrow_mut().take();
             FIND.with_borrow_mut(|find| find.shown = None);
             ui.set_rows(ModelRc::from(self.rows()));
+            self.refresh_selection_on_show();
         }
         if had_rows || was_finding {
             ui.global::<ApiGlobal>()
                 .set_letter_scroller(!self.state.borrow().letter_index.is_empty());
             self.offer_edits();
+        }
+    }
+
+    /// The songs on show changed, so Select all's label and the rows' ticks may have too.
+    fn refresh_selection_on_show(&self) {
+        if !self.state.borrow().page_selected.is_empty() {
+            self.refresh_page_selection_ui();
         }
     }
 
