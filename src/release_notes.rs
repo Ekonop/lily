@@ -20,10 +20,13 @@ pub fn sections(markdown: &str) -> Vec<Section> {
     };
     // The last line's bullet depth, if it was a bullet.
     let mut last_bullet: Option<usize> = None;
+    // Inside the release page's Install steps, which mean nothing in Lily itself.
+    let mut skip = false;
     for line in markdown.lines() {
         let line = line.trim_end_matches(blank);
         let trimmed = line.trim_start_matches(blank);
-        if trimmed.is_empty() {
+        // Blank, or HTML such as the release page's banner.
+        if trimmed.is_empty() || trimmed.starts_with('<') {
             continue;
         }
         if let Some(heading) = heading(trimmed) {
@@ -34,10 +37,14 @@ pub fn sections(markdown: &str) -> Vec<Section> {
                     body: String::new(),
                 },
             );
-            if !done.heading.is_empty() || !done.body.is_empty() {
+            if !skip && (!done.heading.is_empty() || !done.body.is_empty()) {
                 sections.push(done);
             }
+            skip = heading == "Install";
             last_bullet = None;
+            continue;
+        }
+        if skip {
             continue;
         }
         let body = &mut current.body;
@@ -67,7 +74,7 @@ pub fn sections(markdown: &str) -> Vec<Section> {
             }
         }
     }
-    if !current.heading.is_empty() || !current.body.is_empty() {
+    if !skip && (!current.heading.is_empty() || !current.body.is_empty()) {
         sections.push(current);
     }
     sections
@@ -315,7 +322,7 @@ mod tests {
 
     #[test]
     fn escapes_what_it_does_not_keep() {
-        assert_eq!(body("<u>x</u> **open"), "\\<u\\>x\\<\\/u\\> \\*\\*open");
+        assert_eq!(body("a <u>x</u> **open"), "a \\<u\\>x\\<\\/u\\> \\*\\*open");
         assert_eq!(body("`` and"), "\\`\\` and");
         assert_eq!(
             body("1. one\n> quote\n---"),
@@ -327,6 +334,27 @@ mod tests {
             "**[x](https://a.com/) `y`**"
         );
         assert_eq!(body("`<b>**`"), "`<b>**`", "code is literal");
+    }
+
+    #[test]
+    fn drops_the_banner_and_install_steps() {
+        let headings = |notes: &str| -> Vec<String> {
+            sections(notes).into_iter().map(|s| s.heading).collect()
+        };
+        let release = "<img src=\"x\">\r\n\r\n## Top Features\r\n\r\n- **Bold**\r\n\r\n## Install\r\n\r\n<p>buttons</p>\r\n**Windows**";
+        assert_eq!(headings(release), ["Top Features"]);
+        assert_eq!(
+            headings(&release.replace("<img src=\"x\">", "")),
+            ["Top Features"],
+            "no banner"
+        );
+        assert_eq!(
+            headings("## Install\n\nSteps\n\n## Changelog\n\n- Fix"),
+            ["Changelog"],
+            "Install in the middle"
+        );
+        assert!(sections("<img>\n\n").is_empty());
+        assert!(sections("<img>\n\n## Install\n\nSteps").is_empty());
     }
 
     #[test]

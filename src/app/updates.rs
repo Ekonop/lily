@@ -82,7 +82,7 @@ impl App {
                 ui.set_update_version(s(&found.version));
                 ui.set_update_status(available_status(&found.version));
                 ui.global::<SettingsExtras>()
-                    .set_update_notes(!found.notes.trim().is_empty());
+                    .set_update_notes(!release_notes::sections(&found.notes).is_empty());
                 ui.set_update_prompt(true);
                 *app.update.borrow_mut() = Some(found);
                 app.download_update_quietly();
@@ -252,6 +252,10 @@ impl App {
                     .unwrap_or_else(|_| StyledText::from_plain_text(&section.body)),
             })
             .collect();
+        // Notes of only a banner and Install steps leave nothing to show.
+        if sections.is_empty() {
+            return;
+        }
         let ui = self.ui();
         let notes = ui.global::<WhatsNew>();
         notes.set_version(s(version));
