@@ -332,11 +332,17 @@ pub fn motion_client() -> &'static reqwest::Client {
 /// domains is needed.
 const LYRICS_HOSTS: &[&str] = &[
     crate::api::lyrics::hub::HOST,
-    "lrc.red",
-    "lrclib.net",
-    "mobileservice.kugou.com",
-    "krcs.kugou.com",
+    LRC_RED_HOST,
+    LRCLIB_HOST,
+    NETEASE_HOST,
+    KUGOU_SEARCH_HOST,
+    KUGOU_LYRIC_HOST,
 ];
+pub const LRC_RED_HOST: &str = "lrc.red";
+pub const LRCLIB_HOST: &str = "lrclib.net";
+pub const NETEASE_HOST: &str = "music.163.com";
+pub const KUGOU_SEARCH_HOST: &str = "mobileservice.kugou.com";
+pub const KUGOU_LYRIC_HOST: &str = "krcs.kugou.com";
 
 /// For lyrics sites, whose hub answer streams in site by site; short, as
 /// lyrics wait on them.
@@ -459,7 +465,13 @@ fn held_at(holds: &[(String, Instant)], host: &str, at: Instant) -> bool {
 }
 
 pub fn held(host: &str) -> bool {
-    held_at(&holds(), host, Instant::now())
+    held_since(host, Instant::now())
+}
+
+/// Whether a hold on `host` lasted past `at`, so a fetch begun then may have
+/// been refused.
+pub fn held_since(host: &str, at: Instant) -> bool {
+    held_at(&holds(), host, at)
 }
 
 /// Never shortens a longer hold.
@@ -501,7 +513,7 @@ pub async fn send_unless_busy(
     let request = request.map_err(|e| e.without_url().to_string())?;
     let host = request.url().host_str().unwrap_or_default().to_owned();
     if held(&host) {
-        return Err("the site is busy, so left alone a while".to_owned());
+        return Err(tr_noop!("the site is busy, so left alone a while").to_owned());
     }
     let response = client
         .execute(request)
@@ -803,7 +815,7 @@ async fn read_chunks(
     limit: usize,
     mut take: impl FnMut(&[u8]) -> Result<(), FetchError>,
 ) -> Result<(), FetchError> {
-    let too_large = || FetchError::from("the answer was far too large");
+    let too_large = || FetchError::from(tr_noop!("the answer was far too large"));
     if response.content_length().is_some_and(|n| n > limit as u64) {
         return Err(too_large());
     }
@@ -1165,7 +1177,14 @@ mod tests {
         let allowed = |url: &str| on_host(&Url::parse(url).unwrap(), LYRICS_HOSTS);
         assert!(allowed("https://lrclib.net/api/get"));
         assert!(allowed("https://lyrics.api.dacubeking.com/v2/lyrics"));
+        assert!(allowed("https://music.163.com/api/song/lyric?id=1"));
         assert!(!allowed("http://lrclib.net/"), "plain HTTP");
+        assert!(
+            !allowed("http://music.163.com/api/song/lyric?id=1"),
+            "plain HTTP"
+        );
+        assert!(!allowed("https://sub.music.163.com/api/song/lyric?id=1"));
+        assert!(!allowed("https://music.163.com.evil.com/"));
         assert!(!allowed("https://kugou.com/"));
         assert!(!allowed("https://lrc.red.evil.com/"));
     }
@@ -1241,6 +1260,26 @@ mod tests {
         hold(&mut holds, "busy.example", at(90));
         assert!(held_at(&holds, "busy.example", at(89)));
         assert_eq!(holds.len(), 1);
+    }
+
+    #[test]
+    fn held_since_checks_active_holds_against_an_instant() {
+        struct Clear(&'static str);
+        impl Drop for Clear {
+            fn drop(&mut self) {
+                holds().retain(|(h, _)| h != self.0);
+            }
+        }
+        let host = "held-since-test.invalid";
+        let _clear = Clear(host);
+        let start = Instant::now();
+        let expiry = start + Duration::from_secs(60);
+        hold(&mut holds(), host, expiry);
+        assert!(held_since(host, start));
+        assert!(held_since(host, start + Duration::from_secs(59)));
+        assert!(!held_since(host, expiry));
+        assert!(!held_since(host, expiry + Duration::from_secs(1)));
+        assert!(!held_since("other-host.invalid", start));
     }
 
     #[test]

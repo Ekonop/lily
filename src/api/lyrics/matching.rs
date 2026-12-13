@@ -119,10 +119,14 @@ pub(super) fn title(title: &str) -> String {
     }
 }
 
-/// The first artist's name, without YouTube's " - Topic".
+/// The first artist's name left once YouTube's " - Topic" is cut.
 pub(super) fn artist(track: &Track) -> Option<String> {
-    let name = without_topic(&track.artists.first()?.name);
-    (!name.is_empty()).then(|| name.to_owned())
+    track
+        .artists
+        .iter()
+        .map(|a| without_topic(&a.name))
+        .find(|name| !name.is_empty())
+        .map(str::to_owned)
 }
 
 /// The same name, the same version, a shared artist and within 3 s. Remasters
@@ -165,6 +169,26 @@ pub(in crate::api) fn same_album(album: &str, other: &str) -> bool {
 /// Editions a playlist keeps apart though their lyrics match.
 pub(in crate::api) fn same_edition(title: &str, other: &str) -> bool {
     (parts(title).1 ^ parts(other).1) & !LYRIC_VERSIONS == 0
+}
+
+/// A music video's title without a leading "Artist - " when that artist is credited.
+pub(in crate::api) fn song_title(track: &Track) -> &str {
+    if !track.video {
+        return &track.title;
+    }
+    let Some((prefix, rest)) = [" - ", " – ", " — "]
+        .into_iter()
+        .find_map(|sep| track.title.split_once(sep))
+    else {
+        return &track.title;
+    };
+    let (lead, rest) = (credits(prefix), rest.trim());
+    let credited = !rest.is_empty()
+        && track
+            .artists
+            .iter()
+            .any(|a| credits(&a.name).iter().any(|name| lead.contains(name)));
+    if credited { rest } else { &track.title }
 }
 
 /// YouTube's lyrics tokenised once, to hold each site's against.
@@ -350,8 +374,8 @@ pub(crate) fn parts(title: &str) -> (String, u32) {
 }
 
 fn without_topic(name: &str) -> &str {
-    let name = name.trim();
-    name.strip_suffix(" - Topic").unwrap_or(name)
+    let trimmed = name.trim_end();
+    trimmed.strip_suffix(" - Topic").unwrap_or(trimmed).trim()
 }
 
 /// Strips bracketed tags, bare featured credits, and trailing dash suffixes for version search.
@@ -526,7 +550,7 @@ fn stands_alone(c: char) -> bool {
 
 /// Lower case, without accents, with full-width forms made plain and Chinese
 /// in Simplified characters, as "ROSÉ" is "rose" and 周杰倫 is 周杰伦.
-fn folded(text: &str) -> String {
+pub(crate) fn folded(text: &str) -> String {
     let mut plain = folded_plain(text);
     // ASCII holds no Chinese, so skip the scan.
     if !plain.is_ascii()
@@ -1018,5 +1042,49 @@ mod tests {
         assert_eq!(bare_title("Song [Live] - Acoustic"), "Song");
         assert_eq!(bare_title("夜に駆ける（Acoustic）"), "夜に駆ける");
         assert_eq!(bare_title("(Only Brackets)"), "(Only Brackets)");
+    }
+
+    #[test]
+    fn song_title_strips_matching_artist_prefix_only_on_videos() {
+        let video = Track {
+            video: true,
+            ..track("Artist & Friend - Song (Official Video)", &["Artist"], 200)
+        };
+        assert_eq!(song_title(&video), "Song (Official Video)");
+        assert_eq!(bare_title(song_title(&video)), "Song");
+
+        // non-video songs keep their own title even when it opens with the artist name
+        let song = track("Artist - 2015 Remaster", &["Artist"], 200);
+        assert_eq!(song_title(&song), "Artist - 2015 Remaster");
+
+        let unrelated = Track {
+            video: true,
+            ..track("Song - Live", &["Artist"], 200)
+        };
+        assert_eq!(song_title(&unrelated), "Song - Live");
+
+        let no_dash = Track {
+            video: true,
+            ..track("Artist Song", &["Artist"], 200)
+        };
+        assert_eq!(song_title(&no_dash), "Artist Song");
+
+        let topic = Track {
+            video: true,
+            ..track("Daft Punk - Get Lucky", &["Daft Punk - Topic"], 200)
+        };
+        assert_eq!(song_title(&topic), "Get Lucky");
+
+        let chinese = Track {
+            video: true,
+            ..track("周杰倫 - 晴天", &["周杰伦"], 200)
+        };
+        assert_eq!(song_title(&chinese), "晴天");
+
+        let symbols = Track {
+            video: true,
+            ..track("!!! - Song", &["Artist"], 200)
+        };
+        assert_eq!(song_title(&symbols), "!!! - Song");
     }
 }

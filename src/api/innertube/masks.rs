@@ -1233,8 +1233,8 @@ pub const SONG_LIBRARY: &str = concat!(
 /// Current profile picture from `WEB /guide`.
 pub const GUIDE_PHOTO: &str = "userProfile.accountPhoto.thumbnails(url,width)";
 
-/// Profile picture fallback from `REMIX /account/account_menu`.
-pub const ACCOUNT_MENU: &str = "actions.openPopupAction.popup.multiPageMenuRenderer.header.activeAccountHeaderRenderer(accountName,accountPhoto.thumbnails(url,width)),responseContext.serviceTrackingParams";
+/// Account name, handle and fallback picture from `REMIX /account/account_menu`.
+pub const ACCOUNT_MENU: &str = "actions.openPopupAction.popup.multiPageMenuRenderer.header.activeAccountHeaderRenderer(accountName,channelHandle,accountPhoto.thumbnails(url,width)),responseContext.serviceTrackingParams";
 
 /// Lightweight session validity check via `REMIX /account/account_menu`.
 pub const SESSION_CHECK: &str = "actions.openPopupAction.popup.multiPageMenuRenderer.header.activeAccountHeaderRenderer.accountName,responseContext.serviceTrackingParams";

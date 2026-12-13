@@ -45,6 +45,7 @@ pub(super) fn ttml(text: &str, source: &str) -> Option<Lyrics> {
         background: or_empty(reader.background, String::is_empty),
         background_words: or_empty(reader.background_words, Vec::is_empty),
         source: source.to_owned(),
+        ..Lyrics::default()
     })
 }
 

@@ -5,13 +5,14 @@
 use std::{
     borrow::Cow,
     collections::HashSet,
-    sync::{LazyLock, Mutex, MutexGuard},
+    sync::{Arc, LazyLock, Mutex, MutexGuard},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use base64::Engine as _;
 use serde::Deserialize;
 use serde_json::Value;
+use tokio::sync::watch;
 
 use super::{Lyrics, Source, formats, sites};
 use crate::api::Track;
@@ -22,10 +23,12 @@ const LYRICS_URL: &str = "https://lyrics.api.dacubeking.com/v2/lyrics";
 const VERIFY_URL: &str = "https://lyrics.api.dacubeking.com/verify-turnstile";
 /// The answer streams in as each site replies, as Better Lyrics allows.
 const DEADLINE: Duration = Duration::from_secs(20);
-/// Checked again this long before the pass lapses, so songs never go without.
-const RENEW_BEFORE: u64 = 60 * 60;
 /// Used until this long before it lapses.
 const USE_UNTIL: u64 = 60;
+/// How long a song waits on a check under way before going without the hub.
+const PASS_WAIT: Duration = Duration::from_secs(5);
+/// So a check that never reports back can't keep songs waiting or unkept.
+const RENEWAL_LIMIT: Duration = Duration::from_secs(60);
 /// After a check that didn't pass, or a pass refused at once, so a failing
 /// check isn't run song after song; doubled for each failure in a row, up to
 /// `MAX_DOUBLINGS` times.
@@ -51,10 +54,10 @@ pub(crate) struct Found {
     pub providers: Vec<&'static str>,
 }
 
-/// `None` without a pass, then checked for later songs, or when the hub fails.
-/// Read as events arrive until `Answer::settled`, so a stall keeps what came.
+/// `None` without a pass, which only a check the UI starts renews, or when the
+/// hub fails. Read as events arrive until `Answer::settled`, so a stall keeps what came.
 pub(crate) async fn lyrics(track: &Track, ignoring: &HashSet<Source>) -> Option<Found> {
-    let jwt = current()?;
+    let jwt = HUB.pass_within(PASS_WAIT, false).await?;
     let artist = track.artist_names();
     let duration = track.duration.map(|d| d.to_string());
     let mut form = vec![
@@ -246,7 +249,8 @@ fn unwrapped<'a>(text: &'a str, key: &str) -> Cow<'a, str> {
 #[derive(Debug, PartialEq)]
 struct Pass {
     jwt: String,
-    /// Seconds since the epoch.
+    /// Seconds since the epoch, by the hub's clock.
+    issued: u64,
     expiry: u64,
 }
 
@@ -269,15 +273,23 @@ impl Pass {
         let Claims { iat, exp } = serde_json::from_slice(&claims).ok()?;
         (iat >= 0.0 && exp > iat).then_some(Self {
             jwt,
+            issued: iat as u64,
             expiry: exp as u64,
         })
     }
 
-    /// Good for a while yet.
-    fn usable(&self) -> bool {
-        self.expiry > now() + USE_UNTIL
+    fn usable_at(&self, at: u64) -> bool {
+        self.expiry > at.saturating_add(USE_UNTIL)
+    }
+
+    /// In the last tenth of its life by the PC's clock, for a pass read from disk.
+    fn renews_early(&self, now: u64) -> bool {
+        u128::from(self.expiry.saturating_sub(now)) * 10
+            < u128::from(self.expiry.saturating_sub(self.issued))
     }
 }
+
+type Checker = Arc<dyn Fn() + Send + Sync>;
 
 #[derive(Default)]
 struct State {
@@ -286,29 +298,254 @@ struct State {
     got_at: Option<Instant>,
     retry_after: Option<Instant>,
     failures: u32,
+    renewal_deadline: Option<Instant>,
+    missed_until: Option<Instant>,
 }
 
 impl State {
-    fn back_off(&mut self) {
+    fn back_off(&mut self, now: Instant) {
         let wait = BACK_OFF * 2u32.pow(self.failures.min(MAX_DOUBLINGS));
-        self.retry_after = Some(Instant::now() + wait);
-        self.failures += 1;
+        self.retry_after = Some(now + wait);
+        self.failures = self.failures.saturating_add(1);
+    }
+
+    fn usable_jwt(&self, epoch: u64, mono: Instant) -> Option<String> {
+        self.usable(epoch, mono)
+            .then(|| self.pass.as_ref().map(|pass| pass.jwt.clone()))
+            .flatten()
+    }
+
+    fn can_retry(&self, now: Instant) -> bool {
+        self.retry_after.is_none_or(|after| now >= after)
+    }
+
+    /// The pass's life and how long this run has held it, in seconds, timed
+    /// by this run's clock so a skewed PC clock can't spoil it.
+    fn held_for(&self, pass: &Pass, mono: Instant) -> Option<(u64, u64)> {
+        let at = self.got_at?;
+        let held = mono.saturating_duration_since(at).as_secs();
+        Some((pass.expiry.saturating_sub(pass.issued), held))
+    }
+
+    fn usable(&self, epoch: u64, mono: Instant) -> bool {
+        self.pass
+            .as_ref()
+            .is_some_and(|pass| match self.held_for(pass, mono) {
+                Some((life, held)) => life.saturating_sub(held) > USE_UNTIL,
+                None => pass.usable_at(epoch),
+            })
+    }
+
+    /// Into the last tenth of the pass's life, so a check renews it in time.
+    fn renews_early(&self, epoch: u64, mono: Instant) -> bool {
+        self.pass
+            .as_ref()
+            .is_some_and(|pass| match self.held_for(pass, mono) {
+                Some((life, held)) => held.saturating_mul(10) > life.saturating_mul(9),
+                None => pass.renews_early(epoch),
+            })
+    }
+
+    fn active_deadline(&self, now: Instant) -> Option<Instant> {
+        self.renewal_deadline.filter(|&deadline| now < deadline)
+    }
+
+    /// Only while a renewal runs, so a backed-off check doesn't loop refetches.
+    fn note_miss(&mut self, now: Instant) {
+        if let Some(deadline) = self.active_deadline(now) {
+            self.missed_until = Some(deadline);
+        }
+    }
+
+    fn finish_renewal(&mut self, now: Instant) {
+        self.renewal_deadline = None;
+        if let Some(until) = self.missed_until.as_mut() {
+            *until = (*until).min(now);
+        }
     }
 }
 
-static STATE: LazyLock<Mutex<State>> = LazyLock::new(|| {
-    let pass = crate::platform::secret::read(&pass_path()).and_then(Pass::read);
-    Mutex::new(State {
-        pass,
-        ..State::default()
-    })
-});
-
-fn state() -> MutexGuard<'static, State> {
-    STATE
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+struct HubPass {
+    state: Mutex<State>,
+    checker: Mutex<Option<Checker>>,
+    renewal_seq: watch::Sender<u64>,
 }
+
+impl HubPass {
+    fn from_pass(pass: Option<Pass>) -> Self {
+        Self {
+            state: Mutex::new(State {
+                pass,
+                ..State::default()
+            }),
+            checker: Mutex::new(None),
+            renewal_seq: watch::channel(0).0,
+        }
+    }
+
+    fn load() -> Self {
+        let pass = crate::platform::secret::read(&pass_path()).and_then(Pass::read);
+        Self::from_pass(pass)
+    }
+
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn checker(&self) -> Option<Checker> {
+        self.checker
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    fn set_checker(&self, trigger: impl Fn() + Send + Sync + 'static) {
+        let mut slot = self
+            .checker
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *slot = Some(Arc::new(trigger));
+    }
+
+    /// The checker to call once the lock is dropped, with the renewal reserved.
+    fn start_renewal(&self, state: &mut State, now: Instant) -> Option<Checker> {
+        if state.active_deadline(now).is_some() || !state.can_retry(now) || crate::http::held(HOST)
+        {
+            return None;
+        }
+        let trigger = self.checker()?;
+        state.renewal_deadline = Some(now + RENEWAL_LIMIT);
+        Some(trigger)
+    }
+
+    fn has_pass(&self) -> bool {
+        self.state().usable(now(), Instant::now())
+    }
+
+    fn wants_check(&self) -> bool {
+        let state = self.state();
+        let (epoch, mono) = (now(), Instant::now());
+        (!state.usable(epoch, mono) || state.renews_early(epoch, mono))
+            && state.can_retry(mono)
+            && !crate::http::held(HOST)
+    }
+
+    fn begin_renewal(&self) {
+        self.state().renewal_deadline = Some(Instant::now() + RENEWAL_LIMIT);
+    }
+
+    fn finish_renewal(&self, state: &mut State, now: Instant) {
+        state.finish_renewal(now);
+        self.renewal_seq
+            .send_modify(|seq| *seq = seq.wrapping_add(1));
+    }
+
+    fn check_failed(&self) {
+        let mut state = self.state();
+        let mono = Instant::now();
+        state.back_off(mono);
+        self.finish_renewal(&mut state, mono);
+    }
+
+    fn check_skipped(&self) {
+        let mut state = self.state();
+        self.finish_renewal(&mut state, Instant::now());
+    }
+
+    fn store_pass(&self, pass: Pass) -> bool {
+        let mut state = self.state();
+        let mono = Instant::now();
+        let went_without = !state.usable(now(), mono);
+        state.pass = Some(pass);
+        state.got_at = Some(mono);
+        state.retry_after = None;
+        state.failures = 0;
+        self.finish_renewal(&mut state, mono);
+        went_without
+    }
+
+    /// Whether `jwt` was the pass, now dropped; the UI checks again when lyrics show.
+    fn refused_pass(&self, jwt: &str) -> bool {
+        let mut state = self.state();
+        if state.pass.take_if(|pass| pass.jwt == jwt).is_none() {
+            return false;
+        }
+        let mono = Instant::now();
+        if state
+            .got_at
+            .take()
+            .is_some_and(|at| mono.saturating_duration_since(at) < Duration::from_secs(60))
+        {
+            state.back_off(mono);
+        }
+        state.note_miss(mono);
+        true
+    }
+
+    fn missed_since(&self, start: Instant) -> bool {
+        self.state().missed_until.is_some_and(|until| until > start)
+    }
+
+    /// A usable pass, else one an in-flight renewal brings within `limit`;
+    /// `renew` starts a renewal itself when due.
+    async fn pass_within(&self, limit: Duration, renew: bool) -> Option<String> {
+        let (jwt, trigger, rx) = {
+            let mut state = self.state();
+            let epoch = now();
+            let mono = Instant::now();
+            let jwt = state.usable_jwt(epoch, mono);
+            let due = jwt.is_none() || state.renews_early(epoch, mono);
+            let trigger = (renew && due)
+                .then(|| self.start_renewal(&mut state, mono))
+                .flatten();
+            let rx = (jwt.is_none() && state.active_deadline(mono).is_some())
+                .then(|| self.renewal_seq.subscribe());
+            (jwt, trigger, rx)
+        };
+        if let Some(trigger) = trigger {
+            trigger();
+        }
+        if let Some(jwt) = jwt {
+            return Some(jwt);
+        }
+        let mut rx = rx?;
+        let wait_until = Instant::now().checked_add(limit);
+        loop {
+            let remaining = {
+                let mut state = self.state();
+                let mono = Instant::now();
+                if let Some(jwt) = state.usable_jwt(now(), mono) {
+                    return Some(jwt);
+                }
+                let deadline = state.active_deadline(mono)?;
+                let end = wait_until.map_or(deadline, |until| until.min(deadline));
+                match end.checked_duration_since(mono) {
+                    Some(rem) if !rem.is_zero() => rem,
+                    _ => {
+                        state.note_miss(mono);
+                        return None;
+                    }
+                }
+            };
+            match tokio::time::timeout(remaining, rx.changed()).await {
+                Ok(Ok(())) => {}
+                Ok(Err(_)) | Err(_) => {
+                    let mut state = self.state();
+                    let mono = Instant::now();
+                    if let Some(jwt) = state.usable_jwt(now(), mono) {
+                        return Some(jwt);
+                    }
+                    state.note_miss(mono);
+                    return None;
+                }
+            }
+        }
+    }
+}
+
+static HUB: LazyLock<HubPass> = LazyLock::new(HubPass::load);
 
 fn pass_path() -> std::path::PathBuf {
     crate::settings::data_dir().join("lyrics-pass.bin")
@@ -320,37 +557,46 @@ fn now() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
-fn current() -> Option<String> {
-    let state = state();
-    state
-        .pass
-        .as_ref()
-        .filter(|pass| pass.usable())
-        .map(|pass| pass.jwt.clone())
+/// How the hub asks the UI thread to run Cloudflare's check, for the self-test.
+pub fn set_checker(trigger: impl Fn() + Send + Sync + 'static) {
+    HUB.set_checker(trigger);
 }
 
 /// Whether songs are asked of the hub, so their lyrics are the best found.
 pub fn has_pass() -> bool {
-    state().pass.as_ref().is_some_and(Pass::usable)
+    HUB.has_pass()
 }
 
-/// Whether Cloudflare's check should run now: the pass is missing or lapsing
-/// soon, no check failed lately, and the hub isn't held as busy.
+/// Whether Cloudflare's check should run now: the pass is missing or in its
+/// last tenth, no check failed lately, and the hub isn't held as busy.
 pub fn wants_check() -> bool {
-    let state = state();
-    state
-        .pass
-        .as_ref()
-        .is_none_or(|pass| pass.expiry < now() + RENEW_BEFORE)
-        && state
-            .retry_after
-            .is_none_or(|after| Instant::now() >= after)
-        && !crate::http::held(HOST)
+    HUB.wants_check()
+}
+
+/// A check the UI started, which songs wait on briefly.
+pub fn begin_renewal() {
+    HUB.begin_renewal();
 }
 
 /// A check that didn't pass, or a pass the hub wouldn't give for its token.
 pub fn check_failed() {
-    state().back_off();
+    HUB.check_failed();
+}
+
+/// A check dropped unfinished, which waits on nothing before the next.
+pub fn check_skipped() {
+    HUB.check_skipped();
+}
+
+/// A usable pass, starting a check if due and waiting up to `limit` for it.
+pub async fn pass_within(limit: Duration) -> Option<String> {
+    HUB.pass_within(limit, true).await
+}
+
+/// Whether a song fetched from `start` went without the hub while a pass was
+/// renewing, so its lyrics aren't kept.
+pub fn missed_since(start: Instant) -> bool {
+    HUB.missed_since(start)
 }
 
 /// Trades the check's token for a pass, kept for the next start: whether songs
@@ -369,34 +615,22 @@ pub async fn verify(token: String) -> Option<bool> {
     if let Err(e) = crate::platform::secret::write(&pass_path(), &pass.jwt) {
         log::warn!("could not save the lyrics pass: {e}");
     }
-    let mut state = state();
-    let went_without = !state.pass.as_ref().is_some_and(Pass::usable);
-    state.pass = Some(pass);
-    state.got_at = Some(Instant::now());
-    state.retry_after = None;
-    state.failures = 0;
-    Some(went_without)
+    Some(HUB.store_pass(pass))
 }
 
 /// The hub refused `jwt`, as it does once the address changes.
 fn refused(jwt: &str) {
-    let mut state = state();
-    if state.pass.take_if(|pass| pass.jwt == jwt).is_none() {
-        return;
+    if HUB.refused_pass(jwt) {
+        let _ = std::fs::remove_file(pass_path());
     }
-    if state
-        .got_at
-        .take()
-        .is_some_and(|at| at.elapsed() < Duration::from_secs(60))
-    {
-        state.back_off();
-    }
-    drop(state);
-    let _ = std::fs::remove_file(pass_path());
 }
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use tokio::sync::Notify;
+
     use super::*;
 
     fn event(provider: &str, results: Value) -> String {
@@ -599,13 +833,288 @@ mod tests {
         assert_eq!(found.providers, ["spicy"]);
     }
 
+    fn make_pass(jwt: &str, issued: u64, expiry: u64) -> Pass {
+        Pass {
+            jwt: jwt.to_owned(),
+            issued,
+            expiry,
+        }
+    }
+
     #[test]
     fn reads_when_a_pass_was_issued_and_lapses() {
         let claims = base64::engine::general_purpose::URL_SAFE_NO_PAD
             .encode(r#"{"iat":1795411254,"exp":1795497654,"ip":"192.0.2.1"}"#);
         let pass = Pass::read(format!("header.{claims}.signature")).unwrap();
+        assert_eq!(pass.issued, 1_795_411_254);
         assert_eq!(pass.expiry, 1_795_497_654);
+        assert!(!pass.renews_early(pass.expiry - 8_700), "over a tenth left");
+        assert!(
+            !pass.renews_early(pass.expiry - 8_640),
+            "exactly a tenth left"
+        );
+        assert!(pass.renews_early(pass.expiry - 8_600), "under a tenth left");
         assert_eq!(Pass::read("not a token".into()), None);
         assert_eq!(Pass::read("a.e30.c".into()), None, "no times");
+    }
+
+    #[tokio::test]
+    async fn pass_within_marks_missed_while_renewing_and_clamps_when_done() {
+        let hub = Arc::new(HubPass::from_pass(None));
+        let gate = Arc::new(Notify::new());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let hub_bg = Arc::clone(&hub);
+        let gate_bg = Arc::clone(&gate);
+        let calls_bg = Arc::clone(&calls);
+        hub.set_checker(move || {
+            calls_bg.fetch_add(1, Ordering::Relaxed);
+            let hub = Arc::clone(&hub_bg);
+            let gate = Arc::clone(&gate_bg);
+            tokio::spawn(async move {
+                gate.notified().await;
+                hub.check_failed();
+            });
+        });
+
+        let start = Instant::now();
+        assert!(!hub.missed_since(start));
+        assert_eq!(
+            hub.pass_within(Duration::from_millis(50), true).await,
+            None,
+            "waits no longer than asked"
+        );
+        assert!(hub.missed_since(start), "still renewing");
+        gate.notify_one();
+        assert_eq!(
+            hub.pass_within(Duration::from_secs(5), true).await,
+            None,
+            "the check failed"
+        );
+        assert_eq!(calls.load(Ordering::Relaxed), 1, "only triggered once");
+        assert!(hub.missed_since(start), "ended after the fetch began");
+        assert!(!hub.missed_since(Instant::now()), "fetches after it stand");
+        assert!(!hub.wants_check(), "failed check backed off");
+    }
+
+    #[tokio::test]
+    async fn check_skipped_unblocks_waiters_immediately_without_backoff() {
+        let hub = Arc::new(HubPass::from_pass(None));
+        let started = Arc::new(Notify::new());
+        let gate = Arc::new(Notify::new());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let hub_bg = Arc::clone(&hub);
+        let started_bg = Arc::clone(&started);
+        let gate_bg = Arc::clone(&gate);
+        let calls_bg = Arc::clone(&calls);
+        hub.set_checker(move || {
+            calls_bg.fetch_add(1, Ordering::Relaxed);
+            let hub = Arc::clone(&hub_bg);
+            let started = Arc::clone(&started_bg);
+            let gate = Arc::clone(&gate_bg);
+            tokio::spawn(async move {
+                started.notify_one();
+                gate.notified().await;
+                hub.check_skipped();
+            });
+        });
+
+        let first_start = Instant::now();
+        assert_eq!(hub.pass_within(Duration::from_millis(30), true).await, None);
+        started.notified().await;
+        assert!(hub.missed_since(first_start));
+
+        // a song fetch only waits on the check under way, never starting one
+        let wait_start = Instant::now();
+        let hub_wait = Arc::clone(&hub);
+        let waiter =
+            tokio::spawn(async move { hub_wait.pass_within(Duration::from_secs(5), false).await });
+        while hub.renewal_seq.receiver_count() == 0 {
+            tokio::task::yield_now().await;
+        }
+        gate.notify_one();
+        assert_eq!(waiter.await.unwrap(), None);
+        assert!(
+            wait_start.elapsed() < Duration::from_secs(2),
+            "unblocked promptly instead of timing out"
+        );
+        assert!(hub.missed_since(first_start));
+        assert!(!hub.missed_since(Instant::now()));
+        assert!(hub.wants_check(), "skipped check does not back off");
+        assert_eq!(hub.pass_within(Duration::from_secs(5), false).await, None);
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+
+        // a second asker can trigger the checker again right away
+        let hub_wait = Arc::clone(&hub);
+        let waiter =
+            tokio::spawn(async move { hub_wait.pass_within(Duration::from_secs(5), true).await });
+        started.notified().await;
+        gate.notify_one();
+        assert_eq!(waiter.await.unwrap(), None);
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+    }
+
+    #[tokio::test]
+    async fn pass_within_returns_stored_pass_and_triggers_early_renewal() {
+        // waking on a successful pass store returns the new JWT without marking missed
+        let hub = Arc::new(HubPass::from_pass(None));
+        let epoch = now();
+        let fresh = make_pass("fresh.jwt.sig", epoch, epoch + 86_400);
+        let hub_bg = Arc::clone(&hub);
+        hub.set_checker(move || {
+            let hub = Arc::clone(&hub_bg);
+            let pass = make_pass("fresh.jwt.sig", epoch, epoch + 86_400);
+            tokio::spawn(async move {
+                assert!(hub.store_pass(pass));
+            });
+        });
+        let start = Instant::now();
+        assert_eq!(
+            hub.pass_within(Duration::from_secs(5), true).await,
+            Some(fresh.jwt)
+        );
+        assert!(!hub.missed_since(start));
+
+        // a pass outside its last tenth returns right away and doesn't renew
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_bg = Arc::clone(&calls);
+        hub.set_checker(move || {
+            calls_bg.fetch_add(1, Ordering::Relaxed);
+        });
+        assert!(!hub.wants_check());
+        assert_eq!(
+            hub.pass_within(Duration::from_secs(5), true)
+                .await
+                .as_deref(),
+            Some("fresh.jwt.sig")
+        );
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+
+        // a pass got this run is timed by its clock, so a PC clock far ahead can't renew it
+        hub.store_pass(make_pass(
+            "skewed.jwt.sig",
+            epoch.saturating_sub(80_000),
+            epoch + 6_400,
+        ));
+        assert!(!hub.wants_check());
+        {
+            let mut state = hub.state();
+            let got_at = state.got_at.unwrap();
+            assert!(state.renews_early(epoch, got_at + Duration::from_secs(77_800)));
+            state.got_at = None;
+            assert!(
+                state.renews_early(epoch, got_at),
+                "a pass from disk goes by the PC's clock"
+            );
+        }
+        // nor lapse it, even with the PC's clock a day past its expiry
+        hub.store_pass(make_pass(
+            "ahead.jwt.sig",
+            epoch.saturating_sub(200_000),
+            epoch.saturating_sub(113_600),
+        ));
+        assert!(hub.has_pass());
+        assert!(!hub.wants_check());
+        {
+            let state = hub.state();
+            let got_at = state.got_at.unwrap();
+            assert!(!state.usable(epoch, got_at + Duration::from_secs(86_340)));
+        }
+
+        // a usable pass inside its last tenth returns immediately and kicks off renewal once
+        let hub_early = Arc::new(HubPass::from_pass(Some(make_pass(
+            "aging.jwt.sig",
+            epoch.saturating_sub(80_000),
+            epoch + 6_400,
+        ))));
+        let early_calls = Arc::new(AtomicUsize::new(0));
+        let early_calls_bg = Arc::clone(&early_calls);
+        hub_early.set_checker(move || {
+            early_calls_bg.fetch_add(1, Ordering::Relaxed);
+        });
+        assert!(hub_early.wants_check());
+        assert_eq!(
+            hub_early
+                .pass_within(Duration::from_secs(5), true)
+                .await
+                .as_deref(),
+            Some("aging.jwt.sig")
+        );
+        assert_eq!(
+            hub_early
+                .pass_within(Duration::from_secs(5), true)
+                .await
+                .as_deref(),
+            Some("aging.jwt.sig")
+        );
+        assert_eq!(early_calls.load(Ordering::Relaxed), 1);
+        // a short pass inside USE_UNTIL still wants a check even with over a tenth left
+        let hub_expiring = HubPass::from_pass(Some(make_pass(
+            "short.jwt.sig",
+            epoch.saturating_sub(10),
+            epoch + 30,
+        )));
+        assert!(!hub_expiring.has_pass());
+        assert!(hub_expiring.wants_check());
+    }
+
+    #[test]
+    fn refused_pass_wants_a_check_unless_just_issued() {
+        let epoch = now();
+        let hub = HubPass::from_pass(Some(make_pass("old.jwt.sig", epoch, epoch + 86_400)));
+        assert!(!hub.refused_pass("other.jwt.sig"));
+        assert!(hub.refused_pass("old.jwt.sig"));
+        assert!(!hub.has_pass());
+        assert!(hub.wants_check());
+
+        // a brand-new pass refused at once backs off
+        let hub_new = HubPass::from_pass(None);
+        hub_new.store_pass(make_pass("new.jwt.sig", epoch, epoch + 86_400));
+        assert!(hub_new.refused_pass("new.jwt.sig"));
+        assert!(!hub_new.wants_check());
+    }
+
+    #[tokio::test]
+    async fn begin_renewal_and_hung_deadline_behave_cleanly() {
+        // an external check started via begin_renewal unblocks pass_within when it finishes
+        let hub = Arc::new(HubPass::from_pass(None));
+        hub.begin_renewal();
+        let hub_bg = Arc::clone(&hub);
+        let epoch = now();
+        let waiter =
+            tokio::spawn(async move { hub_bg.pass_within(Duration::from_secs(5), false).await });
+        while hub.renewal_seq.receiver_count() == 0 {
+            tokio::task::yield_now().await;
+        }
+        hub.store_pass(make_pass("direct.jwt.sig", epoch, epoch + 86_400));
+        assert_eq!(waiter.await.unwrap().as_deref(), Some("direct.jwt.sig"));
+
+        // past the 60 s cap without a checker, an expired deadline neither blocks nor marks missed
+        let hung = HubPass::from_pass(None);
+        hung.state().renewal_deadline = Some(Instant::now());
+        let start = Instant::now();
+        assert_eq!(hung.pass_within(Duration::from_secs(5), true).await, None);
+        assert!(!hung.missed_since(start));
+
+        // once a previous deadline expires, start_renewal can fire again instead of wedging forever
+        let recovered = Arc::new(HubPass::from_pass(None));
+        recovered.state().renewal_deadline = Some(Instant::now());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let rec_bg = Arc::clone(&recovered);
+        let calls_bg = Arc::clone(&calls);
+        recovered.set_checker(move || {
+            calls_bg.fetch_add(1, Ordering::Relaxed);
+            let hub = Arc::clone(&rec_bg);
+            tokio::spawn(async move {
+                hub.store_pass(make_pass("recovered.jwt.sig", epoch, epoch + 86_400));
+            });
+        });
+        assert_eq!(
+            recovered
+                .pass_within(Duration::from_secs(5), true)
+                .await
+                .as_deref(),
+            Some("recovered.jwt.sig")
+        );
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
     }
 }

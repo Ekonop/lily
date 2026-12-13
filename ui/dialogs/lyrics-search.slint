@@ -1,0 +1,140 @@
+import { LineEdit } from "std-widgets.slint";
+import { Theme } from "../theme.slint";
+import { LyricsSearchState } from "../types.slint";
+import { PillButton } from "../widgets/buttons.slint";
+import { ListView } from "../widgets/list.slint";
+import { ListPlaceholder } from "../widgets/skeleton.slint";
+import { Dialog } from "dialog.slint";
+
+// lets the user search LRCLIB and NetEase by hand for lyrics
+export component LyricsSearchDialog inherits Dialog {
+    title: @tr("Search for lyrics");
+    dialog-width: 520px;
+    open: LyricsSearchState.open;
+    close => { LyricsSearchState.close(); }
+    opened => { title-field.focus(); }
+
+    function submit() {
+        if LyricsSearchState.title != "" {
+            LyricsSearchState.search();
+        }
+    }
+
+    VerticalLayout {
+        spacing: 8px;
+        title-field := LineEdit {
+            text <=> LyricsSearchState.title;
+            placeholder-text: @tr("Title");
+            accessible-label: @tr("Title");
+            accepted => { root.submit(); }
+        }
+
+        HorizontalLayout {
+            spacing: 10px;
+            artist-field := LineEdit {
+                horizontal-stretch: 1;
+                text <=> LyricsSearchState.artist;
+                placeholder-text: @tr("Artist");
+                accessible-label: @tr("Artist");
+                accepted => { root.submit(); }
+            }
+
+            PillButton {
+                y: (parent.height - self.height) / 2;
+                text: @tr("Search");
+                primary: true;
+                small: true;
+                enabled: LyricsSearchState.title != "";
+                clicked => { root.submit(); }
+            }
+        }
+    }
+
+    if LyricsSearchState.loading: ListPlaceholder { }
+
+    if !LyricsSearchState.loading && LyricsSearchState.error != "": VerticalLayout {
+        spacing: 12px;
+        Text {
+            text: LyricsSearchState.error;
+            wrap: word-wrap;
+            font-size: 13px;
+            color: Theme.text-secondary;
+        }
+
+        HorizontalLayout {
+            alignment: start;
+            PillButton {
+                text: @tr("Try again");
+                primary: true;
+                small: true;
+                enabled: LyricsSearchState.title != "";
+                clicked => { root.submit(); }
+            }
+        }
+    }
+
+    if LyricsSearchState.searched && !LyricsSearchState.loading && LyricsSearchState.error == "" && LyricsSearchState.results.length == 0: Text {
+        text: @tr("No lyrics found");
+        wrap: word-wrap;
+        font-size: 13px;
+        color: Theme.text-secondary;
+    }
+
+    if !LyricsSearchState.loading && LyricsSearchState.error == "" && LyricsSearchState.results.length > 0: list := ListView {
+        height: min(340px, max(128px, root.height - 290px), LyricsSearchState.results.length * 64px);
+        for item[i] in LyricsSearchState.results: Rectangle {
+            width: list.visible-width;
+            height: 64px;
+            border-radius: 8px;
+            background: touch.has-hover ? Theme.hover : transparent;
+            touch := TouchArea {
+                mouse-cursor: pointer;
+                accessible-role: button;
+                accessible-label: item.title;
+                accessible-description: item.artist != "" && item.detail != "" ? item.artist + " · " + item.detail : item.artist + item.detail;
+                accessible-action-default => { LyricsSearchState.pick(i); }
+                clicked => { LyricsSearchState.pick(i); }
+            }
+
+            VerticalLayout {
+                padding-left: 12px;
+                padding-right: 12px;
+                alignment: center;
+                spacing: 2px;
+                Text {
+                    text: item.title;
+                    overflow: elide;
+                    font-size: 14px;
+                    font-weight: 600;
+                    color: Theme.text;
+                    accessible-role: none;
+                }
+
+                if item.artist != "": Text {
+                    text: item.artist;
+                    overflow: elide;
+                    font-size: 12px;
+                    color: Theme.text-secondary;
+                    accessible-role: none;
+                }
+
+                if item.detail != "": Text {
+                    text: item.detail;
+                    overflow: elide;
+                    font-size: 12px;
+                    color: Theme.text-secondary;
+                    accessible-role: none;
+                }
+            }
+        }
+    }
+
+    HorizontalLayout {
+        alignment: end;
+        PillButton {
+            text: @tr("Close");
+            small: true;
+            clicked => { LyricsSearchState.close(); }
+        }
+    }
+}

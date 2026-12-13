@@ -21,6 +21,8 @@ pub const TEST_VIDEO_ID: &str = "J7p4bzqLvCw";
 /// Bytes fetched at 0 and past 1 MB to catch CDN cut-offs.
 pub const PROBE_LENGTH: u64 = 16 * 1024;
 pub const CUT_OFF_POINT: u64 = 1024 * 1024;
+/// Past the 20 s Turnstile check limit and the pass exchange.
+pub const HUB_PASS_TIMEOUT: Duration = Duration::from_secs(30);
 pub const HUB_TIMEOUT: Duration = Duration::from_secs(10);
 
 const EDGE_PUNCT: &[char] = &[
@@ -515,8 +517,9 @@ fn hub_outcome(found: Option<Vec<String>>) -> Outcome {
 }
 
 /// Checks Lyrics Hub hold and pass state, then runs `fetch` with a 10 s cap.
-pub async fn probe_lyrics_hub_with<F, Fut>(fetch: F) -> Outcome
+pub async fn probe_lyrics_hub_with<P, F, Fut>(pass_ready: P, fetch: F) -> Outcome
 where
+    P: Future<Output = bool>,
     F: FnOnce(Track) -> Fut,
     Fut: Future<Output = Option<Vec<String>>>,
 {
@@ -531,7 +534,7 @@ where
             elapsed_ms: 0,
         };
     }
-    if !lyrics::hub::has_pass() {
+    if !pass_ready.await {
         return Outcome {
             passed: false,
             summary: tr_noop!("Cloudflare's check for the hub hasn't passed lately, so lyrics come from the other sites meanwhile.").to_owned(),
@@ -547,15 +550,18 @@ where
 }
 
 async fn probe_lyrics_hub() -> Outcome {
-    probe_lyrics_hub_with(|track| async move {
-        let empty = std::collections::HashSet::new();
-        let found = lyrics::hub::lyrics(&track, &empty).await?;
-        let providers: Vec<String> = found.providers.into_iter().map(str::to_owned).collect();
-        if providers.is_empty() && !found.answered {
-            return None;
-        }
-        Some(providers)
-    })
+    probe_lyrics_hub_with(
+        async { lyrics::hub::pass_within(HUB_PASS_TIMEOUT).await.is_some() },
+        |track| async move {
+            let empty = std::collections::HashSet::new();
+            let found = lyrics::hub::lyrics(&track, &empty).await?;
+            let providers: Vec<String> = found.providers.into_iter().map(str::to_owned).collect();
+            if providers.is_empty() && !found.answered {
+                return None;
+            }
+            Some(providers)
+        },
+    )
     .await
 }
 
@@ -813,11 +819,25 @@ mod tests {
 
     #[tokio::test]
     async fn lyrics_hub_probe_reports_missing_pass_cleanly() {
-        // Without a saved pass in the test environment, reports no pass immediately.
-        let outcome = probe_lyrics_hub_with(|_| async { Some(vec!["betterlyrics".into()]) }).await;
-        if !lyrics::hub::has_pass() {
-            assert!(!outcome.passed);
-            assert_eq!(outcome.detail, "no pass");
-        }
+        let outcome = probe_lyrics_hub_with(async { false }, |_| async {
+            panic!("should not query the hub without a pass")
+        })
+        .await;
+        assert!(!outcome.passed);
+        assert_eq!(outcome.detail, "no pass");
+    }
+
+    #[tokio::test]
+    async fn lyrics_hub_probe_succeeds_once_pass_is_ready() {
+        let outcome = probe_lyrics_hub_with(
+            async {
+                tokio::task::yield_now().await;
+                true
+            },
+            |_| async { Some(vec!["lrclib".into(), "golyrics".into()]) },
+        )
+        .await;
+        assert!(outcome.passed);
+        assert_eq!(outcome.detail, "golyrics lrclib");
     }
 }

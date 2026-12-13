@@ -8,10 +8,10 @@ use std::{
     ops::Range,
     path::PathBuf,
     rc::Rc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
-use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
+use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 use tokio::task::AbortHandle;
 
 use super::super::{App, TICK, window};
@@ -41,11 +41,252 @@ type Found = Vec<Rc<api::Lyrics>>;
 
 struct FetchedLyrics {
     found: api::lyrics::Found,
+    record: Option<(Source, String)>,
     saved_to_download: bool,
     from_cache: bool,
 }
 
-// Checks the hub pass when word timing is missing (except whole cache hits) or on live renewal.
+impl FetchedLyrics {
+    /// Lyrics read back from disk, which need no copy beside a download.
+    fn local(lyrics: Vec<api::Lyrics>, whole: bool) -> Self {
+        Self {
+            found: api::lyrics::Found {
+                lyrics,
+                whole,
+                provisional: false,
+            },
+            record: None,
+            saved_to_download: true,
+            from_cache: true,
+        }
+    }
+}
+
+/// How long until the next line starts, when that lands before the next tick.
+fn lyric_timer_wait(
+    next_start: Option<f64>,
+    position: f64,
+    speed: f64,
+    playing: bool,
+) -> Option<Duration> {
+    if !playing || !speed.is_finite() || speed <= 0.0 {
+        return None;
+    }
+    let wait = (next_start? - position) / speed;
+    (wait > 0.0 && wait < TICK.as_secs_f64())
+        .then(|| Duration::from_secs_f64(wait).max(MIN_LYRIC_WAIT))
+}
+
+#[derive(Clone)]
+struct Cached {
+    found: Found,
+    whole: bool,
+    record: Option<(Source, String)>,
+}
+
+impl Cached {
+    fn matches_record(&self, pick: &Pick) -> bool {
+        pick.matches_record(self.record.as_ref())
+    }
+}
+
+/// A source's name as shown: sites keep their own names, captions are translated.
+fn source_display_name(source: Source) -> &'static str {
+    match source {
+        Source::Captions => tr!("YouTube captions"),
+        _ => source.name(),
+    }
+}
+
+fn picked_source_label(source: Option<Source>) -> SharedString {
+    source.map_or_else(SharedString::new, |s| source_display_name(s).into())
+}
+
+/// The song the lyrics controls act on: the one shown, else the playing one
+/// while its provisional lyrics are up.
+fn active_song_id<'a>(
+    shown_for: Option<&'a str>,
+    current: Option<&'a Track>,
+    has_found: bool,
+) -> Option<&'a str> {
+    shown_for.or_else(|| current.filter(|_| has_found).map(|t| t.id.as_str()))
+}
+
+/// The search result picked by hand for `track`, never asked for a private one.
+fn wanted_record(track: &Track, pick: &Pick) -> Option<(Source, String)> {
+    can_search_track(track)
+        .then(|| pick.source.zip(pick.record.clone()))
+        .flatten()
+}
+
+/// Drops the lyrics kept beside a download or a matched local file.
+fn remove_sidecar_lyrics(id: &str) {
+    downloads::remove_lyrics(id);
+    if let Some(path) = LocalCache::default().lyrics_path(id) {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+async fn read_lyrics_cache(id: String) -> Option<lyrics_cache::CachedLyrics> {
+    tokio::task::spawn_blocking(move || lyrics_cache::get(&id))
+        .await
+        .ok()
+        .flatten()
+}
+
+/// Saves lyrics every source was asked for; uploads and episodes have none to keep.
+fn cache_found(track: &Track, found: &api::lyrics::Found, cache_gen: u64) {
+    if found.provisional || track.upload || track.is_episode() {
+        return;
+    }
+    let (id, lyrics, whole) = (track.id.clone(), found.lyrics.clone(), found.whole);
+    tokio::task::spawn_blocking(move || lyrics_cache::put(&id, &lyrics, whole, cache_gen));
+}
+
+/// Fetches a search result picked by hand, saving it tagged with its record.
+async fn fetch_record_lyrics(
+    id: String,
+    source: Source,
+    record: String,
+    cache_gen: u64,
+) -> Vec<api::Lyrics> {
+    let lyrics = Vec::from_iter(api::lyrics::search::by_record(&record, source).await);
+    if !lyrics.is_empty() {
+        let save_lyrics = lyrics.clone();
+        tokio::task::spawn_blocking(move || {
+            lyrics_cache::put_record(&id, source, &record, &save_lyrics, cache_gen);
+        });
+    }
+    lyrics
+}
+
+struct ExtrasSync {
+    names: Vec<SharedString>,
+    index: i32,
+    tenths: i8,
+    offset: f64,
+    can_search: bool,
+    has_record: bool,
+    picked_source: SharedString,
+}
+
+/// The picker's state for the active song, and its lyrics as picked.
+fn sync_found(
+    shown_for: Option<&str>,
+    current: Option<&Track>,
+    picks: &settings::LyricsPicks,
+    found: &[Rc<api::Lyrics>],
+) -> (ExtrasSync, Option<Rc<api::Lyrics>>) {
+    let id = active_song_id(shown_for, current, !found.is_empty());
+    let can_search =
+        id.is_some_and(|id| current.is_some_and(|t| t.id.as_str() == id && can_search_track(t)));
+    let pick = id.map(|id| picks.get(id)).unwrap_or_default();
+    let sources = sources(found);
+    let index = source_index(&sources, pick.source);
+    let names: Vec<SharedString> = sources
+        .iter()
+        .map(|&s| source_display_name(s).into())
+        .collect();
+    let shown = picked(found, pick.source, &pick.wrong).cloned();
+    let pick = match shown.as_ref() {
+        Some(l) => pick.applied_to(Source::of(l)),
+        None => pick,
+    };
+    let sync = ExtrasSync {
+        names,
+        index,
+        tenths: pick.tenths,
+        offset: pick.seconds(),
+        can_search,
+        has_record: pick.record.is_some(),
+        picked_source: picked_source_label(pick.source),
+    };
+    (sync, shown)
+}
+
+/// Only public YouTube songs are searched by hand, so a private one's name never leaves the PC.
+fn can_search_track(track: &Track) -> bool {
+    api::is_video_id(&track.id) && !track.upload && !track.is_episode()
+}
+
+/// Provisional lyrics and an empty answer for a picked record are asked again next time.
+fn should_keep_lyrics(
+    provisional: bool,
+    record: Option<&(Source, String)>,
+    lyrics: &[api::Lyrics],
+) -> bool {
+    !provisional && (record.is_none() || !lyrics.is_empty())
+}
+
+/// `lyrics` with censored words filled or not as set, copied only when that differs.
+fn apply_censored_setting(lyrics: Rc<api::Lyrics>, fill: bool) -> Rc<api::Lyrics> {
+    if lyrics.filled != fill && !lyrics.refills.is_empty() {
+        Rc::new(lyrics.filling(fill))
+    } else {
+        lyrics
+    }
+}
+
+/// A line's words to light one by one; a right-to-left line lights up whole,
+/// as its words, laid out one by one, would run backwards.
+fn word_model(line: &str, words: &[api::lyrics::Word]) -> ModelRc<LyricWord> {
+    if words.is_empty() || romanise::right_to_left(line) {
+        return ModelRc::default();
+    }
+    ModelRc::new(VecModel::from_iter(words.iter().map(|word| LyricWord {
+        text: word.text(line).into(),
+        start: word.start,
+        end: word.end,
+    })))
+}
+
+/// The word timing of line `i`, none unless the lyrics are timed by word.
+fn line_words(lyrics: &api::Lyrics, i: usize) -> &[api::lyrics::Word] {
+    if lyrics.is_word_synced() {
+        lyrics.words.get(i).map_or(&[][..], Vec::as_slice)
+    } else {
+        &[]
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum SourcePickAction {
+    NoOp,
+    ShowCached(Pick),
+    Refetch(Pick),
+}
+
+/// Whether picking a source changes nothing, shows lyrics already found, or
+/// needs a fresh fetch, as leaving a picked record does.
+fn plan_source_pick(
+    mut pick: Pick,
+    available: &[Source],
+    index: i32,
+    had_record_cache: bool,
+) -> SourcePickAction {
+    let target = if index < 0 {
+        None
+    } else {
+        let Some(&source) = usize::try_from(index).ok().and_then(|i| available.get(i)) else {
+            return SourcePickAction::NoOp;
+        };
+        Some(source)
+    };
+    if pick.source == target && (target.is_some() || (!had_record_cache && pick.record.is_none())) {
+        return SourcePickAction::NoOp;
+    }
+    let leaving_record = pick.record.is_some() || had_record_cache;
+    pick.source = target;
+    pick.tenths = 0;
+    pick.record = None;
+    if leaving_record {
+        SourcePickAction::Refetch(pick)
+    } else {
+        SourcePickAction::ShowCached(pick)
+    }
+}
+
+/// Checks the hub pass when word timing is missing (except whole cache hits) or on live renewal.
 fn should_check_lyrics_pass(
     hub_eligible: bool,
     from_cache: bool,
@@ -71,9 +312,10 @@ pub(in crate::app) struct Lyrics {
     found: Found,
     /// Seconds the shown lyrics are moved later, earlier below zero.
     pub(in crate::app) offset: f64,
-    /// With whether every source was asked, so a download can keep them.
-    cache: LruCache<String, (Found, bool)>,
-    fetching: HashMap<String, AbortHandle>,
+    /// With whether every source was asked, and the record picked by hand, if any.
+    cache: LruCache<String, Cached>,
+    fetching: HashMap<String, (u64, Instant, AbortHandle)>,
+    fetch_gen: u64,
     pub(in crate::app) picks: settings::LyricsPicks,
     /// Downloads whose lyrics are to be kept, looked up one at a time so a
     /// playlist's don't crowd the hub.
@@ -92,6 +334,7 @@ impl Default for Lyrics {
             offset: 0.0,
             cache: LruCache::new(CACHE_LIMIT),
             fetching: HashMap::new(),
+            fetch_gen: 0,
             picks: settings::LyricsPicks::default(),
             keep_queue: VecDeque::new(),
             keeping: None,
@@ -108,10 +351,22 @@ impl Lyrics {
         }
     }
 
-    /// `id`'s sung spans by its kept lyrics, `None` if none are kept. Untimed
-    /// ones are final, as YouTube's timing is in them where it came.
+    /// Takes restored picks, dropping lookups made for the old ones; downloads
+    /// waiting for lyrics stay queued.
+    pub(in crate::app) fn restore_picks(&mut self, mut picks: settings::LyricsPicks) {
+        for (_, (_, _, handle)) in self.fetching.drain() {
+            handle.abort();
+        }
+        self.cache.clear();
+        picks.continue_from(&self.picks);
+        self.picks = picks;
+    }
+
+    /// `id`'s sung spans by the lyrics kept for its pick, `None` if none are kept.
     pub(in crate::app) fn sung(&self, id: &str) -> Option<Option<Vec<Range<f64>>>> {
-        Some(sung_as_picked(&self.cache.peek(id)?.0, self.picks.get(id)))
+        let pick = self.picks.get(id);
+        let cached = self.cache.peek(id).filter(|c| c.matches_record(&pick))?;
+        Some(sung_as_picked(&cached.found, pick))
     }
 
     /// Seconds the shown lyrics are moved later: the song's own timing plus
@@ -135,7 +390,97 @@ impl Lyrics {
     }
 
     pub(in crate::app) fn has_cached(&self, id: &str) -> bool {
-        self.cache.peek(id).is_some()
+        let pick = self.picks.get(id);
+        self.cache.peek(id).is_some_and(|c| c.matches_record(&pick))
+    }
+
+    fn whole_cached(&self, id: &str) -> Option<&Cached> {
+        let pick = self.picks.get(id);
+        self.cache
+            .peek(id)
+            .filter(|c| c.whole && c.matches_record(&pick))
+    }
+
+    fn active_song_id<'a>(&'a self, current: Option<&'a Track>) -> Option<&'a str> {
+        active_song_id(self.shown_for.as_deref(), current, !self.found.is_empty())
+    }
+
+    /// Ends `id`'s fetch if it is still the one at `generation`, so a
+    /// cancelled or superseded one is dropped.
+    fn take_matching_fetch(&mut self, id: &str, generation: u64) -> bool {
+        let Some(&(g, _, _)) = self.fetching.get(id) else {
+            return false;
+        };
+        if g != generation {
+            return false;
+        }
+        self.fetching.remove(id);
+        true
+    }
+
+    /// Forgets `id`'s lyrics so a fresh fetch replaces them; returns it if still playing.
+    fn reset_for_refetch(
+        &mut self,
+        id: &str,
+        sung_spans: &mut HashMap<String, Option<Vec<Range<f64>>>>,
+        current: Option<&Track>,
+    ) -> Option<Track> {
+        self.cache.remove(id);
+        if let Some((_, _, handle)) = self.fetching.remove(id) {
+            handle.abort();
+        }
+        sung_spans.remove(id);
+        let track = current.filter(|t| t.id == id).cloned();
+        self.shown = Rc::default();
+        self.found.clear();
+        self.offset = 0.0;
+        self.made.forget();
+        self.shown_for = track.as_ref().map(|t| t.id.clone());
+        track
+    }
+
+    /// Songs looked up without the hub's pass went without its lyrics, so
+    /// those cached partly go and the song shown is returned to ask again.
+    fn plan_pass_refetch(
+        &mut self,
+        current: Option<&Track>,
+        visible: bool,
+        loading: bool,
+        missed_since: impl FnOnce(Instant) -> bool,
+    ) -> Option<Track> {
+        self.cache.retain(|_, cached| cached.whole);
+        let track = current
+            .filter(|t| {
+                self.shown_for.as_ref() == Some(&t.id)
+                    || (visible && self.shown_for.is_none() && !loading)
+            })
+            .cloned();
+        let Some(track) = track else {
+            if !visible {
+                self.shown_for = None;
+            }
+            return None;
+        };
+        if let Some(&(_, started_at, _)) = self.fetching.get(&track.id) {
+            if !missed_since(started_at) {
+                return None;
+            }
+            if let Some((_, _, handle)) = self.fetching.remove(&track.id) {
+                handle.abort();
+            }
+        } else {
+            // already-whole matching entries stayed in cache and need no refetch
+            let needs_refetch = self.shown_for.is_none() || self.whole_cached(&track.id).is_none();
+            if !needs_refetch {
+                return None;
+            }
+        }
+        if !visible {
+            self.shown_for = None;
+            return None;
+        }
+        self.shown_for = Some(track.id.clone());
+        Some(track)
     }
 
     /// The song whose lyrics are shown; none for a message.
@@ -234,10 +579,20 @@ pub(in crate::app) enum PassCheck {
     /// Its WebView2 being made, which sign-in waits out.
     Starting,
     /// Its WebView2 closing, or its pass verified.
-    Verifying,
+    Verifying { recheck: bool },
 }
 
 impl App {
+    /// The playing song, if its lyrics may be searched for by hand.
+    pub(in crate::app) fn searchable_current_track(&self) -> Option<Track> {
+        self.state
+            .borrow()
+            .queue
+            .current()
+            .filter(|t| can_search_track(t))
+            .cloned()
+    }
+
     /// Whether lyrics are on screen and the window can be seen.
     pub(in crate::app) fn lyrics_visible(&self, ui: &AppWindow) -> bool {
         ui.get_lyrics_shown() && window::is_shown(ui)
@@ -264,6 +619,7 @@ impl App {
         let Some(track) = state.queue.current() else {
             drop(guard);
             // The same song played again then loads afresh.
+            self.close_lyrics_search();
             self.leave_lyrics();
             self.show_message(tr!("Play something to see its lyrics."));
             return;
@@ -271,16 +627,23 @@ impl App {
         if lyrics.shown_for.as_ref() == Some(&track.id) {
             return;
         }
+        let pick = lyrics.picks.get(&track.id);
         lyrics.shown_for = Some(track.id.clone());
-        if let Some((found, _)) = lyrics.cache.get(&track.id).cloned() {
+        if let Some(cached) = lyrics.cache.get(&track.id)
+            && cached.matches_record(&pick)
+        {
+            let found = cached.found.clone();
             drop(guard);
             self.show_found(found);
             return;
         }
-        // One fetched ahead shows once it lands.
+        // one fetched ahead shows once it lands, and provisional lyrics stay up while refetching
         let fetch = (!lyrics.fetching.contains_key(&track.id)).then(|| track.clone());
+        let keep_showing = !lyrics.found.is_empty();
         drop(guard);
-        self.ui().set_lyrics_loading(true);
+        if !keep_showing {
+            self.ui().set_lyrics_loading(true);
+        }
         if let Some(track) = fetch {
             self.fetch_lyrics(track);
         }
@@ -295,7 +658,7 @@ impl App {
         {
             let mut state = self.state.borrow_mut();
             let lyrics = &mut state.lyrics;
-            if let Some(handle) = lyrics
+            if let Some((_, _, handle)) = lyrics
                 .shown_for
                 .take()
                 .and_then(|id| lyrics.fetching.remove(&id))
@@ -318,8 +681,11 @@ impl App {
         extras.set_has_romanisation(false);
         extras.set_can_report_wrong(false);
         extras.set_machine_translated(false);
+        extras.set_can_search(false);
+        extras.set_has_record(false);
         extras.set_sources(ModelRc::default());
         extras.set_source(-1);
+        extras.set_picked_source(SharedString::new());
         extras.set_offset(0);
     }
 
@@ -339,7 +705,7 @@ impl App {
                 .filter(|t| {
                     !t.video
                         && !t.is_episode()
-                        && lyrics.cache.peek(&t.id).is_none()
+                        && !lyrics.has_cached(&t.id)
                         && !lyrics.fetching.contains_key(&t.id)
                 })
                 .cloned()
@@ -367,10 +733,20 @@ impl App {
                 state.lyrics.picks.get(&id),
             )
         };
-        let wrong: HashSet<Source> = pick.wrong.clone();
-        let picked_source = pick.source;
+        let wanted_record = wanted_record(&track, &pick);
+        let Pick {
+            source: picked_source,
+            wrong,
+            ..
+        } = pick;
+        let cache_gen = if drop_saved {
+            lyrics_cache::invalidate(&id)
+        } else {
+            lyrics_cache::generation()
+        };
         let hub_available = hub::has_pass() && !crate::http::held(hub::HOST);
-        let hub_eligible = api::is_video_id(&track.id)
+        let hub_eligible = wanted_record.is_none()
+            && api::is_video_id(&track.id)
             && !track.is_local()
             && !track.upload
             && !track.is_episode()
@@ -386,103 +762,91 @@ impl App {
                 } else {
                     None
                 };
-                return Ok(FetchedLyrics {
-                    found: api::lyrics::Found {
-                        lyrics: Vec::from_iter(lyrics),
-                        whole: true,
-                    },
-                    saved_to_download: true,
-                    from_cache: true,
-                });
+                return Ok(FetchedLyrics::local(Vec::from_iter(lyrics), true));
             }
             if drop_saved {
                 let id_rm = track.id.clone();
                 let _ = tokio::task::spawn_blocking(move || {
-                    downloads::remove_lyrics(&id_rm);
-                    lyrics_cache::remove(&id_rm);
-                    if let Some(path) = LocalCache::default().lyrics_path(&id_rm) {
-                        let _ = std::fs::remove_file(path);
-                    }
+                    lyrics_cache::remove_if_current(&id_rm, cache_gen, || {
+                        remove_sidecar_lyrics(&id_rm);
+                    });
                 })
                 .await;
             }
-            let cache_gen = lyrics_cache::generation();
-            // Read embedded lyrics off-thread when a matched own file exists.
-            let embedded = match matched.clone() {
-                Some(path) if crate::local::owns(&path) => {
-                    tokio::task::spawn_blocking(move || crate::local::lyrics(&path))
-                        .await
-                        .ok()
-                        .flatten()
+            // read embedded tags off-thread for normal lookups on a matched local file
+            let embedded = if wanted_record.is_none() {
+                match matched.clone() {
+                    Some(path) if crate::local::owns(&path) => {
+                        tokio::task::spawn_blocking(move || crate::local::lyrics(&path))
+                            .await
+                            .ok()
+                            .flatten()
+                    }
+                    _ => None,
                 }
-                _ => None,
+            } else {
+                None
             };
             if !drop_saved
+                && wanted_record.is_none()
                 && downloaded
                 && let Some(lyrics) = downloads::read_lyrics(track.id.clone()).await
                 && picked(&lyrics, picked_source, &wrong).is_some()
             {
                 let lyrics = merge_embedded_lyrics(lyrics, embedded);
-                return Ok(FetchedLyrics {
-                    found: api::lyrics::Found {
-                        lyrics,
-                        whole: true,
-                    },
-                    saved_to_download: true,
-                    from_cache: true,
-                });
+                return Ok(FetchedLyrics::local(lyrics, true));
             }
-            // Probe persistent disk LRU before touching the network; partial hits upgrade cleanly.
+            // only lyrics saved for the record wanted, or for none, will do
             let mut existing = Vec::new();
-            if !drop_saved && !track.upload && !track.is_episode() {
-                let id_disk = track.id.clone();
-                if let Some(entry) =
-                    tokio::task::spawn_blocking(move || lyrics_cache::get(&id_disk))
-                        .await
-                        .ok()
-                        .flatten()
-                {
-                    let complete = entry.whole || !hub_available || track.video;
-                    let usable_hit = picked(&entry.lyrics, picked_source, &wrong).is_some();
-                    let confirmed_miss = entry.lyrics.is_empty() && wrong.is_empty();
-                    if complete && (usable_hit || confirmed_miss) {
-                        let lyrics = merge_embedded_lyrics(entry.lyrics, embedded);
-                        // Copy a whole disk-cache hit beside the download if it lacked saved lyrics.
-                        let saved_to_download = !downloaded || !entry.whole;
-                        return Ok(FetchedLyrics {
-                            found: api::lyrics::Found {
-                                lyrics,
-                                whole: entry.whole,
-                            },
-                            saved_to_download,
-                            from_cache: true,
-                        });
-                    }
+            if !drop_saved
+                && !track.upload
+                && !track.is_episode()
+                && let Some(entry) = read_lyrics_cache(track.id.clone()).await
+                && entry.record == wanted_record
+            {
+                let complete = entry.whole || !hub_available || track.video;
+                let usable_hit = picked(&entry.lyrics, picked_source, &wrong).is_some();
+                let confirmed_miss =
+                    wanted_record.is_none() && entry.lyrics.is_empty() && wrong.is_empty();
+                if complete && (usable_hit || confirmed_miss) {
+                    let lyrics = merge_embedded_lyrics(entry.lyrics, embedded);
+                    // copy a whole normal disk hit beside a download lacking saved lyrics
+                    let saved_to_download = wanted_record.is_some() || !downloaded || !entry.whole;
+                    return Ok(FetchedLyrics {
+                        record: wanted_record,
+                        saved_to_download,
+                        ..FetchedLyrics::local(lyrics, entry.whole)
+                    });
+                }
+                if wanted_record.is_none() {
                     existing = entry.lyrics;
                 }
             }
+            if let Some((source, record)) = wanted_record {
+                let lyrics =
+                    fetch_record_lyrics(track.id.clone(), source, record.clone(), cache_gen).await;
+                return Ok(FetchedLyrics {
+                    record: Some((source, record)),
+                    from_cache: false,
+                    ..FetchedLyrics::local(lyrics, true)
+                });
+            }
             match api.lyrics_with_existing(&track, existing, &wrong).await {
                 Ok(mut found) => {
-                    if !track.upload && !track.is_episode() {
-                        let save_id = track.id.clone();
-                        let save_lyrics = found.lyrics.clone();
-                        let save_whole = found.whole;
-                        tokio::task::spawn_blocking(move || {
-                            lyrics_cache::put(&save_id, &save_lyrics, save_whole, cache_gen);
-                        });
-                    }
-                    if let Some(ref _file) = matched
-                        && !found.lyrics.is_empty()
-                    {
+                    cache_found(&track, &found, cache_gen);
+                    if !found.provisional && matched.is_some() && !found.lyrics.is_empty() {
                         let save_id = track.id.clone();
                         let save_lyrics = found.lyrics.clone();
                         tokio::task::spawn_blocking(move || {
-                            LocalCache::default().keep_lyrics(&save_id, &save_lyrics);
+                            let _ = lyrics_cache::if_current(&save_id, cache_gen, || {
+                                LocalCache::default().keep_lyrics(&save_id, &save_lyrics);
+                            });
                         });
                     }
                     found.lyrics = merge_embedded_lyrics(found.lyrics, embedded);
                     Ok(FetchedLyrics {
                         found,
+                        record: None,
                         saved_to_download: false,
                         from_cache: false,
                     })
@@ -501,43 +865,49 @@ impl App {
                         .unwrap_or_default();
                         let merged = merge_embedded_lyrics(cached, embedded);
                         if !merged.is_empty() {
-                            return Ok(FetchedLyrics {
-                                found: api::lyrics::Found {
-                                    lyrics: merged,
-                                    whole: false,
-                                },
-                                saved_to_download: true,
-                                from_cache: true,
-                            });
+                            return Ok(FetchedLyrics::local(merged, false));
                         }
                     } else if let Some(file_lyrics) = embedded {
-                        return Ok(FetchedLyrics {
-                            found: api::lyrics::Found {
-                                lyrics: vec![file_lyrics],
-                                whole: false,
-                            },
-                            saved_to_download: true,
-                            from_cache: true,
-                        });
+                        return Ok(FetchedLyrics::local(vec![file_lyrics], false));
                     }
                     Err(err)
                 }
             }
         };
+        let generation = {
+            let mut state = self.state.borrow_mut();
+            state.lyrics.fetch_gen = state.lyrics.fetch_gen.wrapping_add(1);
+            state.lyrics.fetch_gen
+        };
+        let started_at = Instant::now();
         let handle = self.spawn(work, {
             let id = id.clone();
-            move |app, result| app.lyrics_fetched(id, hub_eligible, result)
+            move |app, result| app.lyrics_fetched(id, generation, cache_gen, hub_eligible, result)
         });
-        self.state.borrow_mut().lyrics.fetching.insert(id, handle);
+        if let Some((_, _, prev)) = self
+            .state
+            .borrow_mut()
+            .lyrics
+            .fetching
+            .insert(id, (generation, started_at, handle))
+        {
+            prev.abort();
+        }
     }
 
     /// Keeps a song just downloaded's lyrics beside it, from the panel's when
-    /// it has them, else looked up in turn.
+    /// it has them whole, else looked up in turn.
     pub(in crate::app) fn keep_download_lyrics(self: &Rc<Self>, track: Track) {
-        let cached = self.state.borrow().lyrics.cache.peek(&track.id).cloned();
+        let cached = {
+            let state = self.state.borrow();
+            state
+                .lyrics
+                .whole_cached(&track.id)
+                .map(|c| c.found.clone())
+        };
         match cached {
-            Some((found, true)) => self.keep_lyrics(&track.id, &found, true),
-            _ => {
+            Some(found) => self.keep_lyrics(&track.id, &found, true, lyrics_cache::generation()),
+            None => {
                 self.state.borrow_mut().lyrics.keep_queue.push_back(track);
                 self.keep_next_lyrics();
             }
@@ -555,14 +925,17 @@ impl App {
             if lyrics.keeping.is_some() {
                 return;
             }
-            // Those the panel has whole were kept from there; episodes have none.
-            let skipped = |t: &Track| {
-                t.is_episode()
-                    || !state.downloads.contains(&t.id)
-                    || lyrics.cache.peek(&t.id).is_some_and(|(_, whole)| *whole)
-            };
-            while lyrics.keep_queue.front().is_some_and(skipped) {
-                lyrics.keep_queue.pop_front();
+            // Episodes have none, and a record picked by hand is never kept beside a download.
+            while let Some(front) = lyrics.keep_queue.front() {
+                if front.is_episode()
+                    || !state.downloads.contains(&front.id)
+                    || lyrics.whole_cached(&front.id).is_some()
+                    || lyrics.picks.get(&front.id).record_key().is_some()
+                {
+                    lyrics.keep_queue.pop_front();
+                } else {
+                    break;
+                }
             }
             // Left waiting for the hub, which a pass or the next lookup resumes.
             match lyrics.keep_queue.front() {
@@ -583,34 +956,23 @@ impl App {
         let cache_gen = lyrics_cache::generation();
         let work = async move {
             let mut existing = Vec::new();
-            if !track.upload {
-                let id_disk = track.id.clone();
-                if let Some(entry) =
-                    tokio::task::spawn_blocking(move || lyrics_cache::get(&id_disk))
-                        .await
-                        .ok()
-                        .flatten()
-                {
-                    if entry.whole {
-                        return Ok(api::lyrics::Found {
-                            lyrics: entry.lyrics,
-                            whole: true,
-                        });
-                    }
-                    existing = entry.lyrics;
+            if !track.upload
+                && let Some(entry) = read_lyrics_cache(track.id.clone()).await
+                && entry.record.is_none()
+            {
+                if entry.whole {
+                    return Ok(api::lyrics::Found {
+                        lyrics: entry.lyrics,
+                        whole: true,
+                        provisional: false,
+                    });
                 }
+                existing = entry.lyrics;
             }
             let found = api
                 .lyrics_with_existing(&track, existing, &HashSet::new())
                 .await?;
-            if !track.upload && !track.is_episode() {
-                let save_id = track.id.clone();
-                let save_lyrics = found.lyrics.clone();
-                let save_whole = found.whole;
-                tokio::task::spawn_blocking(move || {
-                    lyrics_cache::put(&save_id, &save_lyrics, save_whole, cache_gen);
-                });
-            }
+            cache_found(&track, &found, cache_gen);
             Ok(found)
         };
         let handle = self.spawn(work, {
@@ -623,8 +985,10 @@ impl App {
                 if !ours {
                     return;
                 }
-                if let Ok(found) = result {
-                    app.keep_lyrics(&id, &found.lyrics, found.whole);
+                if let Ok(found) = result
+                    && !found.provisional
+                {
+                    app.keep_lyrics(&id, &found.lyrics, found.whole, cache_gen);
                 }
                 app.keep_next_lyrics();
             }
@@ -645,8 +1009,18 @@ impl App {
     }
 
     /// Saves a downloaded song's remote lyrics beside it, once every source was asked.
-    fn keep_lyrics<L: Borrow<api::Lyrics>>(self: &Rc<Self>, id: &str, found: &[L], whole: bool) {
-        if !whole || found.is_empty() || !self.state.borrow().downloads.contains(id) {
+    fn keep_lyrics<L: Borrow<api::Lyrics>>(
+        self: &Rc<Self>,
+        id: &str,
+        found: &[L],
+        whole: bool,
+        expected_gen: u64,
+    ) {
+        let can_keep = {
+            let state = self.state.borrow();
+            state.downloads.contains(id) && state.lyrics.picks.get(id).record_key().is_none()
+        };
+        if !whole || found.is_empty() || !can_keep {
             return;
         }
         let lyrics: Vec<&api::Lyrics> = found
@@ -663,7 +1037,11 @@ impl App {
         let id = id.to_owned();
         let save = self.rt.spawn_blocking({
             let id = id.clone();
-            move || downloads::keep_lyrics(&id, &json)
+            move || {
+                let _ = lyrics_cache::if_current(&id, expected_gen, || {
+                    downloads::keep_lyrics(&id, &json);
+                });
+            }
         });
         self.spawn(save, move |app, _| {
             app.state.borrow().downloads.drop_stray_lyrics(&id);
@@ -673,58 +1051,100 @@ impl App {
     fn lyrics_fetched(
         self: &Rc<Self>,
         id: String,
+        generation: u64,
+        cache_gen: u64,
         hub_eligible: bool,
         result: api::Result<FetchedLyrics>,
     ) {
-        let (from_cache, result) = match result {
+        let stale_pick = {
+            let mut state = self.state.borrow_mut();
+            let lyrics = &mut state.lyrics;
+            if !lyrics.take_matching_fetch(&id, generation) {
+                return;
+            }
+            let pick = lyrics.picks.get(&id);
+            let stale = result
+                .as_ref()
+                .is_ok_and(|f| !pick.matches_record(f.record.as_ref()));
+            if stale && lyrics.shown_for.as_deref() == Some(id.as_str()) {
+                lyrics.shown_for = None;
+            }
+            stale
+        };
+        // fetched for a record no longer picked, so the song shown asks again for the new pick
+        if stale_pick {
+            self.load_lyrics();
+            self.prefetch_sung();
+            self.keep_next_lyrics();
+            return;
+        }
+        let (from_cache, keep, result) = match result {
             Ok(fetched) => {
-                if !fetched.saved_to_download {
-                    self.keep_lyrics(&id, &fetched.found.lyrics, fetched.found.whole);
+                let keep = should_keep_lyrics(
+                    fetched.found.provisional,
+                    fetched.record.as_ref(),
+                    &fetched.found.lyrics,
+                );
+                if keep && !fetched.saved_to_download {
+                    self.keep_lyrics(&id, &fetched.found.lyrics, fetched.found.whole, cache_gen);
                 }
                 let lyrics: Found = fetched.found.lyrics.into_iter().map(Rc::new).collect();
-                (fetched.from_cache, Ok((lyrics, fetched.found.whole)))
+                (
+                    fetched.from_cache,
+                    keep,
+                    Ok((lyrics, fetched.found.whole, fetched.record)),
+                )
             }
-            Err(err) => (true, Err(err)),
+            Err(err) => (true, false, Err(err)),
         };
-        let wants_pass = result.as_ref().is_ok_and(|(found, whole)| {
-            should_check_lyrics_pass(
-                hub_eligible,
-                from_cache,
-                *whole,
-                found,
-                hub::has_pass() && hub::wants_check(),
-            )
+        let wants_pass = result.as_ref().is_ok_and(|(found, whole, _)| {
+            should_check_lyrics_pass(hub_eligible, from_cache, *whole, found, hub::wants_check())
         });
         // Not while it is already showing, as after the hub's pass.
         let loading = self.ui().get_lyrics_loading();
-        let shown = {
+        let (shown, clear_shown_for) = {
             let mut state = self.state.borrow_mut();
             let lyrics = &mut state.lyrics;
-            lyrics.fetching.remove(&id);
-            let mut shown = lyrics.shown_for.as_ref() == Some(&id);
+            let is_shown = lyrics.shown_for.as_ref() == Some(&id);
             match &result {
-                Ok((found, whole)) => {
-                    shown &= loading || *found != lyrics.found;
-                    lyrics.cache.set(id, (found.clone(), *whole));
+                Ok((found, whole, record)) => {
+                    let show = is_shown && (loading || *found != lyrics.found);
+                    if keep {
+                        lyrics.cache.set(
+                            id.clone(),
+                            Cached {
+                                found: found.clone(),
+                                whole: *whole,
+                                record: record.clone(),
+                            },
+                        );
+                    }
+                    // provisional and empty searched-record answers aren't locked in, so reopen retries
+                    (show, is_shown && !keep)
                 }
-                // A failure keeps the lyrics showing; one loading is asked
-                // again when next shown.
+                // keep any lyrics already on screen on refetch errors, and retry next time if loading
                 Err(e) => {
-                    if shown && !loading {
+                    if is_shown && !loading {
                         log::debug!("lyrics looked up again failed: {e}");
                     }
-                    shown &= loading;
-                    if shown {
+                    let show = is_shown && loading;
+                    if show {
                         lyrics.shown_for = None;
                     }
+                    (show, false)
                 }
             }
-            shown
         };
         if shown {
             match result {
-                Ok((found, _)) => self.show_found(found),
+                Ok((found, ..)) => self.show_found(found),
                 Err(e) => self.show_message(&tr!("Couldn't load lyrics: {}", e)),
+            }
+        }
+        if clear_shown_for {
+            let mut state = self.state.borrow_mut();
+            if state.lyrics.shown_for.as_deref() == Some(&id) {
+                state.lyrics.shown_for = None;
             }
         }
         // `prefetch_sung` waited for these, or asks itself after a failure.
@@ -751,58 +1171,163 @@ impl App {
     /// Keeps the shown song's lyrics for the picker, with its timing, and
     /// returns those picked.
     fn keep_found(&self, found: Found) -> Option<Rc<api::Lyrics>> {
-        let (names, index, pick, shown) = {
+        let (sync, shown) = {
             let mut state = self.state.borrow_mut();
-            let lyrics = &mut state.lyrics;
-            let pick = (lyrics.shown_for.as_deref())
-                .map(|id| lyrics.picks.get(id))
-                .unwrap_or_default();
-            let sources = sources(&found);
-            let index = source_index(&sources, pick.source);
-            let names: Vec<SharedString> = sources.iter().map(|s| s.name().into()).collect();
-            let shown = picked(&found, pick.source, &pick.wrong).cloned();
-            let pick = match shown.as_ref() {
-                Some(l) => pick.applied_to(Source::of(l)),
-                None => pick,
-            };
-            lyrics.found = found;
-            lyrics.offset = pick.seconds();
-            (names, index, pick, shown)
+            let (sync, shown) = sync_found(
+                state.lyrics.shown_for.as_deref(),
+                state.queue.current(),
+                &state.lyrics.picks,
+                &found,
+            );
+            state.lyrics.found = found;
+            state.lyrics.offset = sync.offset;
+            (sync, shown)
         };
         let ui = self.ui();
         let extras = ui.global::<LyricsExtras>();
-        extras.set_sources(ModelRc::new(VecModel::from(names)));
-        extras.set_source(index);
-        extras.set_offset(pick.tenths.into());
+        extras.set_sources(ModelRc::new(VecModel::from(sync.names)));
+        extras.set_source(sync.index);
+        extras.set_offset(sync.tenths.into());
+        extras.set_can_search(sync.can_search);
+        extras.set_has_record(sync.has_record);
+        extras.set_picked_source(sync.picked_source);
         shown
+    }
+
+    /// Saves and shows a search result picked by hand, if its song still plays.
+    pub(in crate::app) fn pick_searched_lyrics(
+        self: &Rc<Self>,
+        song_id: String,
+        result: api::lyrics::search::SearchResult,
+    ) {
+        let (found, save_lyrics, resume_keep) = {
+            let mut guard = self.state.borrow_mut();
+            let state = &mut *guard;
+            if state
+                .queue
+                .current()
+                .is_none_or(|track| track.id != song_id || !can_search_track(track))
+            {
+                return;
+            }
+            let lyrics = &mut state.lyrics;
+            let wrong = lyrics.picks.get(&song_id).wrong;
+            let pick = Pick {
+                source: Some(result.source),
+                tenths: 0,
+                wrong,
+                record: Some(result.record.clone()),
+            };
+            lyrics.picks.set(&song_id, pick);
+            if let Some((_, _, handle)) = lyrics.fetching.remove(&song_id) {
+                handle.abort();
+            }
+            let resume_keep =
+                if let Some((_, handle)) = lyrics.keeping.take_if(|(kept, _)| *kept == song_id) {
+                    handle.abort();
+                    true
+                } else {
+                    false
+                };
+            state.sung_spans.remove(&song_id);
+            let save_lyrics = vec![result.lyrics];
+            let found: Found = save_lyrics.iter().cloned().map(Rc::new).collect();
+            lyrics.shown_for = Some(song_id.clone());
+            lyrics.cache.set(
+                song_id.clone(),
+                Cached {
+                    found: found.clone(),
+                    whole: true,
+                    record: Some((result.source, result.record.clone())),
+                },
+            );
+            (found, save_lyrics, resume_keep)
+        };
+        // reserve a generation synchronously so out-of-order blocking writes cannot clobber newer picks
+        let write_gen = lyrics_cache::invalidate(&song_id);
+        let disk_id = song_id.clone();
+        let disk_source = result.source;
+        let disk_record = result.record;
+        self.rt.spawn_blocking(move || {
+            if lyrics_cache::put_record(
+                &disk_id,
+                disk_source,
+                &disk_record,
+                &save_lyrics,
+                write_gen,
+            ) {
+                let _ = lyrics_cache::if_current(&disk_id, write_gen, || {
+                    remove_sidecar_lyrics(&disk_id);
+                });
+            }
+        });
+        self.persist_soon();
+        self.show_found(found);
+        self.prefetch_sung();
+        self.push_queued_sung(&song_id);
+        if resume_keep {
+            self.keep_next_lyrics();
+        }
+    }
+
+    /// Saves the pick just reset and looks `track`'s lyrics up afresh, past any saved.
+    fn refetch_after_reset(self: &Rc<Self>, track: Option<Track>) {
+        self.persist_soon();
+        if let Some(track) = track {
+            self.lyric_timer.stop();
+            self.cancel_lyric_picking();
+            self.ui().set_lyrics_loading(true);
+            self.fetch_lyrics_with(track, true);
+        }
     }
 
     /// Shows the shown song's lyrics from `index` among the picker's sources,
     /// or as found for -1, its timing reset, as one site's fits no other.
     pub(in crate::app) fn pick_lyrics_source(self: &Rc<Self>, index: i32) {
-        let found = {
+        enum Next {
+            Show(Found),
+            Refetch(Option<Track>),
+        }
+        let next = {
             let mut guard = self.state.borrow_mut();
             let state = &mut *guard;
             let lyrics = &mut state.lyrics;
-            let Some(id) = lyrics.shown_for.as_deref() else {
+            let Some(id) = lyrics
+                .shown_for
+                .clone()
+                .or_else(|| state.queue.current().map(|t| t.id.clone()))
+            else {
                 return;
             };
-            let source = usize::try_from(index)
-                .ok()
-                .and_then(|i| sources(&lyrics.found).get(i).copied());
-            let mut pick = lyrics.picks.get(id);
-            pick.source = source;
-            pick.tenths = 0;
-            if !lyrics.picks.set(id, pick) {
-                return;
+            let available = sources(&lyrics.found);
+            let had_record_cache = lyrics.cache.peek(&id).is_some_and(|c| c.record.is_some());
+            let pick = lyrics.picks.get(&id);
+            match plan_source_pick(pick, &available, index, had_record_cache) {
+                SourcePickAction::NoOp => return,
+                SourcePickAction::ShowCached(next_pick) => {
+                    if !lyrics.picks.set(&id, next_pick) {
+                        return;
+                    }
+                    // copied from the lyrics as picked before, so compute again
+                    state.sung_spans.remove(&id);
+                    Next::Show(lyrics.found.clone())
+                }
+                SourcePickAction::Refetch(next_pick) => {
+                    lyrics.picks.set(&id, next_pick);
+                    let track =
+                        lyrics.reset_for_refetch(&id, &mut state.sung_spans, state.queue.current());
+                    Next::Refetch(track)
+                }
             }
-            // Copied from the lyrics as picked before, so copied again.
-            state.sung_spans.remove(id);
-            lyrics.found.clone()
         };
-        self.persist_soon();
-        self.show_found(found);
-        self.prefetch_sung();
+        match next {
+            Next::Show(found) => {
+                self.persist_soon();
+                self.show_found(found);
+                self.prefetch_sung();
+            }
+            Next::Refetch(track) => self.refetch_after_reset(track),
+        }
     }
 
     /// Moves the shown song's lyrics `tenths` of a second later, earlier
@@ -810,20 +1335,24 @@ impl App {
     pub(in crate::app) fn set_lyrics_offset(self: &Rc<Self>, tenths: i32) {
         let max = i32::from(settings::MAX_TENTHS);
         let tenths = tenths.clamp(-max, max) as i8;
-        let (id, source) = {
+        let (id, source, has_record, picked_source) = {
             let mut guard = self.state.borrow_mut();
             let state = &mut *guard;
             let lyrics = &mut state.lyrics;
-            let Some(id) = lyrics.shown_for.clone() else {
+            let Some(id) = lyrics
+                .active_song_id(state.queue.current())
+                .map(str::to_owned)
+            else {
                 return;
             };
             let mut pick = lyrics.picks.get(&id);
-            // A pick not found shows other lyrics, which the timing then stays with.
+            // a pick not found shows other lyrics, so the timing stays with those instead
             if pick
                 .source
                 .is_some_and(|s| !lyrics.found.iter().any(|l| Source::of(l) == Some(s)))
             {
                 pick.source = Source::of(&lyrics.shown);
+                pick.record = None;
             }
             pick.tenths = tenths;
             if !lyrics.picks.set(&id, pick.clone()) {
@@ -835,13 +1364,17 @@ impl App {
                 *kept = sung_as_picked(&lyrics.found, pick.clone());
             }
             let source = source_index(&sources(&lyrics.found), pick.source);
-            (id, source)
+            let has_record = pick.record.is_some();
+            let picked_source = picked_source_label(pick.source);
+            (id, source, has_record, picked_source)
         };
         // Live offset nudges replan any queued Automix blend straight away.
         self.push_queued_sung(&id);
         let ui = self.ui();
         let extras = ui.global::<LyricsExtras>();
         extras.set_source(source);
+        extras.set_has_record(has_record);
+        extras.set_picked_source(picked_source);
         extras.set_offset(tenths.into());
         self.persist_soon();
         self.show_lyric_line(f64::from(ui.get_np_position()));
@@ -858,7 +1391,10 @@ impl App {
                 queue,
                 ..
             } = &mut *state;
-            let Some(id) = lyrics.shown_song().map(str::to_owned) else {
+            if lyrics.found.is_empty() {
+                return;
+            }
+            let Some(id) = lyrics.active_song_id(queue.current()).map(str::to_owned) else {
                 return;
             };
             let Some(source) = Source::of(&lyrics.shown) else {
@@ -867,34 +1403,51 @@ impl App {
             if !lyrics.picks.report_wrong(&id, source) {
                 return;
             }
-            lyrics.cache.remove(&id);
-            if let Some(handle) = lyrics.fetching.remove(&id) {
-                handle.abort();
-            }
-            sung_spans.remove(&id);
-            let track = queue.current().filter(|t| t.id == id).cloned();
-            lyrics.shown = Rc::default();
-            lyrics.found.clear();
-            lyrics.made.forget();
-            track
+            lyrics.reset_for_refetch(&id, sung_spans, queue.current())
         };
-        self.persist_soon();
-        let Some(track) = track else {
+        self.refetch_after_reset(track);
+    }
+
+    pub(in crate::app) fn set_fill_censored_lyrics(self: &Rc<Self>, on: bool) {
+        if self.state.borrow().settings.fill_censored_lyrics == on {
             return;
+        }
+        self.update_settings(|s| s.fill_censored_lyrics = on);
+        self.refresh_censored_lyrics();
+    }
+
+    /// Swaps the censored words of the lyrics shown in place, so the line
+    /// sung and the translations stay as they are.
+    pub(in crate::app) fn refresh_censored_lyrics(self: &Rc<Self>) {
+        let swapped = {
+            let mut state = self.state.borrow_mut();
+            let fill = state.settings.fill_censored_lyrics;
+            let panel = &mut state.lyrics;
+            let shown = &panel.shown;
+            if panel.found.is_empty() || shown.refills.is_empty() || shown.filled == fill {
+                return;
+            }
+            let swapped = Rc::new(shown.filling(fill));
+            panel.shown = Rc::clone(&swapped);
+            swapped
         };
-        self.ui().set_lyrics_loading(true);
-        self.fetch_lyrics_with(track, true);
+        let model = self.ui().get_lyrics();
+        for &i in swapped.refills.keys() {
+            let (Some(mut row), Some(text)) = (model.row_data(i), swapped.lines.get(i)) else {
+                continue;
+            };
+            row.words = word_model(text, line_words(&swapped, i));
+            row.text = text.into();
+            model.set_row_data(i, row);
+        }
     }
 
     fn show_lyrics(self: &Rc<Self>, lyrics: Rc<api::Lyrics>) {
         // Another song or source's lyrics no longer match a picked run.
         self.cancel_lyric_picking();
+        let fill = self.state.borrow().settings.fill_censored_lyrics;
+        let lyrics = apply_censored_setting(lyrics, fill);
         let ui = self.ui();
-        let words: &[Vec<api::lyrics::Word>] = if lyrics.is_word_synced() {
-            &lyrics.words
-        } else {
-            &[]
-        };
         // Skips the empty ones, as a `SharedString` of "" still allocates.
         let extra = |lines: &[String], i: usize| {
             lines
@@ -903,33 +1456,22 @@ impl App {
                 .map(Into::into)
                 .unwrap_or_default()
         };
-        // A right-to-left line lights up whole, as its words, laid out one by one, would run backwards.
-        let model = |line: &str, words: &[api::lyrics::Word]| {
-            if words.is_empty() || romanise::right_to_left(line) {
-                return ModelRc::default();
-            }
-            ModelRc::new(VecModel::from_iter(words.iter().map(|word| LyricWord {
-                text: word.text(line).into(),
-                start: word.start,
-                end: word.end,
-            })))
-        };
         let lines = lyrics.lines.iter().enumerate().map(|(i, text)| {
             let bg = lyrics.background.get(i).map_or("", String::as_str);
             LyricLine {
                 text: text.into(),
                 translation: extra(&lyrics.translations, i),
                 romanised: extra(&lyrics.romanised, i),
-                words: model(text, words.get(i).map_or(&[], Vec::as_slice)),
+                words: word_model(text, line_words(&lyrics, i)),
                 background: extra(&lyrics.background, i),
-                background_words: model(bg, lyrics.background_words(i)),
+                background_words: word_model(bg, lyrics.background_words(i)),
                 trailing: lyrics.trailing.binary_search(&i).is_ok(),
                 pickable: !api::lyrics::is_break(text),
             }
         });
         ui.set_lyrics(ModelRc::new(VecModel::from_iter(lines)));
-        // A message is no lyrics, so offers neither.
-        let found = self.state.borrow().lyrics.shown_song().is_some();
+        // a message has no backing found lyrics so offers neither extras nor sharing
+        let found = !self.state.borrow().lyrics.found.is_empty();
         let extras = ui.global::<LyricsExtras>();
         extras.set_has_translation(!lyrics.translations.is_empty() || found);
         extras.set_has_romanisation(
@@ -943,6 +1485,8 @@ impl App {
         // Kept in English, as sources are told apart and saved by it.
         let source = if lyrics.source == api::lyrics::FROM_FILE {
             tr!("From your file").to_owned()
+        } else if Source::of(&lyrics) == Some(Source::Captions) {
+            tr!("Source: {}", source_display_name(Source::Captions))
         } else {
             (lyrics.source.strip_prefix("Source: "))
                 .map_or_else(|| lyrics.source.clone(), |site| tr!("Source: {}", site))
@@ -968,14 +1512,14 @@ impl App {
         if !self.lyrics_visible(&ui) {
             return;
         }
-        let (line, wait, sung_until, speed, started, position) = {
+        let speed = self.effective_speed();
+        let (line, next_start, sung_until, position) = {
             let state = self.state.borrow();
             let lyrics = &state.lyrics.shown;
             if !lyrics.is_synced() {
                 return;
             }
             let position = state.lyrics.time(position, state.settings.lyrics_offset);
-            let speed = f64::from(state.speed());
             let line = lyrics.starts.partition_point(|&start| start <= position);
             let words = line.checked_sub(1).map(|i| {
                 let own = lyrics.words.get(i).map_or(&[][..], Vec::as_slice);
@@ -983,30 +1527,20 @@ impl App {
             });
             (
                 line as i32 - 1,
-                // On the clock, as the timer counts.
-                lyrics
-                    .starts
-                    .get(line)
-                    .map(|start| (start - position) / speed),
+                lyrics.starts.get(line).copied(),
                 words.and_then(|words| words.map(|w| w.end).reduce(f32::max)),
-                speed,
-                // Until a track has started, the engine's position is not the bar's.
-                state.playback.started,
                 position,
             )
         };
         ui.set_lyrics_current(line);
-        let playing = started && !self.player.is_paused() && !self.player.is_buffering();
+        let playing = self.is_playing_now();
         if let Some(until) = sung_until {
             let clock = ui.global::<LyricsClock>();
             clock.set_until(until);
             clock.set_at(position as f32);
             clock.set_rate(if playing { speed as f32 } else { 0.0 });
         }
-        if let Some(wait) = wait.filter(|&wait| wait > 0.0 && wait < TICK.as_secs_f64())
-            && playing
-        {
-            let wait = Duration::from_secs_f64(wait).max(MIN_LYRIC_WAIT);
+        if let Some(wait) = lyric_timer_wait(next_start, position, speed, playing) {
             self.after(&self.lyric_timer, wait, |app| {
                 app.show_lyric_line(app.position())
             });
@@ -1017,23 +1551,26 @@ impl App {
 
     /// Runs Cloudflare's check for the hub's pass when it's due, while the
     /// window is on screen, as it passes only there.
-    fn check_lyrics_pass(self: &Rc<Self>) {
+    pub(in crate::app) fn check_lyrics_pass(self: &Rc<Self>) {
         let ui = self.ui();
-        // Stay out of the way while a sign-in window is open.
+        // stay out of the way while a sign-in window is open
         let signing_in = || {
             self.sign_in_window.borrow().is_some()
                 || ui.get_signing_in_browser()
                 || ui.get_spotify_signing_in()
         };
-        if self.lyrics_pass.borrow().is_some()
-            || signing_in()
-            || !window::is_shown(&ui)
-            || !hub::wants_check()
-        {
+        if let Some(pass) = self.lyrics_pass.borrow_mut().as_mut() {
+            if let PassCheck::Verifying { recheck } = pass {
+                *recheck = true;
+            }
             return;
         }
-        // Held while the WebView2 is made, as that pumps messages that may
-        // land here again.
+        if signing_in() || !window::is_shown(&ui) || !hub::wants_check() {
+            hub::check_skipped();
+            return;
+        }
+        hub::begin_renewal();
+        // hold while WebView2 starts since message pumping can re-enter here
         *self.lyrics_pass.borrow_mut() = Some(PassCheck::Starting);
         let weak = Rc::downgrade(self);
         let done = move |token| {
@@ -1042,85 +1579,110 @@ impl App {
             }
         };
         let started = lyrics_pass::Check::start(&ui, done);
-        let pass = match started {
-            Ok(check) if !signing_in() => Some(PassCheck::Running { _check: check }),
-            // Sign-in opened meanwhile; the check closes as it drops.
-            Ok(_) => None,
+        let (pass, skipped) = match started {
+            Ok(check) if !signing_in() && window::is_shown(&ui) => {
+                (Some(PassCheck::Running { _check: check }), false)
+            }
+            // sign-in opened or the window hid meanwhile, so drop the check and wake waiters
+            Ok(_) => (None, true),
             Err(e) => {
                 log::warn!("could not run the lyrics check: {e}");
                 hub::check_failed();
-                None
+                (None, false)
             }
         };
         *self.lyrics_pass.borrow_mut() = pass;
+        if skipped {
+            hub::check_skipped();
+        }
     }
 
     fn lyrics_pass_checked(self: &Rc<Self>, token: Option<String>) {
         // The first answer ends the check; any after it are dropped.
-        let Some(check) = self.stop_lyrics_pass() else {
+        let Some(check) = self.take_running_lyrics_pass() else {
             return;
         };
         // Held while its WebView2 closes, so no check starts meanwhile.
-        *self.lyrics_pass.borrow_mut() = Some(PassCheck::Verifying);
+        *self.lyrics_pass.borrow_mut() = Some(PassCheck::Verifying { recheck: false });
         drop(check);
         let Some(token) = token else {
             log::info!("the lyrics check didn't pass");
             hub::check_failed();
-            *self.lyrics_pass.borrow_mut() = None;
+            let recheck = matches!(
+                self.lyrics_pass.borrow_mut().take(),
+                Some(PassCheck::Verifying { recheck: true })
+            );
+            if recheck {
+                self.check_lyrics_pass();
+            }
             return;
         };
         self.spawn(hub::verify(token), |app, verified| {
-            *app.lyrics_pass.borrow_mut() = None;
+            let recheck = matches!(
+                app.lyrics_pass.borrow_mut().take(),
+                Some(PassCheck::Verifying { recheck: true })
+            );
             match verified {
                 Some(true) => {
-                    app.refetch_lyrics();
-                    app.keep_next_lyrics();
+                    if recheck {
+                        app.check_lyrics_pass();
+                    }
+                    if hub::has_pass() {
+                        app.refetch_lyrics();
+                        app.keep_next_lyrics();
+                    }
                 }
-                Some(false) => {}
+                Some(false) => {
+                    if recheck {
+                        app.check_lyrics_pass();
+                    }
+                }
                 None => {
                     log::info!("the lyrics hub gave no pass");
                     hub::check_failed();
+                    if recheck {
+                        app.check_lyrics_pass();
+                    }
                 }
             }
         });
     }
 
-    /// Songs looked up without a pass went without the hub's lyrics, so the
-    /// cache is dropped and the song shown looked up again, its lyrics staying
-    /// until the new ones arrive.
+    /// Asks again, now the hub can be asked, for the song shown if its lyrics
+    /// were found without it; they stay until the new ones arrive.
     fn refetch_lyrics(self: &Rc<Self>) {
-        let visible = self.lyrics_visible(&self.ui());
+        let ui = self.ui();
+        let visible = self.lyrics_visible(&ui);
+        let loading = ui.get_lyrics_loading();
         let track = {
             let mut guard = self.state.borrow_mut();
             let state = &mut *guard;
-            let lyrics = &mut state.lyrics;
-            lyrics.cache.clear();
-            let track = state
-                .queue
-                .current()
-                .filter(|t| lyrics.shown_for.as_ref() == Some(&t.id))
-                .cloned();
-            // One in flight started without the pass.
-            if let Some(handle) = track.as_ref().and_then(|t| lyrics.fetching.remove(&t.id)) {
-                handle.abort();
-            }
-            if !visible {
-                lyrics.shown_for = None;
-                return;
-            }
-            track
+            state.lyrics.plan_pass_refetch(
+                state.queue.current(),
+                visible,
+                loading,
+                hub::missed_since,
+            )
         };
         if let Some(track) = track {
             self.fetch_lyrics(track);
         }
     }
 
-    /// Takes out a running check, as sign-in's WebView2 would share its folder.
-    /// It closes as the caller drops it, once the borrow is released.
-    pub(in crate::app) fn stop_lyrics_pass(&self) -> Option<PassCheck> {
+    fn take_running_lyrics_pass(&self) -> Option<PassCheck> {
         self.lyrics_pass
             .borrow_mut()
             .take_if(|pass| matches!(pass, PassCheck::Running { .. }))
+    }
+
+    /// Takes out a running check, as sign-in's WebView2 would share its folder;
+    /// it closes as the caller drops it, and fetches waiting on it go on.
+    pub(in crate::app) fn stop_lyrics_pass(&self) -> Option<PassCheck> {
+        let check = self.take_running_lyrics_pass();
+        if check.is_some() {
+            hub::check_skipped();
+        }
+        check
     }
 }
 
@@ -1142,6 +1704,7 @@ mod tests {
             source,
             tenths,
             wrong: Default::default(),
+            record: None,
         };
         assert_eq!(
             sung_as_picked(&found, pick(None, 15)),
@@ -1237,11 +1800,25 @@ mod tests {
     fn memory_cache_evicts_least_recently_used_past_cache_limit() {
         let mut lyrics = Lyrics::default();
         for i in 0..CACHE_LIMIT {
-            lyrics.cache.set(format!("song-{i}"), (Vec::new(), true));
+            lyrics.cache.set(
+                format!("song-{i}"),
+                Cached {
+                    found: Vec::new(),
+                    whole: true,
+                    record: None,
+                },
+            );
         }
         // Touching song-0 promotes it ahead of song-1.
         assert!(lyrics.cache.get("song-0").is_some());
-        lyrics.cache.set("song-new".into(), (Vec::new(), true));
+        lyrics.cache.set(
+            "song-new".into(),
+            Cached {
+                found: Vec::new(),
+                whole: true,
+                record: None,
+            },
+        );
         assert!(lyrics.has_cached("song-0"));
         assert!(!lyrics.has_cached("song-1"), "oldest untouched entry went");
         assert!(lyrics.has_cached("song-new"));
@@ -1298,5 +1875,630 @@ mod tests {
             &word_synced,
             true
         ));
+    }
+
+    #[test]
+    fn can_search_track_enforces_privacy_boundary() {
+        let song = Track {
+            id: "dQw4w9WgXcQ".into(),
+            ..Track::default()
+        };
+        assert!(can_search_track(&song));
+
+        let video = Track {
+            video: true,
+            ..song.clone()
+        };
+        assert!(can_search_track(&video));
+
+        let local = Track {
+            id: r"C:\Music\track.flac".into(),
+            ..Track::default()
+        };
+        assert!(!can_search_track(&local));
+
+        let bad_id = Track {
+            id: "short".into(),
+            ..Track::default()
+        };
+        assert!(!can_search_track(&bad_id));
+
+        let upload = Track {
+            upload: true,
+            ..song.clone()
+        };
+        assert!(!can_search_track(&upload));
+
+        let episode = Track {
+            episode: Some(Box::default()),
+            ..song
+        };
+        assert!(!can_search_track(&episode));
+    }
+
+    #[test]
+    fn censored_setting_swaps_refills_in_place_without_refetching() {
+        let original_line = "Look what the f**k you did";
+        let donor = api::Lyrics {
+            lines: vec![
+                "Look what the fuck you did".into(),
+                "Never gonna stop it now".into(),
+                "Running through the night again".into(),
+                "Holding on until the end".into(),
+            ],
+            ..api::Lyrics::default()
+        };
+        let censored = api::Lyrics {
+            lines: vec![
+                original_line.into(),
+                "Never gonna stop it now".into(),
+                "Running through the night again".into(),
+                "Holding on until the end".into(),
+            ],
+            starts: vec![1.0, 4.0, 7.0, 10.0],
+            words: vec![
+                vec![
+                    api::lyrics::Word {
+                        byte_start: 0,
+                        byte_end: 14,
+                        start: 1.0,
+                        end: 1.8,
+                    },
+                    api::lyrics::Word {
+                        byte_start: 14,
+                        byte_end: 18,
+                        start: 1.8,
+                        end: 2.2,
+                    },
+                    api::lyrics::Word {
+                        byte_start: 18,
+                        byte_end: 26,
+                        start: 2.2,
+                        end: 3.0,
+                    },
+                ],
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+            ],
+            source: "Source: Better Lyrics".into(),
+            ..api::Lyrics::default()
+        };
+        let filled = Rc::new(censored.uncensored(&[donor]));
+        assert!(filled.filled);
+        assert_eq!(filled.lines[0], "Look what the fuck you did");
+
+        // matching the current filled state reuses the exact Rc with zero cloning
+        let same = apply_censored_setting(Rc::clone(&filled), true);
+        assert!(Rc::ptr_eq(&same, &filled));
+
+        // turning the setting off swaps back to the censored text and keeps word timing
+        let off = apply_censored_setting(Rc::clone(&filled), false);
+        assert!(!off.filled);
+        assert_eq!(off.lines[0], original_line);
+        assert_eq!(off.words[0], censored.words[0]);
+
+        // turning it back on restores the uncensored line from refills with zero refetch
+        let back_on = apply_censored_setting(Rc::clone(&off), true);
+        assert!(back_on.filled);
+        assert_eq!(*back_on, *filled);
+
+        // lyrics without refills are never cloned regardless of the setting
+        let plain = Rc::new(api::Lyrics::plain("Clean line", "Source: YouTube".into()));
+        assert!(Rc::ptr_eq(
+            &apply_censored_setting(Rc::clone(&plain), false),
+            &plain
+        ));
+        assert!(Rc::ptr_eq(
+            &apply_censored_setting(Rc::clone(&plain), true),
+            &plain
+        ));
+    }
+
+    #[test]
+    fn source_pick_preserves_searched_record_and_resets_to_automatic() {
+        let wrong = HashSet::from([Source::YouTube]);
+        let searched = Pick {
+            source: Some(Source::Lrclib),
+            tenths: 4,
+            wrong: wrong.clone(),
+            record: Some("42".into()),
+        };
+
+        // tapping the active source pill leaves the searched record and timing untouched
+        assert_eq!(
+            plan_source_pick(searched.clone(), &[Source::Lrclib], 0, true),
+            SourcePickAction::NoOp
+        );
+
+        // returning to automatic clears the record and triggers a normal refetch
+        assert_eq!(
+            plan_source_pick(searched.clone(), &[Source::Lrclib], -1, true),
+            SourcePickAction::Refetch(Pick {
+                source: None,
+                tenths: 0,
+                wrong: wrong.clone(),
+                record: None,
+            })
+        );
+
+        // even when the searched record failed to load, automatic still resets and refetches
+        assert_eq!(
+            plan_source_pick(searched.clone(), &[], -1, false),
+            SourcePickAction::Refetch(Pick {
+                source: None,
+                tenths: 0,
+                wrong: wrong.clone(),
+                record: None,
+            })
+        );
+
+        // switching from a searched record to another site clears the record and refetches
+        assert_eq!(
+            plan_source_pick(searched, &[Source::KuGou, Source::Lrclib], 0, true),
+            SourcePickAction::Refetch(Pick {
+                source: Some(Source::KuGou),
+                tenths: 0,
+                wrong: wrong.clone(),
+                record: None,
+            })
+        );
+
+        // normal source switches swap locally without refetching and ignore re-taps
+        let normal = Pick {
+            source: Some(Source::KuGou),
+            tenths: -3,
+            wrong: wrong.clone(),
+            record: None,
+        };
+        assert_eq!(
+            plan_source_pick(normal.clone(), &[Source::KuGou, Source::Lrclib], 0, false),
+            SourcePickAction::NoOp
+        );
+        assert_eq!(
+            plan_source_pick(normal.clone(), &[Source::KuGou, Source::Lrclib], 1, false),
+            SourcePickAction::ShowCached(Pick {
+                source: Some(Source::Lrclib),
+                tenths: 0,
+                wrong: wrong.clone(),
+                record: None,
+            })
+        );
+        assert_eq!(
+            plan_source_pick(normal, &[Source::KuGou, Source::Lrclib], -1, false),
+            SourcePickAction::ShowCached(Pick {
+                source: None,
+                tenths: 0,
+                wrong,
+                record: None,
+            })
+        );
+        assert_eq!(
+            plan_source_pick(Pick::default(), &[Source::KuGou], -1, false),
+            SourcePickAction::NoOp
+        );
+        assert_eq!(
+            plan_source_pick(Pick::default(), &[Source::KuGou], 5, false),
+            SourcePickAction::NoOp
+        );
+    }
+
+    #[test]
+    fn ram_cache_matches_record_keys_and_guards_provisional_or_empty_record() {
+        let mut lyrics = Lyrics::default();
+        let timed = Rc::new(api::Lyrics {
+            lines: vec!["Alpha".into()],
+            starts: vec![10.0],
+            ends: vec![12.0],
+            source: "Source: LRCLIB".into(),
+            ..api::Lyrics::default()
+        });
+        lyrics.cache.set(
+            "dQw4w9WgXcQ".into(),
+            Cached {
+                found: vec![Rc::clone(&timed)],
+                whole: true,
+                record: Some((Source::Lrclib, "42".into())),
+            },
+        );
+        // default pick has no record so the record-tagged cache entry does not match
+        assert!(!lyrics.has_cached("dQw4w9WgXcQ"));
+        assert_eq!(lyrics.sung("dQw4w9WgXcQ"), None);
+
+        lyrics.picks.set(
+            "dQw4w9WgXcQ",
+            Pick {
+                source: Some(Source::Lrclib),
+                tenths: 5,
+                wrong: HashSet::new(),
+                record: Some("42".into()),
+            },
+        );
+        assert!(lyrics.has_cached("dQw4w9WgXcQ"));
+        assert_eq!(lyrics.sung("dQw4w9WgXcQ"), Some(Some(vec![10.5..12.5])));
+
+        // switching to a different record id invalidates the RAM match
+        lyrics.picks.set(
+            "dQw4w9WgXcQ",
+            Pick {
+                source: Some(Source::Lrclib),
+                tenths: 0,
+                wrong: HashSet::new(),
+                record: Some("99".into()),
+            },
+        );
+        assert!(!lyrics.has_cached("dQw4w9WgXcQ"));
+
+        let record = (Source::Lrclib, "42".to_owned());
+        let timed_slice = std::slice::from_ref(timed.as_ref());
+        assert!(!should_keep_lyrics(true, None, timed_slice));
+        assert!(should_keep_lyrics(false, None, &[]));
+        assert!(!should_keep_lyrics(false, Some(&record), &[]));
+        assert!(should_keep_lyrics(false, Some(&record), timed_slice));
+    }
+
+    #[test]
+    fn sync_found_populates_search_record_and_picked_source_state() {
+        let song = Track {
+            id: "dQw4w9WgXcQ".into(),
+            ..Track::default()
+        };
+        let lrclib = Rc::new(api::Lyrics::plain("Line", "Source: LRCLIB".into()));
+        let kugou = Rc::new(api::Lyrics::plain("Line", "Source: KuGou".into()));
+        let mut picks = settings::LyricsPicks::default();
+
+        // default pick on a public song enables search with empty picked source
+        let (sync, shown) = sync_found(
+            Some(&song.id),
+            Some(&song),
+            &picks,
+            &[Rc::clone(&kugou), Rc::clone(&lrclib)],
+        );
+        assert_eq!(
+            sync.names,
+            vec![SharedString::from("KuGou"), SharedString::from("LRCLIB")]
+        );
+        assert_eq!(sync.index, -1);
+        assert_eq!(sync.tenths, 0);
+        assert_eq!(sync.offset, 0.0);
+        assert!(sync.can_search);
+        assert!(!sync.has_record);
+        assert_eq!(sync.picked_source, "");
+        assert_eq!(shown, Some(Rc::clone(&kugou)));
+
+        // hand-picked search record surfaces its source name and active record flag
+        picks.set(
+            &song.id,
+            Pick {
+                source: Some(Source::Lrclib),
+                tenths: 4,
+                wrong: HashSet::new(),
+                record: Some("42".into()),
+            },
+        );
+        let (sync, shown) = sync_found(
+            Some(&song.id),
+            Some(&song),
+            &picks,
+            std::slice::from_ref(&lrclib),
+        );
+        assert_eq!(sync.names, vec![SharedString::from("LRCLIB")]);
+        assert_eq!(sync.index, 0);
+        assert_eq!(sync.tenths, 4);
+        assert_eq!(sync.offset, 0.4);
+        assert!(sync.can_search);
+        assert!(sync.has_record);
+        assert_eq!(sync.picked_source, "LRCLIB");
+        assert_eq!(shown, Some(Rc::clone(&lrclib)));
+
+        // unavailable lyrics keep can_search, has_record, and picked_source intact
+        let (sync, shown) = sync_found(Some(&song.id), Some(&song), &picks, &[]);
+        assert!(sync.names.is_empty());
+        assert_eq!(sync.index, -1);
+        assert!(sync.can_search);
+        assert!(sync.has_record);
+        assert_eq!(sync.picked_source, "LRCLIB");
+        assert_eq!(shown, None);
+
+        // missing picked source zeroes offset while keeping the picked source label
+        picks.set(
+            &song.id,
+            Pick {
+                source: Some(Source::NetEase),
+                tenths: 6,
+                wrong: HashSet::new(),
+                record: None,
+            },
+        );
+        let (sync, shown) = sync_found(
+            Some(&song.id),
+            Some(&song),
+            &picks,
+            std::slice::from_ref(&kugou),
+        );
+        assert_eq!(sync.index, -1);
+        assert_eq!(sync.tenths, 0);
+        assert_eq!(sync.offset, 0.0);
+        assert!(sync.can_search);
+        assert!(!sync.has_record);
+        assert_eq!(sync.picked_source, "NetEase Cloud Music");
+        assert_eq!(shown, Some(Rc::clone(&kugou)));
+
+        // provisional lyrics whose shown_for cleared still resolve against the current song
+        picks.set(
+            &song.id,
+            Pick {
+                source: Some(Source::Captions),
+                tenths: 0,
+                wrong: HashSet::new(),
+                record: None,
+            },
+        );
+        let captions = Rc::new(api::Lyrics::plain(
+            "Line",
+            "Source: YouTube captions".into(),
+        ));
+        let (sync, shown) = sync_found(
+            None,
+            Some(&song),
+            &picks,
+            &[Rc::clone(&kugou), Rc::clone(&captions)],
+        );
+        assert!(sync.can_search);
+        assert!(!sync.has_record);
+        assert_eq!(sync.picked_source, "YouTube captions");
+        assert_eq!(sync.index, 1);
+        assert_eq!(shown, Some(captions));
+
+        // error or idle messages (no shown_for and no found lyrics) clear every pill flag
+        let (sync, shown) = sync_found(None, Some(&song), &picks, &[]);
+        assert!(!sync.can_search);
+        assert!(!sync.has_record);
+        assert_eq!(sync.picked_source, "");
+        assert_eq!(shown, None);
+
+        // mismatched shown_for never enables search for another playing song
+        let (sync, _) = sync_found(Some("other123456"), Some(&song), &picks, &[]);
+        assert!(!sync.can_search);
+
+        // local files, private uploads, and episodes never allow manual search
+        let local = Track {
+            id: r"C:\Music\track.flac".into(),
+            ..Track::default()
+        };
+        let (sync, _) = sync_found(Some(&local.id), Some(&local), &picks, &[]);
+        assert!(!sync.can_search);
+        assert!(!sync.has_record);
+        assert_eq!(sync.picked_source, "");
+
+        let upload = Track {
+            upload: true,
+            ..song.clone()
+        };
+        let (sync, _) = sync_found(
+            Some(&upload.id),
+            Some(&upload),
+            &picks,
+            std::slice::from_ref(&kugou),
+        );
+        assert!(!sync.can_search);
+
+        let episode = Track {
+            episode: Some(Box::default()),
+            ..song
+        };
+        let (sync, _) = sync_found(Some(&episode.id), Some(&episode), &picks, &[]);
+        assert!(!sync.can_search);
+    }
+
+    #[tokio::test]
+    async fn take_matching_fetch_rejects_removed_or_mismatched_generations() {
+        let mut lyrics = Lyrics::default();
+        let handle = tokio::spawn(std::future::pending::<()>()).abort_handle();
+        lyrics
+            .fetching
+            .insert("song1".into(), (7, Instant::now(), handle));
+
+        // wrong generation leaves the active entry untouched
+        assert!(!lyrics.take_matching_fetch("song1", 6));
+        assert!(lyrics.is_fetching("song1"));
+
+        // matching generation removes and accepts the callback once
+        assert!(lyrics.take_matching_fetch("song1", 7));
+        assert!(!lyrics.is_fetching("song1"));
+
+        // cancelled or already-removed entry is always rejected
+        assert!(!lyrics.take_matching_fetch("song1", 7));
+        assert!(!lyrics.take_matching_fetch("missing", 1));
+    }
+
+    #[tokio::test]
+    async fn pass_refetch_preserves_whole_cache_and_in_flight_fetches_that_did_not_miss() {
+        let song = Track {
+            id: "dQw4w9WgXcQ".into(),
+            ..Track::default()
+        };
+        let whole_entry = Cached {
+            found: vec![Rc::new(api::Lyrics::plain(
+                "Line",
+                "Source: YouTube".into(),
+            ))],
+            whole: true,
+            record: None,
+        };
+        let partial_entry = Cached {
+            found: whole_entry.found.clone(),
+            whole: false,
+            record: None,
+        };
+
+        // in-flight fetch that caught the new pass is neither aborted nor restarted
+        let mut lyrics = Lyrics::default();
+        lyrics.cache.set("other123456".into(), whole_entry.clone());
+        lyrics
+            .cache
+            .set("partial1234".into(), partial_entry.clone());
+        lyrics.shown_for = Some(song.id.clone());
+        let handle = tokio::spawn(std::future::pending::<()>()).abort_handle();
+        lyrics
+            .fetching
+            .insert(song.id.clone(), (1, Instant::now(), handle));
+        assert_eq!(
+            lyrics.plan_pass_refetch(Some(&song), true, true, |_| false),
+            None
+        );
+        assert!(lyrics.is_fetching(&song.id));
+        assert!(lyrics.has_cached("other123456"));
+        assert!(!lyrics.has_cached("partial1234"));
+
+        // in-flight fetch that timed out waiting on the pass gets aborted and restarted
+        assert_eq!(
+            lyrics
+                .plan_pass_refetch(Some(&song), true, true, |_| true)
+                .map(|t| t.id),
+            Some(song.id.clone())
+        );
+        assert!(!lyrics.is_fetching(&song.id));
+
+        // already-whole visible song needs no refetch when the pass callback runs
+        let mut whole_lyrics = Lyrics {
+            shown_for: Some(song.id.clone()),
+            ..Lyrics::default()
+        };
+        whole_lyrics.cache.set(song.id.clone(), whole_entry.clone());
+        assert_eq!(
+            whole_lyrics.plan_pass_refetch(Some(&song), true, false, |_| true),
+            None
+        );
+        assert!(whole_lyrics.has_cached(&song.id));
+
+        // provisional song (shown_for cleared) or partial cache entry refetches when visible
+        let mut provisional = Lyrics::default();
+        assert_eq!(
+            provisional
+                .plan_pass_refetch(Some(&song), true, false, |_| false)
+                .map(|t| t.id),
+            Some(song.id.clone())
+        );
+        assert_eq!(provisional.shown_for.as_deref(), Some(song.id.as_str()));
+
+        let mut partial = Lyrics {
+            shown_for: Some(song.id.clone()),
+            ..Lyrics::default()
+        };
+        partial.cache.set(song.id.clone(), partial_entry);
+        assert_eq!(
+            partial
+                .plan_pass_refetch(Some(&song), true, false, |_| false)
+                .map(|t| t.id),
+            Some(song.id.clone())
+        );
+        assert!(!partial.has_cached(&song.id));
+    }
+
+    #[test]
+    fn lyric_timer_wait_scales_by_speed_and_gates_on_active_playback() {
+        // stopped, paused, or buffering playback never arms the beat timer
+        assert_eq!(lyric_timer_wait(Some(10.125), 10.0, 1.0, false), None);
+        assert_eq!(lyric_timer_wait(None, 10.0, 1.0, true), None);
+        assert_eq!(lyric_timer_wait(Some(10.0), 10.0, 1.0, true), None);
+        assert_eq!(lyric_timer_wait(Some(10.125), 10.0, 0.0, true), None);
+        assert_eq!(lyric_timer_wait(Some(10.125), 10.0, f64::NAN, true), None);
+
+        // Cast 1x and faster local speeds scale wall-clock wait inside one 250 ms tick window
+        assert_eq!(
+            lyric_timer_wait(Some(10.125), 10.0, 1.0, true),
+            Some(Duration::from_millis(125))
+        );
+        assert_eq!(
+            lyric_timer_wait(Some(10.25), 10.0, 2.0, true),
+            Some(Duration::from_millis(125))
+        );
+        assert_eq!(lyric_timer_wait(Some(10.375), 10.0, 1.0, true), None);
+        assert_eq!(
+            lyric_timer_wait(Some(10.375), 10.0, 2.0, true),
+            Some(Duration::from_micros(187_500))
+        );
+
+        // tiny positive waits clamp to MIN_LYRIC_WAIT so clock jitter cannot busy-spin
+        assert_eq!(
+            lyric_timer_wait(Some(10.002), 10.0, 1.0, true),
+            Some(MIN_LYRIC_WAIT)
+        );
+    }
+
+    #[tokio::test]
+    async fn restore_picks_aborts_live_fetches_and_preserves_download_queue() {
+        let mut lyrics = Lyrics {
+            fetch_gen: 9,
+            ..Lyrics::default()
+        };
+        lyrics.picks.set(
+            "old12345678",
+            Pick {
+                source: Some(Source::KuGou),
+                tenths: 3,
+                wrong: HashSet::new(),
+                record: None,
+            },
+        );
+        lyrics.cache.set(
+            "cached12345".into(),
+            Cached {
+                found: vec![Rc::new(api::Lyrics::plain(
+                    "Line",
+                    "Source: YouTube".into(),
+                ))],
+                whole: true,
+                record: None,
+            },
+        );
+        let fetch1 = tokio::spawn(std::future::pending::<()>());
+        let fetch2 = tokio::spawn(std::future::pending::<()>());
+        lyrics
+            .fetching
+            .insert("song1".into(), (8, Instant::now(), fetch1.abort_handle()));
+        lyrics
+            .fetching
+            .insert("song2".into(), (9, Instant::now(), fetch2.abort_handle()));
+        lyrics.keep_queue.push_back(Track {
+            id: "queued12345".into(),
+            ..Track::default()
+        });
+        let keep_task = tokio::spawn(std::future::pending::<()>());
+        lyrics.keeping = Some(("keep1234567".into(), keep_task.abort_handle()));
+
+        let mut restored = settings::LyricsPicks::default();
+        restored.set(
+            "new12345678",
+            Pick {
+                source: Some(Source::Lrclib),
+                tenths: -2,
+                wrong: HashSet::new(),
+                record: Some("77".into()),
+            },
+        );
+        lyrics.restore_picks(restored);
+        tokio::task::yield_now().await;
+
+        assert!(lyrics.fetching.is_empty());
+        assert!(fetch1.await.unwrap_err().is_cancelled());
+        assert!(fetch2.await.unwrap_err().is_cancelled());
+        assert!(lyrics.cache.is_empty());
+        assert_eq!(lyrics.picks.get("old12345678"), Pick::default());
+        assert_eq!(lyrics.picks.get("new12345678").source, Some(Source::Lrclib));
+        assert_eq!(
+            lyrics.picks.get("new12345678").record.as_deref(),
+            Some("77")
+        );
+        assert_eq!(lyrics.fetch_gen, 9);
+        assert_eq!(lyrics.keep_queue.len(), 1);
+        assert_eq!(lyrics.keep_queue[0].id, "queued12345");
+        assert_eq!(
+            lyrics.keeping.as_ref().map(|(id, _)| id.as_str()),
+            Some("keep1234567")
+        );
+        assert!(!keep_task.is_finished());
+        keep_task.abort();
     }
 }

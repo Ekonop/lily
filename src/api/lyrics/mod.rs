@@ -1,20 +1,23 @@
 //! YouTube's lyrics, or another site's better ones that agree with them:
 //! word timing first, then timed lines, as the iOS app picks them.
 
+pub(crate) mod captions;
 mod formats;
 pub mod hub;
 pub(crate) mod matching;
+pub mod search;
 mod sites;
 pub mod translate;
+mod uncensor;
 mod youtube;
 
 use std::{
     borrow::Borrow,
     cell::Cell,
-    collections::HashSet,
+    collections::{BTreeMap, HashSet},
     ops::{Range, RangeInclusive},
     pin::Pin,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use serde::{Deserialize, Serialize};
@@ -58,6 +61,13 @@ pub struct Lyrics {
     pub background_words: Vec<Vec<Word>>,
     /// Where they come from, such as "Source: Musixmatch".
     pub source: String,
+    /// The other form of each line with a censored word, so the setting can
+    /// flip them without a refetch.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub refills: BTreeMap<usize, String>,
+    /// Whether `lines` hold the filled-in forms.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub filled: bool,
 }
 
 // Compact byte slice into a line's text with f32 start/end seconds (zero heap allocs).
@@ -97,6 +107,8 @@ struct LyricsWire {
     background: Vec<String>,
     background_words: Vec<Vec<WordWire>>,
     source: String,
+    refills: BTreeMap<usize, String>,
+    filled: bool,
 }
 
 // Decodes compact byte-slice and legacy cached JSON words, clearing all-empty tables.
@@ -177,6 +189,8 @@ impl From<LyricsWire> for Lyrics {
             background: wire.background,
             background_words,
             source: wire.source,
+            refills: wire.refills,
+            filled: wire.filled,
         }
     }
 }
@@ -257,6 +271,10 @@ impl Lyrics {
         let words = self.words.iter().chain(&self.background_words);
         self.lines.len() <= formats::MAX_LINES
             && words.map(Vec::len).sum::<usize>() <= formats::MAX_WORDS
+            && self
+                .refills
+                .iter()
+                .all(|(&i, alt)| i < self.lines.len() && alt.len() <= usize::from(u16::MAX))
     }
 
     /// Line `i`'s background vocals' words, sung in time with its own.
@@ -476,16 +494,20 @@ pub enum Source {
     QqMusic,
     KuGou,
     Lrclib,
+    NetEase,
+    Captions,
 }
 
 impl Source {
-    const SITES: [Self; 6] = [
+    const SITES: [Self; 8] = [
         Self::BetterLyrics,
         Self::SpicyLyrics,
         Self::LrcRed,
         Self::QqMusic,
         Self::KuGou,
         Self::Lrclib,
+        Self::NetEase,
+        Self::Captions,
     ];
 
     /// By the label the sites' lyrics are given; `None` for a local file's own.
@@ -511,6 +533,8 @@ impl Source {
             Self::QqMusic => "Source: QQ Music",
             Self::KuGou => "Source: KuGou",
             Self::Lrclib => "Source: LRCLIB",
+            Self::NetEase => "Source: NetEase Cloud Music",
+            Self::Captions => "Source: YouTube captions",
         }
     }
 
@@ -594,6 +618,13 @@ pub struct Found {
     /// No source that could change the choice went unasked, as the hub
     /// answered.
     pub whole: bool,
+    /// Fetched while a lyrics host was on hold or the hub pass was renewing,
+    /// so it isn't kept.
+    pub provisional: bool,
+}
+
+fn source_held_since(host: &str, start: Instant) -> bool {
+    crate::http::held_since(host, start) || (host == hub::HOST && hub::missed_since(start))
 }
 
 #[cfg(test)]
@@ -602,19 +633,26 @@ async fn find_excluding(
     own: impl Future<Output = super::Result<Option<Lyrics>>>,
     excluding: &HashSet<Source>,
 ) -> super::Result<Found> {
-    find_with_existing(track, own, Vec::new(), excluding).await
+    find_with_existing(track, own, || async { Some(None) }, Vec::new(), excluding).await
 }
 
-/// Finds lyrics while skipping `excluding` and reusing any already-fetched `existing` providers.
-pub(super) async fn find_with_existing(
-    track: &Track,
-    own: impl Future<Output = super::Result<Option<Lyrics>>>,
+struct Existing {
+    own: Option<Lyrics>,
+    apple: Vec<Lyrics>,
+    others: Vec<Lyrics>,
+    captions: Option<Lyrics>,
+}
+
+fn split_existing(
     existing: Vec<Lyrics>,
     excluding: &HashSet<Source>,
-) -> super::Result<Found> {
-    let mut existing_own = None;
-    let mut existing_apple = Vec::new();
-    let mut existing_others = Vec::new();
+) -> (Existing, HashSet<Source>) {
+    let mut out = Existing {
+        own: None,
+        apple: Vec::new(),
+        others: Vec::new(),
+        captions: None,
+    };
     let mut skip = excluding.clone();
     for item in existing {
         let Some(source) = Source::of(&item) else {
@@ -626,54 +664,162 @@ pub(super) async fn find_with_existing(
         skip.insert(source);
         match source {
             Source::YouTube => {
-                if existing_own.is_none() {
-                    existing_own = Some(item);
+                if out.own.is_none() {
+                    out.own = Some(item);
                 }
             }
             Source::BetterLyrics | Source::SpicyLyrics | Source::LrcRed => {
-                existing_apple.push(item);
+                out.apple.push(item);
             }
-            Source::QqMusic | Source::KuGou | Source::Lrclib => {
-                existing_others.push(item);
+            Source::QqMusic | Source::KuGou | Source::Lrclib | Source::NetEase => {
+                out.others.push(item);
+            }
+            Source::Captions => {
+                if out.captions.is_none() {
+                    out.captions = Some(item);
+                }
             }
         }
     }
+    (out, skip)
+}
 
-    // A music video's timing is its own, which other sites' songs needn't share.
+struct Sites<OFut, K, L, R, N, H> {
+    other: OFut,
+    kugou: K,
+    lrclib: L,
+    lrc_red: R,
+    netease: N,
+    held_since: H,
+}
+
+async fn ask_if<F, Fut>(wanted: bool, ask: F) -> Option<Option<Lyrics>>
+where
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = Option<Option<Lyrics>>>,
+{
+    if wanted { ask().await } else { Some(None) }
+}
+
+/// `None` when the captions request failed, so the answer isn't kept as whole.
+async fn resolve_captions<CFut>(
+    excluding: &HashSet<Source>,
+    existing: Option<Lyrics>,
+    captions: impl FnOnce() -> CFut,
+) -> Option<Option<Lyrics>>
+where
+    CFut: Future<Output = Option<Option<Lyrics>>>,
+{
+    if excluding.contains(&Source::Captions) {
+        return Some(None);
+    }
+    match existing.filter(Lyrics::within_limits) {
+        Some(cached) => Some(Some(cached)),
+        None => captions()
+            .await
+            .map(|found| found.filter(Lyrics::within_limits)),
+    }
+}
+
+/// Finds lyrics while skipping `excluding` and reusing already-fetched `existing` ones.
+pub(super) async fn find_with_existing<CFut>(
+    track: &Track,
+    own: impl Future<Output = super::Result<Option<Lyrics>>>,
+    captions: impl FnOnce() -> CFut,
+    existing: Vec<Lyrics>,
+    excluding: &HashSet<Source>,
+) -> super::Result<Found>
+where
+    CFut: Future<Output = Option<Option<Lyrics>>>,
+{
+    let (existing, skip) = split_existing(existing, excluding);
+    // a music video's timing is its own, so only YouTube and its captions fit
     if track.video {
-        let youtube = match existing_own {
+        let youtube = match existing.own {
             Some(cached) => Some(cached),
             None => own.await?,
         };
         let own = (!excluding.contains(&Source::YouTube))
             .then_some(youtube)
             .flatten();
+        let chosen = match own {
+            Some(lyrics) => Some(Some(lyrics)),
+            None => resolve_captions(excluding, existing.captions, captions).await,
+        };
+        // A failed captions request isn't kept, so a later play asks again.
         return Ok(Found {
-            lyrics: Vec::from_iter(own),
-            whole: excluding.is_empty(),
+            whole: excluding.is_empty() && chosen.is_some(),
+            provisional: chosen.is_none(),
+            lyrics: Vec::from_iter(chosen.flatten()),
         });
     }
+    let sites = Sites {
+        other: other_sites(track, &skip),
+        kugou: || within(Duration::from_secs(4), sites::kugou(track)),
+        lrclib: || within(Duration::from_secs(7), sites::lrclib(track)),
+        lrc_red: || within(LRC_RED_WITHIN, sites::lrc_red(track)),
+        netease: || within(Duration::from_secs(4), sites::netease(track)),
+        held_since: source_held_since,
+    };
+    find_song(own, captions, existing, &skip, excluding, sites).await
+}
+
+async fn find_song<CFut, OFut, K, KFut, L, LFut, R, RFut, N, NFut, H>(
+    own: impl Future<Output = super::Result<Option<Lyrics>>>,
+    captions: impl FnOnce() -> CFut,
+    existing: Existing,
+    skip: &HashSet<Source>,
+    excluding: &HashSet<Source>,
+    sites: Sites<OFut, K, L, R, N, H>,
+) -> super::Result<Found>
+where
+    CFut: Future<Output = Option<Option<Lyrics>>>,
+    OFut: Future<Output = (hub::Found, Option<Option<Lyrics>>)>,
+    K: FnOnce() -> KFut,
+    KFut: Future<Output = Option<Option<Lyrics>>>,
+    L: FnOnce() -> LFut,
+    LFut: Future<Output = Option<Option<Lyrics>>>,
+    R: FnOnce() -> RFut,
+    RFut: Future<Output = Option<Option<Lyrics>>>,
+    N: FnOnce() -> NFut,
+    NFut: Future<Output = Option<Option<Lyrics>>>,
+    H: Fn(&'static str, Instant) -> bool,
+{
+    let fetch_start = Instant::now();
+    let Existing {
+        own: existing_own,
+        apple: existing_apple,
+        others: existing_others,
+        captions: existing_captions,
+    } = existing;
+    let Sites {
+        other,
+        kugou,
+        lrclib,
+        lrc_red,
+        netease,
+        held_since,
+    } = sites;
     let own_fut = async {
         match existing_own {
             Some(cached) => Ok(Some(cached)),
             None => own.await,
         }
     };
-    let sites = async { Ok::<_, String>(other_sites(track, &skip).await) };
-    // Asked even when reported wrong so a dead network still fails, then ignored.
-    let (youtube, (found, early_lrc_red)) = tokio::try_join!(own_fut, sites)?;
+    let other_fut = async { Ok::<_, String>(other.await) };
+    // YouTube runs even when reported wrong so offline errors still surface
+    let (youtube, (found, early_lrc_red)) = tokio::try_join!(own_fut, other_fut)?;
     let own = (!excluding.contains(&Source::YouTube))
         .then_some(youtube)
         .flatten();
     let reference = own.as_ref().map(matching::Reference::new);
     let agree = |lyrics: &Lyrics| checked(lyrics, reference.as_ref());
-    // The hub stopped on the first word timing, so the sites below it stand
-    // unheard unless it agrees.
+    // the hub stopped on word timing, so later sites stay unheard unless it agrees
     let settled = !found.settled
         || (found.apple.iter().chain(&found.others))
             .find(|l| l.is_word_synced())
             .is_some_and(agree);
-    let whole = found.answered && settled && early_lrc_red.is_some();
+    let early_lrc_red_missed = early_lrc_red.is_none();
     let apple = existing_apple
         .into_iter()
         .chain(found.apple)
@@ -685,40 +831,54 @@ pub(super) async fn find_with_existing(
         .filter(agree)
         .collect();
     let mut agreed = apple.iter().chain(&others);
-    // KuGou is slow and often has another version, so it's asked only for word
-    // timing the rest lack, where YouTube's lyrics can vouch for it.
-    let wants_words = own.is_some() && !agreed.clone().any(Lyrics::is_word_synced);
-    // LRCLIB only for timing YouTube's lyrics lack, unless the hub asked it.
-    let wants_lines = !own.as_ref().is_some_and(Lyrics::is_synced)
-        && !found.asked_lrclib
-        && !agreed.any(Lyrics::is_synced);
-    // The hub may have stopped on disagreeing word timing before lrc.red answered.
+    let has_synced =
+        own.as_ref().is_some_and(Lyrics::is_synced) || agreed.clone().any(Lyrics::is_synced);
+    // KuGou only runs for missing word timing when YouTube can vouch for it
+    let wants_words = own.is_some() && !agreed.any(Lyrics::is_word_synced);
+    // LRCLIB and NetEase only fill in missing line timing
+    let wants_lines = !has_synced && !found.asked_lrclib;
+    // lrc.red runs in wave 2 if the hub stopped early on disagreeing word timing
     let wants_lrc_red = wants_words && !found.asked_lrc_red;
-    let (kugou, lrclib, lrc_red) = tokio::join!(
-        within(
-            wants_words && !skip.contains(&Source::KuGou),
-            Duration::from_secs(4),
-            sites::kugou(track),
-        ),
-        within(
-            wants_lines && !skip.contains(&Source::Lrclib),
-            Duration::from_secs(7),
-            sites::lrclib(track),
-        ),
-        within(
-            wants_lrc_red && !skip.contains(&Source::LrcRed),
-            LRC_RED_WITHIN,
-            sites::lrc_red(track),
-        ),
+    let (kugou, lrclib, lrc_red, netease) = tokio::join!(
+        ask_if(wants_words && !skip.contains(&Source::KuGou), kugou),
+        ask_if(wants_lines && !skip.contains(&Source::Lrclib), lrclib),
+        ask_if(wants_lrc_red && !skip.contains(&Source::LrcRed), lrc_red),
+        ask_if(!has_synced && !skip.contains(&Source::NetEase), netease),
     );
-    let whole =
-        whole && excluding.is_empty() && kugou.is_some() && lrclib.is_some() && lrc_red.is_some();
-    let (kugou, lrclib) = (kugou.flatten(), lrclib.flatten());
-    others.extend([kugou, lrclib].into_iter().flatten().filter(agree));
+    let all_asked_ok = found.answered
+        && settled
+        && !early_lrc_red_missed
+        && kugou.is_some()
+        && lrclib.is_some()
+        && lrc_red.is_some()
+        && netease.is_some();
+    let mut whole = all_asked_ok && excluding.is_empty();
+    let mut provisional = !all_asked_ok
+        && ((!found.answered && held_since(hub::HOST, fetch_start))
+            || ((early_lrc_red_missed || lrc_red.is_none())
+                && held_since(sites::LRC_RED_HOST, fetch_start))
+            || (kugou.is_none()
+                && (held_since(sites::KUGOU_SEARCH_HOST, fetch_start)
+                    || held_since(sites::KUGOU_LYRIC_HOST, fetch_start)))
+            || (lrclib.is_none() && held_since(sites::LRCLIB_HOST, fetch_start))
+            || (netease.is_none() && held_since(sites::NETEASE_HOST, fetch_start)));
+    let (kugou, lrclib, netease) = (kugou.flatten(), lrclib.flatten(), netease.flatten());
+    others.extend([kugou, lrclib, netease].into_iter().flatten().filter(agree));
     apple.extend(lrc_red.flatten().filter(agree));
+    let mut lyrics = chosen(own, apple, others);
+    uncensor::uncensor_all(&mut lyrics);
+    // Captions only step in once the lyrics sites came up empty; a failed
+    // request leaves nothing to keep, so a later play asks again.
+    if lyrics.is_empty() {
+        let cap = resolve_captions(excluding, existing_captions, captions).await;
+        whole &= cap.is_some();
+        provisional |= cap.is_none();
+        lyrics.extend(cap.flatten());
+    }
     Ok(Found {
-        lyrics: chosen(own, apple, others),
+        lyrics,
         whole,
+        provisional,
     })
 }
 
@@ -738,7 +898,7 @@ async fn other_sites(
         excluding,
         HEDGE_AFTER,
         || hub::lyrics(track, excluding),
-        || within(true, LRC_RED_WITHIN, sites::lrc_red(track)),
+        || within(LRC_RED_WITHIN, sites::lrc_red(track)),
     )
     .await
 }
@@ -832,16 +992,12 @@ fn asks_lrc_red_now(found: &mut hub::Found, track: &Track) -> bool {
     !found.asked_lrc_red && !found.apple.iter().any(Lyrics::is_word_synced)
 }
 
-/// `fetch`'s answer, nothing unless `wanted`; `None` for a timeout, or for
-/// nothing found past a failed request (held included).
+/// `fetch`'s answer; `None` for a timeout, or for nothing found past a failed
+/// request (held included).
 async fn within<T>(
-    wanted: bool,
     deadline: Duration,
     fetch: impl Future<Output = Option<T>>,
 ) -> Option<Option<T>> {
-    if !wanted {
-        return Some(None);
-    }
     let fetch = sites::FAILED.scope(Cell::new(false), async {
         let found = fetch.await;
         (found, sites::FAILED.with(Cell::get))
@@ -1095,23 +1251,21 @@ mod tests {
     #[tokio::test]
     async fn a_site_timed_out_or_failing_goes_unanswered() {
         let soon = Duration::from_millis(1);
-        let unwanted = within(false, soon, async { Some(1) }).await;
-        assert_eq!(unwanted, Some(None));
-        let found = within(true, soon, async { Some(1) }).await;
+        let found = within(soon, async { Some(1) }).await;
         assert_eq!(found, Some(Some(1)));
-        let miss = within(true, soon, async { None::<u8> }).await;
+        let miss = within(soon, async { None::<u8> }).await;
         assert_eq!(miss, Some(None), "a miss is an answer");
-        let slow = within(true, soon, std::future::pending::<Option<u8>>()).await;
+        let slow = within(soon, std::future::pending::<Option<u8>>()).await;
         assert_eq!(slow, None);
         let fail = |found| async move {
             sites::FAILED.with(|failed| failed.set(true));
             found
         };
-        assert_eq!(within(true, soon, fail(None::<u8>)).await, None);
-        assert_eq!(within(true, soon, fail(Some(1))).await, Some(Some(1)));
+        assert_eq!(within(soon, fail(None::<u8>)).await, None);
+        assert_eq!(within(soon, fail(Some(1))).await, Some(Some(1)));
         let both = tokio::join!(
-            within(true, soon, fail(None::<u8>)),
-            within(true, soon, async { None::<u8> })
+            within(soon, fail(None::<u8>)),
+            within(soon, async { None::<u8> })
         );
         assert_eq!(both, (None, Some(None)), "each site's failures its own");
     }
@@ -1670,7 +1824,7 @@ mod tests {
         };
         assert_eq!(with_known_duration(kept, Some(185.0)).duration, Some(210));
 
-        // Video with existing YouTube lyrics skips calling `own` completely.
+        // video with existing YouTube lyrics skips calling own and captions completely
         let video = Track {
             video: true,
             ..bare
@@ -1679,6 +1833,7 @@ mod tests {
         let found = find_with_existing(
             &video,
             async { panic!("existing YouTube lyrics should skip own fetch") },
+            || async { panic!("existing YouTube lyrics should skip captions fetch") },
             vec![cached.clone()],
             &HashSet::new(),
         )
@@ -1686,5 +1841,620 @@ mod tests {
         .unwrap();
         assert_eq!(found.lyrics, [cached]);
         assert!(found.whole);
+        assert!(!found.provisional);
+    }
+
+    #[test]
+    fn netease_and_captions_sources_and_refills_limits_and_json() {
+        assert_eq!(
+            Source::of(&lyrics(&[], false, "Source: NetEase Cloud Music")),
+            Some(Source::NetEase)
+        );
+        assert_eq!(
+            Source::of(&lyrics(&[], false, "Source: YouTube captions")),
+            Some(Source::Captions)
+        );
+        assert_eq!(Source::NetEase.name(), "NetEase Cloud Music");
+        assert_eq!(Source::Captions.name(), "YouTube captions");
+        assert_eq!(
+            serde_json::to_string(&Source::NetEase).unwrap(),
+            r#""netease""#
+        );
+        assert_eq!(
+            serde_json::from_str::<Source>(r#""netease""#).unwrap(),
+            Source::NetEase
+        );
+        assert_eq!(
+            serde_json::to_string(&Source::Captions).unwrap(),
+            r#""captions""#
+        );
+        assert_eq!(
+            serde_json::from_str::<Source>(r#""captions""#).unwrap(),
+            Source::Captions
+        );
+
+        // default lyrics omit refills and filled from serialised json
+        let plain = lyrics(&[], false, "Source: YouTube");
+        let plain_json = serde_json::to_string(&plain).unwrap();
+        assert!(!plain_json.contains("refills"));
+        assert!(!plain_json.contains("filled"));
+
+        let filled = Lyrics {
+            refills: BTreeMap::from([(0, "A**ha".into())]),
+            filled: true,
+            ..plain.clone()
+        };
+        let filled_json = serde_json::to_string(&filled).unwrap();
+        assert!(filled_json.contains(r#""refills":{"0":"A**ha"}"#));
+        assert!(filled_json.contains(r#""filled":true"#));
+        assert_eq!(
+            serde_json::from_str::<Lyrics>(&filled_json).unwrap(),
+            filled
+        );
+
+        // refills must point at real lines and stay within u16::MAX bytes per line
+        let max_alt = "a".repeat(usize::from(u16::MAX));
+        let ok = Lyrics {
+            refills: BTreeMap::from([(0, max_alt), (1, "ok".into())]),
+            ..plain.clone()
+        };
+        assert!(ok.within_limits());
+
+        let out_of_range = Lyrics {
+            refills: BTreeMap::from([(2, "nope".into())]),
+            ..plain.clone()
+        };
+        assert!(!out_of_range.within_limits());
+
+        let empty_lines_with_refill = Lyrics {
+            refills: BTreeMap::from([(0, "nope".into())]),
+            ..Lyrics::default()
+        };
+        assert!(!empty_lines_with_refill.within_limits());
+
+        let too_long = Lyrics {
+            refills: BTreeMap::from([(0, "a".repeat(usize::from(u16::MAX) + 1))]),
+            ..plain
+        };
+        assert!(!too_long.within_limits());
+    }
+
+    fn hub_answered(apple: Vec<Lyrics>, others: Vec<Lyrics>) -> hub::Found {
+        hub::Found {
+            apple,
+            others,
+            answered: true,
+            ..hub::Found::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn wave_two_asks_netease_only_when_unsynced_and_not_skipped() {
+        let plain_own = lyrics(&[], false, "Source: YouTube");
+        let synced_own = lyrics(&[1.0, 3.0], false, "Source: YouTube");
+        let netease_synced = lyrics(&[1.1, 3.1], false, sites::NETEASE);
+        let netease_wrong_song = Lyrics {
+            lines: vec!["Gamma".into(), "Delta".into()],
+            ..netease_synced.clone()
+        };
+        let none = HashSet::new();
+
+        // plain YouTube lyrics with no synced wave-1 hits asks NetEase and picks it
+        let (existing, skip) = split_existing(Vec::new(), &none);
+        let ne = netease_synced.clone();
+        let found = find_song(
+            async { Ok(Some(plain_own.clone())) },
+            || async { panic!("captions should not run when lyrics were found") },
+            existing,
+            &skip,
+            &none,
+            Sites {
+                other: async { (hub_answered(Vec::new(), Vec::new()), Some(None)) },
+                kugou: || async { Some(None) },
+                lrclib: || async { Some(None) },
+                lrc_red: || async { Some(None) },
+                netease: || async move { Some(Some(ne)) },
+                held_since: |_, _| false,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(found.lyrics, [netease_synced.clone(), plain_own.clone()]);
+        assert!(found.whole);
+        assert!(!found.provisional);
+
+        // synced YouTube lyrics skip NetEase completely
+        let (existing, skip) = split_existing(Vec::new(), &none);
+        let found = find_song(
+            async { Ok(Some(synced_own.clone())) },
+            || async { panic!("captions should not run") },
+            existing,
+            &skip,
+            &none,
+            Sites {
+                other: async { (hub_answered(Vec::new(), Vec::new()), Some(None)) },
+                kugou: || async { Some(None) },
+                lrclib: || async { panic!("lrclib should not run when synced") },
+                lrc_red: || async { Some(None) },
+                netease: || async { panic!("netease should not run when synced") },
+                held_since: |_, _| false,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(found.lyrics, [synced_own]);
+        assert!(found.whole);
+
+        // excluded NetEase is never queried and marks the result partial
+        let excl = HashSet::from([Source::NetEase]);
+        let (existing, skip) = split_existing(Vec::new(), &excl);
+        let found = find_song(
+            async { Ok(Some(plain_own.clone())) },
+            || async { panic!("captions should not run") },
+            existing,
+            &skip,
+            &excl,
+            Sites {
+                other: async { (hub_answered(Vec::new(), Vec::new()), Some(None)) },
+                kugou: || async { Some(None) },
+                lrclib: || async { Some(None) },
+                lrc_red: || async { Some(None) },
+                netease: || async { panic!("excluded netease should not run") },
+                held_since: |_, _| false,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(found.lyrics, std::slice::from_ref(&plain_own));
+        assert!(!found.whole);
+
+        // cached NetEase in existing skips refetching and feeds into the choice
+        let (existing, skip) = split_existing(vec![netease_synced.clone()], &none);
+        let found = find_song(
+            async { Ok(Some(plain_own.clone())) },
+            || async { panic!("captions should not run") },
+            existing,
+            &skip,
+            &none,
+            Sites {
+                other: async { (hub_answered(Vec::new(), Vec::new()), Some(None)) },
+                kugou: || async { Some(None) },
+                lrclib: || async { panic!("lrclib should not run when cached netease is synced") },
+                lrc_red: || async { Some(None) },
+                netease: || async { panic!("cached netease should not run again") },
+                held_since: |_, _| false,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(found.lyrics, [netease_synced, plain_own.clone()]);
+        assert!(found.whole);
+
+        // a NetEase timeout/failure leaves whole = false
+        let (existing, skip) = split_existing(Vec::new(), &none);
+        let found = find_song(
+            async { Ok(Some(plain_own.clone())) },
+            || async { panic!("captions should not run") },
+            existing,
+            &skip,
+            &none,
+            Sites {
+                other: async { (hub_answered(Vec::new(), Vec::new()), Some(None)) },
+                kugou: || async { Some(None) },
+                lrclib: || async { Some(None) },
+                lrc_red: || async { Some(None) },
+                netease: || async { None },
+                held_since: |_, _| false,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(!found.whole);
+
+        // disagreeing NetEase lyrics are rejected against YouTube's
+        let (existing, skip) = split_existing(Vec::new(), &none);
+        let found = find_song(
+            async { Ok(Some(plain_own.clone())) },
+            || async { panic!("captions should not run") },
+            existing,
+            &skip,
+            &none,
+            Sites {
+                other: async { (hub_answered(Vec::new(), Vec::new()), Some(None)) },
+                kugou: || async { Some(None) },
+                lrclib: || async { Some(None) },
+                lrc_red: || async { Some(None) },
+                netease: || async move { Some(Some(netease_wrong_song)) },
+                held_since: |_, _| false,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(found.lyrics, [plain_own]);
+        assert!(found.whole);
+    }
+
+    #[tokio::test]
+    async fn uncensors_agreeing_sources_across_the_pipeline() {
+        let rest = [
+            "Never gonna stop it now",
+            "Running through the night again",
+            "Holding on until the end",
+        ];
+        let mut censored_lines = vec!["What the **** is this".to_owned()];
+        censored_lines.extend(rest.into_iter().map(str::to_owned));
+        let mut donor_lines = vec!["What the hell is this".to_owned()];
+        donor_lines.extend(rest.into_iter().map(str::to_owned));
+
+        let apple_censored = Lyrics {
+            lines: censored_lines,
+            starts: vec![1.0, 4.0, 7.0, 10.0],
+            words: vec![
+                Lyrics::spread("What the **** is this", 1.0, 3.0),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+            ],
+            source: sites::LRC_RED.into(),
+            ..Lyrics::default()
+        };
+        let own_uncensored = Lyrics {
+            lines: donor_lines,
+            starts: vec![1.0, 4.0, 7.0, 10.0],
+            source: "Source: YouTube".into(),
+            ..Lyrics::default()
+        };
+        let none = HashSet::new();
+        let (existing, skip) = split_existing(Vec::new(), &none);
+        let found = find_song(
+            async { Ok(Some(own_uncensored)) },
+            || async { panic!("captions should not run") },
+            existing,
+            &skip,
+            &none,
+            Sites {
+                other: async { (hub_answered(vec![apple_censored], Vec::new()), Some(None)) },
+                kugou: || async { panic!("kugou should not run with word timing") },
+                lrclib: || async { panic!("lrclib should not run when synced") },
+                lrc_red: || async { panic!("lrc.red should not run with word timing") },
+                netease: || async { panic!("netease should not run when synced") },
+                held_since: |_, _| false,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(found.lyrics[0].source, sites::LRC_RED);
+        assert_eq!(found.lyrics[0].lines[0], "What the hell is this");
+        assert!(found.lyrics[0].filled);
+        assert_eq!(
+            found.lyrics[0].refills.get(&0).map(String::as_str),
+            Some("What the **** is this")
+        );
+        assert!(found.lyrics[0].is_word_synced());
+    }
+
+    #[tokio::test]
+    async fn captions_fallback_works_for_videos_and_songs_and_respects_exclusions() {
+        let video = Track {
+            id: "dQw4w9WgXcQ".into(),
+            title: "Song".into(),
+            video: true,
+            ..Track::default()
+        };
+        let cap = lyrics(&[1.0, 3.0], false, captions::CAPTIONS);
+        let none = HashSet::new();
+
+        // music video without YouTube lyrics falls back to captions
+        let cap_clone = cap.clone();
+        let found = find_with_existing(
+            &video,
+            async { Ok(None) },
+            || async move { Some(Some(cap_clone)) },
+            Vec::new(),
+            &none,
+        )
+        .await
+        .unwrap();
+        assert_eq!(found.lyrics, std::slice::from_ref(&cap));
+        assert!(found.whole);
+        assert!(!found.provisional);
+
+        // a failed captions request is never kept
+        let found = find_with_existing(
+            &video,
+            async { Ok(None) },
+            || async { None },
+            Vec::new(),
+            &none,
+        )
+        .await
+        .unwrap();
+        assert!(found.lyrics.is_empty());
+        assert!(!found.whole);
+        assert!(found.provisional);
+
+        // nor for a song whose sites all came up empty
+        let (existing, skip) = split_existing(Vec::new(), &none);
+        let found = find_song(
+            async { Ok(None) },
+            || async { None },
+            existing,
+            &skip,
+            &none,
+            Sites {
+                other: async { (hub_answered(Vec::new(), Vec::new()), Some(None)) },
+                kugou: || async { Some(None) },
+                lrclib: || async { Some(None) },
+                lrc_red: || async { Some(None) },
+                netease: || async { Some(None) },
+                held_since: |_, _| false,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(found.lyrics.is_empty());
+        assert!(!found.whole);
+        assert!(found.provisional);
+
+        // music video with cached captions reuses them without calling the closure
+        let found = find_with_existing(
+            &video,
+            async { Ok(None) },
+            || async { panic!("cached captions should skip fetch") },
+            vec![cap.clone()],
+            &none,
+        )
+        .await
+        .unwrap();
+        assert_eq!(found.lyrics, std::slice::from_ref(&cap));
+        assert!(found.whole);
+
+        // music video falls back to captions when YouTube was reported wrong
+        let excl_yt = HashSet::from([Source::YouTube]);
+        let cap_clone = cap.clone();
+        let found = find_with_existing(
+            &video,
+            async { Ok(Some(lyrics(&[1.0, 3.0], false, "Source: YouTube"))) },
+            || async move { Some(Some(cap_clone)) },
+            Vec::new(),
+            &excl_yt,
+        )
+        .await
+        .unwrap();
+        assert_eq!(found.lyrics, std::slice::from_ref(&cap));
+        assert!(!found.whole);
+        assert!(!found.provisional);
+
+        // over-limit captions get dropped instead of entering Found
+        let huge_cap = Lyrics {
+            lines: vec!["x".into(); formats::MAX_LINES + 1],
+            starts: vec![1.0; formats::MAX_LINES + 1],
+            source: captions::CAPTIONS.into(),
+            ..Lyrics::default()
+        };
+        let found = find_with_existing(
+            &video,
+            async { Ok(None) },
+            || async move { Some(Some(huge_cap)) },
+            Vec::new(),
+            &none,
+        )
+        .await
+        .unwrap();
+        assert!(found.lyrics.is_empty());
+
+        // music video skips captions completely when Source::Captions is excluded
+        let excl_cap = HashSet::from([Source::Captions]);
+        let found = find_with_existing(
+            &video,
+            async { Ok(None) },
+            || async { panic!("excluded captions should not run") },
+            vec![cap.clone()],
+            &excl_cap,
+        )
+        .await
+        .unwrap();
+        assert!(found.lyrics.is_empty());
+        assert!(!found.whole);
+        assert!(!found.provisional);
+
+        // non-video falls back to captions only when every real source comes up empty
+        let (existing, skip) = split_existing(Vec::new(), &none);
+        let cap_clone = cap.clone();
+        let found = find_song(
+            async { Ok(None) },
+            || async move { Some(Some(cap_clone)) },
+            existing,
+            &skip,
+            &none,
+            Sites {
+                other: async { (hub_answered(Vec::new(), Vec::new()), Some(None)) },
+                kugou: || async { panic!("kugou needs YouTube reference") },
+                lrclib: || async { Some(None) },
+                lrc_red: || async { panic!("lrc.red needs YouTube reference") },
+                netease: || async { Some(None) },
+                held_since: |_, _| false,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(found.lyrics, std::slice::from_ref(&cap));
+        assert!(found.whole);
+
+        // non-video skips captions when excluded
+        let (existing, skip) = split_existing(Vec::new(), &excl_cap);
+        let found = find_song(
+            async { Ok(None) },
+            || async { panic!("excluded captions should not run") },
+            existing,
+            &skip,
+            &excl_cap,
+            Sites {
+                other: async { (hub_answered(Vec::new(), Vec::new()), Some(None)) },
+                kugou: || async { Some(None) },
+                lrclib: || async { Some(None) },
+                lrc_red: || async { Some(None) },
+                netease: || async { Some(None) },
+                held_since: |_, _| false,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(found.lyrics.is_empty());
+        assert!(!found.whole);
+
+        // cached captions do not block wave-2 real sources and get dropped once real lyrics arrive
+        let real = lyrics(&[1.0, 3.0], false, sites::NETEASE);
+        let (existing, skip) = split_existing(vec![cap.clone()], &none);
+        let real_clone = real.clone();
+        let found = find_song(
+            async { Ok(None) },
+            || async { panic!("captions should not run when real lyrics arrive") },
+            existing,
+            &skip,
+            &none,
+            Sites {
+                other: async { (hub_answered(Vec::new(), Vec::new()), Some(None)) },
+                kugou: || async { Some(None) },
+                lrclib: || async { Some(None) },
+                lrc_red: || async { Some(None) },
+                netease: || async move { Some(Some(real_clone)) },
+                held_since: |_, _| false,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(found.lyrics, [real]);
+
+        // cached captions are reused without refetching if real sources still come up empty
+        let (existing, skip) = split_existing(vec![cap.clone()], &none);
+        let found = find_song(
+            async { Ok(None) },
+            || async { panic!("cached captions should skip refetch") },
+            existing,
+            &skip,
+            &none,
+            Sites {
+                other: async { (hub_answered(Vec::new(), Vec::new()), Some(None)) },
+                kugou: || async { Some(None) },
+                lrclib: || async { Some(None) },
+                lrc_red: || async { Some(None) },
+                netease: || async { Some(None) },
+                held_since: |_, _| false,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(found.lyrics, [cap]);
+    }
+
+    #[tokio::test]
+    async fn provisional_flag_tracks_unanswered_held_sources_and_stays_false_for_videos() {
+        let none = HashSet::new();
+
+        // when every asked source answered, an unrelated held host never marks provisional
+        let (existing, skip) = split_existing(Vec::new(), &none);
+        let complete = find_song(
+            async { Ok(Some(lyrics(&[1.0, 3.0], false, "Source: YouTube"))) },
+            || async { panic!("captions should not run") },
+            existing,
+            &skip,
+            &none,
+            Sites {
+                other: async { (hub_answered(Vec::new(), Vec::new()), Some(None)) },
+                kugou: || async { Some(None) },
+                lrclib: || async { panic!("lrclib skipped when synced") },
+                lrc_red: || async { Some(None) },
+                netease: || async { panic!("netease skipped when synced") },
+                held_since: |_, _| true,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(complete.whole);
+        assert!(!complete.provisional);
+
+        // an unanswered source whose host is held marks provisional
+        let (existing, skip) = split_existing(Vec::new(), &none);
+        let netease_held = find_song(
+            async { Ok(Some(lyrics(&[], false, "Source: YouTube"))) },
+            || async { panic!("captions should not run") },
+            existing,
+            &skip,
+            &none,
+            Sites {
+                other: async { (hub_answered(Vec::new(), Vec::new()), Some(None)) },
+                kugou: || async { Some(None) },
+                lrclib: || async { Some(None) },
+                lrc_red: || async { Some(None) },
+                netease: || async { None },
+                held_since: |host, _| host == sites::NETEASE_HOST,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(!netease_held.whole);
+        assert!(netease_held.provisional);
+
+        // an unanswered source stays non-provisional if only a different host is held
+        let (existing, skip) = split_existing(Vec::new(), &none);
+        let other_held = find_song(
+            async { Ok(Some(lyrics(&[], false, "Source: YouTube"))) },
+            || async { panic!("captions should not run") },
+            existing,
+            &skip,
+            &none,
+            Sites {
+                other: async { (hub_answered(Vec::new(), Vec::new()), Some(None)) },
+                kugou: || async { Some(None) },
+                lrclib: || async { Some(None) },
+                lrc_red: || async { Some(None) },
+                netease: || async { None },
+                held_since: |host, _| host == sites::KUGOU_SEARCH_HOST,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(!other_held.whole);
+        assert!(!other_held.provisional);
+
+        // unanswered hub while hub is held or missed renewal marks provisional
+        let (existing, skip) = split_existing(Vec::new(), &none);
+        let hub_held = find_song(
+            async { Ok(Some(lyrics(&[1.0, 3.0], false, "Source: YouTube"))) },
+            || async { panic!("captions should not run") },
+            existing,
+            &skip,
+            &none,
+            Sites {
+                other: async { (hub::Found::default(), Some(None)) },
+                kugou: || async { Some(None) },
+                lrclib: || async { panic!("lrclib skipped when synced") },
+                lrc_red: || async { Some(None) },
+                netease: || async { panic!("netease skipped when synced") },
+                held_since: |host, _| host == hub::HOST,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(!hub_held.whole);
+        assert!(hub_held.provisional);
+
+        let video = Track {
+            id: "dQw4w9WgXcQ".into(),
+            title: "Song".into(),
+            video: true,
+            ..Track::default()
+        };
+        let found = find_with_existing(
+            &video,
+            async { Ok(Some(lyrics(&[1.0, 3.0], false, "Source: YouTube"))) },
+            || async { panic!("captions should not run") },
+            Vec::new(),
+            &none,
+        )
+        .await
+        .unwrap();
+        assert!(!found.provisional);
     }
 }

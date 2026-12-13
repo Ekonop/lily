@@ -15,22 +15,87 @@ use serde::{Deserialize, Serialize};
 use crate::{api, settings};
 
 const MAX_ENTRIES: usize = 500;
+const MAX_REMOVED: usize = 256;
 const HIT_TTL_SECS: u64 = 30 * 24 * 60 * 60;
 const MISS_TTL_SECS: u64 = 7 * 24 * 60 * 60;
 const MAX_FUTURE_SKEW_SECS: u64 = 3_600;
 const MAX_FILE_BYTES: u64 = 4 << 20;
 const PRUNE_EVERY: u64 = 20;
 
+/// Songs dropped lately, by the generation they were dropped at.
+struct Removed {
+    entries: BTreeMap<String, u64>,
+    forgotten: u64,
+}
+
+impl Removed {
+    const fn new() -> Self {
+        Self {
+            entries: BTreeMap::new(),
+            forgotten: 0,
+        }
+    }
+
+    fn record(&mut self, id: &str, at: u64, cap: usize) {
+        self.entries.insert(id.to_owned(), at);
+        while self.entries.len() > cap {
+            let Some(oldest) = self
+                .entries
+                .iter()
+                .min_by_key(|&(_, &recorded_at)| recorded_at)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            if let Some(evicted) = self.entries.remove(&oldest) {
+                self.forgotten = self.forgotten.max(evicted);
+            }
+        }
+    }
+
+    // Deliberately over-cautious: past the cap, any write older than the newest drop
+    // forgotten is refused, costing at worst a cache miss.
+    fn rejects(&self, id: &str, expected_gen: u64) -> bool {
+        self.forgotten > expected_gen || self.entries.get(id).is_some_and(|&at| at > expected_gen)
+    }
+}
+
+/// Drops are noted under `removed` alone, so the UI thread never waits on `io`'s disk writes.
+struct Gate {
+    removed: Mutex<Removed>,
+    io: Mutex<()>,
+}
+
+impl Gate {
+    const fn new() -> Self {
+        Self {
+            removed: Mutex::new(Removed::new()),
+            io: Mutex::new(()),
+        }
+    }
+}
+
 static GENERATION: AtomicU64 = AtomicU64::new(1);
-/// Songs whose lyrics were dropped, with the generation they were dropped at.
-static REMOVED: Mutex<BTreeMap<String, u64>> = Mutex::new(BTreeMap::new());
+static GATE: Gate = Gate::new();
 static WRITES_SINCE_PRUNE: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CachedLyrics {
     pub fetched_at: u64,
     pub whole: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub record: Option<(api::lyrics::Source, String)>,
     pub lyrics: Vec<api::Lyrics>,
+}
+
+/// `CachedLyrics` borrowed, so a write serialises without cloning the lyrics.
+#[derive(Serialize)]
+struct CachedLyricsRef<'a> {
+    fetched_at: u64,
+    whole: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    record: Option<(api::lyrics::Source, &'a str)>,
+    lyrics: &'a [api::Lyrics],
 }
 
 fn unix_now() -> u64 {
@@ -59,15 +124,22 @@ pub fn get(id: &str) -> Option<CachedLyrics> {
 
 fn get_in(base: &Path, id: &str, now: u64) -> Option<CachedLyrics> {
     let path = path_in(base, id)?;
-    let entry: CachedLyrics = match settings::read_json_within(&path, MAX_FILE_BYTES) {
-        Some(entry) => entry,
-        None => {
-            if path.is_file() {
-                let _ = std::fs::remove_file(&path);
-            }
-            return None;
+    if let Some(entry) = read_fresh(&path, now) {
+        settings::touch(&path);
+        return Some(entry);
+    }
+    if path.is_file() {
+        // writes swap files in under io, so a fresh one may have landed since the read
+        let _io = GATE.io.lock().unwrap_or_else(PoisonError::into_inner);
+        if read_fresh(&path, now).is_none() {
+            let _ = std::fs::remove_file(&path);
         }
-    };
+    }
+    None
+}
+
+fn read_fresh(path: &Path, now: u64) -> Option<CachedLyrics> {
+    let entry: CachedLyrics = settings::read_json_within(path, MAX_FILE_BYTES)?;
     let valid_lines = entry.lyrics.iter().all(api::Lyrics::within_limits);
     let ttl = if entry.lyrics.is_empty() {
         MISS_TTL_SECS
@@ -76,18 +148,74 @@ fn get_in(base: &Path, id: &str, now: u64) -> Option<CachedLyrics> {
     };
     let skew_ok = entry.fetched_at <= now.saturating_add(MAX_FUTURE_SKEW_SECS);
     let fresh = entry.fetched_at > 0 && skew_ok && now.saturating_sub(entry.fetched_at) < ttl;
-    if !valid_lines || !fresh {
-        let _ = std::fs::remove_file(&path);
-        return None;
-    }
-    settings::touch(&path);
-    Some(entry)
+    (valid_lines && fresh).then_some(entry)
 }
 
-/// Persists `lyrics` for `id` unless it was removed after `expected_gen`, pruning
-/// past `MAX_ENTRIES`.
-pub fn put(id: &str, lyrics: &[api::Lyrics], whole: bool, expected_gen: u64) {
-    put_unless_removed(&dir(), id, lyrics, whole, expected_gen);
+/// Drops `id`'s writes from before now and returns the generation for the
+/// caller's own, without waiting on disk writes under way.
+pub fn invalidate(id: &str) -> u64 {
+    invalidate_in(id, &GATE, MAX_REMOVED)
+}
+
+fn invalidate_in(id: &str, gate: &Gate, cap: usize) -> u64 {
+    let mut removed = gate.removed.lock().unwrap_or_else(PoisonError::into_inner);
+    let at = GENERATION.fetch_add(1, Ordering::AcqRel) + 1;
+    removed.record(id, at, cap);
+    at
+}
+
+/// Runs `op` in turn with the cache's writes, unless `id` was dropped after `expected_gen`.
+pub fn if_current<R>(id: &str, expected_gen: u64, op: impl FnOnce() -> R) -> Option<R> {
+    if_current_in(id, expected_gen, &GATE, op)
+}
+
+fn if_current_in<R>(id: &str, expected_gen: u64, gate: &Gate, op: impl FnOnce() -> R) -> Option<R> {
+    let _io = gate.io.lock().unwrap_or_else(PoisonError::into_inner);
+    let rejected = {
+        let removed = gate.removed.lock().unwrap_or_else(PoisonError::into_inner);
+        removed.rejects(id, expected_gen)
+    };
+    if rejected {
+        return None;
+    }
+    Some(op())
+}
+
+/// Persists `lyrics` for `id` unless it was dropped after `expected_gen`,
+/// pruning past `MAX_ENTRIES`.
+pub fn put(id: &str, lyrics: &[api::Lyrics], whole: bool, expected_gen: u64) -> bool {
+    put_unless_removed(&dir(), id, lyrics, whole, None, expected_gen, &GATE)
+}
+
+/// As `put`, for lyrics from a search result picked by hand.
+pub fn put_record(
+    id: &str,
+    source: api::lyrics::Source,
+    record: &str,
+    lyrics: &[api::Lyrics],
+    expected_gen: u64,
+) -> bool {
+    put_record_in(&dir(), id, source, record, lyrics, expected_gen, &GATE)
+}
+
+fn put_record_in(
+    base: &Path,
+    id: &str,
+    source: api::lyrics::Source,
+    record: &str,
+    lyrics: &[api::Lyrics],
+    expected_gen: u64,
+    gate: &Gate,
+) -> bool {
+    put_unless_removed(
+        base,
+        id,
+        lyrics,
+        true,
+        Some((source, record)),
+        expected_gen,
+        gate,
+    )
 }
 
 fn put_unless_removed(
@@ -95,61 +223,67 @@ fn put_unless_removed(
     id: &str,
     lyrics: &[api::Lyrics],
     whole: bool,
+    record: Option<(api::lyrics::Source, &str)>,
     expected_gen: u64,
-) {
-    // Held through the write so a `remove` can't land between the check and the file.
-    let removed = REMOVED.lock().unwrap_or_else(PoisonError::into_inner);
-    if removed.get(id).is_some_and(|&at| at > expected_gen) {
-        return;
-    }
-    put_in(base, id, lyrics, whole, unix_now(), MAX_ENTRIES);
-}
-
-fn put_in(
-    base: &Path,
-    id: &str,
-    lyrics: &[api::Lyrics],
-    whole: bool,
-    now: u64,
-    max_entries: usize,
-) {
+    gate: &Gate,
+) -> bool {
     let Some(path) = path_in(base, id) else {
-        return;
+        return false;
     };
     if !lyrics.iter().all(api::Lyrics::within_limits) {
-        return;
+        return false;
     }
-    if std::fs::create_dir_all(base).is_err() {
-        return;
-    }
-    let entry = CachedLyrics {
-        fetched_at: now,
+    let entry = CachedLyricsRef {
+        fetched_at: unix_now(),
         whole,
-        lyrics: lyrics.to_vec(),
+        record,
+        lyrics,
     };
-    if !settings::save_json(&path, &entry, "the lyrics cache") {
-        return;
+    let Ok(bytes) = serde_json::to_vec(&entry) else {
+        return false;
+    };
+    if std::fs::create_dir_all(base).is_err() {
+        return false;
+    }
+    let written = if_current_in(id, expected_gen, gate, || {
+        match settings::write_atomic(&path, &bytes) {
+            Ok(()) => true,
+            Err(e) => {
+                log::warn!("could not save the lyrics cache: {e}");
+                false
+            }
+        }
+    })
+    .unwrap_or(false);
+    if !written {
+        return false;
     }
     let n = WRITES_SINCE_PRUNE.fetch_add(1, Ordering::Relaxed) + 1;
-    if n.is_multiple_of(PRUNE_EVERY) || max_entries < PRUNE_EVERY as usize {
-        prune_in(base, max_entries);
+    if n.is_multiple_of(PRUNE_EVERY) {
+        prune_in(base, MAX_ENTRIES);
     }
+    true
 }
 
-/// Removes any cached lyrics file for `id`, dropping writes for it already in flight.
-pub fn remove(id: &str) {
-    remove_in(&dir(), id);
+/// Deletes `id`'s cached lyrics and runs `extra`, unless it was dropped after `expected_gen`.
+pub fn remove_if_current(id: &str, expected_gen: u64, extra: impl FnOnce()) -> bool {
+    remove_if_current_in(&dir(), id, expected_gen, &GATE, extra)
 }
 
-fn remove_in(base: &Path, id: &str) {
-    let mut removed = REMOVED.lock().unwrap_or_else(PoisonError::into_inner);
-    let at = GENERATION.fetch_add(1, Ordering::AcqRel) + 1;
-    // Only a fetch still in flight needs its entry, so the last few hundred do.
-    removed.retain(|_, &mut was| at - was < 256);
-    removed.insert(id.to_owned(), at);
-    if let Some(path) = path_in(base, id) {
-        let _ = std::fs::remove_file(path);
-    }
+fn remove_if_current_in(
+    base: &Path,
+    id: &str,
+    expected_gen: u64,
+    gate: &Gate,
+    extra: impl FnOnce(),
+) -> bool {
+    if_current_in(id, expected_gen, gate, || {
+        if let Some(path) = path_in(base, id) {
+            let _ = std::fs::remove_file(path);
+        }
+        extra();
+    })
+    .is_some()
 }
 
 /// Removes stray `.tmp` files and trims cached files past `MAX_ENTRIES` at startup.
@@ -178,9 +312,34 @@ fn prune_in(base: &Path, max_entries: usize) {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
+    use std::{
+        sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+            mpsc,
+        },
+        thread,
+        time::Duration,
+    };
 
     use super::*;
+
+    fn write_at(base: &Path, id: &str, lyrics: &[api::Lyrics], fetched_at: u64) {
+        let entry = CachedLyricsRef {
+            fetched_at,
+            whole: true,
+            record: None,
+            lyrics,
+        };
+        let bytes = serde_json::to_vec(&entry).unwrap();
+        std::fs::write(base.join(format!("{id}.json")), bytes).unwrap();
+    }
+
+    fn remove_in(base: &Path, id: &str, gate: &Gate, cap: usize) -> u64 {
+        let at = invalidate_in(id, gate, cap);
+        remove_if_current_in(base, id, at, gate, || {});
+        at
+    }
 
     fn temp_dir(name: &str) -> PathBuf {
         let dir =
@@ -196,24 +355,18 @@ mod tests {
         let hit = vec![api::Lyrics::plain("Hello world", "Source: YouTube".into())];
         let now = 1_750_000_000;
 
-        put_in(&dir, "dQw4w9WgXcQ", &hit, true, now, 10);
+        write_at(&dir, "dQw4w9WgXcQ", &hit, now);
         assert!(get_in(&dir, "dQw4w9WgXcQ", now + HIT_TTL_SECS - 1).is_some());
         assert!(get_in(&dir, "dQw4w9WgXcQ", now + HIT_TTL_SECS).is_none());
 
         // Miss entries expire after 7 days instead of 30.
-        put_in(&dir, "kJQP7kiw5Fk", &[], true, now, 10);
+        write_at(&dir, "kJQP7kiw5Fk", &[], now);
         assert!(get_in(&dir, "kJQP7kiw5Fk", now + MISS_TTL_SECS - 1).is_some());
         assert!(get_in(&dir, "kJQP7kiw5Fk", now + MISS_TTL_SECS).is_none());
+        assert!(!dir.join("kJQP7kiw5Fk.json").exists());
 
         // Far-future timestamps are treated as stale and cleaned up.
-        put_in(
-            &dir,
-            "9bZkp7q19f0",
-            &hit,
-            true,
-            now + MAX_FUTURE_SKEW_SECS + 10,
-            10,
-        );
+        write_at(&dir, "9bZkp7q19f0", &hit, now + MAX_FUTURE_SKEW_SECS + 10);
         assert!(get_in(&dir, "9bZkp7q19f0", now).is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -221,16 +374,314 @@ mod tests {
     #[test]
     fn removing_one_song_drops_only_its_writes_in_flight() {
         let dir = temp_dir("remove");
+        let gate = Gate::new();
         let hit = vec![api::Lyrics::plain("Hello", "Source: YouTube".into())];
+        let put = |id, at| put_unless_removed(&dir, id, &hit, true, None, at, &gate);
         let before = generation();
-        remove_in(&dir, "rmvdsongaaa");
-        put_unless_removed(&dir, "rmvdsongaaa", &hit, true, before);
-        put_unless_removed(&dir, "keptsongbbb", &hit, true, before);
+        remove_in(&dir, "rmvdsongaaa", &gate, MAX_REMOVED);
+        assert!(!put("rmvdsongaaa", before));
+        assert!(put("keptsongbbb", before));
         assert!(!dir.join("rmvdsongaaa.json").exists());
         assert!(dir.join("keptsongbbb.json").exists());
-        // A fetch started after the report still saves.
-        put_unless_removed(&dir, "rmvdsongaaa", &hit, true, generation());
+        // a fetch started after the drop still saves
+        assert!(put("rmvdsongaaa", generation()));
         assert!(dir.join("rmvdsongaaa.json").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn forgotten_watermark_refuses_stale_evicted_and_unseen_writes() {
+        let dir = temp_dir("forgotten");
+        let gate = Gate::new();
+        let hit = vec![api::Lyrics::plain("Hello", "Source: YouTube".into())];
+        let before = generation();
+
+        remove_in(&dir, "songaaaaaaa", &gate, 2);
+        let after_a = generation();
+        remove_in(&dir, "songbbbbbbb", &gate, 2);
+        remove_in(&dir, "songccccccc", &gate, 2);
+
+        {
+            let guard = gate.removed.lock().unwrap();
+            assert_eq!(guard.entries.len(), 2);
+            assert!(guard.forgotten > before && guard.forgotten <= after_a);
+        }
+
+        // both the evicted id and an unseen id from before the watermark get turned away
+        let put = |id, at| put_unless_removed(&dir, id, &hit, true, None, at, &gate);
+        assert!(!put("songaaaaaaa", before));
+        assert!(!put("songddddddd", before));
+        assert!(!put("songbbbbbbb", after_a));
+        assert!(!dir.join("songaaaaaaa.json").exists());
+        assert!(!dir.join("songddddddd.json").exists());
+        assert!(!dir.join("songbbbbbbb.json").exists());
+
+        // a fetch from after the evicted drop still saves for an untouched id
+        assert!(put("songddddddd", after_a));
+        assert!(dir.join("songddddddd.json").exists());
+
+        let fresh = generation();
+        assert!(put("songaaaaaaa", fresh));
+        assert!(put("songccccccc", fresh));
+        assert!(dir.join("songaaaaaaa.json").exists());
+        assert!(dir.join("songccccccc.json").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn put_record_round_trips_and_reads_legacy_json_without_record() {
+        let dir = temp_dir("record");
+        let gate = Gate::new();
+        let lyrics = vec![api::Lyrics::plain("Line one", "Source: LRCLIB".into())];
+        let now = unix_now();
+
+        assert!(put_record_in(
+            &dir,
+            "recsongaaaa",
+            api::lyrics::Source::Lrclib,
+            "42069",
+            &lyrics,
+            generation(),
+            &gate,
+        ));
+        let raw = std::fs::read_to_string(dir.join("recsongaaaa.json")).unwrap();
+        assert!(raw.contains(r#""record":["lrclib","42069"]"#));
+        let entry = get_in(&dir, "recsongaaaa", now).unwrap();
+        assert!(entry.whole);
+        assert_eq!(
+            entry.record,
+            Some((api::lyrics::Source::Lrclib, "42069".into()))
+        );
+        assert_eq!(entry.lyrics, lyrics);
+
+        // netease record keys round-trip too and stale record writes get dropped
+        let before = generation();
+        remove_in(&dir, "recsongbbbb", &gate, MAX_REMOVED);
+        assert!(!put_record_in(
+            &dir,
+            "recsongbbbb",
+            api::lyrics::Source::NetEase,
+            "987654",
+            &lyrics,
+            before,
+            &gate,
+        ));
+        assert!(!dir.join("recsongbbbb.json").exists());
+        assert!(put_record_in(
+            &dir,
+            "recsongbbbb",
+            api::lyrics::Source::NetEase,
+            "987654",
+            &lyrics,
+            generation(),
+            &gate,
+        ));
+        let netease = get_in(&dir, "recsongbbbb", now).unwrap();
+        assert_eq!(
+            netease.record,
+            Some((api::lyrics::Source::NetEase, "987654".into()))
+        );
+
+        // plain puts omit the record field and old cache files lacking it load cleanly
+        let plain_gen = generation();
+        assert!(put_unless_removed(
+            &dir,
+            "plainaaaaaa",
+            &lyrics,
+            true,
+            None,
+            plain_gen,
+            &gate
+        ));
+        let plain_raw = std::fs::read_to_string(dir.join("plainaaaaaa.json")).unwrap();
+        assert!(!plain_raw.contains("record"));
+        assert_eq!(get_in(&dir, "plainaaaaaa", now).unwrap().record, None);
+
+        let legacy_json = format!(
+            r#"{{"fetched_at":{now},"whole":true,"lyrics":{}}}"#,
+            serde_json::to_string(&lyrics).unwrap()
+        );
+        std::fs::write(dir.join("legacysonga.json"), legacy_json).unwrap();
+        let legacy = get_in(&dir, "legacysonga", now).unwrap();
+        assert!(legacy.whole);
+        assert_eq!(legacy.record, None);
+        assert_eq!(legacy.lyrics, lyrics);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn invalidate_orders_out_of_order_writes_and_sidecar_cleanups() {
+        let dir = temp_dir("invalidate");
+        let gate = Gate::new();
+        let first = vec![api::Lyrics::plain("First", "Source: LRCLIB".into())];
+        let second = vec![api::Lyrics::plain(
+            "Second",
+            "Source: NetEase Cloud Music".into(),
+        )];
+
+        let gen1 = invalidate_in("racesongaaa", &gate, MAX_REMOVED);
+        let gen2 = invalidate_in("racesongaaa", &gate, MAX_REMOVED);
+        assert!(gen2 > gen1);
+
+        // newer operation completes first and writes its record
+        assert!(put_record_in(
+            &dir,
+            "racesongaaa",
+            api::lyrics::Source::NetEase,
+            "99",
+            &second,
+            gen2,
+            &gate,
+        ));
+        // older queued operation runs late and cannot overwrite or run stale cleanup
+        assert!(!put_record_in(
+            &dir,
+            "racesongaaa",
+            api::lyrics::Source::Lrclib,
+            "42",
+            &first,
+            gen1,
+            &gate,
+        ));
+        let mut stale_cleanup_ran = false;
+        assert!(!remove_if_current_in(
+            &dir,
+            "racesongaaa",
+            gen1,
+            &gate,
+            || stale_cleanup_ran = true,
+        ));
+        assert!(!stale_cleanup_ran);
+        let kept = get_in(&dir, "racesongaaa", unix_now()).unwrap();
+        assert_eq!(
+            kept.record,
+            Some((api::lyrics::Source::NetEase, "99".into()))
+        );
+        assert_eq!(kept.lyrics, second);
+
+        // cleanup at the current generation removes the cache file and runs its sidecar hook
+        let mut current_cleanup_ran = false;
+        assert!(remove_if_current_in(
+            &dir,
+            "racesongaaa",
+            gen2,
+            &gate,
+            || current_cleanup_ran = true,
+        ));
+        assert!(current_cleanup_ran);
+        assert!(!dir.join("racesongaaa.json").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn invalidate_never_blocks_on_background_io_and_serializes_writes() {
+        let dir = temp_dir("nonblocking-invalidate");
+        let gate = Arc::new(Gate::new());
+        let id = "blocksngaaa";
+        let g0 = invalidate_in(id, &gate, MAX_REMOVED);
+        let stale = vec![api::Lyrics::plain("Stale", "Source: LRCLIB".into())];
+        let newer = vec![api::Lyrics::plain(
+            "Newer",
+            "Source: NetEase Cloud Music".into(),
+        )];
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let worker1_done = Arc::new(AtomicBool::new(false));
+
+        // worker 1 holds the io lock across simulated disk I/O while UI invalidation runs
+        let w1 = thread::spawn({
+            let gate = Arc::clone(&gate);
+            let dir = dir.clone();
+            let stale = stale.clone();
+            let worker1_done = Arc::clone(&worker1_done);
+            move || {
+                if_current_in(id, g0, &gate, || {
+                    entered_tx.send(()).unwrap();
+                    release_rx.recv().unwrap();
+                    let bytes = serde_json::to_vec(&CachedLyricsRef {
+                        fetched_at: unix_now(),
+                        whole: true,
+                        record: Some((api::lyrics::Source::Lrclib, "12")),
+                        lyrics: &stale,
+                    })
+                    .unwrap();
+                    settings::write_atomic(&dir.join(format!("{id}.json")), &bytes).unwrap();
+                    worker1_done.store(true, Ordering::Release);
+                })
+            }
+        });
+        entered_rx.recv().unwrap();
+
+        let (inv_tx, inv_rx) = mpsc::channel();
+        let inv = thread::spawn({
+            let gate = Arc::clone(&gate);
+            move || {
+                let _ = inv_tx.send(invalidate_in(id, &gate, MAX_REMOVED));
+            }
+        });
+        let g1 = match inv_rx.recv_timeout(Duration::from_secs(2)) {
+            Ok(next_gen) => next_gen,
+            Err(_) => {
+                let _ = release_tx.send(());
+                let _ = w1.join();
+                let _ = inv.join();
+                panic!("invalidate blocked while background io lock was held");
+            }
+        };
+        inv.join().unwrap();
+        assert!(g1 > g0);
+
+        // newer worker waits for worker 1's io lock to drain, then overwrites the stale file
+        let w2 = thread::spawn({
+            let gate = Arc::clone(&gate);
+            let dir = dir.clone();
+            let newer = newer.clone();
+            let worker1_done = Arc::clone(&worker1_done);
+            move || {
+                let ordered = if_current_in(id, g1, &gate, || worker1_done.load(Ordering::Acquire));
+                let wrote = put_record_in(
+                    &dir,
+                    id,
+                    api::lyrics::Source::NetEase,
+                    "88",
+                    &newer,
+                    g1,
+                    &gate,
+                );
+                (ordered, wrote)
+            }
+        });
+
+        // late stale worker at g0 must skip both writes and cleanup after invalidation
+        let w3 = thread::spawn({
+            let gate = Arc::clone(&gate);
+            let dir = dir.clone();
+            move || {
+                let wrote = put_record_in(
+                    &dir,
+                    id,
+                    api::lyrics::Source::Lrclib,
+                    "13",
+                    &stale,
+                    g0,
+                    &gate,
+                );
+                let removed = remove_if_current_in(&dir, id, g0, &gate, || {});
+                (wrote, removed)
+            }
+        });
+
+        release_tx.send(()).unwrap();
+        assert!(w1.join().unwrap().is_some());
+        assert_eq!(w2.join().unwrap(), (Some(true), true));
+        assert_eq!(w3.join().unwrap(), (false, false));
+
+        let saved = get_in(&dir, id, unix_now()).unwrap();
+        assert_eq!(
+            saved.record,
+            Some((api::lyrics::Source::NetEase, "88".into()))
+        );
+        assert_eq!(saved.lyrics, newer);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -240,7 +691,7 @@ mod tests {
         let now = 1_750_000_000;
         let ids = ["aaaaaaaaaaa", "bbbbbbbbbbb", "ccccccccccc", "ddddddddddd"];
         for (i, id) in ids.iter().enumerate() {
-            put_in(&dir, id, &[], true, now, 10);
+            write_at(&dir, id, &[], now);
             let p = dir.join(format!("{id}.json"));
             let t = UNIX_EPOCH + Duration::from_secs(now + i as u64 * 10);
             let _ = std::fs::File::options()

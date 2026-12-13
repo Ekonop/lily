@@ -33,9 +33,15 @@ export global LyricsExtras {
     in property <bool> machine-translated;
     /// True when shown lyrics come from a remote source that can be reported wrong.
     in property <bool> can-report-wrong;
+    // true when the playing song is eligible for manual lyrics search
+    in property <bool> can-search;
+    // true when a hand-picked search result is active for the current song
+    in property <bool> has-record;
     in property <[string]> sources;
     /// The source picked among `sources`, -1 for as found.
     in property <int> source: -1;
+    // active picked source label, kept even when 0 or 1 sources are cached
+    in property <string> picked-source;
     /// Tenths of a second the lines move later, earlier below zero.
     in property <int> offset;
     /// The source and timing are open, here so they stay open through
@@ -44,6 +50,7 @@ export global LyricsExtras {
     callback cycle-translate();
     callback set-romanise(on: bool);
     callback pick-source(index: int);
+    callback open-search();
     callback set-offset(tenths: int);
     callback report-wrong();
 
@@ -84,13 +91,21 @@ component NudgePill inherits Pill {
 export component LyricsToggles inherits VerticalLayout {
     in property <bool> synced;
     property <bool> choosing;
-    property <bool> has-sources: LyricsExtras.sources.length > 1;
+    property <bool> has-sources: LyricsExtras.sources.length > 1 || LyricsExtras.can-search || LyricsExtras.picked-source != "";
     property <bool> has-options: self.has-sources || root.synced || LyricsExtras.can-report-wrong;
+    // surface the source pill straight away when lyrics are unavailable so search is one click closer
+    property <bool> unavailable: LyricsExtras.sources.length == 0 && !LyricsExtras.has-translation && (LyricsExtras.can-search || LyricsExtras.picked-source != "");
+    property <bool> show-options: LyricsExtras.options || self.unavailable;
     property <bool> shown: LyricsExtras.has-translation || LyricsExtras.has-romanisation || self.has-options || LyricShare.available;
     // Set anew for each song shown, which closes the picker.
     property <[string]> sources: LyricsExtras.sources;
     changed sources => {
         root.choosing = false;
+    }
+    changed has-sources => {
+        if !self.has-sources {
+            root.choosing = false;
+        }
     }
     padding-left: 24px;
     padding-right: 24px;
@@ -108,7 +123,7 @@ export component LyricsToggles inherits VerticalLayout {
             active: LyricsExtras.translate;
             clicked => { LyricsExtras.cycle-translate(); }
         }
-        if root.has-options: IconButton {
+        if root.has-options && !root.unavailable: IconButton {
             icon: Icons.tune;
             active: LyricsExtras.options;
             accessible-label: @tr("Lyrics options");
@@ -120,27 +135,27 @@ export component LyricsToggles inherits VerticalLayout {
             accessible-label: @tr("Share lyrics");
             clicked => { LyricShare.toggle-picking(); }
         }
-        if LyricsExtras.options && root.has-sources: Pill {
-            label: LyricsExtras.source >= 0 ? LyricsExtras.sources[LyricsExtras.source] : @tr("Source");
-            active: LyricsExtras.source >= 0;
+        if root.show-options && root.has-sources: Pill {
+            label: LyricsExtras.picked-source != "" ? LyricsExtras.picked-source : @tr("Source");
+            active: LyricsExtras.picked-source != "";
             clicked => { root.choosing = true; }
         }
-        if LyricsExtras.options && root.synced: NudgePill {
+        if root.show-options && root.synced: NudgePill {
             label: @tr("Lyrics timing" => "Earlier");
             by: -1;
         }
         // Resets the timing.
-        if LyricsExtras.options && root.synced: Pill {
+        if root.show-options && root.synced: Pill {
             label: @tr("{} s", LyricsExtras.seconds(LyricsExtras.offset));
             active: LyricsExtras.offset != 0;
             accessible-label: @tr("Reset timing");
             clicked => { LyricsExtras.set-offset(0); }
         }
-        if LyricsExtras.options && root.synced: NudgePill {
+        if root.show-options && root.synced: NudgePill {
             label: @tr("Lyrics timing" => "Later");
             by: 1;
         }
-        if LyricsExtras.options && LyricsExtras.can-report-wrong: Pill {
+        if root.show-options && LyricsExtras.can-report-wrong: Pill {
             label: @tr("Wrong lyrics");
             accessible-checkable: false;
             clicked => { LyricsExtras.report-wrong(); }
@@ -153,9 +168,18 @@ export component LyricsToggles inherits VerticalLayout {
             label: @tr("Back");
             clicked => { root.choosing = false; }
         }
+        if LyricsExtras.can-search: Pill {
+            label: @tr("Search for lyrics");
+            active: LyricsExtras.has-record;
+            accessible-checkable: false;
+            clicked => {
+                root.choosing = false;
+                LyricsExtras.open-search();
+            }
+        }
         Pill {
             label: @tr("Automatic");
-            active: LyricsExtras.source < 0;
+            active: LyricsExtras.picked-source == "";
             clicked => {
                 root.choosing = false;
                 LyricsExtras.pick-source(-1);
