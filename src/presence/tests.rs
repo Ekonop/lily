@@ -458,3 +458,50 @@ fn serializes_expected_discord_rpc_wire_fields() {
     let no_album_payload = serde_json::to_value(no_album.activity()).unwrap();
     assert!(no_album_payload["assets"].get("large_text").is_none());
 }
+
+#[test]
+fn short_lived_connection_keeps_doubling_backoff() {
+    let (_, worker_rx) = mpsc::channel();
+    let mut worker = Worker::new(worker_rx);
+    let mut now = Instant::now();
+    for wait_secs in [2, 4, 8, 16, 32, 60, 60] {
+        let wait = Duration::from_secs(wait_secs);
+        // pretend the pipe connected and dropped 1s later before stabilising
+        worker.connected_at = Some(now);
+        now += Duration::from_secs(1);
+        worker.reset_backoff_if_stable(now);
+        assert_eq!(worker.backoff, wait);
+        worker.schedule_reconnect(now);
+        assert_eq!(worker.connected_at, None);
+        assert_eq!(worker.reconnect_at, now + wait);
+        assert_eq!(worker.backoff, (wait * 2).min(RECONNECT_MAX));
+        now = worker.reconnect_at;
+    }
+}
+
+#[test]
+fn stable_connection_resets_backoff_to_min() {
+    let (_, worker_rx) = mpsc::channel();
+    let mut worker = Worker::new(worker_rx);
+    let start = Instant::now();
+    for step in 0..5 {
+        worker.schedule_reconnect(start + Duration::from_secs(step));
+    }
+    assert_eq!(worker.backoff, RECONNECT_MAX);
+
+    let connected = start + Duration::from_secs(10);
+    worker.connected_at = Some(connected);
+    worker.reset_backoff_if_stable(connected + (STABLE_CONNECTION - Duration::from_secs(1)));
+    assert_eq!(worker.backoff, RECONNECT_MAX);
+    worker.reset_backoff_if_stable(connected + STABLE_CONNECTION);
+    assert_eq!(worker.backoff, RECONNECT_MIN);
+
+    // disconnecting after a stable session should also reset before scheduling
+    worker.backoff = RECONNECT_MAX;
+    worker.connected_at = Some(connected);
+    let dropped = connected + STABLE_CONNECTION;
+    worker.schedule_reconnect(dropped);
+    assert_eq!(worker.connected_at, None);
+    assert_eq!(worker.reconnect_at, dropped + RECONNECT_MIN);
+    assert_eq!(worker.backoff, RECONNECT_MIN * 2);
+}

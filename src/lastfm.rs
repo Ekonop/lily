@@ -81,13 +81,18 @@ struct Failure {
     message: String,
 }
 
-async fn call<T: DeserializeOwned>(method: &str, mut params: Params) -> Result<T, Error> {
-    let (key, secret) = keys().ok_or_else(|| failed("Last.fm isn't available in this build"))?;
+fn prepare_params(method: &str, mut params: Params, key: &str, secret: &str) -> Params {
     params.push(("method".into(), method.into()));
     params.push(("api_key".into(), key.into()));
     sign(&mut params, secret);
     // Unsigned, as Last.fm leaves it out of the signature.
     params.push(("format".into(), "json".into()));
+    params
+}
+
+async fn call<T: DeserializeOwned>(method: &str, params: Params) -> Result<T, Error> {
+    let (key, secret) = keys().ok_or_else(|| failed("Last.fm isn't available in this build"))?;
+    let params = prepare_params(method, params, key, secret);
     let response = client()
         .post(API_URL)
         .form(&params)
@@ -184,6 +189,29 @@ pub async fn scrobble(session: &Session, plays: &[Play]) -> Result<(), Error> {
         log::warn!("Last.fm ignored a play: {reason}");
     }
     Ok(())
+}
+
+fn love_request(
+    session: &Session,
+    artist: &str,
+    track: &str,
+    loved: bool,
+) -> (&'static str, Params) {
+    let method = if loved { "track.love" } else { "track.unlove" };
+    let params = vec![
+        ("sk".into(), session.key.clone()),
+        ("artist".into(), artist.into()),
+        ("track".into(), track.into()),
+    ];
+    (method, params)
+}
+
+/// Loves or unloves a track, once; the caller retries.
+pub async fn love(session: &Session, artist: &str, track: &str, loved: bool) -> Result<(), Error> {
+    let (method, params) = love_request(session, artist, track, loved);
+    call::<serde::de::IgnoredAny>(method, params)
+        .await
+        .map(drop)
 }
 
 /// Fetches one page of `user`'s scrobbles, optionally capped at `to` (Unix seconds),
@@ -322,6 +350,55 @@ mod tests {
             )),
             "md5 of api_keykeymethodauth.getSessiontokentok\u{e9}secret"
         );
+    }
+
+    #[test]
+    fn signs_love_and_unlove_parameters_in_name_order() {
+        let session = Session {
+            name: "alice".into(),
+            key: "sess-key".into(),
+        };
+        let md5_hex = |raw: &str| {
+            let mut md5 = Md5::new();
+            md5.update(raw);
+            format!("{:x}", md5.finalize())
+        };
+
+        // love signs api_key, artist, method, sk, track in order and leaves format unsigned
+        let (method, params) = love_request(&session, "Bj\u{f6}rk", "J\u{f3}ga", true);
+        assert_eq!(method, "track.love");
+        let signed = prepare_params(method, params, "api-key", "api-secret");
+        let expected_love = md5_hex(
+            "api_keyapi-keyartistBj\u{f6}rkmethodtrack.lovesksess-keytrackJ\u{f3}gaapi-secret",
+        );
+        let expected: Params = vec![
+            ("api_key".into(), "api-key".into()),
+            ("artist".into(), "Bj\u{f6}rk".into()),
+            ("method".into(), "track.love".into()),
+            ("sk".into(), "sess-key".into()),
+            ("track".into(), "J\u{f3}ga".into()),
+            ("api_sig".into(), expected_love),
+            ("format".into(), "json".into()),
+        ];
+        assert_eq!(signed, expected);
+
+        // unlove switches only the method name and recalculates the signature
+        let (method, params) = love_request(&session, "Bj\u{f6}rk", "J\u{f3}ga", false);
+        assert_eq!(method, "track.unlove");
+        let signed = prepare_params(method, params, "api-key", "api-secret");
+        let expected_unlove = md5_hex(
+            "api_keyapi-keyartistBj\u{f6}rkmethodtrack.unlovesksess-keytrackJ\u{f3}gaapi-secret",
+        );
+        let expected: Params = vec![
+            ("api_key".into(), "api-key".into()),
+            ("artist".into(), "Bj\u{f6}rk".into()),
+            ("method".into(), "track.unlove".into()),
+            ("sk".into(), "sess-key".into()),
+            ("track".into(), "J\u{f3}ga".into()),
+            ("api_sig".into(), expected_unlove),
+            ("format".into(), "json".into()),
+        ];
+        assert_eq!(signed, expected);
     }
 
     #[test]

@@ -139,9 +139,12 @@ pub fn failed(e: impl std::fmt::Display) -> Error {
 }
 
 /// Whether a play heard for `heard` of a track `length` long counts: the
-/// track is over 30 seconds, and half of it or four minutes has played.
-pub fn counts(heard: Duration, length: Duration) -> bool {
-    length > Duration::from_secs(30) && heard >= (length / 2).min(Duration::from_secs(240))
+/// track is over 30 seconds, and `percent` of it or four minutes has played.
+pub fn counts(heard: Duration, length: Duration, percent: u32) -> bool {
+    let cap = Duration::from_secs(240);
+    // Capped before multiplying, so a huge length can't overflow.
+    let share = (length.min(Duration::from_secs(240 * 100)) * percent) / 100;
+    length > Duration::from_secs(30) && heard >= share.min(cap)
 }
 
 /// Plays a service has yet to accept, oldest first, kept across runs so
@@ -248,11 +251,36 @@ mod tests {
     #[test]
     fn counts_half_a_track_or_four_minutes() {
         let secs = Duration::from_secs;
-        assert!(!counts(secs(20), secs(30)), "30 seconds is too short");
-        assert!(!counts(secs(89), secs(180)));
-        assert!(counts(secs(90), secs(180)));
-        assert!(counts(secs(240), secs(1200)), "four minutes of a long one");
-        assert!(!counts(secs(239), secs(1200)));
+        assert!(!counts(secs(20), secs(30), 50), "30 seconds is too short");
+        assert!(!counts(secs(89), secs(180), 50));
+        assert!(counts(secs(90), secs(180), 50));
+        assert!(
+            counts(secs(240), secs(1200), 50),
+            "four minutes of a long one"
+        );
+        assert!(!counts(secs(239), secs(1200), 50));
+    }
+
+    #[test]
+    fn counts_the_chosen_share_under_four_minutes() {
+        let secs = Duration::from_secs;
+        assert!(!counts(secs(44), secs(180), 25));
+        assert!(counts(secs(45), secs(180), 25));
+        assert!(!counts(secs(134), secs(180), 75));
+        assert!(counts(secs(135), secs(180), 75));
+        // 90% of 180s must be exact 162s with zero f64 rounding drift
+        assert!(!counts(secs(161), secs(180), 90));
+        assert!(counts(secs(162), secs(180), 90));
+        // four-minute cap still holds on long tracks at high percents
+        assert!(!counts(secs(239), secs(1200), 90));
+        assert!(counts(secs(240), secs(1200), 90));
+        // 30 seconds stays too short even at 25%
+        assert!(!counts(secs(30), secs(30), 25));
+        // huge durations cap before multiplying so u64 never overflows
+        assert!(!counts(secs(239), Duration::MAX, 90));
+        assert!(counts(secs(240), Duration::MAX, 90));
+        assert!(counts(secs(240), Duration::MAX, 25));
+        assert!(counts(secs(240), Duration::MAX, u32::MAX));
     }
 
     #[test]

@@ -31,6 +31,8 @@ const PAUSED_CLEAR_AFTER: Duration = Duration::from_secs(10 * 60);
 const HEARTBEAT: Duration = Duration::from_secs(15);
 const RECONNECT_MIN: Duration = Duration::from_secs(2);
 const RECONNECT_MAX: Duration = Duration::from_secs(60);
+/// How long a pipe must stay up before the reconnect backoff starts over.
+const STABLE_CONNECTION: Duration = Duration::from_secs(60);
 /// Start times closer than this are the same playback position, matching
 /// Pear's seek threshold.
 const SEEK_TOLERANCE_MS: i64 = 2_000;
@@ -307,6 +309,7 @@ struct Worker {
     rx: Receiver<Message>,
     dormant: Arc<Mutex<Option<Receiver<Message>>>>,
     client: Option<Ipc>,
+    connected_at: Option<Instant>,
     reconnect_at: Instant,
     backoff: Duration,
     wanted: Option<Presence>,
@@ -325,6 +328,7 @@ impl Worker {
             rx,
             dormant,
             client: None,
+            connected_at: None,
             reconnect_at: now,
             backoff: RECONNECT_MIN,
             wanted: None,
@@ -388,8 +392,10 @@ impl Worker {
                     .idle_since
                     .is_some_and(|since| Instant::now() >= since + IDLE_EXIT)
             {
+                self.reset_backoff_if_stable(Instant::now());
                 // Close the IPC pipe before parking so idle disconnects cleanly.
                 self.client = None;
+                self.connected_at = None;
                 let mut dormant = self.dormant.lock().unwrap_or_else(PoisonError::into_inner);
                 match self.rx.try_recv() {
                     Ok(msg) => {
@@ -462,6 +468,7 @@ impl Worker {
             }
         }
         if self.client.is_some() {
+            self.reset_backoff_if_stable(now);
             if self.send_at.is_some_and(|at| now >= at) && now >= self.rate_limit_free_at() {
                 self.sync(now);
             }
@@ -490,7 +497,7 @@ impl Worker {
             Ok(client) => {
                 log::debug!("connected to Discord");
                 self.client = Some(client);
-                self.backoff = RECONNECT_MIN;
+                self.connected_at = Some(now);
                 self.shown = None;
                 self.send_at = Some(now);
             }
@@ -501,8 +508,19 @@ impl Worker {
         }
     }
 
+    fn reset_backoff_if_stable(&mut self, now: Instant) {
+        if self
+            .connected_at
+            .is_some_and(|at| now.saturating_duration_since(at) >= STABLE_CONNECTION)
+        {
+            self.backoff = RECONNECT_MIN;
+        }
+    }
+
     fn schedule_reconnect(&mut self, now: Instant) {
+        self.reset_backoff_if_stable(now);
         self.client = None;
+        self.connected_at = None;
         self.shown = None;
         self.reconnect_at = now + self.backoff;
         self.backoff = (self.backoff * 2).min(RECONNECT_MAX);
