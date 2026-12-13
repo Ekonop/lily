@@ -364,6 +364,7 @@ export component AppWindow inherits Window {
     in-out property <bool> delete-open;
     in-out property <bool> delete-upload-open;
     in-out property <bool> clear-replay-open;
+    in-out property <bool> remove-downloads-open;
     // A newer version to install, or empty, and the Updates row's text.
     in property <string> update-version;
     in property <string> update-status;
@@ -451,6 +452,7 @@ export component AppWindow inherits Window {
     callback delete-playlist(id: string);
     callback delete-upload(entity: string);
     callback clear-replay();
+    callback remove-all-downloads();
     callback set-autoplay(value: bool);
     callback set-radio-length(index: int);
     callback set-radio-songs-only(value: bool);
@@ -605,7 +607,7 @@ export component AppWindow inherits Window {
 
     property <bool> dialog-open: root.settings-open || root.other-dialog-open;
     /// Any dialog but Settings, so Settings is on top when this is off.
-    property <bool> other-dialog-open: root.sign-in-open || root.picker-open || root.eq-open || root.eq-naming || root.hp-open || root.rename-open || root.delete-open || root.delete-upload-open || root.clear-replay-open || root.block-ai-open || root.animated-art-open || root.remove-beat-model-open || SettingsExtras.restore-backup-open || root.sleep-timer-open || LocalePicker.open || SelfTest.open || HistoryImport.open || LyricShare.open || PlaylistImport.open || ReplayStory.open || ReplayRange.open || CreditsDialogState.open || VersionsDialogState.open || LocalMatchState.open || FolderDialogState.open || AboutTextState.open || ConfirmDedupState.open || WhatsNew.open || StatsDialogState.open || LyricsSearchState.open || CommandPalette.open || CastState.open;
+    property <bool> other-dialog-open: root.sign-in-open || root.picker-open || root.eq-open || root.eq-naming || root.hp-open || root.rename-open || root.delete-open || root.delete-upload-open || root.clear-replay-open || root.remove-downloads-open || root.block-ai-open || root.animated-art-open || root.remove-beat-model-open || SettingsExtras.restore-backup-open || root.sleep-timer-open || LocalePicker.open || SelfTest.open || HistoryImport.open || LyricShare.open || PlaylistImport.open || ReplayStory.open || ReplayRange.open || CreditsDialogState.open || VersionsDialogState.open || LocalMatchState.open || FolderDialogState.open || AboutTextState.open || ConfirmDedupState.open || WhatsNew.open || StatsDialogState.open || LyricsSearchState.open || CommandPalette.open || CastState.open;
     /// Typing and dialogs keep their keys.
     property <bool> keys-free: !TextInputInterface.text-input-focused && !root.dialog-open;
 
@@ -770,6 +772,9 @@ export component AppWindow inherits Window {
     clear-replay-linger := Linger {
         open: root.clear-replay-open;
     }
+    remove-downloads-linger := Linger {
+        open: root.remove-downloads-open;
+    }
     confirm-dedup-linger := Linger {
         open: ConfirmDedupState.open;
     }
@@ -864,6 +869,7 @@ export component AppWindow inherits Window {
                 root.delete-open = false;
                 root.delete-upload-open = false;
                 root.clear-replay-open = false;
+                root.remove-downloads-open = false;
                 root.sleep-timer-open = false;
                 LyricShare.open = false;
                 if SelfTest.open {
@@ -1479,6 +1485,14 @@ export component AppWindow inherits Window {
             message: @tr("Clear every play Replay has counted on this PC? This can't be undone.");
             action: @tr("Clear");
             confirm => { root.clear-replay(); }
+        }
+
+        if remove-downloads-linger.shown: ConfirmDialog {
+            asking <=> root.remove-downloads-open;
+            title: @tr("Remove all downloads");
+            message: @tr("Remove every downloaded song from this PC? This can't be undone.");
+            action: @tr("Remove");
+            confirm => { root.remove-all-downloads(); }
         }
 
         if share-linger.shown: ShareLyricsDialog { }

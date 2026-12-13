@@ -19,6 +19,8 @@ export global PageHeaderState {
     in property <bool> can-story;
     in property <bool> can-choose-dates;
     in property <bool> can-clear;
+    /// Downloads with songs, or files a set-aside list left behind.
+    in property <bool> can-remove-downloads;
     in property <bool> can-download;
     in property <bool> can-share;
     in property <bool> downloaded;
@@ -135,7 +137,8 @@ export global Layout {
 
     public pure function header-buttons() -> bool {
         return PageHeaderState.can-play || PageHeaderState.can-radio || PageHeaderState.can-story
-            || PageHeaderState.can-choose-dates || PageHeaderState.can-clear || PageHeaderState.can-share
+            || PageHeaderState.can-choose-dates || PageHeaderState.can-clear || PageHeaderState.can-remove-downloads
+            || PageHeaderState.can-share
             || PageHeaderState.can-save || PageHeaderState.can-subscribe || PageHeaderState.can-dedup
             || PageHeaderState.can-export || PageHeaderState.can-upload || PageHeaderState.can-create-playlist
             || PageHeaderState.can-save-to-youtube || PageHeaderState.can-manage-folder

@@ -106,6 +106,11 @@ component HeaderActions inherits HorizontalLayout {
         accessible-label: @tr("Clear Replay");
         clicked => { Api.header-action("clear-replay"); }
     }
+    if PageHeaderState.can-remove-downloads: HeaderIcon {
+        icon: Icons.delete;
+        accessible-label: @tr("Remove all downloads");
+        clicked => { Api.header-action("remove-all-downloads"); }
+    }
     if PageHeaderState.can-radio: HeaderIcon {
         icon: Icons.radio;
         accessible-label: @tr("Start radio");

@@ -966,6 +966,9 @@ impl App {
         if action == "clear-replay" {
             return self.ui().set_clear_replay_open(true);
         }
+        if action == "remove-all-downloads" {
+            return self.ui().set_remove_downloads_open(true);
+        }
         if action == "dedup" {
             let playlist_id = match &self.state.borrow().route {
                 Route::Playlist(id) => id.clone(),

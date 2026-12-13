@@ -668,6 +668,7 @@ impl App {
         on!(on_delete_upload, |app, entity| app
             .delete_upload(entity.to_string()));
         on!(on_clear_replay, |app| app.clear_replay());
+        on!(on_remove_all_downloads, |app| app.remove_all_downloads());
         on!(api.on_move_track, |app, from, to, id| app.move_in_playlist(
             from as usize,
             to as usize,

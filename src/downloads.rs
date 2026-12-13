@@ -3,7 +3,7 @@
 
 use std::{
     cell::RefCell,
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fmt, io,
     path::{Path, PathBuf},
     sync::Arc,
@@ -313,6 +313,84 @@ fn remove_file(path: &Path) {
     }
 }
 
+/// Deletes every song's files in the downloads folder but `keep`'s, then any set-aside
+/// index once nothing failed, so Remove all is offered again to retry. Blocking.
+pub fn sweep(keep: &HashSet<String>) -> io::Result<()> {
+    sweep_in(&dir(), &index_path(), keep)
+}
+
+fn sweep_in(base: &Path, index: &Path, keep: &HashSet<String>) -> io::Result<()> {
+    let mut failed = None;
+    for path in sweep_targets(base, keep)? {
+        if let Err(e) = std::fs::remove_file(&path)
+            && e.kind() != io::ErrorKind::NotFound
+        {
+            failed = Some(e);
+        }
+    }
+    if let Some(e) = failed {
+        return Err(e);
+    }
+    for path in set_aside_indexes(index) {
+        std::fs::remove_file(path)?;
+    }
+    Ok(())
+}
+
+/// Files right in `base` named for a song not in `keep`. Never follows a link, nor
+/// takes this run's own part-written files, as a write may still be under way.
+fn sweep_targets(base: &Path, keep: &HashSet<String>) -> io::Result<Vec<PathBuf>> {
+    match std::fs::symlink_metadata(base) {
+        // A junction or link reads as neither, so nothing outside is ever swept.
+        Ok(meta) if meta.is_dir() => {}
+        Ok(_) => {
+            return Err(io::Error::other(
+                "the downloads folder isn't a plain folder",
+            ));
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e),
+    }
+    let writing = format!(".{}-", std::process::id());
+    let mut targets = Vec::new();
+    for entry in std::fs::read_dir(base)? {
+        let entry = entry?;
+        if !entry.file_type()?.is_file() {
+            continue;
+        }
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let Some((id, _)) = name.split_once('.') else {
+            continue;
+        };
+        let ours_writing = name.contains(&writing) && name.ends_with(".tmp");
+        if crate::api::is_video_id(id) && !keep.contains(id) && !ours_writing {
+            targets.push(entry.path());
+        }
+    }
+    Ok(targets)
+}
+
+/// Copies of `index` that wouldn't read and were set aside, as plain files only.
+fn set_aside_indexes(index: &Path) -> Vec<PathBuf> {
+    let (Some(folder), Some(stem)) = (index.parent(), index.file_stem().and_then(|s| s.to_str()))
+    else {
+        return Vec::new();
+    };
+    let prefix = format!("{stem}.unreadable-");
+    let Ok(entries) = std::fs::read_dir(folder) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
+        .filter(|e| {
+            (e.file_name().to_str()).is_some_and(|n| n.starts_with(&prefix) && n.ends_with(".json"))
+        })
+        .map(|e| e.path())
+        .collect()
+}
+
 fn save_cover_in(base: &Path, id: &str, bytes: Option<impl AsRef<[u8]>>) -> bool {
     bytes.is_some_and(|cover| {
         settings::write_atomic(&cover_path_in(base, id), cover.as_ref())
@@ -344,25 +422,81 @@ static KEEP_INDEX: settings::SaveHold = settings::SaveHold::new();
 #[derive(Default, Serialize, Deserialize)]
 pub struct Downloads {
     songs: HashMap<String, Saved>,
+    /// A set-aside index sits beside this one, its songs' files still in the folder.
+    #[serde(skip)]
+    aside: bool,
+}
+
+/// Whether the index was there at launch but wouldn't open, so nothing may download
+/// until it reads, as its songs could never be saved into it.
+pub fn held() -> bool {
+    KEEP_INDEX.is_held()
 }
 
 impl Downloads {
     pub fn load() -> Self {
-        Self::load_from(&index_path())
+        let downloads = Self::load_from(&index_path(), &KEEP_INDEX);
+        downloads.show_covers();
+        downloads
     }
 
     /// A corrupt index is set aside rather than saved over.
-    fn load_from(path: &Path) -> Self {
-        let read = settings::read_or_set_aside(path, INDEX_MAX, "the downloads index");
-        KEEP_INDEX.set(read.is_err());
-        let downloads: Self = read
-            .unwrap_or_else(|e| {
-                log::warn!("could not read the downloads index: {e}");
-                None
+    fn load_from(path: &Path, hold: &settings::SaveHold) -> Self {
+        let read = Self::read(path);
+        hold.set(read.is_err());
+        read.unwrap_or_else(|e| {
+            log::warn!("could not read the downloads index: {e}");
+            Self::default()
+        })
+    }
+
+    /// `Err` while it's there but won't open. Blocking, and off the UI thread is fine.
+    fn read(path: &Path) -> io::Result<Self> {
+        let read = settings::read_or_set_aside(path, INDEX_MAX, "the downloads index")?;
+        let mut downloads: Self = read.unwrap_or_default();
+        downloads.aside = !set_aside_indexes(path).is_empty();
+        Ok(downloads)
+    }
+
+    /// Tries a held index again, for `adopt` on the UI thread. Blocking.
+    pub fn reread() -> Option<Self> {
+        Self::read(&index_path())
+            .map_err(|e| log::warn!("the downloads index still won't open: {e}"))
+            .ok()
+    }
+
+    /// Takes a reread index in place of this held one, keeping any song this one has,
+    /// and lifts the hold so it saves again.
+    pub fn adopt(&mut self, read: Self) {
+        let held = std::mem::replace(self, read);
+        self.songs.extend(held.songs);
+        self.show_covers();
+        KEEP_INDEX.set(false);
+    }
+
+    fn show_covers(&self) {
+        self.songs.values().for_each(|s| s.show_cover(true));
+    }
+
+    /// Whether Remove all has anything to free, a set-aside index's files included.
+    pub fn removable(&self) -> bool {
+        self.aside || !self.songs.is_empty()
+    }
+
+    /// The set-aside index is gone, after a sweep freed its files.
+    pub fn freed_aside(&mut self) {
+        self.aside = false;
+    }
+
+    /// Forgets every song, for `sweep` to delete their files off the UI thread.
+    pub fn take_all(&mut self) -> Vec<String> {
+        self.songs
+            .drain()
+            .map(|(id, saved)| {
+                saved.show_cover(false);
+                id
             })
-            .unwrap_or_default();
-        downloads.songs.values().for_each(|s| s.show_cover(true));
-        downloads
+            .collect()
     }
 
     /// On the UI thread, as it changes only as a song finishes or is removed.
@@ -503,12 +637,19 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         let path = root.join("downloads.json");
+        let hold = settings::SaveHold::new();
 
-        assert!(Downloads::load_from(&path).songs.is_empty(), "none yet");
+        let fresh = Downloads::load_from(&path, &hold);
+        assert!(fresh.songs.is_empty() && !fresh.removable(), "none yet");
         assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
 
         std::fs::write(&path, b"{\"songs\":{\"x\":").unwrap();
-        assert!(Downloads::load_from(&path).songs.is_empty());
+        let read = Downloads::load_from(&path, &hold);
+        assert!(read.songs.is_empty() && !hold.is_held());
+        assert!(
+            read.removable(),
+            "Remove all stays offered for its songs' files"
+        );
         assert!(!path.exists(), "moved out of the way of the next save");
         let aside: Vec<_> = std::fs::read_dir(&root).unwrap().flatten().collect();
         assert_eq!(aside.len(), 1);
@@ -517,6 +658,110 @@ mod tests {
             b"{\"songs\":{\"x\":",
             "kept as it was"
         );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn saved(id: &str) -> Saved {
+        Saved {
+            track: Track {
+                id: id.into(),
+                ..Default::default()
+            },
+            stream: ResolvedStream::default(),
+            added: SystemTime::now(),
+            cover: false,
+        }
+    }
+
+    #[test]
+    fn an_index_that_wont_open_is_held_until_it_reads() {
+        let root = std::env::temp_dir().join(format!("lily-held-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        // A folder in its place opens with an error other than NotFound, as a locked file does.
+        let path = root.join("downloads.json");
+        std::fs::create_dir_all(&path).unwrap();
+        let hold = settings::SaveHold::new();
+
+        assert!(Downloads::load_from(&path, &hold).songs.is_empty());
+        assert!(hold.is_held(), "nothing downloads meanwhile");
+        assert!(!hold.allows::<Downloads>(&path, INDEX_MAX, "a test"));
+        assert!(path.is_dir(), "neither saved over nor set aside");
+        assert!(
+            Downloads::read(&path).is_err(),
+            "still held when asked again"
+        );
+
+        std::fs::remove_dir(&path).unwrap();
+        let mut index = Downloads::default();
+        index.insert(saved("aaaaaaaaaaa"));
+        std::fs::write(&path, serde_json::to_vec(&index).unwrap()).unwrap();
+        let mut held = Downloads::default();
+        held.adopt(Downloads::read(&path).expect("reads now"));
+        assert!(held.contains("aaaaaaaaaaa"), "its songs come back");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_sweep_frees_orphans_and_a_set_aside_index_but_nothing_else() {
+        let root = std::env::temp_dir().join(format!("lily-sweep-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let base = root.join("downloads");
+        std::fs::create_dir_all(base.join("bbbbbbbbbbb.webm")).unwrap();
+        let index = root.join("downloads.json");
+        std::fs::write(&index, b"{\"songs\":{}}").unwrap();
+        let pid = std::process::id();
+        let file = |path: PathBuf| {
+            std::fs::write(&path, b"x").unwrap();
+            path
+        };
+        let orphans = [
+            file(base.join("ooooooooooo.webm")),
+            file(base.join("ooooooooooo.jpg")),
+            file(base.join("ooooooooooo.lyrics.json")),
+            file(base.join("ppppppppppp.m4a")),
+            // Left by a run that's gone
+            file(base.join(format!("ppppppppppp.{}-0.tmp", pid.wrapping_add(1)))),
+        ];
+        let kept = [
+            file(base.join("kkkkkkkkkkk.webm")),
+            file(base.join("kkkkkkkkkkk.jpg")),
+            // The song downloading as Remove all began
+            file(base.join("fffffffffff.m4a")),
+            file(base.join(format!("fffffffffff.{pid}-3.tmp"))),
+            // Lyrics still being written for a song just removed
+            file(base.join(format!("ooooooooooo.lyrics.{pid}-4.tmp"))),
+            file(base.join("notes.txt")),
+            file(root.join("qqqqqqqqqqq.webm")),
+            index.clone(),
+            file(root.join("replay.unreadable-1.json")),
+        ];
+        let aside = file(root.join("downloads.unreadable-1.json"));
+        let keep: HashSet<String> = ["kkkkkkkkkkk".into(), "fffffffffff".into()].into();
+
+        let mut targets = sweep_targets(&base, &keep).unwrap();
+        targets.sort();
+        let mut expected = orphans.to_vec();
+        expected.sort();
+        assert_eq!(targets, expected);
+        assert_eq!(set_aside_indexes(&index), [aside.clone()]);
+
+        sweep_in(&base, &index, &keep).unwrap();
+        assert!(orphans.iter().chain([&aside]).all(|p| !p.exists()));
+        assert!(kept.iter().all(|p| p.exists()));
+        assert!(
+            base.join("bbbbbbbbbbb.webm").is_dir(),
+            "folders are never swept"
+        );
+        assert!(
+            !Downloads::read(&index).is_ok_and(|d| d.aside),
+            "nothing set aside now"
+        );
+
+        // A missing folder has nothing to sweep, and a file in its place isn't swept through.
+        assert!(sweep_targets(&root.join("none"), &keep).unwrap().is_empty());
+        assert!(sweep_targets(&index, &keep).is_err());
 
         let _ = std::fs::remove_dir_all(&root);
     }

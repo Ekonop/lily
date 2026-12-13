@@ -22,7 +22,7 @@ use crate::{
     api::{self, Header, Page, QueueMode, Route, Section, Track},
     audio::Normalise,
     audio_cache::AudioCache,
-    downloads::{DownloadError, Saved},
+    downloads::{self, DownloadError, Downloads, Saved},
     i18n::{tr, trn},
     local::{self, cache::LocalCache},
     platform::{
@@ -54,12 +54,13 @@ fn scan_library(library: &Mutex<Option<local::Library>>) -> (Vec<Track>, u64) {
 }
 
 /// Downloads: the songs downloaded, those that failed, then cached songs heard lately.
+/// `keep_header` keeps it with none, for a batch's progress or Remove all.
 pub(super) fn downloads_page<'a>(
     downloaded: Vec<Track>,
     failed: Vec<Track>,
     heard: impl IntoIterator<Item = &'a Track>,
     cached_ids: &HashSet<String>,
-    batching: bool,
+    keep_header: bool,
 ) -> Option<Page> {
     let held: HashSet<&str> = downloaded.iter().map(|t| t.id.as_str()).collect();
     let failed: Vec<Track> = failed
@@ -71,7 +72,8 @@ pub(super) fn downloads_page<'a>(
         .filter(|t| cached_ids.contains(&t.id) && !held.contains(t.id.as_str()))
         .cloned()
         .collect();
-    if !batching && downloaded.is_empty() && failed.is_empty() && saved_while_playing.is_empty() {
+    if !keep_header && downloaded.is_empty() && failed.is_empty() && saved_while_playing.is_empty()
+    {
         return None;
     }
     let meta = if downloaded.is_empty() {
@@ -635,6 +637,9 @@ impl App {
     /// `quiet` is the network coming back rather than the user, so no toast
     /// and the timed retries keep counting.
     fn enqueue_downloads(self: &Rc<Self>, tracks: Vec<Track>, page: Option<Route>, quiet: bool) {
+        if downloads::held() {
+            return self.reread_downloads(move |app| app.enqueue_downloads(tracks, page, quiet));
+        }
         self.disarm_downloads_online_wait();
         if !quiet {
             self.download_online_tries.set(0);
@@ -1037,6 +1042,77 @@ impl App {
         ));
     }
 
+    /// Reads a held index again, then runs `then` should it open now; a toast if not,
+    /// as anything downloaded meanwhile could never be saved into it.
+    fn reread_downloads(self: &Rc<Self>, then: impl FnOnce(&Rc<Self>) + 'static) {
+        let read = self.rt.spawn_blocking(Downloads::reread);
+        self.spawn(read, move |app, read| {
+            // Another reread may have taken it meanwhile.
+            if downloads::held() {
+                let Ok(Some(read)) = read else {
+                    return app.toast(tr!(
+                        "Couldn't read your downloads list. Try again in a moment."
+                    ));
+                };
+                app.state.borrow_mut().downloads.adopt(read);
+                app.downloads_changed();
+            }
+            then(app);
+        });
+    }
+
+    /// Deletes every download, and the files a set-aside index left behind. The song
+    /// downloading is cancelled and spared, staying downloaded should it finish first.
+    pub(in crate::app) fn remove_all_downloads(self: &Rc<Self>) {
+        // Its songs are unknown till it reads, so every file would look orphaned.
+        if downloads::held() {
+            return self.reread_downloads(Self::remove_all_downloads);
+        }
+        let keep: HashSet<String> = {
+            let state = self.state.borrow();
+            let downloading = state.downloading.as_ref();
+            (downloading.and(state.download_queue.front()))
+                .map(|t| t.id.clone())
+                .into_iter()
+                .collect()
+        };
+        self.cancel_downloads();
+        let ids = {
+            let mut state = self.state.borrow_mut();
+            let ids = state.downloads.take_all();
+            for id in &ids {
+                state.playback.prefetched.remove(id.as_str());
+            }
+            state.removing_downloads += 1;
+            ids
+        };
+        for id in &ids {
+            self.drop_download_lyrics(id);
+        }
+        // Saved empty before any file goes, so it never names a deleted one.
+        self.downloads_changed();
+        let sweep = self.rt.spawn_blocking(move || downloads::sweep(&keep));
+        self.spawn(sweep, |app, swept| {
+            let swept = swept.unwrap_or_else(|_| Err(std::io::Error::other("the sweep stopped")));
+            {
+                let mut state = app.state.borrow_mut();
+                state.removing_downloads -= 1;
+                if swept.is_ok() {
+                    state.downloads.freed_aside();
+                }
+            }
+            match swept {
+                Ok(()) => app.toast(tr!("Removed all downloads")),
+                Err(e) => {
+                    log::warn!("could not remove every download: {e}");
+                    app.toast(tr!("Couldn't remove every download"));
+                }
+            }
+            app.refresh_downloads_page();
+            app.download_next();
+        });
+    }
+
     fn downloads_changed(self: &Rc<Self>) {
         self.state.borrow().downloads.save();
         self.show_downloaded();
@@ -1114,7 +1190,7 @@ impl App {
                 visible_failed_downloads(&state),
                 state.history.heard(),
                 cached_ids,
-                batching,
+                batching || state.downloads.removable(),
             )
         };
         self.show_or_empty(page, tr!("Songs you download will show up here."));

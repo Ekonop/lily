@@ -922,6 +922,7 @@ struct HeaderData {
     can_story: bool,
     can_choose_dates: bool,
     can_clear: bool,
+    can_remove_downloads: bool,
     can_download: bool,
     can_share: bool,
     downloaded: bool,
@@ -964,6 +965,7 @@ fn apply_header_data(ui: &AppWindow, data: HeaderData) {
     hdr.set_can_story(data.can_story);
     hdr.set_can_choose_dates(data.can_choose_dates);
     hdr.set_can_clear(data.can_clear);
+    hdr.set_can_remove_downloads(data.can_remove_downloads);
     hdr.set_can_download(data.can_download);
     hdr.set_can_share(data.can_share);
     hdr.set_downloaded(data.downloaded);
@@ -1891,6 +1893,7 @@ impl App {
                     can_story: has_tracks && matches!(route, Route::Replay(ReplayPeriod::Year(_))),
                     can_choose_dates: matches!(route, Route::Replay(_)),
                     can_clear: matches!(route, Route::Replay(_)),
+                    can_remove_downloads: route == Route::Downloads && downloads.removable(),
                     // Never a whole show at a click; its episodes download one by one.
                     can_download: has_tracks
                         && matches!(route, Route::Album(_) | Route::Playlist(_)),
