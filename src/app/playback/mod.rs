@@ -792,14 +792,28 @@ impl App {
             }
             return;
         }
-        if crate::platform::network::offline() && !self.is_casting() {
-            return self.skip_offline();
-        }
         let failures = {
             let mut state = self.state.borrow_mut();
             state.playback.failures += 1;
             state.playback.failures
         };
+        // Offline, a failed song gives way quietly to the next one this PC holds.
+        if failures < MAX_CONSECUTIVE_FAILURES
+            && crate::platform::network::offline()
+            && !self.is_casting()
+        {
+            let Some(at) = self.next_offline() else {
+                self.stop();
+                self.clear_song_sleep();
+                return self.toast(tr!(
+                    "You're offline, and nothing else in the queue is downloaded."
+                ));
+            };
+            // Not `chosen`, which would reset `failures`.
+            self.flush_pending_radio();
+            self.state.borrow_mut().queue.jump(at);
+            return self.start_current();
+        }
         self.toast(tr!(
             "Couldn't play \u{201c}{}\u{201d}: {}",
             title,
@@ -817,37 +831,21 @@ impl App {
         }
     }
 
-    /// Offline, a failed song gives way quietly to the next one this PC holds.
-    /// `failures` bounds it, as that copy may fail too.
-    fn skip_offline(self: &Rc<Self>) {
-        let failures = {
-            let playback = &mut self.state.borrow_mut().playback;
-            playback.failures += 1;
-            playback.failures as usize
-        };
-        let next = {
+    /// The next queued song this PC holds, looking once more after queueing
+    /// the downloads should none be.
+    fn next_offline(self: &Rc<Self>) -> Option<usize> {
+        let find = || {
             let state = self.state.borrow();
             let cache = AudioCache::default();
             let kept = |t: &Track| self.plays_offline(t, &cache);
             // Its picked version, or the original should only that be kept.
             let held = |t: &Track| kept(t) || state.versions.version(&t.id).is_some_and(kept);
-            if failures < state.queue.len() {
-                state.queue.next_matching(held)
-            } else {
-                None
-            }
+            state.queue.next_matching(held)
         };
-        let Some(at) = next else {
-            self.stop();
-            self.clear_song_sleep();
-            return self.toast(tr!(
-                "You're offline, and nothing else in the queue is downloaded."
-            ));
-        };
-        // Not `chosen`, which would reset `failures`.
-        self.flush_pending_radio();
-        self.state.borrow_mut().queue.jump(at);
-        self.start_current();
+        find().or_else(|| {
+            self.queue_downloads_offline();
+            find()
+        })
     }
 
     pub(super) fn on_player_event(self: &Rc<Self>, kind: &str, message: &str) {
@@ -1393,9 +1391,13 @@ impl App {
             if !state.settings.autoplay || !crate::platform::network::offline() {
                 return;
             }
-            let mut tracks = state.downloads.tracks();
             let queued: HashSet<&str> = state.queue.items().map(|t| t.id.as_str()).collect();
-            tracks.retain(|t| !queued.contains(t.id.as_str()));
+            let mut tracks: Vec<Track> = state
+                .downloads
+                .iter()
+                .filter(|t| !queued.contains(t.id.as_str()))
+                .cloned()
+                .collect();
             state.filter_queue_tracks(&mut tracks, None);
             state.queue.shuffle(&mut tracks);
             tracks

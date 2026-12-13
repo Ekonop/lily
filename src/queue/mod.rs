@@ -253,7 +253,11 @@ impl<T: Clone + Spread> Queue<T> {
     /// as a skip would; never the current one.
     pub fn next_matching(&self, mut keep: impl FnMut(&T) -> bool) -> Option<usize> {
         let current = self.current?;
-        let wrapped = if self.repeat == Repeat::Off { 0 } else { current };
+        let wrapped = if self.repeat == Repeat::Off {
+            0
+        } else {
+            current
+        };
         (current + 1..self.entries.len())
             .chain(0..wrapped)
             .find(|&i| keep(&self.entries[i].item))

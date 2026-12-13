@@ -392,6 +392,11 @@ impl Downloads {
         })
     }
 
+    /// In no order.
+    pub fn iter(&self) -> impl Iterator<Item = &Track> {
+        self.songs.values().map(|s| &s.track)
+    }
+
     /// Newest first.
     pub fn tracks(&self) -> Vec<Track> {
         let mut saved: Vec<&Saved> = self.songs.values().collect();

@@ -4,7 +4,12 @@
 use std::{cell::Cell, rc::Rc, time::Duration};
 
 use super::{parse_prefetch_key, swap_prefetch_key, take_matching_handle};
-use crate::{api::Track, app::App, audio_cache::AudioCache, settings};
+use crate::{
+    api::Track,
+    app::{App, State},
+    audio_cache::AudioCache,
+    settings,
+};
 
 /// Debounce before persisting `song-versions-2.json` to disk.
 const SONG_VERSIONS_SAVE_AFTER: Duration = Duration::from_secs(5);
@@ -102,12 +107,16 @@ impl App {
     /// Whether `video` may play as its song version: not playing, downloaded,
     /// picked by hand or matched to the user's own file.
     pub(in crate::app) fn may_swap(&self, video: &Track) -> bool {
-        video.video && !self.has_own_flac(video) && {
-            let state = self.state.borrow();
-            !state.queue.current().is_some_and(|t| t.id == video.id)
-                && !state.downloads.contains(&video.id)
-                && !state.versions.is_picked(&video.id)
-        }
+        self.may_swap_in(&self.state.borrow(), video)
+    }
+
+    /// `may_swap` under a borrow the caller already holds.
+    pub(in crate::app) fn may_swap_in(&self, state: &State, video: &Track) -> bool {
+        video.video
+            && !state.queue.current().is_some_and(|t| t.id == video.id)
+            && !state.downloads.contains(&video.id)
+            && !state.versions.is_picked(&video.id)
+            && !self.has_own_flac(video)
     }
 
     /// True if `song` already has a matched local file ready on disk.
@@ -136,16 +145,10 @@ impl App {
     }
 
     /// Returns at once; the queue changes once the song version resolves.
+    /// Only for a video `may_swap` allows.
     pub(in crate::app) fn swap_in_song_version(self: &Rc<Self>, next: &Track) {
-        // Downloaded videos, matched local files, and hand-picked versions play as chosen.
-        if !next.video || self.has_own_flac(next) {
-            return;
-        }
         let known = {
             let mut state = self.state.borrow_mut();
-            if state.downloads.contains(&next.id) || state.versions.is_picked(&next.id) {
-                return;
-            }
             match state.song_versions.get(&next.id) {
                 Some(Some(song)) => song.clone(),
                 Some(None) => return,
@@ -394,6 +397,10 @@ impl App {
     /// A music video YouTube refused plays its song version instead, looked up
     /// once if not known; anything else fails as before.
     pub(super) fn resolve_refused(self: &Rc<Self>, video: Track, error: String) {
+        // Most errors are neither, so fail them before cloning the cached song.
+        if !video.video || crate::streams::refusal(&video.id).is_ok() {
+            return self.playback_failed(&video.title, &error);
+        }
         let known = (self.state.borrow().song_versions.peek(&video.id)).map(|s| s.cloned());
         self.play_refused(video, error, known);
     }
@@ -617,14 +624,7 @@ mod tests {
         assert!(fails(&video, false, false, None, false), "not refused");
         assert!(fails(&video, true, true, None, false), "picked or kept");
         assert!(fails(&video, true, false, None, true), "offline");
-        let blocked = refused_plan(
-            &video,
-            true,
-            false,
-            Some(Some(song)),
-            |_| true,
-            || false,
-        );
+        let blocked = refused_plan(&video, true, false, Some(Some(song)), |_| true, || false);
         assert_eq!(blocked, Refused::Fail, "its song is blocked");
     }
 

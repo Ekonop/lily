@@ -151,12 +151,7 @@ async fn read_sung_from_disk(
 impl App {
     /// True when an upcoming music video is still waiting on its song-version lookup or resolve.
     fn awaits_song_version(&self, state: &State, track: &Track) -> bool {
-        if !track.video
-            || state.queue.current().is_some_and(|c| c.id == track.id)
-            || state.downloads.contains(&track.id)
-            || state.versions.is_picked(&track.id)
-            || self.has_own_flac(track)
-        {
+        if !self.may_swap_in(state, track) {
             return false;
         }
         match state.song_versions.peek(&track.id) {
