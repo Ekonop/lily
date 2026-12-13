@@ -116,9 +116,8 @@ impl App {
             self.start_motion(clip);
             return;
         }
-        let playing = ui.global::<ApiGlobal>().get_is_playing()
-            && !self.player.is_paused()
-            && !self.stopped();
+        let playing =
+            ui.global::<ApiGlobal>().get_is_playing() && !self.is_paused() && !self.stopped();
         if !playing || self.skips_prefetch() || !super::super::window::is_shown(&ui) {
             return;
         }
@@ -128,9 +127,8 @@ impl App {
                 return;
             }
             let ui = app.ui();
-            let still_playing = ui.global::<ApiGlobal>().get_is_playing()
-                && !app.player.is_paused()
-                && !app.stopped();
+            let still_playing =
+                ui.global::<ApiGlobal>().get_is_playing() && !app.is_paused() && !app.stopped();
             if !still_playing
                 || app.skips_prefetch()
                 || !ui.get_full_player()
@@ -220,7 +218,7 @@ impl App {
         if has_clip {
             self.motion_tick();
         } else if playing
-            && !self.player.is_paused()
+            && !self.is_paused()
             && !self.stopped()
             && !self.motion_delay_timer.running()
             && !self.has_motion_fetch()
@@ -353,5 +351,36 @@ impl App {
             Some(next) => next.at.saturating_sub(clip.played).min(MAX_STEP),
             None => FRAME_TICK,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn drop_decoder_resets_runtime_decoding_state() {
+        let mut playing = Playing {
+            clip: PathBuf::from("clip.mp4"),
+            frames: None,
+            next: None,
+            held: [
+                Some(SharedPixelBuffer::new(1, 1)),
+                Some(SharedPixelBuffer::new(1, 1)),
+            ],
+            played: Duration::from_secs(3),
+            last_tick: Instant::now(),
+            cloaked: Some((Instant::now(), false)),
+            shown: true,
+            pause_grace: true,
+        };
+        playing.drop_decoder();
+        assert!(playing.frames.is_none());
+        assert!(playing.next.is_none());
+        assert!(playing.held[0].is_none());
+        assert!(playing.held[1].is_none());
+        assert_eq!(playing.played, Duration::ZERO);
+        assert!(!playing.pause_grace);
+        assert!(playing.shown);
     }
 }

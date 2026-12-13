@@ -2,7 +2,7 @@
 //! Only unsaved plays stay in memory; the file loads on open and merges on save.
 
 use std::{
-    cmp::Reverse,
+    cmp::{Ordering, Reverse},
     collections::{HashMap, HashSet},
     io,
     path::{Path, PathBuf},
@@ -14,20 +14,24 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     data_dir,
-    files::{read_or_set_aside, try_write_json},
+    files::{ReadJsonError, read_or_set_aside, try_read_json_within, try_write_json},
 };
 use crate::api::{
-    self, ArtistRef, Card, CardKind, ReplayMonth, ReplayPeriod, Track,
+    self, ArtistRef, Card, CardKind, ReplayDays, ReplayMonth, ReplayPeriod, Track,
     import::MAX_ROWS,
     listening_history::{HistoryPlay, HistorySource, ListeningHistory, SongKey},
 };
 
 const MONTHS_KEPT: usize = 36;
 const SONGS_PER_MONTH: usize = 300;
+/// Calendar days kept with per-song detail, counted back from the latest play.
+const DAYS_KEPT: usize = 100;
+/// A day of radio can run past this; its least played go, its total stays.
+const SONGS_PER_DAY: usize = 100;
 /// Earlier months offered beside this one, its year and all time.
 const MONTHS_OFFERED: usize = 11;
 /// Far past what the limits above let it grow to.
-const MOST_BYTES: u64 = 32 << 20;
+pub(super) const MOST_BYTES: u64 = 32 << 20;
 /// Silence that starts a new import span, so another file picked later can fill the gap.
 const SPAN_GAP: i64 = 86_400;
 /// Other apps time the same play slightly apart.
@@ -36,8 +40,12 @@ const SPAN_SLACK: i64 = 300;
 const PLAY_STEPS: [u32; 9] = [10, 25, 50, 100, 250, 500, 1000, 2500, 5000];
 const HOUR_STEPS: [u64; 9] = [10, 24, 50, 100, 250, 500, 1000, 2500, 5000];
 
-/// Saves and reads go one at a time.
-static FILE: Mutex<()> = Mutex::new(());
+/// Saves and reads go one at a time; holds the file as artist pages last
+/// read it, so opening another skips the read while it is unchanged.
+static FILE: Mutex<Option<(Option<Stamp>, Replay)>> = Mutex::new(None);
+
+/// When the file was last written and its size.
+type Stamp = (std::time::SystemTime, u64);
 /// Plays handed over to be saved and not yet in the file, which reads take
 /// in too; taken and put back only under `FILE`, never held across a write,
 /// so the UI thread hands over without waiting on the disk.
@@ -138,7 +146,7 @@ fn hours_array<'de, D: serde::Deserializer<'de>>(d: D) -> Result<[Tally; 24], D:
     d.deserialize_any(HoursVisitor)
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 struct MonthPlays {
     month: ReplayMonth,
     songs: HashMap<String, Tally>,
@@ -180,6 +188,16 @@ impl MonthPlays {
     }
 }
 
+/// One day's plays by song, keyed by Julian day.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct DayPlays {
+    day: i32,
+    #[serde(default)]
+    songs: HashMap<String, Tally>,
+    #[serde(default)]
+    total: Tally,
+}
+
 /// A contiguous span of imported plays from one source, used to skip repeats.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ImportSpan {
@@ -189,9 +207,12 @@ pub struct ImportSpan {
 }
 
 /// Each month's plays of each song, newest month first, and those songs.
-#[derive(Debug, Default, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct Replay {
     months: Vec<MonthPlays>,
+    /// Newest first, within `DAYS_KEPT` of the latest play.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    daily: Vec<DayPlays>,
     tracks: HashMap<String, Track>,
     /// Earliest Unix timestamp of Lily's own plays; `None` before the first.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -206,11 +227,41 @@ impl<'de> Deserialize<'de> for Replay {
         #[serde(default)]
         struct Stored {
             months: Vec<MonthPlays>,
+            daily: Vec<DayPlays>,
             tracks: HashMap<String, Track>,
             since: Option<i64>,
             imports: Option<Vec<ImportSpan>>,
         }
-        let stored = Stored::deserialize(deserializer)?;
+
+        // A struct reads from an array too, and an empty one would wipe Replay.
+        struct Object;
+
+        impl<'de> serde::de::Visitor<'de> for Object {
+            type Value = Stored;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a Replay object")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, map: A) -> Result<Stored, A::Error> {
+                Stored::deserialize(serde::de::value::MapAccessDeserializer::new(map))
+            }
+        }
+
+        let mut stored = deserializer.deserialize_map(Object)?;
+        // Backups can hold anything, and the rest expects real dates, newest first.
+        stored.months.retain(|m| (1..=12).contains(&m.month.month));
+        for month in &mut stored.months {
+            month.days.retain(|day, _| (1..=31).contains(day));
+        }
+        stored.months.sort_by_key(|m| Reverse(m.month));
+        stored.months.dedup_by_key(|m| m.month);
+        stored.months.truncate(MONTHS_KEPT);
+        stored
+            .daily
+            .retain(|d| time::Date::from_julian_day(d.day).is_ok());
+        stored.daily.sort_by_key(|d| Reverse(d.day));
+        stored.daily.dedup_by_key(|d| d.day);
         // Files from before imports held only Lily's own plays, starting with the oldest month.
         let legacy_since = if stored.imports.is_none() {
             stored
@@ -222,10 +273,31 @@ impl<'de> Deserialize<'de> for Replay {
         };
         Ok(Self {
             months: stored.months,
+            daily: stored.daily,
             tracks: stored.tracks,
             since: stored.since.or(legacy_since),
             imports: stored.imports.unwrap_or_default(),
         })
+    }
+}
+
+#[derive(Debug, Default)]
+struct DayBucket {
+    total: Tally,
+    songs: HashMap<String, Tally>,
+}
+
+impl DayBucket {
+    fn add(&mut self, tally: Tally, id: Option<&str>) {
+        self.total.add(tally);
+        if let Some(id) = id {
+            match self.songs.get_mut(id) {
+                Some(kept) => kept.add(tally),
+                None => {
+                    self.songs.insert(id.to_owned(), tally);
+                }
+            }
+        }
     }
 }
 
@@ -235,6 +307,7 @@ pub struct Plays {
     heard: HashMap<ReplayMonth, HashMap<String, Tally>>,
     days: HashMap<ReplayMonth, HashMap<u8, Tally>>,
     hours: HashMap<ReplayMonth, [Tally; 24]>,
+    daily: HashMap<i32, DayBucket>,
     tracks: HashMap<String, Track>,
     since: Option<i64>,
 }
@@ -250,6 +323,19 @@ pub struct Summary {
     /// Without art, as none is kept for artists.
     pub artists: Vec<Card>,
     pub albums: Vec<Card>,
+    /// A day range reaching past the days kept by song: only `minutes` holds.
+    pub partial: bool,
+}
+
+/// One artist's plays across every month kept.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ReplayArtist {
+    pub minutes: u64,
+    pub plays: u64,
+    /// From 1 among artists with an ID, as Replay's top artists rank them.
+    pub rank: usize,
+    /// Most played first.
+    pub songs: Vec<Track>,
 }
 
 /// A song that has crossed a play-count milestone.
@@ -304,6 +390,13 @@ fn local_offset() -> time::UtcOffset {
         .unwrap_or(time::UtcOffset::UTC)
 }
 
+fn today_jd() -> i32 {
+    time::OffsetDateTime::now_local()
+        .unwrap_or_else(|_| time::OffsetDateTime::now_utc())
+        .date()
+        .to_julian_day()
+}
+
 /// The offset this PC's zone had at `dt`, so imported summer plays get summer time.
 pub fn local_offset_at(dt: time::OffsetDateTime) -> time::UtcOffset {
     time::UtcOffset::local_offset_at(dt).unwrap_or_else(|_| local_offset())
@@ -322,6 +415,16 @@ fn month_of(dt: time::OffsetDateTime) -> ReplayMonth {
         year: dt.year(),
         month: u8::from(dt.month()),
     }
+}
+
+/// The first day of the oldest month Replay keeps.
+pub fn oldest_kept_date(today: time::Date) -> time::Date {
+    let total_months = today.year() * 12 + i32::from(u8::from(today.month()) - 1);
+    let oldest_total = total_months - (MONTHS_KEPT as i32 - 1);
+    let year = oldest_total.div_euclid(12);
+    let month = time::Month::try_from((oldest_total.rem_euclid(12) + 1) as u8)
+        .expect("rem_euclid(12) + 1 is always 1..=12");
+    time::Date::from_calendar_date(year, month, 1).expect("day 1 is valid in every month")
 }
 
 fn month_start_ts(month: ReplayMonth, offset: time::UtcOffset) -> Option<i64> {
@@ -350,7 +453,7 @@ impl Plays {
             plays: 1,
             ms: millis(heard),
         };
-        self.add(&track.id, month, tally, None, None);
+        self.add(&track.id, month, tally, None, None, None);
         self.tracks.insert(track.id.clone(), track.clone());
     }
 
@@ -361,7 +464,14 @@ impl Plays {
             plays: 1,
             ms: millis(heard),
         };
-        self.add(&track.id, month, tally, Some(when.day()), Some(when.hour()));
+        self.add(
+            &track.id,
+            month,
+            tally,
+            Some(when.day()),
+            Some(when.hour()),
+            Some(when.date().to_julian_day()),
+        );
         self.tracks.insert(track.id.clone(), track.clone());
         let ts = when.unix_timestamp();
         self.since = Some(self.since.map_or(ts, |s| s.min(ts)));
@@ -374,7 +484,14 @@ impl Plays {
             plays: 0,
             ms: millis(heard),
         };
-        self.add(id, month, tally, None, None);
+        self.add(id, month, tally, None, None, None);
+    }
+
+    /// A song's plays and milliseconds on `day` so far.
+    #[cfg(test)]
+    pub fn on_day(&self, id: &str, day: time::Date) -> Option<(u32, u64)> {
+        let tally = self.daily.get(&day.to_julian_day())?.songs.get(id)?;
+        Some((tally.plays, tally.ms))
     }
 
     /// Like `heard`, also attributing the extra time to `when`'s day and hour.
@@ -384,7 +501,14 @@ impl Plays {
             plays: 0,
             ms: millis(heard),
         };
-        self.add(id, month, tally, Some(when.day()), Some(when.hour()));
+        self.add(
+            id,
+            month,
+            tally,
+            Some(when.day()),
+            Some(when.hour()),
+            Some(when.date().to_julian_day()),
+        );
     }
 
     fn add(
@@ -394,6 +518,7 @@ impl Plays {
         tally: Tally,
         day: Option<u8>,
         hour: Option<u8>,
+        julian_day: Option<i32>,
     ) {
         let songs = self.heard.entry(month).or_default();
         match songs.get_mut(id) {
@@ -413,6 +538,11 @@ impl Plays {
         if let Some(hour) = hour.filter(|&h| h < 24) {
             self.hours.entry(month).or_insert([Tally::default(); 24])[usize::from(hour)].add(tally);
         }
+        if tally != Tally::default()
+            && let Some(jd) = julian_day
+        {
+            self.daily.entry(jd).or_default().add(tally, Some(id));
+        }
     }
 
     /// Plays from before these, whose songs' details give way to these'.
@@ -422,7 +552,7 @@ impl Plays {
         }
         for (month, songs) in earlier.heard {
             for (id, tally) in songs {
-                self.add(&id, month, tally, None, None);
+                self.add(&id, month, tally, None, None, None);
             }
         }
         for (month, days) in earlier.days {
@@ -437,6 +567,13 @@ impl Plays {
                 dst.add(src);
             }
         }
+        for (jd, earlier_bucket) in earlier.daily {
+            let bucket = self.daily.entry(jd).or_default();
+            bucket.total.add(earlier_bucket.total);
+            for (id, tally) in earlier_bucket.songs {
+                bucket.songs.entry(id).or_default().add(tally);
+            }
+        }
         for (id, track) in earlier.tracks {
             self.tracks.entry(id).or_insert(track);
         }
@@ -449,8 +586,34 @@ impl Replay {
         load(&path())
     }
 
+    /// Like `load`, but a file that won't read is an error, so a backup never holds an empty Replay.
+    pub fn load_strict() -> io::Result<Self> {
+        load_strict(&path())
+    }
+
+    /// One artist's plays, or `None` if never heard.
+    pub fn artist_stats(id: &str, name: &str, top: usize) -> io::Result<Option<ReplayArtist>> {
+        artist_stats(&path(), id, name, top)
+    }
+
+    /// Frees the copy `artist_stats` keeps; the next call reads the file again.
+    /// Skipped while a save holds the file, so the UI thread never waits on the disk.
+    pub fn drop_cached() {
+        if let Ok(mut file) = FILE.try_lock() {
+            file.take();
+        }
+    }
+
+    /// Drops the plays handed over and puts `backup` in the file's place.
+    pub fn restore(backup: &Self) -> io::Result<()> {
+        restore(&path(), backup)
+    }
+
     /// Hands `plays` over for `save`; reads count them from now on.
     pub fn hand_over(plays: Plays) {
+        if plays.is_empty() {
+            return;
+        }
         let mut unsaved = lock(&UNSAVED);
         let mut plays = plays;
         plays.absorb(std::mem::take(&mut *unsaved));
@@ -516,6 +679,9 @@ impl Replay {
         if changed {
             let ts = when.unix_timestamp();
             self.since = Some(self.since.map_or(ts, |s| s.min(ts)));
+            let songs = HashMap::from([(track.id.clone(), tally)]);
+            let day = when.date().to_julian_day();
+            self.add_day(day, today_jd(), tally, &songs, |_| Some(track));
         }
         changed
     }
@@ -544,6 +710,24 @@ impl Replay {
                 for (hour, &tally) in hours.iter().enumerate() {
                     entry.add_day_hour(None, Some(hour as u8), tally);
                 }
+            }
+        }
+        // Newest first so the window moves once; a day whose month went has no total to match.
+        let today = today_jd();
+        let mut daily: Vec<_> = plays.daily.iter().collect();
+        daily.sort_unstable_by(|(a, _), (b, _)| b.cmp(a));
+        for (&jd, bucket) in daily {
+            let Ok(date) = time::Date::from_julian_day(jd) else {
+                continue;
+            };
+            let month = ReplayMonth {
+                year: date.year(),
+                month: u8::from(date.month()),
+            };
+            if self.months.iter().any(|m| m.month == month) {
+                self.add_day(jd, today, bucket.total, &bucket.songs, |id| {
+                    plays.tracks.get(id)
+                });
             }
         }
     }
@@ -595,12 +779,8 @@ impl Replay {
             None if tally.plays == 0 => return true,
             None => {
                 entry.songs.insert(id.to_owned(), tally);
-                // Sparing the new song, or a full month would take none.
                 if entry.songs.len() > SONGS_PER_MONTH {
-                    dropped = (entry.songs.iter())
-                        .filter(|(kept, _)| kept.as_str() != id)
-                        .min_by_key(|(kept, tally)| (**tally, Reverse(*kept)))
-                        .map(|(kept, _)| kept.clone());
+                    dropped = least_played(&entry.songs, id);
                     if let Some(least) = &dropped {
                         entry.songs.remove(least);
                     }
@@ -608,12 +788,7 @@ impl Replay {
             }
         }
         if let Some(track) = track {
-            match self.tracks.get_mut(id) {
-                Some(kept) => update(kept, track),
-                None => {
-                    self.tracks.insert(id.to_owned(), track.clone());
-                }
-            }
+            keep_track(&mut self.tracks, id, track);
         }
         if let Some(least) = dropped {
             self.forget_unheld(&least);
@@ -621,8 +796,87 @@ impl Replay {
         true
     }
 
+    /// Days past `today` are a clock or import gone wrong, so they neither join
+    /// nor move the window, which would push every real day out.
+    fn add_day<'a>(
+        &mut self,
+        day: i32,
+        today: i32,
+        total: Tally,
+        songs: &HashMap<String, Tally>,
+        mut track_of: impl FnMut(&str) -> Option<&'a Track>,
+    ) {
+        // A day's slack for a change of time zone.
+        let latest = today + 1;
+        if total == Tally::default() || day > latest {
+            return;
+        }
+        let newest = (self.daily.iter().map(|d| d.day))
+            .find(|&d| d <= latest)
+            .map_or(day, |d| d.max(day));
+        let oldest = newest - DAYS_KEPT as i32;
+        if day <= oldest {
+            return;
+        }
+        let at = if let Some(found) = self.daily.iter().position(|d| d.day == day) {
+            found
+        } else {
+            let pos = self
+                .daily
+                .iter()
+                .position(|d| d.day < day)
+                .unwrap_or(self.daily.len());
+            self.daily.insert(
+                pos,
+                DayPlays {
+                    day,
+                    songs: HashMap::new(),
+                    total: Tally::default(),
+                },
+            );
+            pos
+        };
+        let kept = &mut self.daily[at];
+        kept.total.add(total);
+        let mut dropped = Vec::new();
+        for (id, &tally) in songs {
+            if tally == Tally::default() {
+                continue;
+            }
+            let track = track_of(id);
+            if let Some(sum) = kept.songs.get_mut(id) {
+                sum.add(tally);
+            } else if tally.plays > 0 && (track.is_some() || self.tracks.contains_key(id)) {
+                kept.songs.insert(id.clone(), tally);
+                if kept.songs.len() > SONGS_PER_DAY
+                    && let Some(least) = least_played(&kept.songs, id)
+                {
+                    kept.songs.remove(&least);
+                    dropped.push(least);
+                }
+            } else {
+                continue;
+            }
+            if let Some(track) = track {
+                keep_track(&mut self.tracks, id, track);
+            }
+        }
+        for id in dropped {
+            self.forget_unheld(&id);
+        }
+        while self.daily.last().is_some_and(|d| d.day <= oldest) {
+            if let Some(dropped) = self.daily.pop() {
+                for id in dropped.songs.keys() {
+                    self.forget_unheld(id);
+                }
+            }
+        }
+    }
+
     fn forget_unheld(&mut self, id: &str) {
-        if !self.months.iter().any(|m| m.songs.contains_key(id)) {
+        if !self.months.iter().any(|m| m.songs.contains_key(id))
+            && !self.daily.iter().any(|d| d.songs.contains_key(id))
+        {
             self.tracks.remove(id);
         }
     }
@@ -652,14 +906,26 @@ impl Replay {
 
     /// Each list holds `top` at most.
     pub fn summary(&self, period: ReplayPeriod, top: usize) -> Summary {
+        if let ReplayPeriod::Days(days) = period {
+            return self.summary_days(days, top);
+        }
+        let (songs, total) = self.songs_of(period);
+        self.build_summary(songs, total, top)
+    }
+
+    fn songs_of(&self, period: ReplayPeriod) -> (HashMap<&str, Tally>, Tally) {
         let mut songs: HashMap<&str, Tally> = HashMap::new();
         let mut total = Tally::default();
         for month in self.months.iter().filter(|m| period.contains(m.month)) {
             total.add(month.total);
             for (id, tally) in &month.songs {
-                songs.entry(id).or_default().add(*tally);
+                songs.entry(id.as_str()).or_default().add(*tally);
             }
         }
+        (songs, total)
+    }
+
+    fn build_summary(&self, songs: HashMap<&str, Tally>, total: Tally, top: usize) -> Summary {
         let mut heard = Vec::new();
         // By name, as some rows lack an ID, taking any song's ID.
         let mut artists: HashMap<String, (&ArtistRef, Tally)> = HashMap::new();
@@ -710,7 +976,146 @@ impl Replay {
                     )
                 })
                 .collect(),
+            partial: false,
         }
+    }
+
+    /// Minutes alone, marked partial, unless every day's songs are still kept.
+    fn summary_days(&self, days: ReplayDays, top: usize) -> Summary {
+        let first = days.from().to_julian_day();
+        let last = days.through().to_julian_day();
+        let kept: HashMap<i32, &DayPlays> = (self.daily.iter())
+            .filter(|day| (first..=last).contains(&day.day))
+            .map(|day| (day.day, day))
+            .collect();
+        let mut total_ms = 0u64;
+        let mut whole = true;
+        let start_year = days.from().year();
+        let start_month = u8::from(days.from().month());
+        let end_year = days.through().year();
+        let end_month = u8::from(days.through().month());
+        let mut year = start_year;
+        let mut month_num = start_month;
+        let mut jd = first;
+        while (year, month_num) <= (end_year, end_month) {
+            let Ok(m) = time::Month::try_from(month_num) else {
+                break;
+            };
+            let open = if (year, month_num) == (start_year, start_month) {
+                days.from().day()
+            } else {
+                1
+            };
+            let close = if (year, month_num) == (end_year, end_month) {
+                days.through().day()
+            } else {
+                m.length(year)
+            };
+            let key = ReplayMonth {
+                year,
+                month: month_num,
+            };
+            let month_days = self
+                .months
+                .iter()
+                .find(|entry| entry.month == key)
+                .map(|entry| &entry.days);
+            for day in open..=close {
+                let heard = month_days
+                    .and_then(|d| d.get(&day).copied())
+                    .unwrap_or_default();
+                total_ms = total_ms.saturating_add(heard.ms);
+                let kept_total = kept.get(&jd).map_or(Tally::default(), |d| d.total);
+                if heard != kept_total {
+                    whole = false;
+                }
+                jd += 1;
+            }
+            if month_num == 12 {
+                year += 1;
+                month_num = 1;
+            } else {
+                month_num += 1;
+            }
+        }
+        if !whole {
+            return Summary {
+                minutes: minutes(total_ms),
+                partial: true,
+                ..Default::default()
+            };
+        }
+        let mut songs: HashMap<&str, Tally> = HashMap::new();
+        let mut total = Tally::default();
+        for day in kept.values() {
+            total.add(day.total);
+            for (id, tally) in &day.songs {
+                songs.entry(id.as_str()).or_default().add(*tally);
+            }
+        }
+        self.build_summary(songs, total, top)
+    }
+
+    /// By ID, else by name, as some rows lack an ID.
+    fn artist(&self, id: &str, name: &str, top: usize) -> Option<ReplayArtist> {
+        let (heard, _) = self.songs_of(ReplayPeriod::AllTime);
+        let mut artists: HashMap<String, (&ArtistRef, Tally)> = HashMap::new();
+        for (&song_id, &tally) in &heard {
+            if let Some(track) = self.tracks.get(song_id) {
+                add_artists(&mut artists, track, tally);
+            }
+        }
+        let key = (!id.is_empty())
+            .then(|| {
+                artists
+                    .iter()
+                    .filter(|(_, (artist, _))| artist.id.as_deref() == Some(id))
+                    .max_by(|(ka, (_, ta)), (kb, (_, tb))| ta.cmp(tb).then_with(|| kb.cmp(ka)))
+                    .map(|(k, _)| k.clone())
+            })
+            .flatten()
+            .unwrap_or_else(|| name.to_lowercase());
+        let &(mine_ref, mine_tally) = artists.get(&key)?;
+        if mine_tally.plays == 0 {
+            return None;
+        }
+        let mine_sort = (mine_ref.name.as_str(), mine_ref.id.as_deref().unwrap_or(""));
+        let ahead = artists
+            .iter()
+            .filter(|(other_key, (other_ref, other_tally))| {
+                other_key.as_str() != key.as_str()
+                    && other_ref.id.is_some()
+                    && match other_tally.cmp(&mine_tally) {
+                        Ordering::Greater => true,
+                        Ordering::Less => false,
+                        Ordering::Equal => {
+                            (
+                                other_ref.name.as_str(),
+                                other_ref.id.as_deref().unwrap_or(""),
+                            ) < mine_sort
+                        }
+                    }
+            })
+            .count();
+        let mut theirs: Vec<(&Track, Tally)> = Vec::new();
+        for (&song_id, &tally) in &heard {
+            let Some(track) = self.tracks.get(song_id) else {
+                continue;
+            };
+            if track.artists.iter().any(|a| eq_lowercased(&a.name, &key)) {
+                theirs.push((track, tally));
+            }
+        }
+        let songs = ranked(theirs, top, |t| (&t.title, &t.id))
+            .into_iter()
+            .map(|(t, _)| t.clone())
+            .collect();
+        Some(ReplayArtist {
+            minutes: minutes(mine_tally.ms),
+            plays: mine_tally.plays.into(),
+            rank: ahead + 1,
+            songs,
+        })
     }
 
     /// Twelve, January first, with the time of songs since dropped.
@@ -871,13 +1276,10 @@ impl Replay {
 
     /// Unix `(from, to)` window worth asking Last.fm for, bounded by `MONTHS_KEPT` and `since`.
     pub fn scrobble_window(&self, now: time::OffsetDateTime) -> Option<(i64, i64)> {
-        let total_months = now.year() * 12 + i32::from(u8::from(now.month()) - 1);
-        let oldest_total = total_months - (MONTHS_KEPT as i32 - 1);
-        let oldest_month = ReplayMonth {
-            year: oldest_total.div_euclid(12),
-            month: (oldest_total.rem_euclid(12) + 1) as u8,
-        };
-        let oldest = month_start_ts(oldest_month, now.offset()).unwrap_or(now.unix_timestamp());
+        let oldest = oldest_kept_date(now.date())
+            .midnight()
+            .assume_offset(now.offset())
+            .unix_timestamp();
         let from = self
             .imports
             .iter()
@@ -904,12 +1306,14 @@ impl Replay {
             })
             .collect();
         let cutoff = source.holds_lily_plays().then_some(self.since).flatten();
+        // A play from the future is a bad row; a day's slack covers time zones.
+        let latest = time::OffsetDateTime::now_utc().unix_timestamp() + SPAN_GAP;
 
         let fresh: Vec<(&HistoryPlay, ReplayMonth)> = history
             .plays()
             .iter()
             .filter_map(|play| {
-                if cutoff.is_some_and(|c| play.at >= c) {
+                if play.at > latest || cutoff.is_some_and(|c| play.at >= c) {
                     return None;
                 }
                 if spans
@@ -1013,6 +1417,7 @@ impl Replay {
             unmatched: Tally,
             days: HashMap<u8, Tally>,
             hours: [Tally; 24],
+            detail: HashMap<u8, DayBucket>,
         }
 
         // Takeout and Last.fm omit duration, so unmatched plays borrow the matched ones' average.
@@ -1021,6 +1426,11 @@ impl Replay {
             .filter_map(|t| t.duration)
             .fold((0u64, 0u64), |(s, c), d| (s + u64::from(d), c + 1));
         let average_secs = sum_dur.checked_div(count_dur).unwrap_or(0);
+        // Days older than the newest play's window would only be dropped.
+        let recent_jd = times
+            .last()
+            .and_then(|&last| local_time(last, offset_at))
+            .map(|dt| dt.date().to_julian_day() - DAYS_KEPT as i32);
 
         let mut heard: HashMap<ReplayMonth, HeardMonth> = HashMap::new();
         for play in filtered.plays() {
@@ -1054,20 +1464,30 @@ impl Replay {
             }
             bucket.days.entry(dt.day()).or_default().add(tally);
             bucket.hours[usize::from(dt.hour())].add(tally);
+            if recent_jd.is_some_and(|cut| dt.date().to_julian_day() > cut) {
+                bucket
+                    .detail
+                    .entry(dt.day())
+                    .or_default()
+                    .add(tally, track.map(|t| t.id.as_str()));
+            }
         }
 
         // Newest month first so oldest go; least-played first so a full month spares top songs.
         let mut by_month: Vec<(ReplayMonth, HeardMonth)> = heard.into_iter().collect();
         by_month.sort_unstable_by(|(a, _), (b, _)| b.cmp(a));
+        let today = today_jd();
         for (month, bucket) in by_month {
-            let mut songs: Vec<(String, Track, Tally)> = bucket
+            let mut songs: Vec<(&str, Tally)> = bucket
                 .songs
-                .into_iter()
-                .map(|(id, (track, tally))| (id, track, tally))
+                .iter()
+                .map(|(id, (_, tally))| (id.as_str(), *tally))
                 .collect();
-            songs.sort_unstable_by(|(ia, _, ta), (ib, _, tb)| ta.cmp(tb).then_with(|| ia.cmp(ib)));
-            for (id, track, tally) in songs {
-                self.add(&id, Some(&track), month, tally, None, None);
+            songs.sort_unstable_by(|(ia, ta), (ib, tb)| ta.cmp(tb).then_with(|| ia.cmp(ib)));
+            for (id, tally) in songs {
+                if let Some((track, _)) = bucket.songs.get(id) {
+                    self.add(id, Some(track), month, tally, None, None);
+                }
             }
             if let Some(at) = self.month_index(month, true) {
                 let entry = &mut self.months[at];
@@ -1077,6 +1497,23 @@ impl Replay {
                 }
                 for (hour, tally) in bucket.hours.into_iter().enumerate() {
                     entry.add_day_hour(None, Some(hour as u8), tally);
+                }
+                if !bucket.detail.is_empty()
+                    && let Ok(m) = time::Month::try_from(month.month)
+                    && let Ok(first) = time::Date::from_calendar_date(month.year, m, 1)
+                {
+                    let first_jd = first.to_julian_day();
+                    let mut details: Vec<(u8, DayBucket)> = bucket.detail.into_iter().collect();
+                    details.sort_unstable_by(|(a, _), (b, _)| b.cmp(a));
+                    for (day, detail) in details {
+                        self.add_day(
+                            first_jd + i32::from(day) - 1,
+                            today,
+                            detail.total,
+                            &detail.songs,
+                            |id| bucket.songs.get(id).map(|(t, _)| t),
+                        );
+                    }
                 }
             }
         }
@@ -1116,6 +1553,23 @@ impl Replay {
     }
 }
 
+/// The song to drop for `new`, sparing it, or a full list would take none.
+fn least_played(songs: &HashMap<String, Tally>, new: &str) -> Option<String> {
+    (songs.iter())
+        .filter(|(kept, _)| kept.as_str() != new)
+        .min_by_key(|(kept, tally)| (**tally, Reverse(*kept)))
+        .map(|(kept, _)| kept.clone())
+}
+
+fn keep_track(tracks: &mut HashMap<String, Track>, id: &str, track: &Track) {
+    match tracks.get_mut(id) {
+        Some(kept) => update(kept, track),
+        None => {
+            tracks.insert(id.to_owned(), track.clone());
+        }
+    }
+}
+
 /// The song as last played, keeping what an earlier play knew and this one
 /// lacks, as rows from some places carry no album, artist IDs or artwork.
 fn update(kept: &mut Track, played: &Track) {
@@ -1130,6 +1584,23 @@ fn update(kept: &mut Track, played: &Track) {
     if kept.thumb.is_none() {
         kept.thumb = earlier.thumb;
     }
+}
+
+// checks whether name lowercases to lower_key without per-track heap allocations
+fn eq_lowercased(name: &str, lower_key: &str) -> bool {
+    if name == lower_key {
+        return true;
+    }
+    if name.is_ascii() {
+        return lower_key.is_ascii() && name.eq_ignore_ascii_case(lower_key);
+    }
+    if !name.contains('Σ') {
+        return name
+            .chars()
+            .flat_map(char::to_lowercase)
+            .eq(lower_key.chars());
+    }
+    name.to_lowercase() == lower_key
 }
 
 /// Merges `track`'s artists into `artists` by lower-cased name, filling in any ID seen.
@@ -1168,6 +1639,63 @@ fn load(path: &Path) -> io::Result<Replay> {
     Ok(replay)
 }
 
+fn artist_stats(path: &Path, id: &str, name: &str, top: usize) -> io::Result<Option<ReplayArtist>> {
+    let mut held = lock(&FILE);
+    let stamp = std::fs::metadata(path)
+        .and_then(|m| Ok((m.modified()?, m.len())))
+        .ok();
+    // Taken first so the old copy goes before a new one is read.
+    let (_, file) = match held.take() {
+        Some(kept) if kept.0 == stamp => held.insert(kept),
+        _ => held.insert((stamp, read(path)?)),
+    };
+    // UNSAVED is held only to look and to merge, as the UI thread hands plays over through it.
+    if lock(&UNSAVED).is_empty() {
+        return Ok(file.artist(id, name, top));
+    }
+    let mut replay = file.clone();
+    replay.merge(&lock(&UNSAVED));
+    Ok(replay.artist(id, name, top))
+}
+
+fn load_strict(path: &Path) -> io::Result<Replay> {
+    let _file = lock(&FILE);
+    let mut replay = match try_read_json_within(path, MOST_BYTES) {
+        Ok(replay) => replay,
+        Err(ReadJsonError::Io(e)) if e.kind() == io::ErrorKind::NotFound => Replay::default(),
+        Err(ReadJsonError::Io(e)) => return Err(e),
+        Err(ReadJsonError::TooLarge) => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Replay's file is too large",
+            ));
+        }
+        Err(ReadJsonError::Invalid) => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Replay's file wouldn't read",
+            ));
+        }
+    };
+    replay.merge(&lock(&UNSAVED));
+    Ok(replay)
+}
+
+fn restore(path: &Path, backup: &Replay) -> io::Result<()> {
+    let _file = lock(&FILE);
+    let dropped = std::mem::take(&mut *lock(&UNSAVED));
+    let written = match path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        Some(dir) => std::fs::create_dir_all(dir),
+        None => Ok(()),
+    }
+    .and_then(|()| write(path, backup));
+    if let Err(e) = written {
+        lock(&UNSAVED).absorb(dropped);
+        return Err(e);
+    }
+    Ok(())
+}
+
 // Streams Replay JSON straight to a temp file and renames it into place.
 fn write(path: &Path, replay: &Replay) -> io::Result<()> {
     try_write_json(path, replay, false)
@@ -1197,7 +1725,13 @@ fn save_import(
 ) -> io::Result<bool> {
     let _file = lock(&FILE);
     let plays = std::mem::take(&mut *lock(&UNSAVED));
-    let mut replay = read(path)?;
+    let mut replay = match read(path) {
+        Ok(replay) => replay,
+        Err(e) => {
+            lock(&UNSAVED).absorb(plays);
+            return Err(e);
+        }
+    };
     replay.merge(&plays);
     let added = replay.merge_imported(history, found, offset_at);
     if !added && plays.is_empty() {
@@ -1683,8 +2217,11 @@ mod tests {
         );
     }
 
+    static FILE_TEST_LOCK: Mutex<()> = Mutex::new(());
+
     #[test]
     fn plays_since_the_last_save_join_the_file() {
+        let _serial = lock(&FILE_TEST_LOCK);
         let dir = std::env::temp_dir().join(format!("lily-replay-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("replay.json");
@@ -1698,6 +2235,7 @@ mod tests {
             plays
         };
         Replay::hand_over(a());
+        Replay::hand_over(Plays::default());
         assert_eq!(saved(), 1, "handed over and on its way");
         save(&file).unwrap();
         assert_eq!(saved(), 1, "in the file once");
@@ -1735,6 +2273,678 @@ mod tests {
         save(&file).unwrap();
         assert!(!file.exists(), "and aren't written back");
         clear(&file).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_waits_for_file_lock_even_when_unsaved_is_empty() {
+        let _serial = lock(&FILE_TEST_LOCK);
+        let dir = std::env::temp_dir().join(format!("lily-replay-barrier-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("replay.json");
+        *lock(&UNSAVED) = Plays::default();
+
+        let guard = lock(&FILE);
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let entered = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let done_bg = std::sync::Arc::clone(&done);
+        let entered_bg = std::sync::Arc::clone(&entered);
+        let file_bg = file.clone();
+        let handle = std::thread::spawn(move || {
+            entered_bg.wait();
+            save(&file_bg).unwrap();
+            done_bg.store(true, std::sync::atomic::Ordering::SeqCst);
+        });
+        entered.wait();
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(!done.load(std::sync::atomic::Ordering::SeqCst));
+        drop(guard);
+        handle.join().unwrap();
+        assert!(done.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(!file.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn day_ranges_sum_across_month_end_and_quiet_days() {
+        let mut replay = Replay::default();
+        replay.record(
+            &song("a", &[], None),
+            Duration::from_secs(120),
+            moment(2026, 10, 31, 23),
+        );
+        for _ in 0..2 {
+            replay.record(
+                &song("b", &[], None),
+                Duration::from_secs(60),
+                moment(2026, 11, 1, 0),
+            );
+        }
+        replay.record(
+            &song("c", &[], None),
+            Duration::from_secs(60),
+            moment(2026, 11, 3, 12),
+        );
+
+        // reversed bounds still normalise to Oct 31..=Nov 1
+        let edge = ReplayPeriod::Days(ReplayDays::new(date(2026, 11, 1), date(2026, 10, 31)));
+        let summary = replay.summary(edge, 5);
+        assert!(!summary.partial);
+        assert_eq!(summary.plays, 3);
+        assert_eq!(summary.minutes, 4);
+        assert_eq!(ids(&summary.songs), ["b", "a"]);
+        assert_eq!(replay.minutes_by_hour(edge), [0; 24]);
+
+        let quiet = ReplayPeriod::Days(ReplayDays::single(date(2026, 11, 2)));
+        let quiet_summary = replay.summary(quiet, 5);
+        assert!(!quiet_summary.partial);
+        assert_eq!(quiet_summary.plays, 0);
+        assert_eq!(quiet_summary.minutes, 0);
+        assert!(quiet_summary.songs.is_empty());
+    }
+
+    #[test]
+    fn legacy_file_without_daily_shows_minutes_only_and_round_trips() {
+        let legacy = r#"{"months":[{"month":{"year":2026,"month":11},"songs":{"a":{"plays":1,"ms":600000}},"total":{"plays":1,"ms":600000},"days":{"1":{"plays":1,"ms":600000}}}],"tracks":{"a":{"id":"a","title":"Song a"}}}"#;
+        let mut replay: Replay = serde_json::from_str(legacy).unwrap();
+        let first = ReplayPeriod::Days(ReplayDays::single(date(2026, 11, 1)));
+        let second = ReplayPeriod::Days(ReplayDays::single(date(2026, 11, 2)));
+        let both = ReplayPeriod::Days(ReplayDays::new(date(2026, 11, 1), date(2026, 11, 2)));
+
+        let old = replay.summary(first, 5);
+        assert!(old.partial);
+        assert_eq!(old.minutes, 10);
+        assert_eq!(old.plays, 0);
+        assert!(old.songs.is_empty());
+
+        replay.record(
+            &song("b", &[], None),
+            Duration::from_secs(60),
+            moment(2026, 11, 2, 12),
+        );
+        let day2 = replay.summary(second, 5);
+        assert!(!day2.partial);
+        assert_eq!(ids(&day2.songs), ["b"]);
+
+        let spanning = replay.summary(both, 5);
+        assert!(spanning.partial);
+        assert_eq!(spanning.minutes, 11);
+        assert_eq!(spanning.plays, 0);
+        assert!(spanning.songs.is_empty());
+
+        let saved: Replay = serde_json::from_str(&serde_json::to_string(&replay).unwrap()).unwrap();
+        let reloaded = saved.summary(second, 5);
+        assert!(!reloaded.partial);
+        assert_eq!(reloaded.plays, 1);
+        assert_eq!(ids(&reloaded.songs), ["b"]);
+
+        // duplicate day keys in a corrupt file must not panic and keep the first entry
+        let jd = date(2026, 11, 2).to_julian_day();
+        let dup_json = format!(
+            r#"{{"months":[{{"month":{{"year":2026,"month":11}},"songs":{{"b":{{"plays":1,"ms":60000}}}},"total":{{"plays":1,"ms":60000}},"days":{{"2":{{"plays":1,"ms":60000}}}}}}],"daily":[{{"day":{jd},"songs":{{"b":{{"plays":1,"ms":60000}}}},"total":{{"plays":1,"ms":60000}}}},{{"day":{jd},"songs":{{"x":{{"plays":9,"ms":900000}}}},"total":{{"plays":9,"ms":900000}}}}],"tracks":{{"b":{{"id":"b","title":"Song b"}}}}}}"#
+        );
+        let dup: Replay = serde_json::from_str(&dup_json).unwrap();
+        let dup_summary = dup.summary(second, 5);
+        assert!(!dup_summary.partial);
+        assert_eq!(dup_summary.plays, 1);
+        assert_eq!(ids(&dup_summary.songs), ["b"]);
+    }
+
+    #[test]
+    fn daily_prunes_past_days_kept_and_oldest_kept_date_matches_months_kept() {
+        let mut replay = Replay::default();
+        let start = date(2026, 1, 1);
+        let at_offset = |days: i64| {
+            (start + time::Duration::days(days))
+                .with_hms(12, 0, 0)
+                .unwrap()
+                .assume_utc()
+        };
+        replay.record(
+            &song("old", &[], None),
+            Duration::from_secs(60),
+            at_offset(0),
+        );
+        replay.record(
+            &song("a", &[], None),
+            Duration::from_secs(60),
+            at_offset(DAYS_KEPT as i64 - 1),
+        );
+        assert_eq!(replay.daily.len(), 2);
+
+        replay.record(
+            &song("a", &[], None),
+            Duration::from_secs(60),
+            at_offset(DAYS_KEPT as i64),
+        );
+        assert_eq!(replay.daily.len(), 2);
+
+        let pruned = replay.summary(ReplayPeriod::Days(ReplayDays::single(start)), 5);
+        assert!(pruned.partial);
+        assert_eq!(pruned.minutes, 1);
+
+        let before = replay.summary(
+            ReplayPeriod::Days(ReplayDays::new(date(2025, 12, 20), start)),
+            5,
+        );
+        assert!(before.partial);
+        assert_eq!(before.minutes, 1);
+        assert!(replay.tracks.contains_key("old"));
+
+        assert_eq!(oldest_kept_date(date(2026, 12, 11)), date(2024, 1, 1));
+        assert_eq!(oldest_kept_date(date(2026, 1, 15)), date(2023, 2, 1));
+    }
+
+    #[test]
+    fn merge_preserves_daily_and_guards_missing_months() {
+        let mut saved = Replay::default();
+        saved.record(
+            &song("a", &[], None),
+            Duration::from_secs(60),
+            moment(2026, 11, 2, 10),
+        );
+
+        let mut early = Plays::default();
+        early.count_at(
+            &song("b", &[], None),
+            Duration::from_secs(60),
+            moment(2026, 11, 2, 11),
+        );
+        let mut later = Plays::default();
+        later.count_at(
+            &song("b", &[], None),
+            Duration::from_secs(60),
+            moment(2026, 11, 2, 12),
+        );
+        later.absorb(early);
+        saved.merge(&later);
+
+        // follow-up heard_at without tracks still adds time into daily
+        let mut extra = Plays::default();
+        extra.heard_at("a", Duration::from_secs(120), moment(2026, 11, 2, 10));
+        saved.merge(&extra);
+
+        let day = ReplayPeriod::Days(ReplayDays::single(date(2026, 11, 2)));
+        let summary = saved.summary(day, 5);
+        assert!(!summary.partial);
+        assert_eq!(summary.plays, 3);
+        assert_eq!(summary.minutes, 5);
+        assert_eq!(ids(&summary.songs), ["b", "a"]);
+
+        // time-only play for a month not in self.months must not create a dangling daily entry
+        let mut stray = Plays::default();
+        stray.heard_at("a", Duration::from_secs(60), moment(2026, 12, 1, 0));
+        saved.merge(&stray);
+        let dec1 = ReplayPeriod::Days(ReplayDays::single(date(2026, 12, 1)));
+        let dec_summary = saved.summary(dec1, 5);
+        assert!(!dec_summary.partial);
+        assert_eq!(dec_summary.plays, 0);
+        assert_eq!(dec_summary.minutes, 0);
+    }
+
+    #[test]
+    fn imported_recent_range_keeps_daily_and_unmatched_totals() {
+        let mut replay = Replay::default();
+        let read = history_from(&[
+            spotify_entry("A", 200_000, "2026-11-10T12:03:20Z"),
+            spotify_entry("A", 200_000, "2026-11-11T12:03:20Z"),
+            spotify_entry("B", 100_000, "2026-11-12T21:01:40Z"),
+            spotify_entry("Old", 120_000, "2026-06-01T12:02:00Z"),
+        ]);
+        let ranked = replay.importable(&read, UTC);
+        let a_row = ranked.songs().iter().find(|r| r.title == "A").unwrap();
+        let found = HashMap::from([(
+            SongKey::from_row(a_row),
+            song("a", &[(Some("UCb"), "Band")], None),
+        )]);
+        assert!(replay.merge_imported(&read, &found, UTC));
+
+        let recent = ReplayPeriod::Days(ReplayDays::new(date(2026, 11, 10), date(2026, 11, 12)));
+        let summary = replay.summary(recent, 5);
+        assert!(!summary.partial);
+        assert_eq!(summary.plays, 3);
+        assert_eq!(summary.minutes, 8);
+        assert_eq!(ids(&summary.songs), ["a"]);
+
+        // play older than DAYS_KEPT before the latest imported play keeps minutes only
+        let old = ReplayPeriod::Days(ReplayDays::single(date(2026, 6, 1)));
+        let old_summary = replay.summary(old, 5);
+        assert!(old_summary.partial);
+        assert_eq!(old_summary.minutes, 2);
+        assert!(old_summary.songs.is_empty());
+    }
+
+    #[test]
+    fn evicted_month_song_stays_in_tracks_while_held_by_daily() {
+        let mut replay = Replay::default();
+        // s0 alone on the 1st, the rest spread so no day reaches SONGS_PER_DAY
+        for n in 0..SONGS_PER_MONTH as u64 {
+            let day = if n == 0 { 1 } else { 2 + (n % 27) as u8 };
+            let track = song(&format!("s{n}"), &[], None);
+            for _ in 0..2 {
+                replay.record(&track, Duration::from_secs(n + 1), moment(2026, 6, day, 12));
+            }
+        }
+        let new = song("new", &[], None);
+        replay.record(&new, Duration::from_secs(60), moment(2026, 6, 2, 12));
+        assert_eq!(replay.months[0].songs.len(), SONGS_PER_MONTH);
+        assert!(!replay.months[0].songs.contains_key("s0"));
+        assert!(replay.tracks.contains_key("s0"));
+
+        let day = ReplayPeriod::Days(ReplayDays::single(date(2026, 6, 1)));
+        let summary = replay.summary(day, 5);
+        assert!(!summary.partial);
+        assert_eq!(ids(&summary.songs), ["s0"]);
+
+        // once daily ages out past DAYS_KEPT, the evicted song drops from tracks too
+        let later = (date(2026, 6, 1) + time::Duration::days(DAYS_KEPT as i64))
+            .with_hms(12, 0, 0)
+            .unwrap()
+            .assume_utc();
+        replay.record(&song("later", &[], None), Duration::from_secs(60), later);
+        assert!(!replay.tracks.contains_key("s0"));
+    }
+
+    #[test]
+    fn a_day_caps_its_songs_but_keeps_its_total() {
+        let mut replay = Replay::default();
+        for n in 0..=SONGS_PER_DAY as u64 {
+            let track = song(&format!("d{n}"), &[], None);
+            replay.record(&track, Duration::from_secs(n + 1), moment(2026, 6, 1, 12));
+        }
+        assert_eq!(replay.daily[0].songs.len(), SONGS_PER_DAY);
+        assert!(!replay.daily[0].songs.contains_key("d0"));
+        let day = ReplayPeriod::Days(ReplayDays::single(date(2026, 6, 1)));
+        let summary = replay.summary(day, 5);
+        assert!(!summary.partial);
+        assert_eq!(summary.plays, SONGS_PER_DAY as u64 + 1);
+    }
+
+    #[test]
+    fn a_future_day_neither_joins_nor_moves_the_window() {
+        let mut replay = Replay::default();
+        let today = date(2026, 6, 10).to_julian_day();
+        let tally = Tally {
+            plays: 1,
+            ms: 60_000,
+        };
+        let track = song("a", &[], None);
+        let songs = HashMap::from([("a".to_owned(), tally)]);
+        replay.add_day(today - 5, today, tally, &songs, |_| Some(&track));
+        replay.add_day(today + 400, today, tally, &songs, |_| Some(&track));
+        assert_eq!(replay.daily.len(), 1);
+
+        // one written by a clock set ahead no longer pushes real days out
+        replay.daily.insert(
+            0,
+            DayPlays {
+                day: today + 400,
+                songs: HashMap::new(),
+                total: tally,
+            },
+        );
+        replay.add_day(today, today, tally, &songs, |_| Some(&track));
+        assert_eq!(replay.daily.len(), 3);
+    }
+
+    #[test]
+    fn a_backup_must_be_an_object_with_real_dates() {
+        assert!(serde_json::from_str::<Replay>("[]").is_err());
+        let odd = r#"{"months":[{"month":{"year":2026,"month":13},"songs":{},"total":{"plays":1,"ms":1}},{"month":{"year":2026,"month":5},"songs":{},"total":{"plays":1,"ms":1},"days":{"0":{"plays":1,"ms":1},"7":{"plays":1,"ms":1}}}],"imports":[]}"#;
+        let replay: Replay = serde_json::from_str(odd).unwrap();
+        assert_eq!(replay.months.len(), 1);
+        assert_eq!(
+            replay.months[0].days.keys().copied().collect::<Vec<_>>(),
+            [7]
+        );
+    }
+
+    #[test]
+    fn artist_stats_read_again_once_the_file_changes() {
+        let _serial = lock(&FILE_TEST_LOCK);
+        *lock(&UNSAVED) = Plays::default();
+        let dir = std::env::temp_dir().join(format!("lily-replay-artist-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("replay.json");
+        let x = song("x", &[(Some("UCx"), "X")], None);
+        let plays = || artist_stats(&file, "UCx", "X", 5).unwrap().map(|a| a.plays);
+
+        let mut replay = Replay::default();
+        replay.record(&x, Duration::from_secs(60), moment(2026, 6, 1, 12));
+        write(&file, &replay).unwrap();
+        assert_eq!(plays(), Some(1));
+
+        let mut pending = Plays::default();
+        pending.count_at(&x, Duration::from_secs(60), moment(2026, 6, 1, 13));
+        Replay::hand_over(pending);
+        assert_eq!(plays(), Some(2));
+        save(&file).unwrap();
+        assert_eq!(plays(), Some(2));
+
+        *lock(&UNSAVED) = Plays::default();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn artist_stats_lookup_by_id_then_name_with_rank_and_tie_breaks() {
+        let mut replay = Replay::default();
+        let x = song("a", &[(Some("UCx"), "X")], None);
+        let x_bare = song("b", &[(None, "x")], None);
+        let y = song("c", &[(Some("UCy"), "Y")], None);
+        for _ in 0..3 {
+            replay.record(&x, Duration::from_secs(60), moment(2026, 11, 2, 12));
+        }
+        replay.record(&x_bare, Duration::from_secs(60), moment(2026, 10, 2, 12));
+        for _ in 0..5 {
+            replay.record(&y, Duration::from_secs(60), moment(2026, 11, 2, 12));
+        }
+
+        let mine = replay.artist("UCx", "Someone else", 5).unwrap();
+        assert_eq!(mine.plays, 4);
+        assert_eq!(mine.minutes, 4);
+        assert_eq!(mine.rank, 2);
+        assert_eq!(ids(&mine.songs), ["a", "b"]);
+
+        assert_eq!(replay.artist("UCz", "Y", 5).map(|a| a.rank), Some(1));
+        assert_eq!(replay.artist("UCz", "Z", 5), None);
+
+        // an ID-less artist with more plays never pushes down ID'd artists' rank
+        let nobody = song("n", &[(None, "Nobody")], None);
+        for _ in 0..9 {
+            replay.record(&nobody, Duration::from_secs(60), moment(2026, 11, 2, 12));
+        }
+        assert_eq!(replay.artist("UCy", "Y", 5).map(|a| a.rank), Some(1));
+        assert_eq!(replay.artist("UCx", "X", 5).map(|a| a.rank), Some(2));
+        assert_eq!(
+            replay.artist("UCnone", "Nobody", 5).map(|a| a.rank),
+            Some(1)
+        );
+
+        // equal tallies tie-break alphabetically by artist name then ID, matching AllTime summary
+        let alpha = song("t1", &[(Some("UCa"), "Alpha")], None);
+        let beta = song("t2", &[(Some("UCb"), "Beta")], None);
+        for _ in 0..4 {
+            replay.record(&alpha, Duration::from_secs(60), moment(2026, 11, 3, 12));
+            replay.record(&beta, Duration::from_secs(60), moment(2026, 11, 3, 12));
+        }
+        let all = replay.summary(ReplayPeriod::AllTime, 10);
+        let artist_ids: Vec<&str> = all.artists.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(artist_ids, ["UCy", "UCa", "UCb", "UCx"]);
+        assert_eq!(replay.artist("UCa", "", 5).map(|a| a.rank), Some(2));
+        assert_eq!(replay.artist("UCb", "", 5).map(|a| a.rank), Some(3));
+        assert_eq!(replay.artist("UCx", "", 5).map(|a| a.rank), Some(4));
+
+        // deterministic ID resolution picks the higher-tally entry when two names share an ID
+        let mut shared = Replay::default();
+        let alias_lo = song("s1", &[(Some("UCs"), "Alias A")], None);
+        let alias_hi = song("s2", &[(Some("UCs"), "Alias B")], None);
+        shared.record(&alias_lo, Duration::from_secs(60), moment(2026, 11, 1, 12));
+        for _ in 0..3 {
+            shared.record(&alias_hi, Duration::from_secs(60), moment(2026, 11, 1, 12));
+        }
+        let picked = shared.artist("UCs", "Unrelated", 5).unwrap();
+        assert_eq!(picked.plays, 3);
+        assert_eq!(ids(&picked.songs), ["s2"]);
+
+        // mixed-case ASCII, accented Unicode, CJK, and Greek final sigma all match cleanly
+        assert!(eq_lowercased("Daft Punk", "daft punk"));
+        assert!(eq_lowercased("daft punk", "daft punk"));
+        assert!(!eq_lowercased("Daft Punk", "daft"));
+        assert!(!eq_lowercased("Daft", "daft\u{00e9}"));
+        assert!(eq_lowercased("Beyoncé", "beyoncé"));
+        assert!(eq_lowercased("BEYONCÉ", "beyoncé"));
+        assert!(eq_lowercased("東京", "東京"));
+        assert!(eq_lowercased("ΟΔΥΣΣΕΥΣ", "οδυσσευς"));
+        assert!(!eq_lowercased("ΟΔΥΣΣΕΥΣ", "οδυσσευσ"));
+
+        let mut unicode = Replay::default();
+        let bey_upper = song("u1", &[(Some("UCbey"), "BEYONCÉ")], None);
+        let bey_mixed = song("u2", &[(None, "Beyoncé")], None);
+        let greek_upper = song("g1", &[(Some("UCgr"), "ΟΔΥΣΣΕΥΣ")], None);
+        let greek_lower = song("g2", &[(None, "οδυσσευς")], None);
+        unicode.record(&bey_upper, Duration::from_secs(60), moment(2026, 11, 1, 12));
+        unicode.record(&bey_mixed, Duration::from_secs(60), moment(2026, 11, 2, 12));
+        unicode.record(
+            &greek_upper,
+            Duration::from_secs(60),
+            moment(2026, 11, 1, 12),
+        );
+        unicode.record(
+            &greek_lower,
+            Duration::from_secs(60),
+            moment(2026, 11, 2, 12),
+        );
+        let bey = unicode.artist("UCbey", "Beyoncé", 5).unwrap();
+        assert_eq!(bey.plays, 2);
+        assert_eq!(ids(&bey.songs), ["u1", "u2"]);
+        let greek = unicode.artist("UCgr", "Οδυσσεύς", 5).unwrap();
+        assert_eq!(greek.plays, 2);
+        assert_eq!(ids(&greek.songs), ["g1", "g2"]);
+    }
+
+    #[test]
+    fn restore_clears_unsaved_and_replaces_disk_preserving_daily() {
+        let _serial = lock(&FILE_TEST_LOCK);
+        *lock(&UNSAVED) = Plays::default();
+        let dir = std::env::temp_dir().join(format!("lily-replay-restore-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let file = dir.join("nested").join("replay.json");
+
+        let mut backup = Replay::default();
+        backup.record(
+            &song("bak", &[(Some("UCb"), "Bak")], None),
+            Duration::from_secs(180),
+            moment(2026, 11, 5, 14),
+        );
+
+        let mut queued = Plays::default();
+        queued.count_at(
+            &song("old", &[], None),
+            Duration::from_secs(60),
+            moment(2026, 11, 6, 9),
+        );
+        Replay::hand_over(queued);
+
+        restore(&file, &backup).unwrap();
+        assert!(file.exists());
+        assert!(lock(&UNSAVED).is_empty());
+
+        let loaded = load_strict(&file).unwrap();
+        assert_eq!(loaded, backup);
+        let day5 = ReplayPeriod::Days(ReplayDays::single(date(2026, 11, 5)));
+        let summary = loaded.summary(day5, 5);
+        assert!(!summary.partial);
+        assert_eq!(summary.plays, 1);
+        assert_eq!(summary.minutes, 3);
+        assert_eq!(ids(&summary.songs), ["bak"]);
+
+        // saving right after restore must not resurrect cleared unsaved plays
+        save(&file).unwrap();
+        assert_eq!(load(&file).unwrap(), backup);
+
+        // a second restore replaces existing disk stats wholesale rather than merging
+        let mut replacement = Replay::default();
+        replacement.record(
+            &song("new", &[], None),
+            Duration::from_secs(120),
+            moment(2026, 11, 7, 10),
+        );
+        let mut stray = Plays::default();
+        stray.count_at(
+            &song("stray", &[], None),
+            Duration::from_secs(60),
+            moment(2026, 11, 7, 11),
+        );
+        Replay::hand_over(stray);
+        restore(&file, &replacement).unwrap();
+        let after = load_strict(&file).unwrap();
+        assert_eq!(after, replacement);
+        let day7 = ReplayPeriod::Days(ReplayDays::single(date(2026, 11, 7)));
+        let after_day = after.summary(day7, 5);
+        assert!(!after_day.partial);
+        assert_eq!(after_day.plays, 1);
+        assert_eq!(after_day.minutes, 2);
+        assert_eq!(ids(&after_day.songs), ["new"]);
+
+        *lock(&UNSAVED) = Plays::default();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_strict_merges_unsaved_daily_and_errors_on_unreadable_file() {
+        let _serial = lock(&FILE_TEST_LOCK);
+        *lock(&UNSAVED) = Plays::default();
+        let dir = std::env::temp_dir().join(format!("lily-replay-strict-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("replay.json");
+
+        assert!(load_strict(&file).unwrap().is_empty());
+
+        let mut pending = Plays::default();
+        pending.count_at(
+            &song("u1", &[], None),
+            Duration::from_secs(120),
+            moment(2026, 11, 4, 9),
+        );
+        pending.heard_at("u1", Duration::from_secs(60), moment(2026, 11, 4, 9));
+        Replay::hand_over(pending);
+
+        let from_unsaved = load_strict(&file).unwrap();
+        let day4 = ReplayPeriod::Days(ReplayDays::single(date(2026, 11, 4)));
+        let summary = from_unsaved.summary(day4, 5);
+        assert!(!summary.partial);
+        assert_eq!(summary.plays, 1);
+        assert_eq!(summary.minutes, 3);
+        assert_eq!(ids(&summary.songs), ["u1"]);
+        assert!(!lock(&UNSAVED).is_empty());
+
+        save(&file).unwrap();
+        let mut extra = Plays::default();
+        extra.count_at(
+            &song("u2", &[], None),
+            Duration::from_secs(60),
+            moment(2026, 11, 4, 10),
+        );
+        Replay::hand_over(extra);
+        let merged = load_strict(&file).unwrap();
+        let merged_day = merged.summary(day4, 5);
+        assert!(!merged_day.partial);
+        assert_eq!(merged_day.plays, 2);
+        assert_eq!(merged_day.minutes, 4);
+        assert_eq!(ids(&merged_day.songs), ["u1", "u2"]);
+
+        // corrupt json errors without moving the file aside
+        std::fs::write(&file, "{").unwrap();
+        let err = load_strict(&file).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(std::fs::read(&file).unwrap(), b"{");
+        let moved_aside = std::fs::read_dir(&dir).unwrap().flatten().any(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .starts_with("replay.unreadable-")
+        });
+        assert!(!moved_aside);
+
+        // unreadable I/O path also errors instead of returning empty stats
+        let dir_as_file = dir.join("unreadable-dir");
+        std::fs::create_dir(&dir_as_file).unwrap();
+        assert!(load_strict(&dir_as_file).is_err());
+
+        *lock(&UNSAVED) = Plays::default();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn restore_waits_for_file_lock() {
+        let _serial = lock(&FILE_TEST_LOCK);
+        *lock(&UNSAVED) = Plays::default();
+        let dir =
+            std::env::temp_dir().join(format!("lily-replay-restore-lock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("replay.json");
+
+        let guard = lock(&FILE);
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let entered = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let done_bg = std::sync::Arc::clone(&done);
+        let entered_bg = std::sync::Arc::clone(&entered);
+        let file_bg = file.clone();
+        let handle = std::thread::spawn(move || {
+            entered_bg.wait();
+            restore(&file_bg, &Replay::default()).unwrap();
+            done_bg.store(true, std::sync::atomic::Ordering::SeqCst);
+        });
+        entered.wait();
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(!done.load(std::sync::atomic::Ordering::SeqCst));
+        drop(guard);
+        handle.join().unwrap();
+        assert!(done.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(file.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failed_restore_preserves_unsaved_plays() {
+        let _serial = lock(&FILE_TEST_LOCK);
+        *lock(&UNSAVED) = Plays::default();
+        let dir =
+            std::env::temp_dir().join(format!("lily-replay-restore-fail-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut queued = Plays::default();
+        queued.count_at(
+            &song("keep", &[(Some("UCk"), "Keep")], None),
+            Duration::from_secs(120),
+            moment(2026, 11, 8, 15),
+        );
+        Replay::hand_over(queued);
+
+        let mut backup = Replay::default();
+        backup.record(
+            &song("bak", &[], None),
+            Duration::from_secs(60),
+            moment(2026, 11, 5, 10),
+        );
+
+        // write failure when the target path is a directory keeps queued plays intact
+        let target_dir = dir.join("replay.json");
+        std::fs::create_dir(&target_dir).unwrap();
+        std::fs::write(target_dir.join("child"), b"1").unwrap();
+        assert!(restore(&target_dir, &backup).is_err());
+        assert!(!lock(&UNSAVED).is_empty());
+
+        // create_dir_all failure when the parent is a regular file also keeps queued plays
+        let blocker = dir.join("not-a-dir");
+        std::fs::write(&blocker, b"x").unwrap();
+        assert!(restore(&blocker.join("replay.json"), &backup).is_err());
+        assert!(!lock(&UNSAVED).is_empty());
+
+        // queued plays and their daily breakdown survive and still save to a valid path
+        let real_file = dir.join("ok.json");
+        let loaded = load(&real_file).unwrap();
+        let day8 = ReplayPeriod::Days(ReplayDays::single(date(2026, 11, 8)));
+        let summary = loaded.summary(day8, 5);
+        assert!(!summary.partial);
+        assert_eq!(summary.plays, 1);
+        assert_eq!(summary.minutes, 2);
+        assert_eq!(ids(&summary.songs), ["keep"]);
+
+        save(&real_file).unwrap();
+        assert!(lock(&UNSAVED).is_empty());
+        assert_eq!(
+            ids(&load(&real_file)
+                .unwrap()
+                .summary(ReplayPeriod::AllTime, 5)
+                .songs),
+            ["keep"]
+        );
+
+        *lock(&UNSAVED) = Plays::default();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

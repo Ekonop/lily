@@ -1,0 +1,428 @@
+import { Icons, Theme } from "../theme.slint";
+import { IconButton, PillButton } from "../widgets/buttons.slint";
+import { Dialog } from "dialog.slint";
+
+export struct RangeDay {
+    label: string,
+    day: int,
+    blank: bool,
+    disabled: bool,
+    edge: bool,
+    in-range: bool,
+}
+
+export global ReplayRange {
+    in-out property <bool> open;
+    in property <string> from-label;
+    in property <string> to-label;
+    in property <int> picking;
+    in property <string> month-title;
+    in property <bool> can-prev;
+    in property <bool> can-next;
+    in property <[RangeDay]> days;
+    in property <int> rows;
+    // Into `days`: the first and last that can be picked and the first chosen, else -1.
+    in property <int> first-day: -1;
+    in property <int> last-day: -1;
+    in property <int> edge-day: -1;
+    callback set-picking(which: int);
+    callback step-month(delta: int);
+    callback pick-day(day: int);
+    callback confirm();
+    callback close();
+    callback closed();
+}
+
+component DateChip inherits Rectangle {
+    in property <string> heading;
+    in property <string> value;
+    in property <bool> active;
+    callback clicked();
+
+    height: 54px;
+    border-radius: 8px;
+    border-width: root.active ? 2px : 1px;
+    border-color: root.active ? Theme.accent : touch.has-hover ? Theme.ink.with-alpha(0.25) : Theme.divider;
+    background: root.active ? Theme.accent.with-alpha(0.12) : touch.has-hover ? Theme.hover : Theme.ink.with-alpha(0.04);
+    animate background, border-color { duration: Theme.fast; }
+    accessible-role: button;
+    accessible-label: root.value != "" ? "\{root.heading}, \{root.value}" : root.heading;
+    accessible-checkable: true;
+    accessible-checked: root.active;
+    accessible-action-default => { root.clicked(); }
+
+    VerticalLayout {
+        padding-left: 12px;
+        padding-right: 12px;
+        alignment: center;
+        spacing: 2px;
+
+        Text {
+            text: root.heading;
+            font-size: 11px;
+            font-weight: 700;
+            color: root.active ? Theme.accent : Theme.text-secondary;
+            overflow: elide;
+            accessible-role: none;
+        }
+
+        Text {
+            text: root.value;
+            font-size: 14px;
+            font-weight: 600;
+            color: Theme.text;
+            overflow: elide;
+            accessible-role: none;
+        }
+    }
+
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+component DayCell inherits Rectangle {
+    in property <RangeDay> item;
+    in property <bool> valid;
+    in property <bool> focused;
+    in property <string> month;
+    callback picked(day: int);
+
+    property <bool> shown: root.valid && !root.item.blank;
+    property <bool> clickable: root.shown && !root.item.disabled;
+
+    height: 36px;
+
+    if root.shown: Rectangle {
+        width: 100%;
+        height: 100%;
+        border-radius: 8px;
+        border-width: root.focused && root.clickable ? 2px : 0px;
+        border-color: root.item.edge ? Theme.text : Theme.accent;
+        background: root.item.disabled ? transparent
+            : root.item.edge ? Theme.accent
+            : root.item.in-range ? (touch.has-hover ? Theme.accent.with-alpha(0.38) : Theme.accent.with-alpha(0.25))
+            : touch.has-hover ? Theme.hover : transparent;
+        animate background { duration: Theme.fast; }
+        accessible-role: button;
+        accessible-label: root.month != "" ? "\{root.item.label} \{root.month}" : root.item.label;
+        accessible-enabled: root.clickable;
+        accessible-checkable: true;
+        accessible-checked: root.item.edge || root.item.in-range;
+        accessible-action-default => {
+            if root.clickable {
+                root.picked(root.item.day);
+            }
+        }
+
+        Text {
+            text: root.item.label;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+            font-size: 13px;
+            font-weight: root.item.edge ? 700 : 600;
+            color: root.item.disabled ? Theme.ink.with-alpha(0.28)
+                : root.item.edge ? Theme.on-colour
+                : Theme.text;
+            accessible-role: none;
+        }
+
+        touch := TouchArea {
+            enabled: root.clickable;
+            mouse-cursor: root.clickable ? pointer : default;
+            clicked => {
+                if root.clickable {
+                    root.picked(root.item.day);
+                }
+            }
+        }
+    }
+}
+
+export component ReplayRangeDialog inherits Dialog {
+    property <length> inner-width: root.dialog-width - 56px;
+    property <length> chip-width: (root.inner-width - 10px) / 2;
+    property <length> cell-width: (root.inner-width - 24px) / 7;
+    // The day keys move over, as an index into `days`.
+    property <int> cursor: -1;
+
+    pure function can-focus(i: int) -> bool {
+        i >= 0 && i < ReplayRange.days.length && !ReplayRange.days[i].blank && !ReplayRange.days[i].disabled
+    }
+
+    function reset-cursor() {
+        root.cursor = ReplayRange.edge-day >= 0 ? ReplayRange.edge-day : ReplayRange.first-day;
+    }
+
+    // Another month's days sit elsewhere in the grid.
+    function clamp-cursor() {
+        let first = ReplayRange.first-day;
+        let last = ReplayRange.last-day;
+        if first < 0 || last < 0 {
+            root.cursor = -1;
+        } else if root.cursor < 0 {
+            root.reset-cursor();
+        } else {
+            root.cursor = clamp(root.cursor, first, last);
+        }
+    }
+
+    // Past a month's edge, it steps month and lands on the same weekday.
+    function move-cursor(by: int) {
+        let first = ReplayRange.first-day;
+        let last = ReplayRange.last-day;
+        if first < 0 || last < 0 {
+            root.cursor = -1;
+            return;
+        }
+        if !root.can-focus(root.cursor) {
+            root.reset-cursor();
+            return;
+        }
+        let next = root.cursor + by;
+        if root.can-focus(next) {
+            root.cursor = next;
+            return;
+        }
+        if by < 0 && next < first {
+            if ReplayRange.can-prev {
+                let overshoot = first - next;
+                ReplayRange.step-month(-1);
+                let pf = ReplayRange.first-day;
+                let pl = ReplayRange.last-day;
+                root.cursor = pf >= 0 && pl >= 0 ? clamp(pl - overshoot + 1, pf, pl) : -1;
+            } else {
+                root.cursor = first;
+            }
+            return;
+        }
+        if by > 0 && next > last {
+            if ReplayRange.can-next {
+                let overshoot = next - last;
+                ReplayRange.step-month(1);
+                let nf = ReplayRange.first-day;
+                let nl = ReplayRange.last-day;
+                root.cursor = nf >= 0 && nl >= 0 ? clamp(nf + overshoot - 1, nf, nl) : -1;
+            } else {
+                root.cursor = last;
+            }
+        }
+    }
+
+    dialog-width: 400px;
+    title: @tr("Choose dates");
+    open: ReplayRange.open;
+    close => { ReplayRange.close(); }
+    opened => {
+        root.reset-cursor();
+        focus-scope.focus();
+    }
+
+    focus-scope := FocusScope {
+        height: content.preferred-height;
+        key-pressed(ev) => {
+            if !ReplayRange.open {
+                return reject;
+            }
+            if ev.text == Key.Escape {
+                ReplayRange.close();
+                return accept;
+            }
+            if ev.text == Key.Return {
+                ReplayRange.confirm();
+                return accept;
+            }
+            if ev.text == Key.Tab || ev.text == Key.Backtab {
+                ReplayRange.set-picking(ReplayRange.picking == 0 ? 1 : 0);
+                return accept;
+            }
+            if ev.text == Key.PageUp {
+                if ReplayRange.can-prev {
+                    ReplayRange.step-month(-1);
+                    root.clamp-cursor();
+                }
+                return accept;
+            }
+            if ev.text == Key.PageDown {
+                if ReplayRange.can-next {
+                    ReplayRange.step-month(1);
+                    root.clamp-cursor();
+                }
+                return accept;
+            }
+            // always swallow Space so picking never leaks to the global play/pause hotkey
+            if ev.text == Key.Space || ev.text == " " {
+                if root.can-focus(root.cursor) {
+                    ReplayRange.pick-day(ReplayRange.days[root.cursor].day);
+                }
+                return accept;
+            }
+            let plain = !ev.modifiers.control && !ev.modifiers.alt && !ev.modifiers.meta;
+            if plain && ev.text == Key.LeftArrow {
+                root.move-cursor(-1);
+                return accept;
+            }
+            if plain && ev.text == Key.RightArrow {
+                root.move-cursor(1);
+                return accept;
+            }
+            if plain && ev.text == Key.UpArrow {
+                root.move-cursor(-7);
+                return accept;
+            }
+            if plain && ev.text == Key.DownArrow {
+                root.move-cursor(7);
+                return accept;
+            }
+            reject
+        }
+
+        content := VerticalLayout {
+            spacing: 18px;
+
+            HorizontalLayout {
+                spacing: 10px;
+                DateChip {
+                    width: root.chip-width;
+                    heading: @tr("From");
+                    value: ReplayRange.from-label;
+                    active: ReplayRange.picking == 0;
+                    clicked => {
+                        if ReplayRange.open {
+                            ReplayRange.set-picking(0);
+                        }
+                    }
+                }
+
+                DateChip {
+                    width: root.chip-width;
+                    heading: @tr("To");
+                    value: ReplayRange.to-label;
+                    active: ReplayRange.picking == 1;
+                    clicked => {
+                        if ReplayRange.open {
+                            ReplayRange.set-picking(1);
+                        }
+                    }
+                }
+            }
+
+            VerticalLayout {
+                spacing: 8px;
+
+                HorizontalLayout {
+                    spacing: 8px;
+                    cross-axis-alignment: center;
+
+                    IconButton {
+                        icon: Icons.back;
+                        size: 32px;
+                        icon-size: 20px;
+                        enabled: ReplayRange.can-prev;
+                        accessible-label: @tr("Previous month");
+                        clicked => {
+                            if ReplayRange.open {
+                                ReplayRange.step-month(-1);
+                                root.clamp-cursor();
+                            }
+                        }
+                    }
+
+                    Text {
+                        horizontal-stretch: 1;
+                        min-width: 0px;
+                        text: ReplayRange.month-title;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                        font-size: 15px;
+                        font-weight: 700;
+                        color: Theme.text;
+                        overflow: elide;
+                    }
+
+                    IconButton {
+                        icon: Icons.forward;
+                        size: 32px;
+                        icon-size: 20px;
+                        enabled: ReplayRange.can-next;
+                        accessible-label: @tr("Next month");
+                        clicked => {
+                            if ReplayRange.open {
+                                ReplayRange.step-month(1);
+                                root.clamp-cursor();
+                            }
+                        }
+                    }
+                }
+
+                // keep six-row room so stepping months doesn't bounce the buttons
+                VerticalLayout {
+                    height: max(260px, 20px + ReplayRange.rows * 40px);
+                    spacing: 4px;
+                    alignment: start;
+
+                    HorizontalLayout {
+                        height: 20px;
+                        spacing: 4px;
+                        for symbol in [
+                            @tr("Monday" => "M"),
+                            @tr("Tuesday" => "T"),
+                            @tr("Wednesday" => "W"),
+                            @tr("Thursday" => "T"),
+                            @tr("Friday" => "F"),
+                            @tr("Saturday" => "S"),
+                            @tr("Sunday" => "S"),
+                        ]: Text {
+                            width: root.cell-width;
+                            text: symbol;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                            font-size: 11px;
+                            font-weight: 600;
+                            color: Theme.text-secondary;
+                            accessible-role: none;
+                        }
+                    }
+
+                    for r in ReplayRange.rows: HorizontalLayout {
+                        height: 36px;
+                        spacing: 4px;
+                        for c in 7: DayCell {
+                            width: root.cell-width;
+                            item: ReplayRange.days[r * 7 + c];
+                            valid: r * 7 + c < ReplayRange.days.length;
+                            focused: focus-scope.has-focus && r * 7 + c == root.cursor;
+                            month: ReplayRange.month-title;
+                            picked(d) => {
+                                if ReplayRange.open {
+                                    root.cursor = r * 7 + c;
+                                    ReplayRange.pick-day(d);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            HorizontalLayout {
+                alignment: end;
+                spacing: 12px;
+                PillButton {
+                    text: @tr("Cancel");
+                    clicked => { ReplayRange.close(); }
+                }
+
+                PillButton {
+                    text: @tr("Show");
+                    primary: true;
+                    clicked => {
+                        if ReplayRange.open {
+                            ReplayRange.confirm();
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

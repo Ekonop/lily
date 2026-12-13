@@ -19,8 +19,8 @@ const PERSIST_AFTER: Duration = Duration::from_secs(2);
 pub(super) struct Listening {
     /// The song's ID until the play counts; none while history is paused.
     unheard: Option<String>,
-    /// The song Replay counted the play for, which extra time heard joins.
-    replay: Option<String>,
+    /// The song Replay counted the play for, and when, which extra time heard joins.
+    replay: Option<(String, time::OffsetDateTime)>,
     /// The setting as the play started: heard this long, or half a shorter
     /// song, the play reaches Listen again.
     counts_after: Duration,
@@ -32,6 +32,15 @@ pub(super) struct Listening {
     watch: Option<Watch>,
 }
 
+/// What a tick updates, borrowed apart so tests need no `State`.
+struct ListenTarget<'a> {
+    track: Option<&'a Track>,
+    duration: f64,
+    history_paused: bool,
+    history: &'a mut settings::History,
+    replay: &'a mut settings::Plays,
+}
+
 impl Listening {
     pub(super) fn heard(&self) -> Duration {
         self.heard
@@ -40,6 +49,52 @@ impl Listening {
     /// Replay was cleared, so the time heard since joins no play.
     pub(super) fn forget_replay(&mut self) {
         self.replay = None;
+    }
+
+    /// Returns the time heard, the song's length, whether Replay waits on a
+    /// save, and whether a new minute was reached.
+    fn record_at(
+        &mut self,
+        target: ListenTarget<'_>,
+        position: f64,
+        speed: f64,
+        now: Instant,
+        wall_now: impl FnOnce() -> time::OffsetDateTime,
+    ) -> (Duration, Duration, bool, bool) {
+        let length = Duration::from_secs_f64(target.duration.max(0.0));
+        let before = self.heard.as_secs() / 60;
+        if let Some((last, at)) = self.last_tick.replace((position, now)) {
+            let moved = played_through(position - last, now.saturating_duration_since(at), speed);
+            self.heard += moved;
+            if let Some(watch) = self.watch.as_mut().filter(|_| !moved.is_zero()) {
+                add_stretch(&mut watch.segments, last, position);
+                watch.position = position;
+            }
+            if let Some((id, when)) = &self.replay
+                && !moved.is_zero()
+                && !target.history_paused
+            {
+                target.replay.heard_at(id, moved, *when);
+            }
+        }
+        let heard = self.heard;
+        let counts = play_counts(heard, length, self.counts_after);
+        if let Some(id) = self.unheard.take_if(|_| counts) {
+            target.history.mark_heard(&id);
+            if !target.history_paused
+                && let Some(track) = target.track.filter(|t| t.id == id)
+            {
+                let when = wall_now();
+                target.replay.count_at(track, heard, when);
+                self.replay = Some((id, when));
+            }
+        }
+        (
+            heard,
+            length,
+            !target.replay.is_empty(),
+            heard.as_secs() / 60 != before,
+        )
     }
 }
 
@@ -189,57 +244,39 @@ impl App {
         }
     }
 
+    /// Counts what was heard since the last tick, spawning nothing, so exit can use it too.
+    pub(super) fn record_listened(&self, position: f64) -> (Duration, Duration, bool, bool) {
+        let speed = self.effective_speed();
+        let mut state = self.state.borrow_mut();
+        let State {
+            playback,
+            settings,
+            history,
+            queue,
+            replay,
+            ..
+        } = &mut *state;
+        let duration = playback.duration;
+        playback.listening.record_at(
+            ListenTarget {
+                track: queue.current(),
+                duration,
+                history_paused: settings.history_paused,
+                history,
+                replay,
+            },
+            position,
+            speed,
+            Instant::now(),
+            super::local_now,
+        )
+    }
+
     /// Counts what was heard since the last tick, letting the play into
     /// Listen again and Replay once it counts; saved with the next play or
     /// on exit, Replay's later. Time heard with history paused leaves Replay out.
     pub(super) fn listened(self: &Rc<Self>, position: f64) {
-        let (heard, length, unsaved, minute) = {
-            let mut state = self.state.borrow_mut();
-            let speed = f64::from(state.speed());
-            let State {
-                playback,
-                settings,
-                history,
-                queue,
-                replay,
-                ..
-            } = &mut *state;
-            let length = Duration::from_secs_f64(playback.duration.max(0.0));
-            let listening = &mut playback.listening;
-            let before = listening.heard.as_secs() / 60;
-            let now = Instant::now();
-            if let Some((last, at)) = listening.last_tick.replace((position, now)) {
-                let moved = played_through(position - last, now - at, speed);
-                listening.heard += moved;
-                if let Some(watch) = listening.watch.as_mut().filter(|_| !moved.is_zero()) {
-                    add_stretch(&mut watch.segments, last, position);
-                    watch.position = position;
-                }
-                if let Some(id) = &listening.replay
-                    && !moved.is_zero()
-                    && !settings.history_paused
-                {
-                    replay.heard_at(id, moved, super::local_now());
-                }
-            }
-            let heard = listening.heard;
-            let counts = play_counts(heard, length, listening.counts_after);
-            if let Some(id) = listening.unheard.take_if(|_| counts) {
-                history.mark_heard(&id);
-                if !settings.history_paused
-                    && let Some(track) = queue.current().filter(|t| t.id == id)
-                {
-                    replay.count_at(track, heard, super::local_now());
-                    listening.replay = Some(id);
-                }
-            }
-            (
-                heard,
-                length,
-                !replay.is_empty(),
-                heard.as_secs() / 60 != before,
-            )
-        };
+        let (heard, length, unsaved, minute) = self.record_listened(position);
         if unsaved {
             self.save_replay_soon();
         }
@@ -289,7 +326,7 @@ impl App {
     /// since the last ping, as the runtime stops with the window; flush from
     /// `persist` should that matter.
     pub(super) fn report_watchtime(self: &Rc<Self>, flush: Flush) {
-        let paused = self.player.is_paused();
+        let paused = self.is_paused();
         let sending = {
             let mut state = self.state.borrow_mut();
             let reporting = state.reports_plays();
@@ -307,7 +344,7 @@ impl App {
             let last = flush == Flush::Last;
             let heard = !watch.segments.is_empty();
             let due = watchtime_due(flush, heard, elapsed, watch.next_at);
-            let url = match &watch.ping {
+            let pending = match &watch.ping {
                 Some(ping) if due => {
                     let watched = Watched {
                         segments: std::mem::take(&mut watch.segments),
@@ -328,21 +365,21 @@ impl App {
                         if paused { ", paused" } else { "" },
                         if last { ", final" } else { "" }
                     );
-                    Some(ping.url(&watched))
+                    Some((ping.url(&watched), ping.login()))
                 }
                 _ => None,
             };
             if last {
                 listening.watch = None;
             }
-            url
+            pending
         };
-        let Some(url) = sending else {
+        let Some((url, expected_login)) = sending else {
             return;
         };
         let api = self.api.clone();
         self.spawn(
-            async move { api.report_watchtime(url).await },
+            async move { api.report_watchtime(url, expected_login).await },
             |_, result| {
                 if let Err(e) = result {
                     log::debug!("could not report the watch time: {e}");
@@ -482,46 +519,50 @@ impl App {
         let episodes_ticket = settings::EPISODES_SAVES.ticket();
         let versions_ticket = settings::VERSIONS_SAVES.ticket();
         let api = self.api.clone();
-        self.spawn(
-            async move {
-                // So a crash loses no renewed cookie; free when unchanged.
-                api.save_session();
-                if let Some(session) = session {
-                    session.save(session_ticket);
-                }
-                let history = history.and_then(|(history, revision)| {
-                    history.save(history_ticket).then_some(revision)
-                });
-                let picks = picks
-                    .and_then(|(picks, revision)| picks.save(picks_ticket).then_some(revision));
-                let episodes = episodes.and_then(|(episodes, revision)| {
-                    episodes.save(episodes_ticket).then_some(revision)
-                });
-                let versions_ok = versions.is_none_or(|v| v.save(versions_ticket));
-                ((history, picks), episodes, versions_ok)
-            },
-            |app, ((history, picks), episodes, versions_ok)| {
-                let mut state = app.state.borrow_mut();
-                if let Some(revision) = history {
-                    state.history.saved_up_to(revision);
-                }
-                if let Some(revision) = picks {
-                    state.lyrics.picks.saved_up_to(revision);
-                }
-                if let Some(revision) = episodes {
-                    state.episodes.saved_up_to(revision);
-                }
-                if !versions_ok {
-                    state.versions_dirty = true;
-                }
-            },
-        );
+        let save = self.rt.spawn_blocking(move || {
+            // DPAPI and disk writes block, so off the two async workers.
+            api.save_session();
+            if let Some(session) = session {
+                session.save(session_ticket);
+            }
+            let history = history
+                .and_then(|(history, revision)| history.save(history_ticket).then_some(revision));
+            let picks =
+                picks.and_then(|(picks, revision)| picks.save(picks_ticket).then_some(revision));
+            let episodes = episodes.and_then(|(episodes, revision)| {
+                episodes.save(episodes_ticket).then_some(revision)
+            });
+            let versions_ok = versions.is_none_or(|v| v.save(versions_ticket));
+            ((history, picks), episodes, versions_ok)
+        });
+        self.spawn(save, |app, saved| {
+            let Ok(((history, picks), episodes, versions_ok)) = saved else {
+                return;
+            };
+            let mut state = app.state.borrow_mut();
+            if let Some(revision) = history {
+                state.history.saved_up_to(revision);
+            }
+            if let Some(revision) = picks {
+                state.lyrics.picks.saved_up_to(revision);
+            }
+            if let Some(revision) = episodes {
+                state.episodes.saved_up_to(revision);
+            }
+            if !versions_ok {
+                state.versions_dirty = true;
+            }
+        });
     }
 
     /// On exit, stopping the sound once its place is read; the recent
     /// searches are saved again in case an earlier save failed.
     pub(super) fn persist(&self) {
         self.persist_timer.stop();
+        // The time since the last tick, before the sound stops and Replay saves.
+        if self.is_playing_active() {
+            let _ = self.record_listened(self.position());
+        }
         let session = self.session();
         self.keep_place();
         self.player.stop();
@@ -549,6 +590,7 @@ impl App {
         }
         state.searches.save();
         state.scrobbler.save();
+        state.settings.save();
         drop(state);
         self.save_replay_now();
         self.save_automix_now();
@@ -590,6 +632,7 @@ impl App {
     /// Keeps, in memory each tick, where the episode or long track got to once it
     /// sounded or knows its start; returns whether that moved.
     pub(super) fn keep_place(&self) -> bool {
+        let cast_pos = self.is_casting().then(|| self.cast_position());
         let state = &mut *self.state.borrow_mut();
         let playback = &state.playback;
         let Some(track) = (state.queue.current()).filter(|t| Episodes::keeps(t, playback.duration))
@@ -597,10 +640,14 @@ impl App {
             return false;
         };
         // As `position` reads it, only once known to keep a place.
-        let position = match &playback.resume {
-            _ if playback.started => self.player.position(),
-            Some((id, position)) if *id == track.id => *position,
-            _ => return false,
+        let position = if let Some(pos) = cast_pos {
+            pos
+        } else {
+            match &playback.resume {
+                _ if playback.started => self.player.position(),
+                Some((id, position)) if *id == track.id => *position,
+                _ => return false,
+            }
         };
         let length = playback.duration;
         (state.episodes).leave(&track.id, position, length, track.is_episode())
@@ -615,10 +662,12 @@ impl App {
         }
     }
 
-    /// Where the current song is: the player's place once it sounds, else
-    /// where it is to start, as the player holds nothing of it yet.
+    /// Where the current song is: the Cast's clock, the player's place once it
+    /// sounds, else where it is to start, as the player holds nothing of it yet.
     pub(super) fn position(&self) -> f64 {
-        if self.state.borrow().playback.started {
+        if self.is_casting() {
+            self.cast_position()
+        } else if self.state.borrow().playback.started {
             self.player.position()
         } else {
             self.resume_position()
@@ -776,5 +825,171 @@ mod tests {
         assert!(!watchtime_due(Flush::Due, false, secs(10), secs(5)));
         assert!(!watchtime_due(Flush::Due, true, secs(4), secs(5)));
         assert!(watchtime_due(Flush::Due, true, secs(5), secs(5)));
+    }
+
+    fn utc(year: i32, month: u8, day: u8, hour: u8, min: u8, sec: u8) -> time::OffsetDateTime {
+        time::Date::from_calendar_date(year, time::Month::try_from(month).unwrap(), day)
+            .unwrap()
+            .with_hms(hour, min, sec)
+            .unwrap()
+            .assume_utc()
+    }
+
+    #[test]
+    fn record_listened_flushes_sub_tick_delta_and_pins_midnight_rollover() {
+        let track = Track {
+            id: "song1".into(),
+            title: "Midnight Song".into(),
+            ..Default::default()
+        };
+        let mut history = settings::History::default();
+        history.record(&track);
+        let mut replay = settings::Plays::default();
+        let t0 = Instant::now();
+        let mut listening = Listening {
+            unheard: Some(track.id.clone()),
+            counts_after: Duration::from_secs(30),
+            heard: Duration::from_millis(29_875),
+            last_tick: Some((29.875, t0)),
+            watch: Some(Watch {
+                account: 1,
+                started: t0,
+                ping: None,
+                sent: 0,
+                next_at: Duration::ZERO,
+                segments: Vec::new(),
+                position: 0.0,
+            }),
+            ..Listening::default()
+        };
+        assert_eq!(history.heard().count(), 0);
+        assert!(replay.is_empty());
+
+        let day1 = utc(2026, 12, 31, 23, 59, 50);
+        let day2 = utc(2027, 1, 1, 0, 0, 10);
+
+        // final sub-tick delta crosses counts_after and records the play on day1
+        let (heard, length, unsaved, minute) = listening.record_at(
+            ListenTarget {
+                track: Some(&track),
+                duration: 180.0,
+                history_paused: false,
+                history: &mut history,
+                replay: &mut replay,
+            },
+            30.0,
+            1.0,
+            t0 + Duration::from_millis(125),
+            || day1,
+        );
+        assert_eq!(heard, Duration::from_secs(30));
+        assert_eq!(length, Duration::from_secs(180));
+        assert!(unsaved);
+        assert!(!minute);
+        assert_eq!(history.heard().count(), 1);
+        assert_eq!(listening.replay, Some(("song1".into(), day1)));
+        assert_eq!(listening.watch.as_ref().unwrap().segments, [(29.875, 30.0)]);
+
+        // extra time after midnight stays pinned to day1 and never creates a day2 entry
+        let (heard, _, unsaved, _) = listening.record_at(
+            ListenTarget {
+                track: Some(&track),
+                duration: 180.0,
+                history_paused: false,
+                history: &mut history,
+                replay: &mut replay,
+            },
+            30.25,
+            1.0,
+            t0 + Duration::from_millis(375),
+            || day2,
+        );
+        assert_eq!(heard, Duration::from_millis(30_250));
+        assert!(unsaved);
+        assert_eq!(listening.replay, Some(("song1".into(), day1)));
+        assert_eq!(
+            listening.watch.as_ref().unwrap().segments,
+            [(29.875, 30.25)]
+        );
+        assert_eq!(replay.on_day("song1", day1.date()), Some((1, 30_250)));
+        assert_eq!(replay.on_day("song1", day2.date()), None);
+
+        // clearing Replay drops the pin so later ticks don't re-add time without a play
+        listening.forget_replay();
+        let (heard, _, _, _) = listening.record_at(
+            ListenTarget {
+                track: Some(&track),
+                duration: 180.0,
+                history_paused: false,
+                history: &mut history,
+                replay: &mut replay,
+            },
+            30.5,
+            1.0,
+            t0 + Duration::from_millis(625),
+            || day2,
+        );
+        assert_eq!(heard, Duration::from_millis(30_500));
+        assert_eq!(replay.on_day("song1", day1.date()), Some((1, 30_250)));
+    }
+
+    #[test]
+    fn record_listened_respects_paused_history_speed_and_minute_boundary() {
+        let track = Track {
+            id: "song2".into(),
+            ..Default::default()
+        };
+        let mut history = settings::History::default();
+        history.record(&track);
+        let mut replay = settings::Plays::default();
+        let t0 = Instant::now();
+        let mut listening = Listening {
+            unheard: Some(track.id.clone()),
+            counts_after: Duration::from_secs(60),
+            heard: Duration::from_millis(59_500),
+            last_tick: Some((59.5, t0)),
+            ..Listening::default()
+        };
+
+        // at 1x speed a 0.75 s jump in 250 ms looks like a seek and adds nothing
+        let (heard, _, unsaved, minute) = listening.record_at(
+            ListenTarget {
+                track: Some(&track),
+                duration: 200.0,
+                history_paused: true,
+                history: &mut history,
+                replay: &mut replay,
+            },
+            60.25,
+            1.0,
+            t0 + Duration::from_millis(250),
+            || utc(2026, 12, 12, 12, 0, 0),
+        );
+        assert_eq!(heard, Duration::from_millis(59_500));
+        assert!(!unsaved);
+        assert!(!minute);
+        assert_eq!(history.heard().count(), 0);
+
+        // at 2x speed the same 0.75 s advance counts and crosses the minute mark without touching Replay
+        listening.last_tick = Some((59.5, t0));
+        let (heard, _, unsaved, minute) = listening.record_at(
+            ListenTarget {
+                track: Some(&track),
+                duration: 200.0,
+                history_paused: true,
+                history: &mut history,
+                replay: &mut replay,
+            },
+            60.25,
+            2.0,
+            t0 + Duration::from_millis(250),
+            || utc(2026, 12, 12, 12, 0, 0),
+        );
+        assert_eq!(heard, Duration::from_millis(60_250));
+        assert!(!unsaved);
+        assert!(minute);
+        assert!(replay.is_empty());
+        assert!(listening.replay.is_none());
+        assert_eq!(history.heard().count(), 1);
     }
 }

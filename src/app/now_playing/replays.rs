@@ -126,13 +126,9 @@ impl App {
 
     fn load_replays_inner(self: &Rc<Self>, force: bool) {
         let ui = self.ui();
-        let (track, started, generation) = {
+        let (track, generation) = {
             let state = self.state.borrow();
-            (
-                state.queue.current().cloned(),
-                state.playback.started,
-                state.playback.generation,
-            )
+            (state.queue.current().cloned(), state.playback.generation)
         };
         let Some(track) = track.filter(|t| !skips_markers(t)) else {
             self.replays_timer.stop();
@@ -174,7 +170,7 @@ impl App {
             return;
         }
         // Non-episode tracks wait for playback to start, unpaused, and off metered/Battery Saver.
-        if !started || self.player.is_paused() || self.skips_prefetch() {
+        if !self.is_playing_active() || self.skips_prefetch() {
             return;
         }
         self.replays_timer.stop();
@@ -184,14 +180,14 @@ impl App {
             curves.shown = Some(id.clone());
         }
         self.after(&self.replays_timer, REPLAYS_SETTLE, move |app| {
+            let active = app.is_playing_active();
             let ready = {
                 let mut state = app.state.borrow_mut();
                 let still = state.playback.generation == generation
-                    && state.playback.started
-                    && !app.player.is_paused()
+                    && active
+                    && state.replay_curves.shown.as_deref() == Some(id.as_str())
                     && !app.skips_prefetch()
-                    && window::is_shown(&app.ui())
-                    && state.replay_curves.shown.as_deref() == Some(id.as_str());
+                    && window::is_shown(&app.ui());
                 if !still && state.replay_curves.shown.as_deref() == Some(id.as_str()) {
                     state.replay_curves.shown = None;
                 }
