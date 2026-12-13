@@ -830,3 +830,18 @@ fn enqueue_unique_deduplicates_tracks_by_borrowed_id() {
     let ids: Vec<&str> = q.items().map(|t| t.id.as_str()).collect();
     assert_eq!(ids, ["a", "c", "d", "b"]);
 }
+
+#[test]
+fn next_matching_goes_round_only_on_repeat_and_never_to_the_current() {
+    let mut q: Queue<u32> = Queue::with_seed(1);
+    q.set(vec![0, 1, 2, 3, 4], 2, false);
+    assert_eq!(q.next_matching(|&n| n % 2 == 0), Some(4));
+    assert_eq!(q.next_matching(|&n| n < 2), None, "no wrap with repeat off");
+    assert_eq!(q.next_matching(|&n| n == 2), None, "never the current");
+    q.repeat = Repeat::All;
+    assert_eq!(q.next_matching(|&n| n < 2), Some(0));
+    assert_eq!(q.next_matching(|&n| n == 2), None);
+    q.repeat = Repeat::One;
+    assert_eq!(q.next_matching(|&n| n == 1), Some(1));
+    assert_eq!(Queue::<u32>::with_seed(1).next_matching(|_| true), None);
+}

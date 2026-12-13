@@ -43,22 +43,9 @@ impl App {
         let Some(picked) = self.state.borrow().versions.version(&track.id).cloned() else {
             return track;
         };
-        let (orig_dl, picked_dl) = {
-            let state = self.state.borrow();
-            (
-                state.downloads.contains(&track.id),
-                state.downloads.contains(&picked.id),
-            )
-        };
         let cache = AudioCache::default();
-        let orig_local = track.is_local()
-            || orig_dl
-            || cache.is_ready_complete(&track.id)
-            || self.has_own_flac(&track);
-        let picked_local = picked.is_local()
-            || picked_dl
-            || cache.is_ready_complete(&picked.id)
-            || self.has_own_flac(&picked);
+        let orig_local = self.plays_offline(&track, &cache);
+        let picked_local = self.plays_offline(&picked, &cache);
         if keep_original_offline(orig_local, picked_local, is_offline) {
             return track;
         }
@@ -71,6 +58,15 @@ impl App {
             self.refresh_queue_rows(&rows);
         }
         picked
+    }
+
+    /// Whether `track` plays with no network: a local file, a download, the
+    /// user's own FLAC or a whole copy in the audio cache. In-memory checks only.
+    pub(in crate::app) fn plays_offline(&self, track: &Track, cache: &AudioCache) -> bool {
+        track.is_local()
+            || self.state.borrow().downloads.contains(&track.id)
+            || cache.is_ready_complete(&track.id)
+            || self.has_own_flac(track)
     }
 
     /// True if `song` already has a matched local file ready on disk.

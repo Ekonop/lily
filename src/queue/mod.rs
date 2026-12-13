@@ -249,6 +249,16 @@ impl<T: Clone + Spread> Queue<T> {
         }
     }
 
+    /// The first entry after the current one that `keep` picks, going round
+    /// as a skip would; never the current one.
+    pub fn next_matching(&self, mut keep: impl FnMut(&T) -> bool) -> Option<usize> {
+        let current = self.current?;
+        let wrapped = if self.repeat == Repeat::Off { 0 } else { current };
+        (current + 1..self.entries.len())
+            .chain(0..wrapped)
+            .find(|&i| keep(&self.entries[i].item))
+    }
+
     /// Heard now, so no longer queued or carried into a new list.
     fn play(&mut self, index: usize) -> Option<&T> {
         self.current = Some(index);
