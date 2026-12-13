@@ -23,22 +23,30 @@ fn app_data() -> PathBuf {
         .unwrap_or_else(std::env::temp_dir)
 }
 
+const DIR: &str = if cfg!(debug_assertions) {
+    "Lily-dev"
+} else {
+    "Lily"
+};
+
 /// `%APPDATA%\Lily`, where settings and caches live.
 pub fn data_dir() -> PathBuf {
     DATA_DIR
         .get()
         .cloned()
-        .unwrap_or_else(|| app_data().join("Lily"))
+        .unwrap_or_else(|| app_data().join(DIR))
 }
 
 /// Moves the folder of the versions named ytm-native to `%APPDATA%\Lily`.
 /// Run once from `main` while holding the single-instance lock, so no other
 /// copy has files open; should the move fail, the old folder stays in use.
 pub fn move_data_dir() {
-    let _ = DATA_DIR.set(moved_data_dir(
-        app_data().join("ytm-native"),
-        app_data().join("Lily"),
-    ));
+    let new = app_data().join(DIR);
+    let _ = DATA_DIR.set(if cfg!(debug_assertions) {
+        new
+    } else {
+        moved_data_dir(app_data().join("ytm-native"), new)
+    });
 }
 
 /// The folder `move_data_dir` settled on, handed to a helper process.

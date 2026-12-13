@@ -58,6 +58,9 @@ fn stamp_matches(path: &Path, expected: &str) -> bool {
 
 // Spawns a detached helper only when the exe path, language, or version changed.
 pub fn ensure_updated() {
+    if cfg!(debug_assertions) {
+        return;
+    }
     let Ok(exe) = std::env::current_exe() else {
         return;
     };
