@@ -34,7 +34,7 @@ use gapless::{Fade, HeldPcm, IncomingDeck, Next, PlannedAutomix};
 use resample::PlaybackResampler;
 
 use super::{
-    AutomixKey, AutomixStore, Command, Opening, PlayerEvent, Shared,
+    AutomixKey, AutomixStore, Command, Opening, PlayerEvent, Shared, TrackFormat,
     decode::{Decoded, Decoder},
     loudness_gain,
     opus::MAX_FRAME,
@@ -95,6 +95,9 @@ impl LeadTrim {
 struct Track {
     decoder: Decoder,
     download: Arc<Download>,
+    item_id: u64,
+    from_copy: bool,
+    loudness_gain: f32,
     /// Lazy cross-rate resampler when sharing an output stream at another rate.
     resampler: Option<PlaybackResampler>,
     finished: bool,
@@ -128,6 +131,16 @@ impl Track {
         self.resampler
             .as_ref()
             .map_or(self.decoder.rate, |r| r.target)
+    }
+
+    fn format_info(&self) -> TrackFormat {
+        TrackFormat::from_decoded(
+            self.item_id,
+            &self.decoder,
+            &self.download,
+            self.from_copy,
+            self.loudness_gain,
+        )
     }
 
     /// Forgets what decoding carried from before a decoder seek.
@@ -559,12 +572,35 @@ impl Engine {
         }
     }
 
+    /// Call after any change to `track`, `previous` or `next`.
+    pub(super) fn sync_formats(&self) {
+        let producing = self.track.as_ref().map(Track::format_info);
+        let heard = self.previous.as_ref().map(Track::format_info).or(producing);
+        let next = self
+            .next
+            .as_ref()
+            .and_then(|n| n.ready.as_ref().map(|o| n.format_info(o)));
+        let mut slots = self
+            .shared
+            .formats
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        slots.heard = heard;
+        slots.producing = producing;
+        slots.next = next;
+    }
+
+    pub(super) fn drop_stream(&mut self) {
+        self.stream = None;
+        self.shared.device_output_rate.store(0, Ordering::Relaxed);
+    }
+
     // Closes the WASAPI stream and drops reverb delay lines outside the output lock.
     pub(super) fn close_stream(&mut self) {
         self.close_stream_at = None;
         self.prepare_until = None;
         self.pause_at = None;
-        self.stream = None;
+        self.drop_stream();
         self.playing_on = None;
         self.started_at = None;
         self.fallback_since = None;
@@ -746,6 +782,7 @@ impl Engine {
         self.no_device_reported = false;
         self.free_scratch();
         self.set_loaded(false);
+        self.sync_formats();
         if self.stream.is_none() {
             self.shared.device_lost.store(false, Ordering::Relaxed);
         }
@@ -805,21 +842,13 @@ impl Engine {
         let (rate, channels) = (decoder.rate, decoder.channels);
         log::debug!("playing {} at {rate} Hz, {channels} ch", opening.mime);
         let mut start = 0.0;
-        let trim_lead = opening.start_at == 0.0;
         if opening.start_at > 0.0 {
             match decoder.seek(opening.start_at) {
                 Ok(reached) => start = reached,
                 Err(e) => log::warn!("could not resume at {:.0} s: {e}", opening.start_at),
             }
         }
-        self.begin(
-            decoder,
-            Arc::clone(&download),
-            start,
-            loudness_gain(opening.loudness_db),
-            trim_lead,
-            cache_key,
-        );
+        self.begin(decoder, Arc::clone(&download), &opening, start, cache_key);
         self.open_stream_or_wait(rate, channels);
     }
 
@@ -868,11 +897,12 @@ impl Engine {
         &mut self,
         mut decoder: Decoder,
         download: Arc<Download>,
+        opening: &Opening,
         start: f64,
-        loudness: f32,
-        trim_lead: bool,
         cache_key: Option<AutomixKey>,
     ) {
+        let loudness = loudness_gain(opening.loudness_db);
+        let trim_lead = opening.start_at == 0.0;
         self.prepare_until = None;
         self.close_stream_at = None;
         decoder.set_speed(self.speed);
@@ -908,6 +938,9 @@ impl Engine {
         self.track = Some(Track {
             decoder,
             download,
+            item_id: opening.item_id,
+            from_copy: opening.from_copy,
+            loudness_gain: loudness,
             resampler: None,
             finished: false,
             started: false,
@@ -921,6 +954,7 @@ impl Engine {
             cache_key,
             decoded_frames: trim_lead.then_some(0),
         });
+        self.sync_formats();
     }
 
     fn is_current(&self, download: &Arc<Download>) -> bool {
@@ -934,6 +968,7 @@ impl Engine {
 
     fn seek(&mut self, secs: f64) {
         if self.undo_switch() {
+            self.sync_formats();
             (self.on_event)(PlayerEvent::NextDropped);
         }
         let Some(track) = &mut self.track else {
@@ -977,6 +1012,7 @@ impl Engine {
                     self.note_beat_ask_finished();
                 }
                 if next_dropped {
+                    self.sync_formats();
                     (self.on_event)(PlayerEvent::NextDropped);
                 }
             }
@@ -1003,6 +1039,7 @@ impl Engine {
             }
         } else if span.is_some() && self.undo_switch() {
             // The loop is on the song being heard, so an unheard switch goes back.
+            self.sync_formats();
             (self.on_event)(PlayerEvent::NextDropped);
         }
         self.keep_loop();
@@ -1100,6 +1137,9 @@ impl Engine {
                 .is_some_and(|n| n.is_automix && n.ready.is_none());
         let undone = self.undo_switch();
         let next_dropped = self.next.take().is_some();
+        if next_dropped || undone {
+            self.sync_formats();
+        }
         if had_beats {
             self.note_beat_ask_finished();
         }
@@ -1271,6 +1311,7 @@ impl Engine {
                 if self.is_current(&download) {
                     self.track = None;
                     self.set_loaded(false);
+                    self.sync_formats();
                     self.arm_stop_stream_close();
                     (self.on_event)(failed(&download, e));
                 }
@@ -1307,6 +1348,7 @@ impl Engine {
             };
             self.track = None;
             self.set_loaded(false);
+            self.sync_formats();
             self.free_scratch();
             self.arm_stop_stream_close();
             (self.on_event)(event);

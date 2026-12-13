@@ -30,6 +30,10 @@ macro_rules! audio_config_fields {
 /// Loudness alone, without streaming formats.
 pub(crate) const LOUDNESS_FIELD_MASK: &str = concat!("playerConfig.", audio_config_fields!());
 
+// caption track URLs alone, skipping formats and playability
+pub(crate) const CAPTION_TRACKS_FIELD_MASK: &str =
+    "captions.playerCaptionsTracklistRenderer.captionTracks(baseUrl,languageCode,kind)";
+
 /// Plain client answers, omitting SABR and cipher fields.
 pub(crate) const PLAIN_FIELD_MASK: &str = concat!(
     playability_mask!(),
@@ -325,6 +329,7 @@ impl PlayerResponse {
             itag: format.itag,
             file: None,
             client: None,
+            web_client: None,
             head: Arc::default(),
             asked: None,
             sabr: None,
@@ -488,6 +493,8 @@ mod tests {
         assert_eq!(stream.loudness_db, Some(4.5));
         assert_eq!(stream.duration, Some(369.641));
         assert!(!stream.premium);
+        assert_eq!(stream.client, None);
+        assert_eq!(stream.web_client, None);
         assert_eq!(stream.headers[0].1, UA, "downloads as the same client");
     }
 
@@ -600,6 +607,7 @@ mod tests {
     fn split_player_masks_are_balanced_and_omit_unneeded_fields() {
         for mask in [
             LOUDNESS_FIELD_MASK,
+            CAPTION_TRACKS_FIELD_MASK,
             PLAIN_FIELD_MASK,
             SABR_FIELD_MASK,
             PREMIUM_FORMAT_MASK,
@@ -621,6 +629,8 @@ mod tests {
         }
         assert!(!LOUDNESS_FIELD_MASK.contains("adaptiveFormats"));
         assert!(!LOUDNESS_FIELD_MASK.contains("playabilityStatus"));
+        assert!(!CAPTION_TRACKS_FIELD_MASK.contains("adaptiveFormats"));
+        assert!(!CAPTION_TRACKS_FIELD_MASK.contains("playabilityStatus"));
         assert!(!PLAIN_FIELD_MASK.contains("signatureCipher"));
         assert!(!PLAIN_FIELD_MASK.contains("serverAbrStreamingUrl"));
         assert!(!PLAIN_FIELD_MASK.contains("playbackTracking"));

@@ -1,7 +1,13 @@
 //! Chooses between the Premium and the free stream for a track; what the
 //! Premium path keeps across songs is in `premium_state`.
 
-use std::{future::Future, rc::Rc, sync::Arc, time::Instant};
+use std::{
+    collections::HashMap,
+    future::Future,
+    rc::Rc,
+    sync::{Arc, Mutex, PoisonError},
+    time::Instant,
+};
 
 use super::premium_state::{
     PREMIUM_NO, PREMIUM_YES, PremiumShared, premium_dry_run, premium_player,
@@ -11,6 +17,7 @@ use crate::{
     api::{self, Api, Track},
     audio::{AutomixKey, Input, Opening, Refresh, Source, StreamSpec},
     audio_cache::AudioCache,
+    downloads::DownloadError,
     http::FetchError,
     platform::network,
     settings::{AutomixMemory, Quality},
@@ -93,6 +100,37 @@ fn reload_error(error: FetchError) -> streams::sabr::SabrError {
     } else {
         streams::sabr::SabrError::Refused
     }
+}
+
+/// Why a song couldn't be resolved to download, by YouTube's words.
+fn download_error(error: FetchError) -> DownloadError {
+    if error.offline {
+        return DownloadError::Offline;
+    }
+    let msg = error.message.as_str();
+    let lower = msg.to_ascii_lowercase();
+    // A bot check asks to sign in too, but it passes with time, not an account.
+    if lower.contains("not a bot")
+        || lower.contains("403")
+        || lower.contains("forbidden")
+        || lower.contains("refused")
+    {
+        return DownloadError::Refused;
+    }
+    if msg.contains("LOGIN_REQUIRED") || lower.contains("sign in") || lower.contains("signed out") {
+        return DownloadError::NeedsSignIn;
+    }
+    if error.lasting
+        || lower.contains("unplayable")
+        || lower.contains("unavailable")
+        || lower.contains("not playable")
+    {
+        return DownloadError::Unavailable;
+    }
+    if lower.contains("no playable audio stream") || lower.contains("no audio") {
+        return DownloadError::NoAudio;
+    }
+    DownloadError::Other(error.message)
 }
 
 fn source(stream: ResolvedStream, rt: &tokio::runtime::Handle, api: &Api) -> Source {
@@ -352,16 +390,16 @@ impl Resolver {
 
     /// The stream to download. Uses session-only soft misses so batch downloads
     /// never flip persistent `no_premium` whilst still skipping repeated double-resolves.
-    async fn for_keeping(&self) -> Result<ResolvedStream, String> {
+    async fn for_keeping(&self) -> Result<ResolvedStream, DownloadError> {
         let video_id = self.video_id.as_str();
         if !api::is_video_id(video_id) {
-            return Err("not a YouTube song".into());
+            return Err(DownloadError::Unavailable);
         }
         if self.upload {
-            return self.uploaded().await.map_err(Into::into);
+            return self.uploaded().await.map_err(download_error);
         }
         let epoch = self.premium.epoch();
-        let visitor = self.api.visitor_data(false).await?;
+        let visitor = self.api.visitor_data(false).await.map_err(download_error)?;
         let cookie = self.api.cookie().filter(|_| {
             self.want_premium
                 && !self.video
@@ -395,15 +433,17 @@ impl Resolver {
                                 self.premium.record_soft_miss(epoch);
                             }
                         }
-                        Err(e) if e.offline => return Err(e.into()),
+                        Err(e) if e.offline => return Err(DownloadError::Offline),
                         Err(_) => {}
                     }
                 }
-                Err(e) if e.offline => return Err(e.into()),
+                Err(e) if e.offline => return Err(DownloadError::Offline),
                 Err(_) => {}
             }
         }
-        self.free(&visitor, None, true).await.map_err(Into::into)
+        self.free(&visitor, None, true)
+            .await
+            .map_err(download_error)
     }
 
     /// A fresh URL for the same file. A free stream, web-client ones too, is
@@ -519,6 +559,21 @@ impl Resolver {
 /// connection gone metered, or back, may have changed since.
 fn asked_at(stream: &ResolvedStream, quality: Quality) -> bool {
     stream.asked.is_none_or(|(asked, _)| asked == quality)
+}
+
+// stash the serving client returned on a mid-stream URL refresh for stats for nerds
+fn record_refreshed_client(
+    clients: &Mutex<HashMap<u64, Option<&'static str>>>,
+    item_id: u64,
+    client: Option<&'static str>,
+) {
+    if item_id == 0 {
+        return;
+    }
+    clients
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .insert(item_id, client);
 }
 
 impl App {
@@ -650,9 +705,25 @@ impl App {
     pub(in crate::app) fn keeping_future(
         &self,
         track: &Track,
-    ) -> impl Future<Output = Result<ResolvedStream, String>> + Send + use<> {
+    ) -> impl Future<Output = Result<ResolvedStream, DownloadError>> + Send + use<> {
         let resolver = self.resolver_for(track, self.state.borrow().settings.quality);
         async move { resolver.for_keeping().await }
+    }
+
+    /// A fresh remote stream for Cast, never a local file, a copy kept or Premium.
+    pub(super) fn cast_resolve_future(
+        &self,
+        track: &Track,
+    ) -> impl Future<Output = Result<ResolvedStream, FetchError>> + Send + use<> {
+        let quality = self.state.borrow().settings.quality_now(network::metered);
+        // It plays on another device, so it isn't this PC's play to report.
+        let resolver = Resolver {
+            want_premium: false,
+            reports_play: false,
+            reopening: false,
+            ..self.resolver_for(track, quality)
+        };
+        async move { resolver.resolve().await.map(|(stream, _)| stream) }
     }
 
     /// The player's spec for `video_id`'s stream.
@@ -661,6 +732,7 @@ impl App {
         video_id: &str,
         mut stream: ResolvedStream,
         start_at: f64,
+        item_id: u64,
     ) -> StreamSpec {
         let file = stream.file.take();
         // Before the opening takes the mime, which the copy kept is filed with.
@@ -669,6 +741,8 @@ impl App {
             .then(|| AudioCache::default().keep(video_id, &stream))
             .flatten();
         let opening = Opening {
+            item_id,
+            from_copy: false,
             mime: std::mem::take(&mut stream.mime),
             loudness_db: stream.levelled_loudness_db(),
             start_at,
@@ -676,24 +750,35 @@ impl App {
         let input = match file {
             Some(path) => Input::File(path),
             None => {
-                let (source, refresh) = self.remote_source(video_id, stream);
+                let (source, refresh) = self.remote_source_for(video_id, stream, item_id);
                 Input::Stream(source, refresh, keep)
             }
         };
         StreamSpec { input, opening }
     }
 
-    /// Where `video_id`'s stream downloads from. Should googlevideo refuse its
-    /// URL partway, the download's thread waits on a fresh one, and should
-    /// that be refused too, on one from another client.
+    /// Where `video_id`'s stream downloads from. A URL refused partway is
+    /// asked for again, then from another client if that is refused too.
     pub(in crate::app) fn remote_source(
         &self,
         video_id: &str,
         stream: ResolvedStream,
     ) -> (Source, Refresh) {
+        self.remote_source_for(video_id, stream, 0)
+    }
+
+    /// `remote_source` for a playing item, whose refreshed client stats show.
+    fn remote_source_for(
+        &self,
+        video_id: &str,
+        stream: ResolvedStream,
+        item_id: u64,
+    ) -> (Source, Refresh) {
         // As it was asked for; a download's is the quality set.
         let quality = (stream.asked).map_or(self.state.borrow().settings.quality, |(q, _)| q);
         let resolver = Arc::new(self.resolver_for_id(video_id.to_owned(), quality));
+        let refreshed_clients =
+            (item_id != 0).then(|| Arc::clone(&self.state.borrow().playback.refreshed_clients));
         let (rt, api, was_premium, itag, client_name) = (
             self.rt.clone(),
             self.api.clone(),
@@ -718,6 +803,9 @@ impl App {
                 .block_on(task)
                 .map_err(|_| "the refresh did not finish".to_owned())??;
             client = stream.client;
+            if let Some(refreshed) = &refreshed_clients {
+                record_refreshed_client(refreshed, item_id, stream.serving_client());
+            }
             Ok(source(stream, &rt_bg, &api_bg))
         });
         (initial, refresh)
@@ -768,5 +856,140 @@ mod tests {
         let refused = reload_error(FetchError::from("no playable audio stream"));
         assert!(refused.is_refused());
         assert!(!refused.is_connection());
+    }
+
+    #[test]
+    fn record_refreshed_client_skips_zero_and_preserves_explicit_none() {
+        let map = Mutex::new(HashMap::new());
+        record_refreshed_client(&map, 0, Some("VISIONOS"));
+        assert!(map.lock().unwrap().is_empty());
+
+        record_refreshed_client(&map, 7, Some("WEB_REMIX"));
+        assert_eq!(map.lock().unwrap().get(&7), Some(&Some("WEB_REMIX")));
+
+        record_refreshed_client(&map, 7, None);
+        assert_eq!(map.lock().unwrap().get(&7), Some(&None));
+    }
+
+    // signed out, with no cache folder, so nothing reaches the network or disk
+    fn signed_out_resolver(id: &str, upload: bool) -> Resolver {
+        let dir = std::env::temp_dir().join("lily-resolve-unit-nonexistent");
+        Resolver {
+            api: Api::in_dir(&dir, None),
+            premium: Arc::new(PremiumShared::new(false, false)),
+            video_id: id.to_owned(),
+            want_premium: false,
+            quality: Quality::High,
+            reopening: false,
+            reports_play: false,
+            guess: false,
+            video: false,
+            upload,
+        }
+    }
+
+    #[test]
+    fn resolver_rejects_local_tracks_and_signed_out_uploads_without_network() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let local_res = signed_out_resolver("local:C:\\music\\song.flac", false);
+        let err = rt.block_on(local_res.resolve()).unwrap_err();
+        assert_eq!(err.message, "not a YouTube song");
+        assert!(!err.offline);
+
+        let upload_res = signed_out_resolver("dQw4w9WgXcQ", true);
+        let err = rt.block_on(upload_res.resolve()).unwrap_err();
+        assert_eq!(err.message, "Sign in to play your uploads");
+        assert!(!err.offline);
+    }
+
+    #[test]
+    fn maps_fetch_errors_to_typed_download_errors() {
+        let err = |message: &str, offline, lasting| FetchError {
+            message: message.into(),
+            offline,
+            lasting,
+        };
+        assert_eq!(
+            download_error(err("Sign in failed offline", true, true)),
+            DownloadError::Offline
+        );
+        assert_eq!(
+            download_error(err("not playable (LOGIN_REQUIRED)", false, false)),
+            DownloadError::NeedsSignIn
+        );
+        assert_eq!(
+            download_error(err("Sign in to play your uploads", false, false)),
+            DownloadError::NeedsSignIn
+        );
+        assert_eq!(
+            download_error(err("Sign in to confirm your age", false, true)),
+            DownloadError::NeedsSignIn
+        );
+        assert_eq!(
+            download_error(err("Sign in to confirm you're not a bot", false, false)),
+            DownloadError::Refused
+        );
+        assert_eq!(
+            download_error(err("This video is private", false, true)),
+            DownloadError::Unavailable
+        );
+        assert_eq!(
+            download_error(err("Video unavailable", false, false)),
+            DownloadError::Unavailable
+        );
+        assert_eq!(
+            download_error(err("track is unplayable in this region", false, false)),
+            DownloadError::Unavailable
+        );
+        assert_eq!(
+            download_error(err(
+                "HTTP status client error (403 Forbidden)",
+                false,
+                false
+            )),
+            DownloadError::Refused
+        );
+        assert_eq!(
+            download_error(err("stream refused by YouTube", false, false)),
+            DownloadError::Refused
+        );
+        assert_eq!(
+            download_error(err("no playable audio stream", false, false)),
+            DownloadError::NoAudio
+        );
+        assert_eq!(
+            download_error(err("unexpected player response: eof", false, false)),
+            DownloadError::Other("unexpected player response: eof".into())
+        );
+    }
+
+    #[test]
+    fn keeping_resolver_returns_typed_errors_and_send_static_future() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let local_res = signed_out_resolver("local:C:\\music\\song.flac", false);
+        assert_eq!(
+            rt.block_on(local_res.for_keeping()).unwrap_err(),
+            DownloadError::Unavailable
+        );
+
+        let upload_res = signed_out_resolver("dQw4w9WgXcQ", true);
+        assert_eq!(
+            rt.block_on(upload_res.for_keeping()).unwrap_err(),
+            DownloadError::NeedsSignIn
+        );
+
+        fn require_send_static<
+            F: Future<Output = Result<ResolvedStream, DownloadError>> + Send + 'static,
+        >(
+            _: F,
+        ) {
+        }
+        let _signature_check: fn(&App) = |app| {
+            let fut = {
+                let track = Track::default();
+                app.keeping_future(&track)
+            };
+            require_send_static(fut);
+        };
     }
 }

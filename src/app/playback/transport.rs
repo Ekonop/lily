@@ -3,9 +3,13 @@
 
 use std::rc::Rc;
 
+use slint::ComponentHandle;
+
 use crate::{
+    Api as ApiGlobal,
     api::Track,
-    app::{App, SPEEDS, session::Flush},
+    app::{App, SPEEDS, session::Flush, window},
+    cast::CastVolume,
 };
 
 /// A volume hotkey's step, out of 1, as Slint's `Volume.step`.
@@ -14,11 +18,17 @@ const VOLUME_STEP: f32 = 0.05;
 /// Pressing previous later than this restarts the track instead.
 const RESTART_AFTER_SECS: f64 = 3.0;
 
+pub(super) enum CastStopMode {
+    Pause,
+    ParkIdle,
+}
+
 impl App {
     /// The user's Next: the song is chosen, so earlier failures no longer
     /// count towards the run that stops playback.
     pub(in crate::app) fn skip(self: &Rc<Self>) {
         self.flush_pending_radio();
+        self.wake_from_sleep_fade();
         self.state.borrow_mut().playback.failures = 0;
         self.next(true);
     }
@@ -131,9 +141,13 @@ impl App {
     pub(in crate::app) fn previous(self: &Rc<Self>) {
         self.flush_pending_radio();
         if self.position() > RESTART_AFTER_SECS {
+            self.wake_from_sleep_fade();
             self.state.borrow_mut().sponsor.clear_passed();
             self.move_to(0.0);
-            if self.state.borrow().playback.started && !self.player.is_paused() {
+            if !self.is_casting()
+                && self.state.borrow().playback.started
+                && !self.player.is_paused()
+            {
                 self.check_sponsorblock(0.0);
             }
             // Starting over is a new play, as a replay through repeat-one is.
@@ -143,6 +157,7 @@ impl App {
             return;
         }
         if self.state.borrow_mut().queue.back().is_some() {
+            self.wake_from_sleep_fade();
             let keep = self.state.borrow().queue.current().map(|t| t.id.clone());
             self.cancel_prefetches(keep.as_deref());
             self.cancel_now_playing_scrobble();
@@ -152,30 +167,68 @@ impl App {
     }
 
     pub(in crate::app) fn stop(self: &Rc<Self>) {
+        self.teardown_playback(CastStopMode::Pause);
+    }
+
+    // clears timers, pending work, and active playback state shared by stop and sleep_at_end
+    pub(super) fn teardown_playback(self: &Rc<Self>, cast_mode: CastStopMode) {
         self.clear_deferred();
         self.forget_guess();
         self.cancel_prefetches(None);
-        self.cancel_now_playing_scrobble();
+        let casting = self.is_casting();
+        let reopening = !casting && {
+            let state = self.state.borrow();
+            state
+                .queue
+                .current()
+                .is_some_and(|t| state.playback.reopening(&t.id))
+        };
+        if reopening {
+            self.pause_now_playing_scrobble();
+        } else {
+            self.cancel_now_playing_scrobble();
+        }
         self.sponsor_timer.stop();
         self.sponsor_undo.set(None);
         self.forget_carry_on();
-        self.state.borrow_mut().playback.started = false;
-        self.player.stop();
-        self.player.set_paused(true);
-        if let Some(resolve) = self.stream_resolve.take() {
-            resolve.abort();
+        // flush the final partial tick before clearing started and stopping output
+        let sounding = if casting {
+            self.is_casting_playing()
+        } else {
+            self.state.borrow().playback.started
+        };
+        if sounding {
+            self.listened(self.position());
+        }
+        {
+            let playback = &mut self.state.borrow_mut().playback;
+            playback.started = false;
+            playback.playing_item_id = 0;
+            playback.playing_from_memory_copy = false;
+            playback.prune_refreshed_clients();
+        }
+        if casting {
+            match cast_mode {
+                CastStopMode::Pause => self.cast_stop_playback(),
+                // the caller parks it once it knows where the next song starts
+                CastStopMode::ParkIdle => {}
+            }
+        } else {
+            self.player.stop();
+            self.player.set_paused(true);
+            if let Some(resolve) = self.stream_resolve.take() {
+                resolve.abort();
+            }
         }
         let ui = self.ui();
         self.show_playing(false);
         ui.set_np_loading(false);
         self.report_playback();
-        // Play carries on a song stopped on a dropped connection as the same play.
-        let reopening = {
-            let state = self.state.borrow();
-            let current = state.queue.current();
-            current.is_some_and(|t| state.playback.reopening(&t.id))
-        };
         self.report_watchtime(if reopening { Flush::Now } else { Flush::Last });
+        if !window::is_shown(&ui) {
+            self.save_replay_on_hide();
+        }
+        self.refresh_stats();
     }
 
     pub(in crate::app) fn toggle_play(self: &Rc<Self>) {
@@ -184,20 +237,59 @@ impl App {
         }
         if self.stopped() {
             // Replay the current track after it stopped at the queue's end.
+            self.wake_from_sleep_fade();
             self.state.borrow_mut().current_chosen();
             self.start_current();
             return;
         }
-        self.set_paused(!self.player.is_paused());
+        self.set_paused(!self.is_paused());
+    }
+
+    pub(in crate::app) fn is_paused(&self) -> bool {
+        if self.is_casting() {
+            !self.ui().global::<ApiGlobal>().get_is_playing()
+        } else {
+            self.player.is_paused()
+        }
+    }
+
+    pub(in crate::app) fn is_playing_active(&self) -> bool {
+        if self.is_casting() {
+            self.is_casting_playing()
+        } else {
+            self.state.borrow().playback.started && !self.player.is_paused()
+        }
+    }
+
+    // unlike `is_playing_active`, a local stall while buffering doesn't count
+    pub(in crate::app) fn is_playing_now(&self) -> bool {
+        if self.is_casting() {
+            self.is_casting_playing()
+        } else {
+            self.state.borrow().playback.started
+                && !self.player.is_paused()
+                && !self.player.is_buffering()
+        }
     }
 
     /// Whether nothing is loaded for the track shown, as after a restart or
     /// once the queue has played out.
     pub(in crate::app) fn stopped(&self) -> bool {
-        !self.state.borrow().playback.started && !self.ui().get_np_loading()
+        if self.is_casting() {
+            self.cast_stopped()
+        } else {
+            !self.state.borrow().playback.started && !self.ui().get_np_loading()
+        }
     }
 
     pub(in crate::app) fn set_paused(self: &Rc<Self>, paused: bool) {
+        if !paused {
+            self.wake_from_sleep_fade();
+        }
+        if self.is_casting() {
+            self.cast_set_paused(paused);
+            return;
+        }
         self.player.set_paused(paused);
         self.show_playing(!paused);
         self.report_playback();
@@ -227,10 +319,7 @@ impl App {
                 self.listened(self.position());
             }
             self.forget_carry_on();
-            self.report_watchtime(Flush::Now);
-            if self.keep_place() {
-                self.persist_soon();
-            }
+            self.flush_stopped();
             // Helpers stay warm: their idle timers and the hidden trim drop them.
         } else {
             let (deferred_gen, deferred_motion) = self
@@ -253,6 +342,19 @@ impl App {
                 self.refresh_motion();
             }
             self.arm_sponsor_timer(self.position());
+        }
+        self.refresh_stats();
+    }
+
+    /// Once the sound stops, local or on Cast: closes the watch-time span,
+    /// keeps a long track's place and saves Replay if the window is hidden.
+    pub(super) fn flush_stopped(self: &Rc<Self>) {
+        self.report_watchtime(Flush::Now);
+        if self.keep_place() {
+            self.persist_soon();
+        }
+        if !window::is_shown(&self.ui()) {
+            self.save_replay_on_hide();
         }
     }
 
@@ -294,6 +396,10 @@ impl App {
 
     /// Moves playback to `secs` without altering SponsorBlock's `passed` set (skip & Undo).
     pub(in crate::app) fn move_to(self: &Rc<Self>, secs: f64) {
+        if self.is_casting() {
+            self.cast_seek(secs);
+            return;
+        }
         let secs = self.clamp_position(secs);
         let stopped = self.stopped();
         {
@@ -372,17 +478,34 @@ impl App {
             self.show_media_track(&track);
         }
         self.report_playback();
+        self.refresh_stats();
     }
 
     pub(in crate::app) fn step_volume(&self, up: bool) {
         let step = if up { VOLUME_STEP } else { -VOLUME_STEP };
-        let volume = self.state.borrow().settings.volume + step;
-        self.set_volume(volume);
+        let current = if self.is_casting() {
+            self.cast_volume()
+                .map_or_else(|| self.ui().get_volume(), |v| v.level as f32)
+        } else {
+            self.state.borrow().settings.volume
+        };
+        self.set_volume(current + step, true);
     }
 
-    /// Clamped to 0..=1, as a step past either end asks for the end.
-    pub(in crate::app) fn set_volume(&self, volume: f32) {
+    /// Clamped to 0..=1, as a step past either end asks for the end; `committed`
+    /// stays false mid-drag so a Cast device isn't flooded with volume changes.
+    pub(in crate::app) fn set_volume(&self, volume: f32, committed: bool) {
         let volume = volume.clamp(0.0, 1.0);
+        if self.is_casting() {
+            self.set_cast_volume(
+                CastVolume {
+                    level: f64::from(volume),
+                    muted: false,
+                },
+                committed,
+            );
+            return;
+        }
         self.player.set_volume(volume);
         let mut state = self.state.borrow_mut();
         state.settings.volume = volume;
@@ -391,9 +514,27 @@ impl App {
         let ui = self.ui();
         ui.set_volume(volume);
         ui.set_muted(false);
+        self.sync_mini_volume(volume, false);
     }
 
     pub(in crate::app) fn toggle_mute(&self) {
+        if self.is_casting() {
+            let current = self.cast_volume().unwrap_or_else(|| {
+                let ui = self.ui();
+                CastVolume {
+                    level: f64::from(ui.get_volume()),
+                    muted: ui.get_muted(),
+                }
+            });
+            self.set_cast_volume(
+                CastVolume {
+                    level: current.level,
+                    muted: !current.muted,
+                },
+                true,
+            );
+            return;
+        }
         let (muted, volume) = {
             let mut state = self.state.borrow_mut();
             state.settings.muted = !state.settings.muted;
@@ -401,6 +542,7 @@ impl App {
         };
         self.player.set_volume(if muted { 0.0 } else { volume });
         self.ui().set_muted(muted);
+        self.sync_mini_volume(volume, muted);
     }
 
     /// Cycles the shuffle button: off, shuffle, Smart Shuffle.
@@ -441,7 +583,7 @@ impl App {
 }
 
 /// Clamps a target seek timestamp into `[0, duration - 0.5]` when duration is known.
-fn clamped_seek(secs: f64, duration: f64) -> f64 {
+pub(super) fn clamped_seek(secs: f64, duration: f64) -> f64 {
     if duration > 0.0 {
         secs.clamp(0.0, (duration - 0.5).max(0.0))
     } else {

@@ -80,6 +80,39 @@ fn sung_for(state: &State, transition: Transition, next_id: &str) -> Sung {
     }
 }
 
+/// Automix sung spans from disk; a hand-picked search record skips downloads and file tags.
+fn sung_from_disk_cache(
+    pick: settings::Pick,
+    downloaded: Option<Vec<api::Lyrics>>,
+    cached: Option<crate::lyrics_cache::CachedLyrics>,
+    embedded: Option<api::Lyrics>,
+) -> Option<Option<Vec<Range<f64>>>> {
+    let has_record = pick.record_key().is_some();
+    let embedded = (!has_record).then_some(embedded).flatten();
+    if !has_record && let Some(found) = downloaded {
+        let merged = merge_embedded_lyrics(found, embedded);
+        return Some(sung_as_picked(&merged, pick));
+    }
+    if let Some(entry) = cached
+        && pick.matches_record(entry.record.as_ref())
+    {
+        let merged = merge_embedded_lyrics(entry.lyrics, embedded);
+        if let Some(spans) = sung_as_picked(&merged, pick) {
+            return Some(Some(spans));
+        }
+        if entry.whole {
+            return Some(None);
+        }
+        return None;
+    }
+    if let Some(file_lyrics) = embedded
+        && let Some(spans) = sung_as_picked(&[file_lyrics], pick)
+    {
+        return Some(Some(spans));
+    }
+    None
+}
+
 /// Checks downloads, persistent lyrics cache, and matched embedded lyrics off-thread.
 /// `Ok(Some(spans))` is conclusive (`None` inside means confirmed untimed); `Ok(None)` missed.
 async fn read_sung_from_disk(
@@ -88,39 +121,31 @@ async fn read_sung_from_disk(
     downloaded: bool,
     matched_file: Option<PathBuf>,
 ) -> api::Result<Option<Option<Vec<Range<f64>>>>> {
-    let embedded = match matched_file {
-        Some(path) if crate::local::owns(&path) => {
-            tokio::task::spawn_blocking(move || crate::local::lyrics(&path))
-                .await
-                .ok()
-                .flatten()
+    let has_record = pick.record_key().is_some();
+    let embedded = if has_record {
+        None
+    } else {
+        match matched_file {
+            Some(path) if crate::local::owns(&path) => {
+                tokio::task::spawn_blocking(move || crate::local::lyrics(&path))
+                    .await
+                    .ok()
+                    .flatten()
+            }
+            _ => None,
         }
-        _ => None,
     };
-    if downloaded && let Some(found) = downloads::read_lyrics(id.clone()).await {
-        let merged = merge_embedded_lyrics(found, embedded);
-        return Ok(Some(sung_as_picked(&merged, pick)));
+    if downloaded
+        && !has_record
+        && let Some(found) = downloads::read_lyrics(id.clone()).await
+    {
+        return Ok(sung_from_disk_cache(pick, Some(found), None, embedded));
     }
     let cached = tokio::task::spawn_blocking(move || crate::lyrics_cache::get(&id))
         .await
         .ok()
         .flatten();
-    if let Some(entry) = cached {
-        let merged = merge_embedded_lyrics(entry.lyrics, embedded);
-        if let Some(spans) = sung_as_picked(&merged, pick) {
-            return Ok(Some(Some(spans)));
-        }
-        if entry.whole {
-            return Ok(Some(None));
-        }
-        return Ok(None);
-    }
-    if let Some(file_lyrics) = embedded
-        && let Some(spans) = sung_as_picked(&[file_lyrics], pick)
-    {
-        return Ok(Some(Some(spans)));
-    }
-    Ok(None)
+    Ok(sung_from_disk_cache(pick, None, cached, embedded))
 }
 
 impl App {
@@ -431,13 +456,15 @@ impl App {
             };
             match result {
                 Ok(mut stream) if still_next && !episode => {
-                    let (transition, sung) = {
-                        let state = app.state.borrow();
+                    let (transition, sung, item_id) = {
+                        let mut state = app.state.borrow_mut();
                         let transition = next_transition(&state);
-                        (transition, sung_for(&state, transition, &next_id))
+                        let sung = sung_for(&state, transition, &next_id);
+                        let item_id = state.playback.alloc_item_id();
+                        (transition, sung, item_id)
                     };
                     app.player.queue_next_cached(
-                        app.stream_spec(&next_id, stream.clone(), 0.0),
+                        app.stream_spec(&next_id, stream.clone(), 0.0, item_id),
                         transition,
                         sung,
                         automix_key(&next_id, &stream),
@@ -445,7 +472,9 @@ impl App {
                     stream.head = Default::default();
                     let playback = &mut app.state.borrow_mut().playback;
                     playback.queued = Some((next_id, stream, resolved_at));
+                    playback.queued_item_id = Some(item_id);
                     playback.queued_failed = false;
+                    playback.prune_refreshed_clients();
                 }
                 // Kept, so Play after the sleep timer's stop, or the episode
                 // loading as this ends, doesn't ask again.
@@ -462,7 +491,14 @@ impl App {
     /// The queued track became audible: move the queue on and show it,
     /// without loading anything.
     pub(in crate::app) fn advance_gapless(self: &Rc<Self>) {
-        let Some((id, stream, resolved_at)) = self.state.borrow_mut().playback.queued.take() else {
+        let queued = {
+            let playback = &mut self.state.borrow_mut().playback;
+            playback.queued.take().map(|(id, stream, resolved_at)| {
+                let item_id = playback.queued_item_id.take().unwrap_or(0);
+                (id, stream, resolved_at, item_id)
+            })
+        };
+        let Some((id, stream, resolved_at, item_id)) = queued else {
             return;
         };
         // A trimmed tail can advance before the last 30 s, so this ending counts too.
@@ -487,6 +523,9 @@ impl App {
             playback.queue_tried = None;
             playback.resume = None;
             playback.reopen = None;
+            playback.playing_item_id = item_id;
+            playback.playing_from_memory_copy = false;
+            playback.prune_refreshed_clients();
             if playback.exhausted_autoplay_seed.as_deref() != Some(track.id.as_str()) {
                 playback.exhausted_autoplay_seed = None;
             }
@@ -497,6 +536,7 @@ impl App {
         self.record_play();
         self.show_stream(&stream);
         (self.state.borrow_mut().playback).set_playing(id, stream, resolved_at);
+        self.refresh_stats();
         self.ui().set_np_loading(false);
         self.update_media_state();
         self.maybe_schedule_automix_save();
@@ -579,6 +619,101 @@ mod tests {
         assert_eq!(
             transition_for(Transition::Automix, Some(&song), None),
             Transition::Gapless
+        );
+    }
+
+    fn timed_lyrics(source: &str, start: f64, end: f64) -> api::Lyrics {
+        api::Lyrics {
+            lines: vec!["Line".into()],
+            starts: vec![start],
+            ends: vec![end],
+            source: source.into(),
+            ..api::Lyrics::default()
+        }
+    }
+
+    fn plain_lyrics(source: &str) -> api::Lyrics {
+        api::Lyrics {
+            lines: vec!["Plain".into()],
+            source: source.into(),
+            ..api::Lyrics::default()
+        }
+    }
+
+    #[test]
+    fn disk_sung_cache_honours_hand_picked_search_record() {
+        let record_pick = settings::Pick {
+            source: Some(Source::Lrclib),
+            record: Some("42".into()),
+            ..Default::default()
+        };
+        let download_lyrics = vec![timed_lyrics("Source: LRCLIB", 1.0, 3.0)];
+        let embedded = Some(timed_lyrics(api::lyrics::FROM_FILE, 2.0, 4.0));
+
+        // hand-picked record skips downloaded lyrics, embedded tags, and untagged or mismatched cache entries
+        let untagged = crate::lyrics_cache::CachedLyrics {
+            fetched_at: 1,
+            whole: true,
+            record: None,
+            lyrics: vec![timed_lyrics("Source: LRCLIB", 5.0, 7.0)],
+        };
+        assert_eq!(
+            sung_from_disk_cache(
+                record_pick.clone(),
+                Some(download_lyrics.clone()),
+                Some(untagged),
+                embedded.clone(),
+            ),
+            None
+        );
+
+        let wrong_record = crate::lyrics_cache::CachedLyrics {
+            fetched_at: 1,
+            whole: true,
+            record: Some((Source::Lrclib, "99".into())),
+            lyrics: vec![timed_lyrics("Source: LRCLIB", 5.0, 7.0)],
+        };
+        assert_eq!(
+            sung_from_disk_cache(record_pick.clone(), None, Some(wrong_record), None),
+            None
+        );
+
+        // matching record returns its timed spans, or confirmed untimed when whole
+        let matching_timed = crate::lyrics_cache::CachedLyrics {
+            fetched_at: 1,
+            whole: true,
+            record: Some((Source::Lrclib, "42".into())),
+            lyrics: vec![timed_lyrics("Source: LRCLIB", 10.0, 12.0)],
+        };
+        assert_eq!(
+            sung_from_disk_cache(
+                record_pick.clone(),
+                None,
+                Some(matching_timed.clone()),
+                None
+            ),
+            Some(Some(vec![10.0..12.0]))
+        );
+
+        let matching_plain = crate::lyrics_cache::CachedLyrics {
+            fetched_at: 1,
+            whole: true,
+            record: Some((Source::Lrclib, "42".into())),
+            lyrics: vec![plain_lyrics("Source: LRCLIB")],
+        };
+        assert_eq!(
+            sung_from_disk_cache(record_pick, None, Some(matching_plain), None),
+            Some(None)
+        );
+
+        // automatic pick rejects a searched-record cache entry and falls back to normal sources
+        assert_eq!(
+            sung_from_disk_cache(settings::Pick::default(), None, Some(matching_timed), None),
+            None
+        );
+        assert_eq!(
+            sung_from_disk_cache(settings::Pick::default(), Some(download_lyrics), None, None,),
+            Some(Some(vec![1.0..3.0]))
         );
     }
 }

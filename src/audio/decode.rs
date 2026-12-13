@@ -9,8 +9,11 @@ use crate::mp4;
 use std::io::{Read, Seek, SeekFrom};
 use symphonia::core::{
     codecs::audio::{
-        AudioDecoder, AudioDecoderOptions,
-        well_known::{CODEC_ID_AAC, CODEC_ID_OPUS},
+        AudioCodecParameters, AudioDecoder, AudioDecoderOptions,
+        well_known::{
+            CODEC_ID_AAC, CODEC_ID_ALAC, CODEC_ID_FLAC, CODEC_ID_OPUS, CODEC_ID_PCM_F64BE_PLANAR,
+            CODEC_ID_PCM_S32LE,
+        },
     },
     errors::Error as SymphoniaError,
     formats::{FormatOptions, FormatReader, SeekMode, SeekTo, TrackType, probe::Hint},
@@ -49,6 +52,7 @@ pub struct Decoder {
     track_id: u32,
     pub rate: u32,
     pub channels: usize,
+    pub bit_depth: Option<u32>,
     /// At a speed other than 1, what the decoded sound is stretched by.
     stretch: Option<Stretch>,
 }
@@ -99,7 +103,7 @@ impl Decoder {
             .map_or(2, |c| c.count())
             .clamp(1, 2);
 
-        let (codec, rate) = if params.codec == CODEC_ID_OPUS {
+        let (codec, rate, bit_depth) = if params.codec == CODEC_ID_OPUS {
             let decoder = OpusDecoder::new(OPUS_RATE, channels)?;
             let pre_skip = params
                 .extra_data
@@ -111,7 +115,7 @@ impl Decoder {
                 buf: vec![0.0; opus::MAX_FRAME * channels],
                 pre_skip,
             };
-            (codec, OPUS_RATE)
+            (codec, OPUS_RATE, None)
         } else {
             let decoder = symphonia::default::get_codecs()
                 .make_audio_decoder(&params, &AudioDecoderOptions::default())
@@ -140,6 +144,7 @@ impl Decoder {
                         })
                 })
                 .flatten();
+            let bit_depth = lossless_bit_depth(decoder.codec_params());
             (
                 Codec::Symphonia {
                     decoder,
@@ -147,6 +152,7 @@ impl Decoder {
                     keep,
                 },
                 rate,
+                bit_depth,
             )
         };
 
@@ -156,6 +162,7 @@ impl Decoder {
             track_id,
             rate,
             channels,
+            bit_depth,
             stretch: None,
         })
     }
@@ -306,6 +313,32 @@ fn opus_pre_skip(head: &[u8]) -> Option<usize> {
         return None;
     }
     Some(u16::from_le_bytes([head[10], head[11]]) as usize)
+}
+
+/// Lossless codecs only, as MKV can tag lossy tracks with a BitDepth too.
+fn lossless_bit_depth(params: &AudioCodecParameters) -> Option<u32> {
+    let bits = params.bits_per_sample.filter(|&b| b > 0);
+    match params.codec {
+        CODEC_ID_FLAC => bits,
+        CODEC_ID_ALAC => bits.or_else(|| alac_bit_depth(params.extra_data.as_deref()?)),
+        codec if (CODEC_ID_PCM_S32LE..=CODEC_ID_PCM_F64BE_PLANAR).contains(&codec) => bits,
+        _ => None,
+    }
+}
+
+/// Reads the bit depth from the ALAC magic cookie, which Symphonia skips.
+fn alac_bit_depth(mut cookie: &[u8]) -> Option<u32> {
+    if cookie.len() >= 24 && &cookie[4..8] == b"frma" {
+        cookie = &cookie[12..];
+    }
+    if cookie.len() >= 24 && &cookie[4..8] == b"alac" {
+        cookie = &cookie[12..];
+    }
+    if !matches!(cookie.len(), 24 | 48) {
+        return None;
+    }
+    let bits = u32::from(cookie[5]);
+    (1..=32).contains(&bits).then_some(bits)
 }
 
 /// `start..end` past `delay` priming and `padding` frames of `total`, if that leaves any.
@@ -765,5 +798,141 @@ mod tests {
         out.clear();
         push_channels(&mut out, &[0.2, 0.4, 0.6, 0.8], 2, 1);
         assert!((out[0] - 0.3).abs() < 1e-6 && (out[1] - 0.7).abs() < 1e-6);
+    }
+
+    // build a minimal PCM WAV container with the requested bit depth
+    fn wav_pcm(bits: u16, frames: usize) -> Vec<u8> {
+        let rate = 44_100u32;
+        let channels = 2u16;
+        let block_align = channels * (bits / 8);
+        let data_len = frames * usize::from(block_align);
+        let mut wav = b"RIFF".to_vec();
+        wav.extend((36 + data_len as u32).to_le_bytes());
+        wav.extend(b"WAVEfmt ");
+        wav.extend(16u32.to_le_bytes());
+        wav.extend(1u16.to_le_bytes());
+        wav.extend(channels.to_le_bytes());
+        wav.extend(rate.to_le_bytes());
+        wav.extend((rate * u32::from(block_align)).to_le_bytes());
+        wav.extend(block_align.to_le_bytes());
+        wav.extend(bits.to_le_bytes());
+        wav.extend(b"data");
+        wav.extend((data_len as u32).to_le_bytes());
+        wav.resize(wav.len() + data_len, 0);
+        wav
+    }
+
+    #[test]
+    fn reports_bit_depth_for_lossless_streams_only() {
+        use crate::local::tests::{FLAC_BLOCK, flac};
+        let samples = vec![0i16; FLAC_BLOCK];
+        let flac_dec =
+            Decoder::open(std::io::Cursor::new(flac(&samples, &[])), "audio/flac").unwrap();
+        assert_eq!(flac_dec.bit_depth, Some(16));
+
+        let mut wav16 = Decoder::open(std::io::Cursor::new(wav_pcm(16, 64)), "audio/wav").unwrap();
+        assert_eq!(wav16.bit_depth, Some(16));
+        let mut out = Vec::new();
+        assert!(matches!(wav16.decode_next(&mut out), Ok(Decoded::Samples)));
+
+        let mut wav24 = Decoder::open(std::io::Cursor::new(wav_pcm(24, 64)), "audio/wav").unwrap();
+        assert_eq!(wav24.bit_depth, Some(24));
+        out.clear();
+        assert!(matches!(wav24.decode_next(&mut out), Ok(Decoded::Samples)));
+
+        let opus = Decoder::open(std::io::Cursor::new(webm_opus(1)), "audio/webm").unwrap();
+        assert_eq!(opus.bit_depth, None);
+    }
+
+    #[test]
+    fn parses_alac_magic_cookie_bit_depths() {
+        let frma = [0, 0, 0, 12, b'f', b'r', b'm', b'a', b'a', b'l', b'a', b'c'];
+        let alac = [0, 0, 0, 36, b'a', b'l', b'a', b'c', 0, 0, 0, 0];
+
+        for bits in [16u8, 20, 24] {
+            let mut raw24 = [0u8; 24];
+            raw24[5] = bits;
+            assert_eq!(alac_bit_depth(&raw24), Some(u32::from(bits)));
+
+            let mut raw48 = [0u8; 48];
+            raw48[5] = bits;
+            assert_eq!(alac_bit_depth(&raw48), Some(u32::from(bits)));
+
+            let prefixed24 = [&frma[..], &alac[..], &raw24[..]].concat();
+            assert_eq!(alac_bit_depth(&prefixed24), Some(u32::from(bits)));
+
+            let prefixed48 = [&frma[..], &alac[..], &raw48[..]].concat();
+            assert_eq!(alac_bit_depth(&prefixed48), Some(u32::from(bits)));
+
+            let alac_only = [&alac[..], &raw24[..]].concat();
+            assert_eq!(alac_bit_depth(&alac_only), Some(u32::from(bits)));
+        }
+
+        // reject out-of-range bit depths and truncated cookies
+        for bad in [0u8, 33] {
+            let mut raw24 = [0u8; 24];
+            raw24[5] = bad;
+            assert_eq!(alac_bit_depth(&raw24), None);
+            assert_eq!(
+                alac_bit_depth(&[&frma[..], &alac[..], &raw24[..]].concat()),
+                None
+            );
+        }
+        assert_eq!(alac_bit_depth(&[]), None);
+        assert_eq!(alac_bit_depth(&[0; 23]), None);
+        assert_eq!(alac_bit_depth(&[0; 25]), None);
+        assert_eq!(alac_bit_depth(&[0; 47]), None);
+        assert_eq!(alac_bit_depth(&[&frma[..], &[0u8; 12][..]].concat()), None);
+        assert_eq!(
+            alac_bit_depth(&[&frma[..], &alac[..], &[0u8; 23][..]].concat()),
+            None
+        );
+    }
+
+    #[test]
+    fn lossless_bit_depth_blocks_lossy_and_companded_codecs() {
+        use symphonia::core::codecs::audio::well_known::{
+            CODEC_ID_MP3, CODEC_ID_PCM_ALAW, CODEC_ID_PCM_MULAW, CODEC_ID_PCM_S16LE,
+            CODEC_ID_VORBIS,
+        };
+
+        // MKV can carry BitDepth on lossy tracks, so lossy and companded codecs must stay None
+        for codec in [
+            CODEC_ID_OPUS,
+            CODEC_ID_AAC,
+            CODEC_ID_MP3,
+            CODEC_ID_VORBIS,
+            CODEC_ID_PCM_ALAW,
+            CODEC_ID_PCM_MULAW,
+        ] {
+            let mut params = AudioCodecParameters::new();
+            params.for_codec(codec).with_bits_per_sample(16);
+            assert_eq!(lossless_bit_depth(&params), None);
+        }
+
+        // ALAC falls back to its magic cookie when bits_per_sample is missing or zero
+        let mut cookie = [0u8; 24];
+        cookie[5] = 24;
+        let mut alac = AudioCodecParameters::new();
+        alac.for_codec(CODEC_ID_ALAC)
+            .with_extra_data(Box::from(cookie));
+        assert_eq!(lossless_bit_depth(&alac), Some(24));
+        alac.with_bits_per_sample(0);
+        assert_eq!(lossless_bit_depth(&alac), Some(24));
+        alac.with_bits_per_sample(16);
+        assert_eq!(lossless_bit_depth(&alac), Some(16));
+
+        // linear PCM and FLAC reject zero bit depth
+        let mut pcm = AudioCodecParameters::new();
+        pcm.for_codec(CODEC_ID_PCM_S16LE).with_bits_per_sample(0);
+        assert_eq!(lossless_bit_depth(&pcm), None);
+        pcm.with_bits_per_sample(16);
+        assert_eq!(lossless_bit_depth(&pcm), Some(16));
+
+        let mut flac = AudioCodecParameters::new();
+        flac.for_codec(CODEC_ID_FLAC).with_bits_per_sample(0);
+        assert_eq!(lossless_bit_depth(&flac), None);
+        flac.with_bits_per_sample(24);
+        assert_eq!(lossless_bit_depth(&flac), Some(24));
     }
 }

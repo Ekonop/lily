@@ -418,6 +418,7 @@ impl App {
             self.refresh_queue_rows(&rows);
         }
         if playing {
+            self.wake_from_sleep_fade();
             self.start_current();
         } else if !rows.is_empty() {
             self.unqueue_next();

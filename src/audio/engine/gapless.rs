@@ -24,7 +24,8 @@ use super::{
     tone::{Tone, ToneMeter},
 };
 use crate::audio::{
-    AutomixKey, AutomixStore, FadeCurve, Opening, PlayerEvent, SILENCE_TRIM_SECS, Sung, Transition,
+    AutomixKey, AutomixStore, FadeCurve, Opening, PlayerEvent, SILENCE_TRIM_SECS, Sung,
+    TrackFormat, Transition,
     decode::{Decoded, Decoder},
     loudness_gain,
     output::{Output, Warp},
@@ -355,6 +356,12 @@ impl BeatAsk {
             self.unseeded = Some(meter.analysis(self.frames, None, None, self.tone.clone()));
         }
         self.unseeded.as_ref().unwrap()
+    }
+
+    /// Takes the fallback analysis out rather than cloning it.
+    fn into_unseeded(mut self) -> Analysis {
+        self.unseeded();
+        self.unseeded.take().unwrap()
     }
 
     /// Returns `(analysis, seeded, modelled)` once the background worker finishes.
@@ -815,6 +822,8 @@ fn scale_tail_for_save(
 
 /// Queued track opening off the engine thread so decoding never blocks on network reads.
 pub(super) struct Next {
+    item_id: u64,
+    from_copy: bool,
     pub(super) download: Arc<Download>,
     mime: String,
     loudness: f32,
@@ -844,6 +853,16 @@ pub(super) struct Next {
 impl Next {
     pub(super) fn beats_pending(&self) -> bool {
         self.intro_ask.is_some() || self.tail_ask.is_some()
+    }
+
+    pub(super) fn format_info(&self, opened: &Opened) -> TrackFormat {
+        TrackFormat::from_decoded(
+            self.item_id,
+            &opened.decoder,
+            &self.download,
+            self.from_copy,
+            self.loudness,
+        )
     }
 }
 
@@ -1365,6 +1384,8 @@ impl Engine {
             self.note_beat_ask_started();
         }
         self.next = Some(Next {
+            item_id: opening.item_id,
+            from_copy: opening.from_copy,
             download,
             mime: opening.mime,
             loudness: loudness_gain(opening.loudness_db),
@@ -1397,6 +1418,7 @@ impl Engine {
                 .is_some_and(|n| n.is_automix && n.ready.is_none());
         self.undo_switch();
         self.next = None;
+        self.sync_formats();
         if had_beats {
             self.note_beat_ask_finished();
         }
@@ -1424,7 +1446,27 @@ impl Engine {
         }
     }
 
-    /// Installs or clears the beat tracker, refreshing unmodelled windows before planning.
+    fn drop_beat_asks(&mut self, keep_tail: bool) {
+        if let Some(next) = &mut self.next {
+            if let Some(ask) = next.intro_ask.take() {
+                next.intro_analysis = Some(ask.into_unseeded());
+            }
+            if let Some(ask) = next.tail_ask.take()
+                && keep_tail
+            {
+                next.tail_analysis = Some(ask.into_unseeded());
+            }
+        }
+        if let Some(planned) = &mut self.planned_automix {
+            planned.intro_ask = None;
+            planned.tail_ask = None;
+        }
+        if self.planned_automix.as_ref().is_some_and(|p| !p.can_replan) {
+            self.planned_automix = None;
+        }
+    }
+
+    /// Installs or clears the beat tracker, dropping asks made on the old one.
     pub(super) fn set_beat_tracker(&mut self, tracker: Option<Arc<dyn BeatTracking>>) {
         let prev = std::mem::replace(&mut self.beat_tracker, tracker);
         let same = prev
@@ -1435,6 +1477,8 @@ impl Engine {
             });
         if let Some(tracker) = self.beat_tracker.clone() {
             if !same && let Some(old) = prev {
+                self.beat_model_unload_at = None;
+                self.drop_beat_asks(false);
                 old.unload();
             }
             let mut started = false;
@@ -1451,21 +1495,7 @@ impl Engine {
             }
         } else {
             self.beat_model_unload_at = None;
-            if let Some(next) = &mut self.next {
-                if let Some(mut ask) = next.intro_ask.take() {
-                    next.intro_analysis = Some(ask.unseeded().clone());
-                }
-                if let Some(mut ask) = next.tail_ask.take() {
-                    next.tail_analysis = Some(ask.unseeded().clone());
-                }
-            }
-            if let Some(planned) = &mut self.planned_automix {
-                planned.intro_ask = None;
-                planned.tail_ask = None;
-            }
-            if self.planned_automix.as_ref().is_some_and(|p| !p.can_replan) {
-                self.planned_automix = None;
-            }
+            self.drop_beat_asks(true);
             if let Some(old) = prev {
                 old.unload();
             }
@@ -1496,6 +1526,7 @@ impl Engine {
                     } else if is_automix {
                         self.note_beat_ask_finished();
                     }
+                    self.sync_formats();
                     return;
                 }
                 Ok(Err(e)) => e,
@@ -1506,6 +1537,7 @@ impl Engine {
             let dropped = next.download.dropped();
             let is_automix = next.is_automix;
             self.next = None;
+            self.sync_formats();
             if is_automix {
                 self.note_beat_ask_finished();
             }
@@ -1737,6 +1769,8 @@ impl Engine {
         }
 
         let Some(Next {
+            item_id,
+            from_copy,
             download,
             loudness,
             fade,
@@ -1776,6 +1810,9 @@ impl Engine {
         let mut track = Track {
             decoder,
             download,
+            item_id,
+            from_copy,
+            loudness_gain: loudness,
             resampler,
             finished: false,
             started: true,
@@ -1910,6 +1947,7 @@ impl Engine {
                 });
             }
             self.previous = self.track.replace(track);
+            self.sync_formats();
         } else {
             self.held.clear();
             self.open_stream_or_wait(next_native_rate, next_channels);
@@ -1917,6 +1955,7 @@ impl Engine {
             self.shared.set_loudness(loudness);
             self.blend = 0;
             self.track = Some(track);
+            self.sync_formats();
             self.became_audible();
         }
         self.spill();
@@ -2153,6 +2192,7 @@ impl Engine {
             } else if let Some(fade) = &mut self.fade {
                 fade.commit();
             }
+            self.sync_formats();
             self.became_audible();
         }
         if self.blend > 0 && self.previous.is_none() && played >= self.blend {
@@ -2577,6 +2617,21 @@ mod tests {
         (path, decoded)
     }
 
+    fn test_opening(
+        item_id: u64,
+        from_copy: bool,
+        loudness_db: Option<f32>,
+        start_at: f64,
+    ) -> Opening {
+        Opening {
+            item_id,
+            from_copy,
+            mime: String::new(),
+            loudness_db,
+            start_at,
+        }
+    }
+
     struct Run {
         engine: Engine,
         shared: Arc<Shared>,
@@ -2607,6 +2662,9 @@ mod tests {
             engine.track = Some(Track {
                 decoder,
                 download,
+                item_id: 0,
+                from_copy: false,
+                loudness_gain: 1.0,
                 resampler: None,
                 finished: false,
                 started: false,
@@ -2620,6 +2678,7 @@ mod tests {
                 cache_key,
                 decoded_frames: Some(0),
             });
+            engine.sync_formats();
             Self {
                 engine,
                 shared,
@@ -2654,11 +2713,7 @@ mod tests {
             loudness_db: Option<f32>,
             cache_key: Option<AutomixKey>,
         ) {
-            let opening = Opening {
-                mime: String::new(),
-                loudness_db,
-                start_at: 0.0,
-            };
+            let opening = test_opening(0, false, loudness_db, 0.0);
             self.engine.queue(
                 opening,
                 Download::open(next.to_owned()),
@@ -3124,8 +3179,13 @@ mod tests {
         let download = Download::open(b.clone());
         let decoder = Decoder::open(download.reader(), "").unwrap();
         let loudness = crate::audio::loudness_gain(Some(6.0));
-        run.engine
-            .begin(decoder, download, 0.0, loudness, true, None);
+        run.engine.begin(
+            decoder,
+            download,
+            &test_opening(0, false, Some(6.0), 0.0),
+            0.0,
+            None,
+        );
         run.play(|_, _| false);
         let _ = (std::fs::remove_file(a), std::fs::remove_file(b));
         let position = run.shared.output.lock().unwrap().position();
@@ -3466,7 +3526,13 @@ mod tests {
             let download = Download::open(b.clone());
             let mut decoder = Decoder::open(download.reader(), "").unwrap();
             let start = decoder.seek(2.0).unwrap();
-            run.engine.begin(decoder, download, start, 1.0, false, None);
+            run.engine.begin(
+                decoder,
+                download,
+                &test_opening(0, false, None, 2.0),
+                start,
+                None,
+            );
             if !before {
                 run.engine.set_speed(1.25);
             }
@@ -3646,7 +3712,13 @@ mod tests {
         } else {
             0.0
         };
-        engine.begin(decoder, download, start, 1.0, start_at == 0.0, None);
+        engine.begin(
+            decoder,
+            download,
+            &test_opening(0, false, None, start_at),
+            start,
+            None,
+        );
         shared.output.lock().unwrap().gain = 1.0;
         Run {
             engine,
@@ -3788,7 +3860,13 @@ mod tests {
             engine.skip_silence = true;
             engine.speed = speed;
             *shared.download.lock().unwrap() = Some(Arc::clone(&download));
-            engine.begin(decoder, download, 0.0, 1.0, true, None);
+            engine.begin(
+                decoder,
+                download,
+                &test_opening(0, false, None, 0.0),
+                0.0,
+                None,
+            );
             for _ in 0..8 {
                 engine.decode_some();
                 if !shared.output.lock().unwrap().samples.is_empty() {
@@ -3849,7 +3927,13 @@ mod tests {
 
         let download = Download::open(b.clone());
         let decoder = Decoder::open(download.reader(), "").unwrap();
-        run.engine.begin(decoder, download, 0.0, 1.0, true, None);
+        run.engine.begin(
+            decoder,
+            download,
+            &test_opening(0, false, None, 0.0),
+            0.0,
+            None,
+        );
         assert!(run.engine.track.as_ref().unwrap().lead_trim.is_some());
         assert_eq!(run.events(), ["Started"]);
 
@@ -3983,7 +4067,13 @@ mod tests {
             Box::new(move |e: PlayerEvent| log.lock().unwrap().push(format!("{e:?}"))),
         );
         engine.skip_silence = true;
-        engine.begin(decoder, download, 0.0, 1.0, true, None);
+        engine.begin(
+            decoder,
+            download,
+            &test_opening(0, false, None, 0.0),
+            0.0,
+            None,
+        );
         let mut run = Run {
             engine,
             shared,
@@ -4015,7 +4105,13 @@ mod tests {
         let download = Download::open(a.clone());
         let decoder = Decoder::open(download.reader(), "").unwrap();
         engine.prepare_until = Some(Instant::now() + Duration::from_secs(8));
-        engine.begin(decoder, download, 0.0, 1.0, true, None);
+        engine.begin(
+            decoder,
+            download,
+            &test_opening(0, false, None, 0.0),
+            0.0,
+            None,
+        );
         let _ = std::fs::remove_file(a);
         assert!(engine.prepare_until.is_none());
         assert!(shared.output.lock().unwrap().loaded);
@@ -4509,7 +4605,7 @@ mod tests {
         let (a, _) = track("reopen-paused-guard", 33, 1.0);
         let dl = Download::open(a.clone());
         let dec = Decoder::open(dl.reader(), "").unwrap();
-        engine.begin(dec, dl, 0.0, 1.0, false, None);
+        engine.begin(dec, dl, &test_opening(0, false, None, 1.0), 0.0, None);
         shared.paused.store(true, Ordering::Relaxed);
         shared.device_lost.store(true, Ordering::Relaxed);
         engine.retry_at = Some(Instant::now() - Duration::from_millis(1));
@@ -4518,5 +4614,444 @@ mod tests {
         assert!(engine.retry_at.is_none());
         assert!(!shared.device_lost.load(Ordering::Relaxed));
         let _ = std::fs::remove_file(a);
+    }
+
+    #[test]
+    fn playing_format_tracks_slots_across_transition_undo_and_stop() {
+        use crate::audio::{Normalise, PlayingFormat};
+        let (a, _) = track("fmt-slots-a", 41, 10.0);
+        let (b, _) = track("fmt-slots-b", 42, 10.0);
+        let size_a = std::fs::metadata(&a).unwrap().len();
+        let size_b = std::fs::metadata(&b).unwrap().len();
+
+        let shared = Arc::new(Shared::default());
+        let (_, rx) = mpsc::channel();
+        let mut engine = Engine::new(rx, Arc::clone(&shared), Box::new(|_| {}));
+        let (tx, _player_rx) = mpsc::channel();
+        let player = crate::audio::Player {
+            tx: Arc::new(tx),
+            shared: Arc::clone(&shared),
+        };
+        assert_eq!(player.playing_format(0), None);
+        assert_eq!(player.playing_format(1), None);
+
+        let dl_a = Download::open(a.clone());
+        let dec_a = Decoder::open(dl_a.reader(), "").unwrap();
+        {
+            let mut output = shared.output.lock().unwrap();
+            (output.rate, output.channels, output.gain) = (dec_a.rate, dec_a.channels, 1.0);
+        }
+        *shared.download.lock().unwrap() = Some(Arc::clone(&dl_a));
+        engine.begin(
+            dec_a,
+            dl_a,
+            &test_opening(1, false, Some(6.0), 0.0),
+            0.0,
+            None,
+        );
+        shared.output.lock().unwrap().gain = 1.0;
+        shared.device_output_rate.store(48_000, Ordering::Relaxed);
+
+        let mut run = Run {
+            engine,
+            shared,
+            events: Arc::new(Mutex::new(Vec::new())),
+            heard: Vec::new(),
+        };
+
+        assert_eq!(
+            player.playing_format(1),
+            Some(PlayingFormat {
+                sample_rate: 8_000,
+                channels: 1,
+                bit_depth: Some(16),
+                file_size: size_a,
+                from_copy: false,
+                gain: Some(Normalise::Normal.apply(loudness_gain(Some(6.0)))),
+                output_rate: Some(48_000),
+            })
+        );
+        assert_eq!(player.playing_format(2), None);
+
+        // queue next with crossfade and confirm it appears in the next slot once open
+        run.engine.queue(
+            test_opening(2, true, Some(-3.0), 0.0),
+            Download::open(b.clone()),
+            Transition::Crossfade(1.0, FadeCurve::EqualPower),
+            Sung::default(),
+            None,
+        );
+        run.open();
+        assert_eq!(
+            player.playing_format(2),
+            Some(PlayingFormat {
+                sample_rate: 8_000,
+                channels: 1,
+                bit_depth: Some(16),
+                file_size: size_b,
+                from_copy: true,
+                gain: Some(Normalise::Normal.apply(loudness_gain(Some(-3.0)))),
+                output_rate: Some(48_000),
+            })
+        );
+
+        // play into the queued transition so item 1 is heard and item 2 is producing
+        run.play(|engine, _| engine.previous.is_some());
+        assert_eq!(player.playing_format(1).unwrap().file_size, size_a);
+        assert_eq!(player.playing_format(2).unwrap().file_size, size_b);
+        assert!(!player.playing_format(1).unwrap().from_copy);
+        assert!(player.playing_format(2).unwrap().from_copy);
+
+        // live normalisation switches update gain without touching the engine
+        player.set_normalise(Normalise::Off);
+        assert_eq!(player.playing_format(1).unwrap().gain, None);
+        assert_eq!(player.playing_format(2).unwrap().gain, None);
+        player.set_normalise(Normalise::Quiet);
+        assert_eq!(
+            player.playing_format(1).unwrap().gain,
+            Some(Normalise::Quiet.apply(loudness_gain(Some(6.0))))
+        );
+        assert_eq!(
+            player.playing_format(2).unwrap().gain,
+            Some(Normalise::Quiet.apply(loudness_gain(Some(-3.0))))
+        );
+        player.set_normalise(Normalise::Normal);
+
+        // undoing the switch drops item 2 and keeps item 1 in heard/producing
+        assert!(run.engine.undo_switch());
+        run.engine.sync_formats();
+        assert!(player.playing_format(1).is_some());
+        assert_eq!(player.playing_format(2), None);
+
+        // re-queueing item 3 and advancing promotes it to heard and drops item 1
+        run.engine.queue(
+            test_opening(3, true, None, 0.0),
+            Download::open(b.clone()),
+            Transition::Crossfade(1.0, FadeCurve::EqualPower),
+            Sung::default(),
+            None,
+        );
+        run.open();
+        run.play(|engine, _| engine.previous.is_some());
+        run.play(|engine, _| engine.previous.is_none());
+        assert_eq!(player.playing_format(1), None);
+        assert!(player.playing_format(3).is_some());
+
+        // stopping clears all slots and closing the stream resets device_output_rate
+        run.engine.clear();
+        assert_eq!(player.playing_format(3), None);
+        run.engine.close_stream();
+        assert_eq!(run.shared.device_output_rate.load(Ordering::Relaxed), 0);
+
+        drop(run);
+        let _ = (std::fs::remove_file(a), std::fs::remove_file(b));
+    }
+
+    #[test]
+    fn playing_format_keeps_native_sample_rate_while_resampler_is_active() {
+        let samples_a = vec![0.1f32; 48_000 * 3 / 2 * 2];
+        let samples_b = vec![0.2f32; 44_100 * 3 * 2];
+        let (a, _) = written_at("fmt-resample-a", &samples_a, 48_000, 2);
+        let (b, _) = written_at("fmt-resample-b", &samples_b, 44_100, 2);
+
+        let shared = Arc::new(Shared::default());
+        let (_, rx) = mpsc::channel();
+        let mut engine = Engine::new(rx, Arc::clone(&shared), Box::new(|_| {}));
+        let (tx, _player_rx) = mpsc::channel();
+        let player = crate::audio::Player {
+            tx: Arc::new(tx),
+            shared: Arc::clone(&shared),
+        };
+        let dl_a = Download::open(a.clone());
+        let dec_a = Decoder::open(dl_a.reader(), "").unwrap();
+        {
+            let mut output = shared.output.lock().unwrap();
+            (output.rate, output.channels, output.gain) = (dec_a.rate, dec_a.channels, 1.0);
+        }
+        *shared.download.lock().unwrap() = Some(Arc::clone(&dl_a));
+        engine.begin(dec_a, dl_a, &test_opening(10, false, None, 0.0), 0.0, None);
+        shared.output.lock().unwrap().gain = 1.0;
+
+        let mut run = Run {
+            engine,
+            shared,
+            events: Arc::new(Mutex::new(Vec::new())),
+            heard: Vec::new(),
+        };
+        run.engine.queue(
+            test_opening(20, false, None, 0.0),
+            Download::open(b.clone()),
+            Transition::Gapless,
+            Sung::default(),
+            None,
+        );
+        run.open();
+        run.play(|engine, _| engine.previous.is_some());
+
+        // cross-rate switch resamples 44.1 kHz to 48 kHz while reporting native 44.1 kHz
+        let active = run.engine.track.as_ref().unwrap();
+        assert!(active.resampler.is_some());
+        assert_eq!(active.output_rate(), 48_000);
+        assert_eq!(player.playing_format(10).unwrap().sample_rate, 48_000);
+        let next_fmt = player.playing_format(20).unwrap();
+        assert_eq!(next_fmt.sample_rate, 44_100);
+        assert_eq!(next_fmt.channels, 2);
+        assert_eq!(next_fmt.bit_depth, Some(16));
+
+        run.play(|engine, _| engine.previous.is_none());
+        assert_eq!(player.playing_format(10), None);
+        assert_eq!(player.playing_format(20).unwrap().sample_rate, 44_100);
+
+        drop(run);
+        let _ = (std::fs::remove_file(a), std::fs::remove_file(b));
+    }
+
+    #[test]
+    fn playing_format_from_copy_marks_copies_not_streams() {
+        use crate::audio::Source;
+        let (path, _) = written_at("fmt-copy-src", &[0.25; 4_000], 8_000, 1);
+        let wav = std::fs::read(&path).unwrap();
+
+        let shared = Arc::new(Shared::default());
+        let (_, rx) = mpsc::channel();
+        let mut engine = Engine::new(rx, Arc::clone(&shared), Box::new(|_| {}));
+        let (tx, _player_rx) = mpsc::channel();
+        let player = crate::audio::Player {
+            tx: Arc::new(tx),
+            shared: Arc::clone(&shared),
+        };
+
+        // uncached stream stays from_copy = false
+        let stream_dl = Download::start(
+            Source {
+                url: "https://rr1.googlevideo.com/videoplayback?itag=251&clen=8044".into(),
+                size: wav.len() as u64,
+                headers: Vec::new(),
+                head: wav.clone(),
+                sabr: None,
+            },
+            Box::new(|_| Err("no network in unit test".into())),
+            None,
+            false,
+        );
+        let dec = Decoder::open(stream_dl.reader(), "audio/wav").unwrap();
+        engine.begin(
+            dec,
+            Arc::clone(&stream_dl),
+            &test_opening(1, false, None, 0.0),
+            0.0,
+            None,
+        );
+        let fmt = player.playing_format(1).unwrap();
+        assert!(!fmt.from_copy);
+        assert_eq!(fmt.file_size, wav.len() as u64);
+        stream_dl.cancel();
+
+        // opening directly from a disk play-cache file sets from_copy via Opening
+        let file_dl = Download::open(path.clone());
+        let dec = Decoder::open(file_dl.reader(), "audio/wav").unwrap();
+        engine.begin(dec, file_dl, &test_opening(2, true, None, 0.0), 0.0, None);
+        assert!(player.playing_format(2).unwrap().from_copy);
+
+        // repeat-one reuse of a held in-memory download sets opening.from_copy = true
+        let held_url = "https://rr1.googlevideo.com/videoplayback?itag=251&clen=held";
+        let held_dl = Download::start(
+            Source {
+                url: held_url.into(),
+                size: wav.len() as u64,
+                headers: Vec::new(),
+                head: wav.clone(),
+                sabr: None,
+            },
+            Box::new(|_| Err("no network in unit test".into())),
+            None,
+            false,
+        );
+        for _ in 0..500 {
+            if held_dl.whole(held_url) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert!(held_dl.whole(held_url));
+        *shared.download.lock().unwrap() = Some(Arc::clone(&held_dl));
+        let (reused, opening) = player.start(
+            crate::audio::StreamSpec {
+                input: crate::audio::Input::Stream(
+                    Source {
+                        url: held_url.into(),
+                        size: wav.len() as u64,
+                        headers: Vec::new(),
+                        head: Vec::new(),
+                        sabr: None,
+                    },
+                    Box::new(|_| Err("no network in unit test".into())),
+                    None,
+                ),
+                opening: test_opening(5, false, None, 0.0),
+            },
+            true,
+        );
+        assert!(Arc::ptr_eq(&reused, &held_dl));
+        assert!(opening.from_copy);
+
+        drop(engine);
+        drop(held_dl);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn set_beat_tracker_swap_drops_stale_asks_and_ignores_late_reply() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct GatedSeedTracker {
+            period_secs: f64,
+            started: AtomicBool,
+            release: AtomicBool,
+            finished: AtomicBool,
+            saw_cancel: AtomicBool,
+            calls: AtomicUsize,
+            unloads: AtomicUsize,
+        }
+        impl BeatTracking for GatedSeedTracker {
+            fn seed(&self, _mel: &[f32], cancel: &AtomicBool) -> Result<Option<Seed>, String> {
+                self.calls.fetch_add(1, Ordering::Relaxed);
+                self.started.store(true, Ordering::Release);
+                while !self.release.load(Ordering::Acquire) {
+                    thread::sleep(Duration::from_millis(1));
+                }
+                self.saw_cancel
+                    .store(cancel.load(Ordering::Relaxed), Ordering::Release);
+                let count = (10.0 / self.period_secs) as usize;
+                let times = (0..count)
+                    .map(|i| 0.1 + i as f64 * self.period_secs)
+                    .collect();
+                let downbeats = (0..count / 4)
+                    .map(|i| 0.1 + (i * 4) as f64 * self.period_secs)
+                    .collect();
+                self.finished.store(true, Ordering::Release);
+                Ok(Some(Seed {
+                    times,
+                    downbeats,
+                    gap: Some(self.period_secs),
+                }))
+            }
+            fn unload(&self) {
+                self.unloads.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        let rate = 16_000u32;
+        let (a, _) = clicks_at("bm-swap-a", 120.0, 12.0, rate);
+        let (b, _) = clicks_at("bm-swap-b", 120.0, 10.0, rate);
+        let mut run = Run::new(&a);
+        let old = Arc::new(GatedSeedTracker {
+            period_secs: 0.4,
+            started: AtomicBool::new(false),
+            release: AtomicBool::new(false),
+            finished: AtomicBool::new(false),
+            saw_cancel: AtomicBool::new(false),
+            calls: AtomicUsize::new(0),
+            unloads: AtomicUsize::new(0),
+        });
+        let new = Arc::new(GatedSeedTracker {
+            period_secs: 0.75,
+            started: AtomicBool::new(false),
+            release: AtomicBool::new(false),
+            finished: AtomicBool::new(false),
+            saw_cancel: AtomicBool::new(false),
+            calls: AtomicUsize::new(0),
+            unloads: AtomicUsize::new(0),
+        });
+
+        run.engine.set_beat_tracker(Some(old.clone()));
+        run.queue(&b, Transition::Automix, None);
+        for _ in 0..500 {
+            if old.started.load(Ordering::Acquire) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert!(old.started.load(Ordering::Acquire));
+
+        // attach an in-flight tail ask too so we verify both asks cancel on swap
+        let tail_cancel = Arc::new(AtomicBool::new(false));
+        let (_tail_tx, tail_rx) = mpsc::channel();
+        {
+            let next = run.engine.next.as_mut().unwrap();
+            assert!(next.intro_ask.is_some());
+            next.tail_ask = Some(BeatAsk {
+                meter: Some(Meter::new(rate, 16_000, 1.0)),
+                frames: 16_000,
+                tone: None,
+                start: 0.0,
+                unseeded: None,
+                rx: tail_rx,
+                cancel: Arc::clone(&tail_cancel),
+                sound_end: None,
+                saveable: false,
+            });
+        }
+
+        // swapping to a distinct tracker drops stale asks and starts fresh on the new one
+        run.engine.set_beat_tracker(Some(new.clone()));
+        assert_eq!(old.unloads.load(Ordering::Relaxed), 1);
+        assert!(tail_cancel.load(Ordering::Relaxed));
+        {
+            let next = run.engine.next.as_ref().unwrap();
+            assert!(next.tail_ask.is_none());
+            assert!(next.tail_analysis.is_none());
+            assert!(next.intro_ask.is_some());
+        }
+
+        // release the old worker first and prove its late send cannot settle the new ask
+        old.release.store(true, Ordering::Release);
+        for _ in 0..500 {
+            if old.finished.load(Ordering::Acquire) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert!(old.finished.load(Ordering::Acquire));
+        assert!(old.saw_cancel.load(Ordering::Acquire));
+        thread::sleep(Duration::from_millis(15));
+        run.engine.poll_next();
+        {
+            let next = run.engine.next.as_ref().unwrap();
+            assert!(next.intro_ask.is_some());
+            assert!(!next.intro_modelled);
+            assert!(next.intro_analysis.is_none());
+        }
+
+        // releasing the new worker delivers its 0.75 s beat period cleanly
+        new.release.store(true, Ordering::Release);
+        for _ in 0..500 {
+            run.engine.poll_next();
+            if run
+                .engine
+                .next
+                .as_ref()
+                .is_some_and(|n| n.intro_ask.is_none())
+            {
+                break;
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(new.calls.load(Ordering::Relaxed), 1);
+        let next = run.engine.next.as_ref().unwrap();
+        assert!(next.intro_modelled);
+        let period = next
+            .intro_analysis
+            .as_ref()
+            .and_then(|a| a.beats.as_ref())
+            .expect("new tracker seeded beats")
+            .period;
+        assert!(
+            (period - 0.75 * f64::from(rate)).abs() < 1.0,
+            "expected new tracker period, got {period}"
+        );
+
+        drop(run);
+        let _ = (std::fs::remove_file(a), std::fs::remove_file(b));
     }
 }

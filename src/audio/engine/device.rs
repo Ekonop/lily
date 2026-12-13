@@ -76,7 +76,7 @@ impl Engine {
             } else if played.is_some_and(|p| p >= START_GRACE) {
                 self.chosen_failures = 0;
             }
-            self.stream = None;
+            self.drop_stream();
             self.chosen_since = None;
             // Closing waits on its callbacks, so it can't report itself lost after.
             self.shared.device_lost.store(false, Ordering::Relaxed);
@@ -192,6 +192,14 @@ impl Engine {
             return Err(format!("could not start audio output: {e}"));
         }
         self.stream = Some((stream, rate, channels));
+        // read the device's WASAPI mix rate since shared mode may resample the track
+        let hw_rate = device
+            .default_output_config()
+            .ok()
+            .map_or(0, |c| c.sample_rate());
+        self.shared
+            .device_output_rate
+            .store(hw_rate, Ordering::Relaxed);
         self.playing_on = device.id().ok();
         // Each time, as the app forgets it on a choice of device.
         if let Some(id) = &self.playing_on {
@@ -229,7 +237,7 @@ impl Engine {
             && self.chosen_since.is_none()
             && self.started_at.is_some_and(|at| at.elapsed() < START_GRACE)
         {
-            self.stream = None;
+            self.drop_stream();
             self.retry_at = Some(Instant::now() + DEVICE_RETRY);
             return;
         }
@@ -273,7 +281,7 @@ impl Engine {
         };
         // Closed first, as both would drain the queue, and before the loss is
         // cleared, as closing waits on its callbacks.
-        self.stream = None;
+        self.drop_stream();
         self.shared.device_lost.store(false, Ordering::Relaxed);
         self.fallback_since = None;
         self.chosen_since = Some(Instant::now());

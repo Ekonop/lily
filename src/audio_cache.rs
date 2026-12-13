@@ -471,20 +471,40 @@ impl AudioCache {
         path.parent() == Some(self.dir.as_path())
     }
 
-    /// Deletes `id`'s song, its sidecar first so it is never found without
-    /// its file; returns whether the song went. Blocking.
-    pub fn remove(&self, id: &str) -> bool {
-        let Some((audio, sidecar)) = self.paths(id) else {
-            return false;
-        };
+    fn remove_paths(&self, id: &str, audio: &Path, sidecar: &Path) -> bool {
+        match std::fs::remove_file(audio) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return false,
+            _ => {}
+        }
+        let _ = std::fs::remove_file(sidecar);
         if let Some(index) = &self.index {
             index
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .remove(id);
         }
-        let _ = std::fs::remove_file(sidecar);
-        std::fs::remove_file(audio).is_ok()
+        true
+    }
+
+    /// Deletes `id`'s song, its audio first so a file still open keeps its
+    /// sidecar; returns whether the song is gone. Blocking.
+    pub fn remove(&self, id: &str) -> bool {
+        let Some((audio, sidecar)) = self.paths(id) else {
+            return false;
+        };
+        self.remove_paths(id, &audio, &sidecar)
+    }
+
+    /// `remove`, but never a song the player has open. Blocking.
+    pub fn remove_if_unused(&self, id: &str) -> bool {
+        let _tidying = tidying();
+        let Some((audio, sidecar)) = self.paths(id) else {
+            return false;
+        };
+        if audio::in_use(&audio) {
+            return false;
+        }
+        self.remove_paths(id, &audio, &sidecar)
     }
 }
 
@@ -888,6 +908,47 @@ mod tests {
         kept_as(&cache, legacy_id, &[2; 12], (Quality::Normal, true));
         let found = cache.find(legacy_id, Quality::Normal, true).unwrap();
         assert_eq!(found.size, 12, "Premium Normal replaced legacy free High");
+        let _ = std::fs::remove_dir_all(&cache.dir);
+    }
+
+    #[test]
+    fn remove_if_unused_guards_in_use_and_locked_audio_before_sidecar_and_index() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let cache = indexed_cache("remove-unused");
+        cache.sweep();
+        kept(&cache, &[1; 10], FREE);
+        let (audio, sidecar) = cache.paths(ID).unwrap();
+        assert!(cache.may_hold(ID));
+        assert!(!cache.remove_if_unused("../evil"));
+
+        // active InUse guard keeps audio, sidecar, and index intact
+        let active = audio::InUse::new(&audio);
+        assert!(!cache.remove_if_unused(ID));
+        assert!(audio.exists() && sidecar.exists() && cache.may_hold(ID));
+        drop(active);
+
+        // open handle without FILE_SHARE_DELETE triggers a sharing violation on audio
+        let locked = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(&audio)
+            .unwrap();
+        assert!(!cache.remove_if_unused(ID));
+        assert!(audio.exists() && sidecar.exists() && cache.may_hold(ID));
+        assert!(!cache.remove(ID));
+        assert!(audio.exists() && sidecar.exists() && cache.may_hold(ID));
+        drop(locked);
+
+        assert!(cache.remove_if_unused(ID));
+        assert!(!audio.exists() && !sidecar.exists() && !cache.may_hold(ID));
+
+        // when audio was already moved away, remove still cleans up the sidecar and index
+        kept_as(&cache, "aaaaaaaaaaa", &[2; 8], FREE);
+        let (moved_audio, moved_sidecar) = cache.paths("aaaaaaaaaaa").unwrap();
+        std::fs::remove_file(&moved_audio).unwrap();
+        assert!(cache.remove("aaaaaaaaaaa"), "gone counts as removed");
+        assert!(!moved_sidecar.exists() && !cache.may_hold("aaaaaaaaaaa"));
         let _ = std::fs::remove_dir_all(&cache.dir);
     }
 }

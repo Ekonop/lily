@@ -39,9 +39,9 @@ impl State {
         (block as u64 * CHUNK + self.held(block) as u64).max(pos)
     }
 
-    /// Where the next range starts: the read position's block and on from
-    /// it, then with `wrap` any gap from the start. `None` once all a window may hold is.
-    pub(super) fn next_range(&self, wrap: bool) -> Option<u64> {
+    /// Where the next range starts: the read position's block and on from it,
+    /// then any gap from the start unless windowed. `None` once all a window may hold is.
+    pub(super) fn next_range(&self) -> Option<u64> {
         if self.total == 0 {
             return Some(self.run_end(0));
         }
@@ -50,7 +50,7 @@ impl State {
         let (ahead, behind) = if self.window {
             ((from + KEEP_AHEAD).min(count), 0)
         } else {
-            (count, if wrap { from } else { 0 })
+            (count, from)
         };
         let missing =
             |&b: &usize| (self.held(b) as u64) < (self.total - b as u64 * CHUNK).min(CHUNK);
@@ -124,34 +124,26 @@ mod tests {
     fn fetches_a_seek_first_then_fills_the_gaps() {
         let mut state = sized(5 * MB + 100);
         state.put(0, &[0; 64 * 1024]);
-        assert_eq!(state.next_range(true), Some(64 * 1024), "on from the head");
+        assert_eq!(state.next_range(), Some(64 * 1024), "on from the head");
         state.pos = 3 * MB + 10;
-        assert_eq!(
-            state.next_range(true),
-            Some(3 * MB),
-            "the seek's block first"
-        );
+        assert_eq!(state.next_range(), Some(3 * MB), "the seek's block first");
         state.put(3 * MB, &[3; 1000]);
         assert_eq!(
-            state.next_range(true),
+            state.next_range(),
             Some(3 * MB + 1000),
             "then the rest of it"
         );
         fill(&mut state, 3);
         fill(&mut state, 4);
-        assert_eq!(state.next_range(true), Some(5 * MB), "on to the end");
+        assert_eq!(state.next_range(), Some(5 * MB), "on to the end");
         fill(&mut state, 5);
-        assert_eq!(
-            state.next_range(true),
-            Some(64 * 1024),
-            "then the gap before"
-        );
+        assert_eq!(state.next_range(), Some(64 * 1024), "then the gap before");
         assert_eq!(state.run_end(state.pos), state.total);
         assert_eq!(state.run_end(MB), MB, "nothing held there");
         for block in 0..3 {
             fill(&mut state, block);
         }
-        assert_eq!(state.next_range(true), None);
+        assert_eq!(state.next_range(), None);
         assert_eq!(state.run_end(0), state.total, "all of it");
     }
 
@@ -160,7 +152,7 @@ mod tests {
         let mut state = State::default();
         state.put(0, &vec![1; MB as usize + 5]);
         assert_eq!(state.blocks.len(), 2);
-        assert_eq!(state.next_range(true), Some(MB + 5));
+        assert_eq!(state.next_range(), Some(MB + 5));
     }
 
     #[test]
@@ -178,14 +170,14 @@ mod tests {
         let held: Vec<_> = (0..100).filter(|&b| state.held(b) > 0).collect();
         assert_eq!(held, (at - KEEP_BEHIND..at + half).collect::<Vec<_>>());
         assert_eq!(
-            state.next_range(true),
+            state.next_range(),
             Some((at + half) as u64 * MB),
             "ahead, not the gap behind"
         );
         for block in (at + half) as u64..(at + KEEP_AHEAD) as u64 {
             fill(&mut state, block);
         }
-        assert_eq!(state.next_range(true), None, "far enough ahead");
+        assert_eq!(state.next_range(), None, "far enough ahead");
         state.pos = 5 * MB;
         state.evict();
         assert!(
@@ -193,10 +185,28 @@ mod tests {
             "dropped ahead too"
         );
         assert_eq!(
-            state.next_range(true),
+            state.next_range(),
             Some(5 * MB),
             "a seek back fetches again"
         );
+    }
+
+    #[test]
+    fn long_file_sought_past_start_fetches_prefix_once_tail_is_held() {
+        let mut state = sized(14 * MB);
+        state.pos = 3 * MB;
+        for block in 3..13 {
+            assert_eq!(state.next_range(), Some(block * MB));
+            fill(&mut state, block);
+        }
+        assert_eq!(state.next_range(), Some(13 * MB), "the tail first");
+        fill(&mut state, 13);
+        assert_eq!(state.next_range(), Some(0), "then wraps to the prefix");
+        for block in 0..3 {
+            assert_eq!(state.next_range(), Some(block * MB));
+            fill(&mut state, block);
+        }
+        assert_eq!(state.next_range(), None);
     }
 
     #[test]

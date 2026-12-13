@@ -2,6 +2,7 @@
 //! `transport.rs`.
 
 pub(super) mod ahead;
+pub(super) mod cast;
 pub(super) mod gapless;
 pub(super) mod premium_state;
 pub(super) mod resolve;
@@ -15,7 +16,9 @@ mod transport;
 use std::{
     cell::Cell,
     collections::HashMap,
+    path::Path,
     rc::Rc,
+    sync::PoisonError,
     time::{Duration, Instant, SystemTime},
 };
 
@@ -101,6 +104,84 @@ pub(in crate::app) struct DeferredRadio {
     pub(in crate::app) radio_generation: u64,
 }
 
+/// Where the playing track's audio comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::app) enum AudioSource {
+    Streaming,
+    CachedCopy,
+    Download,
+    YourFile,
+}
+
+/// What Stats for nerds shows about the playing track.
+#[derive(Debug, Clone, Default)]
+pub(in crate::app) struct PlayingDetails {
+    pub codec: String,
+    pub bitrate_kbps: f64,
+    pub itag: u32,
+    pub size: u64,
+    pub premium: bool,
+    pub loudness_db: Option<f32>,
+    pub format: Option<crate::audio::PlayingFormat>,
+    pub source: Option<AudioSource>,
+    pub serving_client: Option<&'static str>,
+}
+
+/// A file is checked against its owners before the copy flags count.
+fn classify_audio_source(
+    file: Option<&Path>,
+    from_copy: bool,
+    from_memory_copy: bool,
+    is_local: impl FnOnce(&Path) -> bool,
+    is_download: impl FnOnce(&Path) -> bool,
+    is_cache: impl FnOnce(&Path) -> bool,
+) -> AudioSource {
+    match file {
+        Some(path) if is_local(path) => AudioSource::YourFile,
+        Some(path) if is_download(path) => AudioSource::Download,
+        Some(path) if is_cache(path) => AudioSource::CachedCopy,
+        Some(_) => AudioSource::YourFile,
+        None if from_copy || from_memory_copy => AudioSource::CachedCopy,
+        None => AudioSource::Streaming,
+    }
+}
+
+/// A mid-stream refresh's client wins over the first one, even when it is unknown.
+fn resolve_serving_client(
+    stream: &ResolvedStream,
+    refreshed: Option<Option<&'static str>>,
+) -> Option<&'static str> {
+    match refreshed {
+        Some(client) => client,
+        None => stream.serving_client(),
+    }
+}
+
+/// What keeps the 250 ms tick running.
+#[derive(Default)]
+struct TickBusy {
+    casting: bool,
+    cast_playing: bool,
+    local_active: bool,
+    filling: bool,
+    mini_open: bool,
+    playing_now: bool,
+    settings_visible: bool,
+}
+
+/// While casting only the receiver's playing counts, not the local engine's.
+fn tick_busy(state: TickBusy) -> bool {
+    let playback_active = if state.casting {
+        state.cast_playing
+    } else {
+        state.local_active
+    };
+    playback_active
+        || state.filling
+        || (state.mini_open && state.playing_now)
+        || state.settings_visible
+}
+
 /// Non-essential network requests held back on non-gapless starts so audio wins the connection.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(in crate::app) struct DeferredStart {
@@ -108,7 +189,6 @@ pub(in crate::app) struct DeferredStart {
     pub(in crate::app) track_id: String,
     pub(in crate::app) radio: Option<DeferredRadio>,
     pub(in crate::app) cover: bool,
-    pub(in crate::app) rating: bool,
     pub(in crate::app) replays: bool,
     pub(in crate::app) motion: bool,
     pub(in crate::app) lyrics: bool,
@@ -119,30 +199,30 @@ impl DeferredStart {
     pub(in crate::app) fn is_empty(&self) -> bool {
         self.radio.is_none()
             && !self.cover
-            && !self.rating
             && !self.replays
             && !self.motion
             && !self.lyrics
             && !self.sponsor
     }
 
-    /// Carries unfinished work across a same-track retry (e.g. `force_free` or reopen).
+    /// Carries unfinished work across a same-track retry (e.g. `force_free` or reopen),
+    /// and keeps the slot armed while a rating is owed.
     pub(in crate::app) fn carry_or_replace(
         previous: Option<Self>,
         mut incoming: Self,
+        keep_for_rating: bool,
     ) -> Option<Self> {
         if let Some(prev) = previous
             && prev.track_id == incoming.track_id
         {
             incoming.radio = incoming.radio.or(prev.radio);
             incoming.cover |= prev.cover;
-            incoming.rating |= prev.rating;
             incoming.replays |= prev.replays;
             incoming.motion |= prev.motion;
             incoming.lyrics |= prev.lyrics;
             incoming.sponsor |= prev.sponsor;
         }
-        (!incoming.is_empty()).then_some(incoming)
+        (!incoming.is_empty() || keep_for_rating).then_some(incoming)
     }
 }
 
@@ -173,7 +253,12 @@ impl App {
         let track = self.with_picked_version(track);
         self.forget_guess();
         self.cancel_prefetches(Some(&track.id));
-        self.cancel_now_playing_scrobble();
+        let same_track = self.ui().global::<ApiGlobal>().get_playing_id() == track.id.as_str();
+        if same_track {
+            self.pause_now_playing_scrobble();
+        } else {
+            self.cancel_now_playing_scrobble();
+        }
         // A different song starting never drops a previous song's pending radio if same queue.
         let previous_deferred = self.deferred_start.borrow_mut().take();
         if let Some(prev) = &previous_deferred
@@ -183,7 +268,30 @@ impl App {
             self.fetch_deferred_radio(old_radio);
         }
         self.forget_carry_on();
-        let (generation, fades) = {
+        // Any start drops the hand-back; only this song's own start carries its play.
+        let handed_back =
+            (self.state.borrow_mut().playback.handed_back.take()).is_some_and(|id| id == track.id);
+        if self.is_casting() {
+            self.deferred_timer.stop();
+            // A same-track retry's radio was kept above for the carry; Cast has none, so send it now.
+            let kept = previous_deferred
+                .filter(|prev| prev.track_id == track.id)
+                .and_then(|prev| prev.radio);
+            for radio in radio.into_iter().chain(kept) {
+                self.fetch_deferred_radio(radio);
+            }
+            let old_gen = {
+                let mut state = self.state.borrow_mut();
+                state.resume_place();
+                state.playback.generation
+            };
+            self.cast_start(track, self.resume_position(), true);
+            if handed_back {
+                self.carry_play(old_gen);
+            }
+            return;
+        }
+        let (generation, fades, carried_play) = {
             let mut state = self.state.borrow_mut();
             let fade_on_skip = state.settings.fade_on_skip;
             let playback = &mut state.playback;
@@ -193,16 +301,19 @@ impl App {
                 && playback.failures == 0
                 && (playback.playing.as_ref()).is_some_and(|(id, ..)| *id != track.id)
                 && !self.player.is_paused();
-            let recorded = playback.play_recorded == Some(playback.generation);
+            let old_gen = playback.generation;
+            let recorded = playback.play_recorded == Some(old_gen);
             playback.generation += 1;
+            let new_gen = playback.generation;
             playback.started = false;
             playback.duration = track.seconds();
             playback.requested_at = Some(Instant::now());
+            playback.playing_item_id = 0;
+            playback.playing_from_memory_copy = false;
             if playback.exhausted_autoplay_seed.as_deref() != Some(track.id.as_str()) {
                 playback.exhausted_autoplay_seed = None;
             }
-            // A skip to the track queued in the player plays its stream,
-            // unless that is a Premium one being retried on the free path.
+            // reuse the queued stream if skipping straight to it, unless retrying free
             if playback
                 .queued
                 .as_ref()
@@ -213,15 +324,22 @@ impl App {
             } else {
                 playback.forget_queued();
             }
-            // A song opened again carries on without a second play.
-            if !playback.reopening(&track.id) {
+            // A song opened again, or handed back from Cast, carries on without a second play.
+            let mut carried_play = None;
+            let reopening = playback.reopening(&track.id);
+            if !reopening {
                 playback.reopen = None;
-            } else if recorded {
-                playback.play_recorded = Some(playback.generation);
+            }
+            if handed_back || (reopening && recorded) {
+                playback.play_recorded = Some(new_gen);
+                carried_play = Some((old_gen, new_gen));
             }
             state.resume_place();
-            (state.playback.generation, fades)
+            (new_gen, fades, carried_play)
         };
+        if let Some((old_gen, new_gen)) = carried_play {
+            self.carry_now_playing_generation(old_gen, new_gen);
+        }
         // A whole download played again is kept; any other is cancelled now,
         // so a decoder blocked on it wakes.
         let held = self.held_stream(&track.id);
@@ -252,7 +370,8 @@ impl App {
         let mut deferred = self.present_deferred(&track, self.resume_position());
         deferred.generation = generation;
         deferred.radio = radio;
-        let carried = DeferredStart::carry_or_replace(previous_deferred, deferred);
+        let keep_for_rating = self.state.borrow().owed_rating.is_some();
+        let carried = DeferredStart::carry_or_replace(previous_deferred, deferred, keep_for_rating);
         *self.deferred_start.borrow_mut() = carried;
         if self.deferred_start.borrow().is_some() {
             let delay = if fast {
@@ -269,6 +388,7 @@ impl App {
         ui.set_np_loading(true);
         ui.set_np_quality(SharedString::new());
         ui.set_np_premium(false);
+        self.refresh_stats();
 
         let resolved_at = prefetched.as_ref().map_or_else(Instant::now, |(_, at)| *at);
         let prefetched = prefetched.map(|(stream, _)| stream);
@@ -280,7 +400,7 @@ impl App {
             let reopening = app.state.borrow().playback.reopening(&track.id);
             match result {
                 Ok(stream) => {
-                    app.load_stream(&track.id, stream, resolved_at);
+                    app.load_stream(&track.id, stream, resolved_at, replay);
                     if !fast {
                         app.tighten_deferred_fallback(generation);
                     }
@@ -293,6 +413,19 @@ impl App {
         if let Some(old) = self.stream_resolve.replace(Some(handle)) {
             old.abort();
         }
+    }
+
+    /// Counts a start made since `old_gen` as the play already recorded then.
+    pub(super) fn carry_play(&self, old_gen: u64) {
+        let new_gen = {
+            let playback = &mut self.state.borrow_mut().playback;
+            if playback.generation == old_gen {
+                return;
+            }
+            playback.play_recorded = Some(playback.generation);
+            playback.generation
+        };
+        self.carry_now_playing_generation(old_gen, new_gen);
     }
 
     pub(super) fn arm_deferred_timer(self: &Rc<Self>, generation: u64, delay: Duration) {
@@ -384,7 +517,14 @@ impl App {
         if deferred.cover {
             self.load_cover();
         }
-        if deferred.rating {
+        let load_rating = {
+            let mut state = self.state.borrow_mut();
+            state
+                .owed_rating
+                .take()
+                .is_some_and(|owed| owed == state.rating_generation)
+        };
+        if load_rating {
             self.load_rating(deferred.track_id.clone());
         }
         // After the rating, so it can usually read its tab from that `/next`.
@@ -403,19 +543,78 @@ impl App {
         }
     }
 
-    fn load_stream(self: &Rc<Self>, id: &str, mut stream: ResolvedStream, resolved_at: Instant) {
-        self.show_stream(&stream);
+    fn load_stream(
+        self: &Rc<Self>,
+        id: &str,
+        mut stream: ResolvedStream,
+        resolved_at: Instant,
+        from_memory_copy: bool,
+    ) {
         let start_at = self.resume_position();
         let cache_key = resolve::automix_key(id, &stream);
-        self.player
-            .load_cached(self.stream_spec(id, stream.clone(), start_at), cache_key);
+        let item_id = {
+            let playback = &mut self.state.borrow_mut().playback;
+            let item_id = playback.alloc_item_id();
+            playback.playing_item_id = item_id;
+            playback.playing_from_memory_copy = from_memory_copy;
+            playback.prune_refreshed_clients();
+            item_id
+        };
+        self.player.load_cached(
+            self.stream_spec(id, stream.clone(), start_at, item_id),
+            cache_key,
+        );
         // A load drops the engine's loop, so a reload of the same song sets it again.
         if self.looping() {
             let ui = self.ui();
             self.set_loop(ui.get_loop_start(), ui.get_loop_end());
         }
         stream.head = Default::default();
+        self.show_stream(&stream);
         (self.state.borrow_mut().playback).set_playing(id.to_owned(), stream, resolved_at);
+        self.refresh_stats();
+    }
+
+    /// The playing track's stream, decoded format, source and serving client, for Stats for nerds.
+    pub(in crate::app) fn playing_details(&self) -> Option<PlayingDetails> {
+        let state = self.state.borrow();
+        let playback = &state.playback;
+        let current_id = state.queue.current().map(|t| t.id.as_str())?;
+        let (playing_id, stream, _) = playback.playing.as_ref()?;
+        if playing_id != current_id {
+            return None;
+        }
+        let item_id = playback.playing_item_id;
+        let refreshed = (item_id != 0)
+            .then(|| {
+                (playback.refreshed_clients.lock())
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .get(&item_id)
+                    .copied()
+            })
+            .flatten();
+        let format = self.player.playing_format(item_id);
+        let source = format.map(|fmt| {
+            classify_audio_source(
+                stream.file.as_deref(),
+                fmt.from_copy,
+                playback.playing_from_memory_copy,
+                crate::local::owns,
+                crate::downloads::owns,
+                |p| AudioCache::default().owns(p),
+            )
+        });
+        Some(PlayingDetails {
+            codec: stream.codec.clone(),
+            bitrate_kbps: stream.bitrate_kbps,
+            itag: stream.itag,
+            size: stream.size,
+            premium: stream.premium,
+            loudness_db: stream.levelled_loudness_db(),
+            format,
+            source,
+            serving_client: resolve_serving_client(stream, refreshed),
+        })
     }
 
     /// Opens the song again where it stopped, a few times, then stops on it
@@ -553,7 +752,8 @@ impl App {
                 stream.file.is_some_and(|f| cache.owns(&f))
             });
             // A retry that fails before it sounds still carries the play.
-            let recorded = playback.play_recorded == Some(playback.generation);
+            let old_gen = playback.generation;
+            let recorded = playback.play_recorded == Some(old_gen);
             match id {
                 Some(id)
                     if kept
@@ -565,20 +765,19 @@ impl App {
                         playback.force_free = Some(id.clone());
                         playback.prefetched.clear();
                     }
-                    // Mid-song, carry on from where the sound got to, read before
-                    // `start_current` stops the player; at the very end, start over.
+                    // carry on from where playback reached unless it was right at the end
                     let position = self.player.position();
                     let carry_on = playback.started
                         && (playback.duration <= 0.0 || position < playback.duration - 1.0);
                     if carry_on {
                         playback.resume = Some((id.clone(), position));
                     }
-                    Some((id, carry_on || recorded, kept))
+                    Some((id, carry_on || recorded, kept, old_gen))
                 }
                 _ => None,
             }
         };
-        if let Some((id, carry_play, kept)) = retry {
+        if let Some((id, carry_play, kept, old_gen)) = retry {
             if kept {
                 log::warn!("{id}: its file failed to play ({error}); streaming it instead");
             } else {
@@ -589,8 +788,7 @@ impl App {
             }
             self.start_current();
             if carry_play {
-                let playback = &mut self.state.borrow_mut().playback;
-                playback.play_recorded = Some(playback.generation);
+                self.carry_play(old_gen);
             }
             return;
         }
@@ -617,6 +815,11 @@ impl App {
     }
 
     pub(super) fn on_player_event(self: &Rc<Self>, kind: &str, message: &str) {
+        // A late event from the local engine must not move a queue the receiver is playing.
+        let local_only = matches!(kind, "started" | "advanced" | "ended" | "dropped" | "error");
+        if local_only && self.is_casting() {
+            return;
+        }
         match kind {
             "started" => {
                 // One paused while loading starts with its bar to fill.
@@ -637,6 +840,8 @@ impl App {
                 };
                 if !recorded {
                     self.record_play();
+                } else if !self.player.is_paused() {
+                    self.scrobble_paused(false);
                 }
                 if let Some(waited) = waited {
                     let line = format!(
@@ -652,6 +857,8 @@ impl App {
                     }
                 }
                 self.ui().set_np_loading(false);
+                self.sync_eq();
+                self.refresh_stats();
                 self.flush_deferred(None);
                 // Restored paused songs or early deferred flushes still need motion and replays.
                 if !self.player.is_paused() {
@@ -691,17 +898,22 @@ impl App {
             "ended" => {
                 self.state.borrow_mut().playback.failures = 0;
                 self.mark_ended();
-                if !self.sleep_at_end() {
+                if self.sleep_at_end() {
+                    self.refresh_stats();
+                } else {
                     self.next(false);
                 }
             }
             "dropped" => self.connection_lost(message),
             // The player paused itself; the rest follows as for the user's pause.
-            "unplugged" => {
+            "unplugged" if !self.is_casting() => {
                 self.set_paused(true);
                 self.toast(tr!("Paused, as the device playing was unplugged"));
             }
-            "no-device" => self.toast(tr!("No audio output device")),
+            "no-device" => {
+                self.refresh_stats();
+                self.toast(tr!("No audio output device"));
+            }
             "output" => {
                 *self.playing_on.borrow_mut() = Some(message.to_owned());
                 // Windows' default as opened, newer than the last listing.
@@ -720,6 +932,7 @@ impl App {
                     .unwrap_or_default();
                 self.playback_failed(&title, message);
             }
+            "check-lyrics-pass" => self.check_lyrics_pass(),
             _ => {}
         }
     }
@@ -793,6 +1006,12 @@ impl App {
             return;
         }
         self.prefetch_timer.stop();
+        if self.is_casting() {
+            self.prefetch_pending.set(false);
+            self.smart_top_up();
+            self.cast_sync();
+            return;
+        }
         // Let the current song have the network until it sounds.
         if !started {
             self.prefetch_pending.set(false);
@@ -1016,8 +1235,7 @@ impl App {
     /// Starts autoplay radio from `on_tick` once the last track passes halfway or nears its end.
     fn maybe_extend_autoplay(self: &Rc<Self>, position: f64, duration: f64) {
         // Held back while Undo could still put the queue back, unless the song's nearly done.
-        if self.player.is_paused()
-            || (duration - position > AUTOPLAY_HELD_UNTIL && self.queue_edit_held())
+        if self.is_paused() || (duration - position > AUTOPLAY_HELD_UNTIL && self.queue_edit_held())
         {
             return;
         }
@@ -1155,6 +1373,7 @@ impl App {
     }
 
     pub(super) fn on_tick(self: &Rc<Self>) {
+        self.close_cast_if_cloaked();
         let ui = self.ui();
         let status = self.premium.status();
         if self.premium_shown.replace(status) != status {
@@ -1187,8 +1406,18 @@ impl App {
             let playback = &self.state.borrow().playback;
             (playback.started, playback.duration)
         };
+        let casting = self.is_casting();
         let mut filling = false;
-        if ui.get_has_track() && started {
+        if casting {
+            if ui.get_has_track() && self.is_casting_playing() {
+                let position = cast::clamped_position(self.cast_position(), duration);
+                ui.set_np_position(position as f32);
+                self.show_lyric_line(position);
+                self.update_active_chapter(position);
+                self.listened(position);
+                self.maybe_extend_autoplay(position, duration);
+            }
+        } else if ui.get_has_track() && started {
             let position = self.player.position();
             ui.set_np_position(position as f32);
             self.show_lyric_line(position);
@@ -1203,6 +1432,10 @@ impl App {
             ui.set_np_buffered(buffered);
             let stalled = self.player.is_buffering() && !self.player.is_paused();
             ui.set_np_loading(stalled && filling);
+            // Only when a stall may have started or ended, as the full check asks Windows.
+            if stalled == self.eq_timer.running() {
+                self.sync_eq();
+            }
             // Once a stall ends, so it costs one resend rather than one a tick.
             if !stalled && !self.player.is_paused() {
                 self.resync_reported(position);
@@ -1212,12 +1445,16 @@ impl App {
         }
         self.maybe_schedule_automix_save();
         self.sync_mini();
-        // Paused, the bar still fills as the download goes on; Settings on
-        // screen shows the Premium status, which changes off the UI thread.
-        let busy = ui.global::<ApiGlobal>().get_is_playing()
-            || filling
-            || self.mini.borrow().is_some()
-            || (ui.get_settings_open() && super::window::is_shown(&ui));
+        let local_active = !casting && started && !self.player.is_paused();
+        let busy = tick_busy(TickBusy {
+            casting,
+            cast_playing: casting && self.is_casting_playing(),
+            local_active,
+            filling,
+            mini_open: self.mini.borrow().is_some(),
+            playing_now: self.is_playing_now(),
+            settings_visible: ui.get_settings_open() && super::window::is_shown(&ui),
+        });
         let idle = if busy { 0 } else { self.tick_idle.get() + 1 };
         self.tick_idle.set(idle);
         if idle >= IDLE_TICKS {
@@ -1262,7 +1499,6 @@ mod tests {
             track_id: track_id.into(),
             radio: None,
             cover: false,
-            rating: false,
             replays: false,
             motion: false,
             lyrics: false,
@@ -1279,38 +1515,116 @@ mod tests {
         };
         let initial = DeferredStart {
             radio: Some(radio.clone()),
-            rating: true,
             replays: true,
             motion: true,
             lyrics: true,
             sponsor: true,
             ..empty(1, "song-a")
         };
-        // Free-path retry on the same song carries deferred radio and unfinished flags.
+        // free-path retry on the same song carries deferred radio and unfinished flags
         let retry = DeferredStart {
             cover: true,
             ..empty(2, "song-a")
         };
-        let carried = DeferredStart::carry_or_replace(Some(initial), retry).unwrap();
+        let carried = DeferredStart::carry_or_replace(Some(initial), retry, false).unwrap();
         assert_eq!(carried.generation, 2);
         assert_eq!(carried.radio, Some(radio));
-        assert!(carried.cover && carried.rating && carried.replays && carried.motion);
+        assert!(carried.cover && carried.replays && carried.motion);
         assert!(carried.lyrics && carried.sponsor);
 
-        // Switching to a different track does not carry the previous track's flags.
+        // switching to a different track drops the previous track's flags
         let next = DeferredStart {
             lyrics: true,
             ..empty(3, "song-b")
         };
-        let replaced = DeferredStart::carry_or_replace(Some(carried), next).unwrap();
+        let replaced = DeferredStart::carry_or_replace(Some(carried), next, false).unwrap();
         assert_eq!(replaced.track_id, "song-b");
         assert_eq!(replaced.radio, None);
-        assert!(replaced.lyrics && !replaced.rating && !replaced.motion);
+        assert!(replaced.lyrics && !replaced.motion);
 
-        // An empty entry collapses to None so no fallback timer is armed.
+        // an empty entry collapses to None when no rating is owed
         assert_eq!(
-            DeferredStart::carry_or_replace(None, empty(4, "song-c")),
+            DeferredStart::carry_or_replace(None, empty(4, "song-c"), false),
             None
+        );
+    }
+
+    #[test]
+    fn deferred_start_stays_armed_after_stop_when_rating_is_owed() {
+        // stop() clears deferred_start while state.owed_rating stays set across start_current()
+        let restarted = empty(5, "song-a");
+        assert_eq!(
+            DeferredStart::carry_or_replace(None, restarted.clone(), true),
+            Some(restarted)
+        );
+    }
+
+    #[test]
+    fn audio_source_classification_follows_priority_and_memory_replay() {
+        let file = Path::new("track.flac");
+        // local file beats download and audio cache ownership
+        assert_eq!(
+            classify_audio_source(Some(file), false, false, |_| true, |_| true, |_| true),
+            AudioSource::YourFile
+        );
+        // download beats audio cache when not a local folder file
+        assert_eq!(
+            classify_audio_source(Some(file), false, false, |_| false, |_| true, |_| true),
+            AudioSource::Download
+        );
+        // audio cache owns kept copies played from disk
+        assert_eq!(
+            classify_audio_source(Some(file), false, false, |_| false, |_| false, |_| true),
+            AudioSource::CachedCopy
+        );
+        // any other local path falls back to the user's own file
+        assert_eq!(
+            classify_audio_source(Some(file), false, false, |_| false, |_| false, |_| false),
+            AudioSource::YourFile
+        );
+        // streaming handoff or in-memory replay both report as cached copy
+        assert_eq!(
+            classify_audio_source(None, true, false, |_| false, |_| false, |_| false),
+            AudioSource::CachedCopy
+        );
+        assert_eq!(
+            classify_audio_source(None, false, true, |_| false, |_| false, |_| false),
+            AudioSource::CachedCopy
+        );
+        assert_eq!(
+            classify_audio_source(None, false, false, |_| false, |_| false, |_| false),
+            AudioSource::Streaming
+        );
+    }
+
+    #[test]
+    fn serving_client_honours_refresh_override_including_explicit_none() {
+        let both = ResolvedStream {
+            client: Some("VISIONOS"),
+            web_client: Some("WEB_REMIX"),
+            ..Default::default()
+        };
+        assert_eq!(resolve_serving_client(&both, None), Some("VISIONOS"));
+        assert_eq!(
+            resolve_serving_client(&both, Some(Some("IOS_PRODUCER"))),
+            Some("IOS_PRODUCER")
+        );
+        // an explicit Some(None) from a refresh must not fall back to the initial stream's client
+        assert_eq!(resolve_serving_client(&both, Some(None)), None);
+
+        let web_only = ResolvedStream {
+            client: None,
+            web_client: Some("WEB_REMIX"),
+            ..Default::default()
+        };
+        assert_eq!(resolve_serving_client(&web_only, None), Some("WEB_REMIX"));
+        assert_eq!(resolve_serving_client(&web_only, Some(None)), None);
+
+        let unknown = ResolvedStream::default();
+        assert_eq!(resolve_serving_client(&unknown, None), None);
+        assert_eq!(
+            resolve_serving_client(&unknown, Some(Some("VISIONOS"))),
+            Some("VISIONOS")
         );
     }
 
@@ -1370,5 +1684,51 @@ mod tests {
         let key = swap_prefetch_key("vid1", "song1");
         assert_ne!(key, "song1");
         assert_eq!(parse_prefetch_key(&key), (Some("vid1"), "song1"));
+    }
+
+    #[test]
+    fn tick_busy_stops_when_cast_buffering_or_mini_is_paused() {
+        // casting stays busy while the receiver plays or Settings is visible
+        assert!(tick_busy(TickBusy {
+            casting: true,
+            cast_playing: true,
+            playing_now: true,
+            ..Default::default()
+        }));
+        assert!(!tick_busy(TickBusy {
+            casting: true,
+            local_active: true,
+            mini_open: true,
+            ..Default::default()
+        }));
+        assert!(tick_busy(TickBusy {
+            casting: true,
+            settings_visible: true,
+            ..Default::default()
+        }));
+        // local playback stays busy while active, filling or watching Settings
+        assert!(tick_busy(TickBusy {
+            local_active: true,
+            playing_now: true,
+            ..Default::default()
+        }));
+        assert!(tick_busy(TickBusy {
+            filling: true,
+            ..Default::default()
+        }));
+        assert!(!tick_busy(TickBusy {
+            mini_open: true,
+            ..Default::default()
+        }));
+        assert!(tick_busy(TickBusy {
+            mini_open: true,
+            playing_now: true,
+            ..Default::default()
+        }));
+        assert!(tick_busy(TickBusy {
+            settings_visible: true,
+            ..Default::default()
+        }));
+        assert!(!tick_busy(TickBusy::default()));
     }
 }

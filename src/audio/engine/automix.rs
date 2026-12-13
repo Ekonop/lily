@@ -835,25 +835,20 @@ impl Meter {
         if mono.is_empty() {
             return;
         }
-        self.accumulate(mono.len(), |i| mono[i]);
-    }
-
-    #[inline(always)]
-    fn accumulate(&mut self, count: usize, mut sample: impl FnMut(usize) -> f32) {
         let (mut bands, mut sums, mut in_hop) = (self.bands, self.sums, self.in_hop);
         let (hop, inv_hop) = (self.hop, self.inv_hop);
-        let mut done = 0;
-        while done < count {
-            let run = (count - done).min(hop - in_hop);
-            for frame in done..done + run {
-                let x = sample(frame);
+        let mut rest = mono;
+        while !rest.is_empty() {
+            let run = rest.len().min(hop - in_hop);
+            let (chunk, tail) = rest.split_at(run);
+            rest = tail;
+            for &x in chunk {
                 let filtered = bands.step([x, x]);
                 let highs = x - filtered[1];
                 sums.0 += x * x;
                 sums.1 += filtered[0] * filtered[0];
                 sums.2 += highs * highs;
             }
-            done += run;
             in_hop += run;
             if in_hop == hop {
                 bands.flush();
@@ -870,7 +865,7 @@ impl Meter {
         self.bands = bands;
         self.sums = sums;
         self.in_hop = in_hop;
-        self.frames += count;
+        self.frames += mono.len();
     }
 
     /// Finishes analysis over `frames`, snapping `seed` onto attacks or detecting onsets alone.
@@ -5146,5 +5141,30 @@ pub(super) mod tests {
         let fresh = merged.fresh(true).unwrap();
         assert_eq!(fresh.tail, older.tail);
         assert_eq!(fresh.intro, older.intro);
+    }
+
+    #[test]
+    fn meter_add_mono_matches_across_arbitrary_chunk_splits() {
+        let mut rng = white(0x5eed);
+        let samples: Vec<f32> = (0..1_000).map(|_| rng()).collect();
+
+        let mut whole = Meter::new(RATE, samples.len(), 1.0);
+        whole.add_mono(&[]);
+        whole.add_mono(&samples);
+
+        let mut chunked = Meter::new(RATE, samples.len(), 1.0);
+        let mut at = 0;
+        for step in [0, 1, 7, 119, 120, 121, 333, 500] {
+            let end = (at + step).min(samples.len());
+            chunked.add_mono(&samples[at..end]);
+            at = end;
+        }
+        chunked.add_mono(&samples[at..]);
+
+        assert_eq!(chunked.frames, whole.frames);
+        assert_eq!(chunked.in_hop, whole.in_hop);
+        assert_eq!(chunked.all, whole.all);
+        assert_eq!(chunked.low, whole.low);
+        assert_eq!(chunked.high, whole.high);
     }
 }

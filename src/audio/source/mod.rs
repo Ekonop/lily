@@ -18,6 +18,7 @@ use std::{
 };
 
 use blocks::State;
+pub use download::FetchFileError;
 use symphonia::core::io::MediaSource;
 
 use super::Keep;
@@ -31,9 +32,6 @@ const START_THRESHOLD: u64 = 256 * 1024;
 const PLAY_CUSHION: u64 = 1_536 * 1024;
 const PAUSE_CUSHION: u64 = 256 * 1024;
 const UPCOMING_LIMIT: u64 = CHUNK;
-/// Long files sought past `SKIP_PREFIX_AFTER` skip backfilling the start.
-const SKIP_PREFIX_OVER: u64 = 12 * CHUNK;
-const SKIP_PREFIX_AFTER: u64 = 2 * CHUNK;
 // Non-kept streams over 4 MiB use a sliding window; kept streams allow up to 64 MiB before handoff.
 const WINDOW_FROM: u64 = 4 * CHUNK;
 const KEPT_WINDOW_FROM: u64 = 64 * CHUNK;
@@ -76,16 +74,8 @@ impl DerefMut for DownloadState {
 }
 
 impl DownloadState {
-    pub(super) fn wraps_before(&self) -> bool {
-        !self.inner.window
-            && (self.pacing.eager
-                || !(self.pacing.paced
-                    && self.inner.total > SKIP_PREFIX_OVER
-                    && self.inner.pos > SKIP_PREFIX_AFTER))
-    }
-
     pub(super) fn next_range(&self) -> Option<u64> {
-        self.inner.next_range(self.wraps_before())
+        self.inner.next_range()
     }
 
     pub(super) fn allowed_end(&self) -> u64 {
@@ -365,13 +355,13 @@ impl Download {
         download
     }
 
-    // Streams the whole download straight into `file` through a 64 KiB buffer.
+    /// Streams the whole download straight into `file` through a 64 KiB buffer.
     pub fn fetch_to(
         source: Source,
         refresh: Refresh,
         file: &mut File,
         cancel: Arc<crate::streams::sabr::Cancel>,
-    ) -> Result<(), String> {
+    ) -> Result<(), FetchFileError> {
         download::fetch_to(source, refresh, file, cancel)
     }
 
@@ -411,6 +401,11 @@ impl Download {
     /// than on a refusal or a bad file.
     pub fn dropped(&self) -> bool {
         self.lock().dropped
+    }
+
+    /// The stream's length, or 0 while unknown.
+    pub(super) fn total(&self) -> u64 {
+        self.lock().total
     }
 
     pub fn reader(self: &Arc<Self>) -> StreamReader {
@@ -703,26 +698,6 @@ mod tests {
     }
 
     #[test]
-    fn long_file_over_12m_sought_past_2m_skips_prefix_backfill_and_never_caches_partial() {
-        let mut state = paced_state(16 * MB, false, None);
-        state.pos = 3 * MB;
-        assert!(!state.wraps_before());
-        for block in 3..16 {
-            fill(&mut state, block);
-        }
-        assert_eq!(state.next_range(), None, "skips prefix backfill");
-        assert!(state.run_end(0) < state.total, "never treated as whole");
-
-        // Seeking back into the first 2 MiB fetches from pos and re-enables prefix wrap.
-        state.pos = MB;
-        assert!(state.wraps_before());
-        assert_eq!(state.next_range(), Some(MB));
-        fill(&mut state, 1);
-        fill(&mut state, 2);
-        assert_eq!(state.next_range(), Some(0));
-    }
-
-    #[test]
     fn long_kept_stream_runs_ahead_once_playing_and_backfills_its_prefix() {
         let mut state = paced_state(16 * MB, false, Some(UPCOMING_LIMIT));
         state.pacing.eager = true;
@@ -751,10 +726,6 @@ mod tests {
             state.allowed_end(),
             3 * MB + PAUSE_CUSHION,
             "a pause still holds it"
-        );
-        assert!(
-            state.wraps_before(),
-            "the prefix comes too, so it goes whole"
         );
         for block in 3..16 {
             fill(&mut state, block);
@@ -872,5 +843,18 @@ mod tests {
         assert!(!download.lock().abandoned);
         drop(second);
         assert!(download.lock().abandoned);
+    }
+
+    #[test]
+    fn open_file_reports_its_total() {
+        let path = std::env::temp_dir().join(format!("lily-open-total-{}.bin", std::process::id()));
+        let data = [42u8; 1_234];
+        std::fs::write(&path, data).unwrap();
+        let download = Download::open(path.clone());
+        let mut buf = [0u8; 4];
+        assert_eq!(download.reader().read(&mut buf).unwrap(), 4);
+        assert_eq!(download.total(), data.len() as u64);
+        drop(download);
+        let _ = std::fs::remove_file(&path);
     }
 }

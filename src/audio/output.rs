@@ -11,7 +11,7 @@ use super::{Shared, engine::Stretch, eq::Equaliser, limiter::Limiter, reverb, st
 /// How long a pause fades out and a resume fades back in.
 pub(super) const PAUSE_FADE: Duration = Duration::from_millis(200);
 /// The sleep timer's fade, before it pauses.
-const SLEEP_FADE_SECS: f32 = 60.0;
+pub const SLEEP_FADE: Duration = Duration::from_secs(30);
 
 /// State shared with the device callback.
 #[derive(Default)]
@@ -43,7 +43,7 @@ pub(super) struct Output {
     /// volume change, seek or fresh start never steps and clicks.
     pub(super) gain: f32,
     /// 0 to 1, easing out over `PAUSE_FADE` on a pause and back in on play,
-    /// and down over the sleep timer's last minute.
+    /// and down over `SLEEP_FADE` before the sleep timer pauses.
     pub(super) fade: f32,
     /// When the sleep timer pauses, for the fade before it.
     pub(super) sleep_at: Option<Instant>,
@@ -194,7 +194,7 @@ pub(super) fn fill(shared: &Shared, data: &mut [f32], device_rate: u32) {
         _ if paused => 0.0,
         Some(at) => {
             let left = at.saturating_duration_since(Instant::now()).as_secs_f32();
-            (left / SLEEP_FADE_SECS).min(1.0)
+            (left / SLEEP_FADE.as_secs_f32()).min(1.0)
         }
         None => 1.0,
     };
@@ -307,6 +307,8 @@ mod tests {
                 gain: loudness,
                 ..output()
             }),
+            formats: Mutex::new(Default::default()),
+            device_output_rate: AtomicU32::new(0),
             paused: AtomicBool::new(false),
             device_lost: AtomicBool::new(false),
             pause_on_unplug: AtomicBool::new(false),
@@ -412,9 +414,9 @@ mod tests {
     }
 
     #[test]
-    fn the_sleep_timer_fades_over_its_last_minute() {
+    fn the_sleep_timer_fades_over_its_last_thirty_seconds() {
         let shared = shared(1.0);
-        // 250 ms a callback, past the fade's slew each time.
+        // 250 ms a callback, past the fade's slew each time
         let mut data = vec![0.0; 24_000];
         let mut play = |at: Option<Instant>| {
             let mut out = shared.output.lock().unwrap();
@@ -424,10 +426,19 @@ mod tests {
             fill(&shared, &mut data, 48_000);
             data[23_999]
         };
-        let soon = Instant::now() + Duration::from_secs(30);
-        let later = Instant::now() + Duration::from_secs(300);
-        assert!((play(Some(soon)) - 0.25).abs() < 0.01, "half way down");
-        assert_eq!(play(Some(later)), 1.0, "not yet");
+        assert!(
+            (play(Some(Instant::now() + Duration::from_secs(15))) - 0.25).abs() < 0.01,
+            "half way down"
+        );
+        assert!(
+            (play(Some(Instant::now() + SLEEP_FADE)) - 1.0).abs() < 0.01,
+            "at the start of the fade"
+        );
+        assert_eq!(
+            play(Some(Instant::now() + Duration::from_secs(300))),
+            1.0,
+            "not yet"
+        );
         assert_eq!(play(Some(Instant::now())), 0.0, "due");
         assert_eq!(play(None), 1.0);
         assert_eq!(f32::from_bits(shared.volume.load(Ordering::Relaxed)), 1.0);

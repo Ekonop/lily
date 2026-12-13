@@ -36,11 +36,12 @@ pub(crate) use engine::has_avx2_fma;
 pub(crate) use engine::hsum_f32x8_avx2;
 pub use engine::{AutomixAnalyses, BeatTracking, Seed, automix_seed};
 use output::Output;
+pub use output::SLEEP_FADE;
 pub use reverb::Reverb;
 use source::Download;
 #[cfg(test)]
 pub(crate) use source::InUse;
-pub use source::{Refresh, Source, in_use};
+pub use source::{FetchFileError, Refresh, Source, in_use};
 pub use stereo::Crossfeed;
 
 pub const MIN_SPEED: f32 = 0.5;
@@ -149,7 +150,21 @@ pub struct Keep {
 /// Writes the whole stream to a file, a block at a time.
 pub type WriteOut<'a> = &'a mut dyn FnMut(&mut File) -> io::Result<()>;
 
+/// What the engine really plays for an item, shown in stats for nerds.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PlayingFormat {
+    pub sample_rate: u32,
+    pub channels: usize,
+    pub bit_depth: Option<u32>,
+    pub file_size: u64,
+    pub from_copy: bool,
+    pub gain: Option<f32>,
+    pub output_rate: Option<u32>,
+}
+
 pub struct Opening {
+    pub item_id: u64,
+    pub from_copy: bool,
     pub mime: String,
     /// Integrated loudness YouTube measured, used to even out volume.
     pub loudness_db: Option<f32>,
@@ -185,14 +200,14 @@ pub fn output_devices() -> (Vec<(String, String)>, Option<String>) {
     (devices, default)
 }
 
-// Streams the whole download directly into `file` on this thread, which may block;
-// fails once `cancel` fires.
+/// Streams the whole download straight into `file` on this thread, which may block;
+/// fails once `cancel` fires.
 pub fn fetch_to(
     source: Source,
     refresh: Refresh,
     file: &mut File,
     cancel: Arc<crate::streams::sabr::Cancel>,
-) -> Result<(), String> {
+) -> Result<(), FetchFileError> {
     Download::fetch_to(source, refresh, file, cancel)
 }
 
@@ -318,8 +333,50 @@ impl Normalise {
     }
 }
 
+#[derive(Clone, Copy)]
+struct TrackFormat {
+    item_id: u64,
+    sample_rate: u32,
+    channels: usize,
+    bit_depth: Option<u32>,
+    file_size: u64,
+    from_copy: bool,
+    loudness_gain: f32,
+}
+
+impl TrackFormat {
+    fn from_decoded(
+        item_id: u64,
+        decoder: &decode::Decoder,
+        download: &Download,
+        from_copy: bool,
+        loudness_gain: f32,
+    ) -> Self {
+        Self {
+            item_id,
+            sample_rate: decoder.rate,
+            channels: decoder.channels,
+            bit_depth: decoder.bit_depth,
+            file_size: download.total(),
+            from_copy,
+            loudness_gain,
+        }
+    }
+}
+
+#[derive(Default)]
+struct FormatSlots {
+    heard: Option<TrackFormat>,
+    producing: Option<TrackFormat>,
+    next: Option<TrackFormat>,
+}
+
 struct Shared {
     output: Mutex<Output>,
+    /// The tracks' formats, apart from `output` so the UI never contends with the callback.
+    formats: Mutex<FormatSlots>,
+    /// The device's shared-mode mix rate, or 0 while no stream is open.
+    device_output_rate: AtomicU32,
     paused: AtomicBool,
     /// Set by the device's error callback once its stream needs reopening.
     device_lost: AtomicBool,
@@ -351,6 +408,8 @@ impl Default for Shared {
                 fade: 1.0,
                 ..Default::default()
             }),
+            formats: Mutex::new(FormatSlots::default()),
+            device_output_rate: AtomicU32::new(0),
             paused: AtomicBool::new(false),
             device_lost: AtomicBool::new(false),
             pause_on_unplug: AtomicBool::new(true),
@@ -485,16 +544,17 @@ impl Player {
 
     /// Starts the spec's download, or takes the current one should it hold
     /// all of the same stream, so a replay neither asks nor downloads again.
-    fn start(&self, spec: StreamSpec, upcoming: bool) -> (Arc<Download>, Opening) {
+    fn start(&self, mut spec: StreamSpec, upcoming: bool) -> (Arc<Download>, Opening) {
         let paused = self.is_paused();
         let download = match spec.input {
-            Input::Stream(source, refresh, keep) => self.held(&source.url).unwrap_or_else(|| {
-                if upcoming {
-                    Download::start_upcoming(source, refresh, keep, paused)
-                } else {
-                    Download::start(source, refresh, keep, paused)
+            Input::Stream(source, refresh, keep) => match self.held(&source.url) {
+                Some(download) => {
+                    spec.opening.from_copy = true;
+                    download
                 }
-            }),
+                None if upcoming => Download::start_upcoming(source, refresh, keep, paused),
+                None => Download::start(source, refresh, keep, paused),
+            },
             Input::File(path) => Download::open(path),
         };
         (download, spec.opening)
@@ -581,7 +641,7 @@ impl Player {
         self.shared.output.lock().unwrap().eq.set(gains);
     }
 
-    /// Fades the sound out over the minute before `at`, the sleep timer's
+    /// Fades the sound out over `SLEEP_FADE` before `at`, the sleep timer's
     /// pause, or back in should it be off or moved on.
     pub fn set_sleep_fade(&self, at: Option<Instant>) {
         self.shared.output.lock().unwrap().sleep_at = at;
@@ -689,6 +749,42 @@ impl Player {
             .as_ref()
             .map_or(0.0, |d| d.progress())
     }
+
+    /// Read from the engine's snapshot, never the output lock the device callback holds.
+    pub fn playing_format(&self, item_id: u64) -> Option<PlayingFormat> {
+        if item_id == 0 {
+            return None;
+        }
+        let slot = {
+            let slots = self
+                .shared
+                .formats
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            [slots.heard, slots.producing, slots.next]
+                .into_iter()
+                .flatten()
+                .find(|slot| slot.item_id == item_id)?
+        };
+        let norm = Normalise::from_index(self.shared.normalise.load(Ordering::Relaxed).into());
+        let gain = match norm {
+            Normalise::Off => None,
+            Normalise::Quiet | Normalise::Normal => Some(norm.apply(slot.loudness_gain)),
+        };
+        let output_rate = match self.shared.device_output_rate.load(Ordering::Relaxed) {
+            0 => None,
+            rate => Some(rate),
+        };
+        Some(PlayingFormat {
+            sample_rate: slot.sample_rate,
+            channels: slot.channels,
+            bit_depth: slot.bit_depth,
+            file_size: slot.file_size,
+            from_copy: slot.from_copy,
+            gain,
+            output_rate,
+        })
+    }
 }
 
 #[cfg(test)]
@@ -790,5 +886,112 @@ mod tests {
         assert_eq!(spy.unloads.load(Ordering::Relaxed), 1);
         assert_eq!(spy.retires.load(Ordering::Relaxed), 1);
         assert!(player.set_beat_tracker(None).is_none());
+    }
+
+    #[test]
+    fn playing_format_handles_slots_normalisation_and_output_rate() {
+        let (tx, _rx) = mpsc::channel();
+        let shared = Arc::new(Shared::default());
+        let player = Player {
+            tx: Arc::new(tx),
+            shared: Arc::clone(&shared),
+        };
+        assert_eq!(player.playing_format(0), None);
+        assert_eq!(player.playing_format(1), None);
+
+        let heard = TrackFormat {
+            item_id: 10,
+            sample_rate: 44_100,
+            channels: 2,
+            bit_depth: Some(24),
+            file_size: 4096,
+            from_copy: true,
+            loudness_gain: loudness_gain(Some(6.0)),
+        };
+        let producing = TrackFormat {
+            item_id: 11,
+            sample_rate: 48_000,
+            channels: 2,
+            bit_depth: None,
+            file_size: 8192,
+            from_copy: false,
+            loudness_gain: loudness_gain(Some(-3.0)),
+        };
+        let next = TrackFormat {
+            item_id: 12,
+            sample_rate: 96_000,
+            channels: 1,
+            bit_depth: Some(16),
+            file_size: 2048,
+            from_copy: false,
+            loudness_gain: 1.0,
+        };
+        {
+            let mut slots = shared.formats.lock().unwrap();
+            slots.heard = Some(heard);
+            slots.producing = Some(producing);
+            slots.next = Some(next);
+        }
+
+        assert_eq!(player.playing_format(0), None);
+        assert_eq!(player.playing_format(99), None);
+        assert_eq!(
+            player.playing_format(10),
+            Some(PlayingFormat {
+                sample_rate: 44_100,
+                channels: 2,
+                bit_depth: Some(24),
+                file_size: 4096,
+                from_copy: true,
+                gain: Some(Normalise::Normal.apply(heard.loudness_gain)),
+                output_rate: None,
+            })
+        );
+
+        shared.device_output_rate.store(48_000, Ordering::Relaxed);
+        player.set_normalise(Normalise::Quiet);
+        assert_eq!(
+            player.playing_format(11),
+            Some(PlayingFormat {
+                sample_rate: 48_000,
+                channels: 2,
+                bit_depth: None,
+                file_size: 8192,
+                from_copy: false,
+                gain: Some(Normalise::Quiet.apply(producing.loudness_gain)),
+                output_rate: Some(48_000),
+            })
+        );
+
+        player.set_normalise(Normalise::Off);
+        assert_eq!(
+            player.playing_format(12),
+            Some(PlayingFormat {
+                sample_rate: 96_000,
+                channels: 1,
+                bit_depth: Some(16),
+                file_size: 2048,
+                from_copy: false,
+                gain: None,
+                output_rate: Some(48_000),
+            })
+        );
+
+        // heard takes priority over producing when both hold the same item id
+        {
+            let mut slots = shared.formats.lock().unwrap();
+            slots.producing = Some(TrackFormat {
+                item_id: 10,
+                sample_rate: 48_000,
+                ..producing
+            });
+        }
+        assert_eq!(player.playing_format(10).unwrap().sample_rate, 44_100);
+
+        {
+            let mut slots = shared.formats.lock().unwrap();
+            *slots = FormatSlots::default();
+        }
+        assert_eq!(player.playing_format(10), None);
     }
 }

@@ -27,6 +27,45 @@ const MAX_RETRY_DELAY: Duration = Duration::from_secs(5);
 /// Fresh URLs asked for in a row without a whole range arriving: each plain
 /// client plus the token path.
 const MAX_REFRESHES: u32 = crate::streams::CLIENT_COUNT as u32 + 1;
+// slice duration for cancel-aware sleeps on file-backed downloads
+const CANCEL_POLL: Duration = Duration::from_millis(50);
+// quick retries for transient drops on file downloads before pausing offline
+const FILE_CONNECTION_RETRIES: u32 = 2;
+
+// typed failures returned by file-backed downloads so callers can classify them
+#[derive(Debug)]
+pub enum FetchFileError {
+    Io(io::Error),
+    Cancelled,
+    Offline(String),
+    Refused(String),
+    NoAudio(String),
+    Damaged(String),
+    Other(String),
+}
+
+impl std::fmt::Display for FetchFileError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Io(e) => write!(f, "couldn't save it: {e}"),
+            Self::Cancelled => f.write_str("download cancelled"),
+            Self::Offline(msg)
+            | Self::Refused(msg)
+            | Self::NoAudio(msg)
+            | Self::Damaged(msg)
+            | Self::Other(msg) => f.write_str(msg),
+        }
+    }
+}
+
+impl std::error::Error for FetchFileError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io(e) => Some(e),
+            _ => None,
+        }
+    }
+}
 
 enum Sink<'a> {
     Memory(&'a Download),
@@ -258,7 +297,9 @@ impl<'a> Sink<'a> {
             Sink::Memory(dl) => {
                 dl.wait(delay);
             }
-            Sink::File { .. } => thread::sleep(delay),
+            Sink::File { cancel, .. } => {
+                wait_or_cancel(cancel, delay);
+            }
         }
     }
 
@@ -307,19 +348,21 @@ impl<'a> Sink<'a> {
     }
 }
 
-// Streams a whole download sequentially straight into `file` without buffering blocks in RAM.
+// streams a whole download sequentially into file without buffering blocks in RAM
 pub(super) fn fetch_to(
     mut source: Source,
     refresh: Refresh,
     file: &mut File,
     cancel: Arc<crate::streams::sabr::Cancel>,
-) -> Result<(), String> {
-    check_host(&source.url)?;
+) -> Result<(), FetchFileError> {
+    if cancel.is_cancelled() {
+        return Err(FetchFileError::Cancelled);
+    }
+    check_host(&source.url).map_err(FetchFileError::Other)?;
     let head = std::mem::take(&mut source.head);
     let mut at = 0u64;
     if !head.is_empty() && source.size > 0 && head.len() as u64 <= source.size {
-        file.write_all(&head)
-            .map_err(|e| format!("couldn't save it: {e}"))?;
+        file.write_all(&head).map_err(FetchFileError::Io)?;
         at = head.len() as u64;
     }
     let total = source.size;
@@ -332,9 +375,9 @@ pub(super) fn fetch_to(
         cancel,
     };
     let fetched = drive_download(&mut sink, source, refresh, None);
-    // Stopped short, so failed: the caller drops the partial file.
+    // stopped short means cancelled, so the caller drops the partial file
     if sink.is_cancelled() {
-        return Err("download cancelled".into());
+        return Err(FetchFileError::Cancelled);
     }
     fetched
 }
@@ -344,8 +387,8 @@ fn drive_download(
     mut source: Source,
     mut refresh: Refresh,
     mut keep: Option<Keep>,
-) -> Result<(), String> {
-    check_host(&source.url)?;
+) -> Result<(), FetchFileError> {
+    check_host(&source.url).map_err(FetchFileError::Other)?;
     let (mut retries, mut drops, mut refreshes) = (0, 0, 0);
     let mut failing_since = None;
     let mut buf = vec![0; READ_BUF];
@@ -356,7 +399,7 @@ fn drive_download(
         let error = match fetch_into(sink, &source, offset, total, paced, &mut buf) {
             Ok(()) => {
                 if let Some(e) = sink.take_write_err() {
-                    return Err(format!("couldn't save it: {e}"));
+                    return Err(FetchFileError::Io(e));
                 }
                 retries = 0;
                 drops = 0;
@@ -366,7 +409,7 @@ fn drive_download(
             }
             Err(e) => {
                 if let Some(e) = sink.take_write_err() {
-                    return Err(format!("couldn't save it: {e}"));
+                    return Err(FetchFileError::Io(e));
                 }
                 e
             }
@@ -387,11 +430,18 @@ fn drive_download(
                     source = new;
                     continue;
                 }
+                // A refresh lost to the network pauses rather than failing as refused.
+                Err(e) if crate::platform::network::offline() => {
+                    return Err(FetchFileError::Offline(e));
+                }
                 Err(e) => log::warn!("no fresh URL for a refused download: {e}"),
             }
         } else if is_connection(&*error) {
+            let file_sink = sink.memory_download().is_none();
+            let file_offline = file_sink && crate::platform::network::offline();
             let failing = *failing_since.get_or_insert_with(Instant::now);
-            if !arrived
+            if !file_offline
+                && !arrived
                 && source.sabr.is_none()
                 && let Some(url) = second_host(&source.url)
                 && check_host(&url).is_ok()
@@ -400,7 +450,12 @@ fn drive_download(
                 source.url = url;
                 continue;
             }
-            if let Some(delay) = retry_delay(drops, failing.elapsed()) {
+            let delay = if file_sink {
+                file_connection_delay(drops, file_offline)
+            } else {
+                retry_delay(drops, failing.elapsed())
+            };
+            if let Some(delay) = delay {
                 drops += 1;
                 log::debug!("download lost its connection, retrying ({drops}): {error}");
                 sink.wait(delay);
@@ -414,7 +469,7 @@ fn drive_download(
             continue;
         }
         log::warn!("download failed: {error}");
-        return Err(error.to_string());
+        return Err(classify_error(&*error));
     }
 }
 
@@ -490,9 +545,9 @@ fn fetch_into(
     if sink.has_write_err() {
         return Ok(());
     }
-    // An empty answer would be asked again forever.
+    // an empty answer would be asked again forever
     if at == offset {
-        return Err("the server sent no bytes".into());
+        return Err(Box::new(NoBytes));
     }
     sink.finish_unsized(at);
     Ok(())
@@ -530,14 +585,11 @@ fn fetch_sabr_into(
         },
         |delay| match dl_wait {
             Some(dl) => dl.wait(delay),
-            None => {
-                thread::sleep(delay);
-                true
-            }
+            None => wait_or_cancel(&cancel, delay),
         },
     )?;
     if !sink.has_write_err() && wrote == 0 && !stopped_early && !sink.is_cancelled() {
-        return Err("the server sent no bytes".into());
+        return Err(Box::new(NoBytes));
     }
     Ok(())
 }
@@ -546,7 +598,7 @@ impl Download {
     /// With `keep`, the stream is handed to it once whole.
     pub(super) fn run(&self, source: Source, refresh: Refresh, keep: Option<Keep>) {
         if let Err(e) = drive_download(&mut Sink::Memory(self), source, refresh, keep) {
-            self.fail(e);
+            self.fail(e.to_string());
         }
     }
 
@@ -581,7 +633,7 @@ impl Download {
         }
     }
 
-    // Swaps readers onto the newly cached file and drops all in-memory blocks outside the lock.
+    // swap readers onto the cached file and drop RAM blocks outside the lock
     fn handoff_file(&self, path: &Path) {
         let Ok(file) = File::open(path) else {
             return;
@@ -688,6 +740,25 @@ fn retry_delay(retries: u32, failing: Duration) -> Option<Duration> {
     (failing < RIDE_OUT).then(|| (RETRY_DELAY * 2u32.saturating_pow(retries)).min(MAX_RETRY_DELAY))
 }
 
+// sleeps up to delay in short slices so file downloads abort promptly on cancel
+fn wait_or_cancel(cancel: &crate::streams::sabr::Cancel, delay: Duration) -> bool {
+    let deadline = Instant::now() + delay;
+    while !cancel.is_cancelled() {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return !cancel.is_cancelled();
+        }
+        thread::sleep(left.min(CANCEL_POLL));
+    }
+    false
+}
+
+// file downloads bail once offline and cap transient retries to two quick attempts
+fn file_connection_delay(drops: u32, offline: bool) -> Option<Duration> {
+    (!offline && drops < FILE_CONNECTION_RETRIES)
+        .then(|| (RETRY_DELAY * 2u32.saturating_pow(drops)).min(MAX_RETRY_DELAY))
+}
+
 fn check_host(url: &str) -> Result<(), String> {
     if crate::http::allowed(url) {
         return Ok(());
@@ -720,6 +791,18 @@ impl std::fmt::Display for WholeFile {
 
 impl std::error::Error for WholeFile {}
 
+// server sent an empty body or zero media bytes for a range
+#[derive(Debug)]
+struct NoBytes;
+
+impl std::fmt::Display for NoBytes {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the server sent no bytes")
+    }
+}
+
+impl std::error::Error for NoBytes {}
+
 /// Whether googlevideo refused the URL itself rather than one request.
 fn is_refused(error: &(dyn std::error::Error + 'static)) -> bool {
     error
@@ -734,6 +817,39 @@ fn is_refused(error: &(dyn std::error::Error + 'static)) -> bool {
 /// Whether another try on the same URL could succeed.
 fn is_retryable(error: &(dyn std::error::Error + 'static)) -> bool {
     !is_refused(error) && !error.is::<WholeFile>()
+}
+
+// whether the server answered with no usable audio bytes
+fn is_no_audio(error: &(dyn std::error::Error + 'static)) -> bool {
+    error.is::<NoBytes>()
+        || error
+            .downcast_ref::<SabrError>()
+            .is_some_and(|e| matches!(e, SabrError::Stalled))
+}
+
+fn classify_error(error: &(dyn std::error::Error + 'static)) -> FetchFileError {
+    if error
+        .downcast_ref::<SabrError>()
+        .is_some_and(|e| matches!(e, SabrError::Cancelled))
+    {
+        return FetchFileError::Cancelled;
+    }
+    let message = error.to_string();
+    if is_refused(error) {
+        FetchFileError::Refused(message)
+    } else if is_connection(error) {
+        FetchFileError::Offline(message)
+    } else if is_no_audio(error) {
+        FetchFileError::NoAudio(message)
+    } else if error.is::<WholeFile>()
+        || error
+            .downcast_ref::<SabrError>()
+            .is_some_and(|e| matches!(e, SabrError::Malformed))
+    {
+        FetchFileError::Damaged(message)
+    } else {
+        FetchFileError::Other(message)
+    }
 }
 
 /// A fresh URL for the file `old` serves. It must be the same encode, as
@@ -1278,14 +1394,26 @@ mod tests {
                 ..Pacing::default()
             },
         };
-        for block in 3..16 {
+        for block in (3..16).filter(|&b| b != 5) {
             fill(&mut state, block);
         }
         state.put(0, &vec![0u8; 64 * 1024]);
-        // While still in block 0, prefix fetch `0..MB` continues normally.
         assert!(!should_abandon_range(&state, 0, MB, 64 * 1024, 16 * MB));
-        // Seeking into held tail past 2 MiB makes `next_range` None and aborts the prefix range.
+
+        // seeking to an unheld block outside `0..MB` aborts the in-flight prefix range
+        state.pos = 5 * MB;
+        assert_eq!(state.next_range(), Some(5 * MB));
+        assert!(should_abandon_range(&state, 0, MB, 64 * 1024, 16 * MB));
+
+        // once the tail is completely held, a non-windowed seek wraps back and keeps the prefix range
+        fill(&mut state, 5);
         state.pos = 3 * MB;
+        assert_eq!(state.next_range(), Some(64 * 1024));
+        assert!(!should_abandon_range(&state, 0, MB, 64 * 1024, 16 * MB));
+
+        // a windowed stream won't wrap behind `pos`, so seeking past held blocks aborts the prefix range
+        state.window = true;
+        assert_eq!(state.next_range(), None);
         assert!(should_abandon_range(&state, 0, MB, 64 * 1024, 16 * MB));
     }
 
@@ -1307,11 +1435,32 @@ mod tests {
             Some(keep),
         );
         assert!(download.file.get().is_some(), "switched to file-backed");
+        assert_eq!(download.total(), bytes.len() as u64);
         assert!(download.lock().blocks.is_empty(), "RAM blocks freed");
         let mut read_back = Vec::new();
         download.reader().read_to_end(&mut read_back).unwrap();
         assert_eq!(read_back, bytes);
         drop(download);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn handoff_file_ignores_missing_or_mismatched_files() {
+        let dir = scratch("handoff-invalid");
+        let download = Download::sized(100);
+        download.handoff_file(&dir.join("missing.audio"));
+        assert!(download.file.get().is_none());
+
+        let short = dir.join("short.audio");
+        std::fs::write(&short, [1u8; 50]).unwrap();
+        download.handoff_file(&short);
+        assert!(download.file.get().is_none());
+
+        let full = dir.join("full.audio");
+        std::fs::write(&full, [2u8; 100]).unwrap();
+        download.cancel();
+        download.handoff_file(&full);
+        assert!(download.file.get().is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1340,6 +1489,220 @@ mod tests {
         );
         fetch(Arc::default()).unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fetch_to_preserves_cancelled_and_io_write_errors() {
+        let dir = scratch("fetch-to-err");
+        let path = dir.join("out.audio");
+        std::fs::write(&path, []).unwrap();
+
+        let cancel = Arc::new(crate::streams::sabr::Cancel::default());
+        cancel.cancel();
+        let mut writable = File::create(&path).unwrap();
+        let head_src = Source {
+            head: vec![1; 64],
+            ..source(URL, 64)
+        };
+        assert!(matches!(
+            fetch_to(head_src, refresh_to(URL, 64), &mut writable, cancel),
+            Err(FetchFileError::Cancelled)
+        ));
+        drop(writable);
+
+        // read-only handle forces an OS write error on the head write path
+        let mut readonly = File::open(&path).unwrap();
+        let head_src = Source {
+            head: vec![2; 64],
+            ..source(URL, 64)
+        };
+        assert!(matches!(
+            fetch_to(head_src, refresh_to(URL, 64), &mut readonly, Arc::default()),
+            Err(FetchFileError::Io(ref e)) if e.kind() == io::ErrorKind::PermissionDenied
+        ));
+
+        // same read-only handle forces a Sink::File write error during streaming
+        let mut hdr = Vec::new();
+        crate::proto::push_varint_field(&mut hdr, 1, 1);
+        crate::proto::push_varint_field(&mut hdr, 3, 251);
+        crate::proto::push_varint_field(&mut hdr, 6, 0);
+        crate::proto::push_varint_field(&mut hdr, 8, 1);
+        crate::proto::push_varint_field(&mut hdr, 14, 4);
+        let mut wire = Vec::new();
+        wire.push(20);
+        wire.push(hdr.len() as u8);
+        wire.extend_from_slice(&hdr);
+        wire.push(21);
+        wire.push(5);
+        wire.push(1);
+        wire.extend_from_slice(b"INIT");
+        let sabr = Arc::new(crate::streams::sabr::SabrSession::with_transport(
+            "https://rr1.googlevideo.com/videoplayback".into(),
+            251,
+            4,
+            "ua".into(),
+            crate::streams::sabr::SabrDetails {
+                video_id: "dQw4w9WgXcQ".into(),
+                last_modified: 1,
+                xtags: None,
+                config: vec![1],
+                duration_ms: 1_000,
+            },
+            Box::new(move |_, _, _| Ok((200, Box::new(io::Cursor::new(wire.clone()))))),
+            crate::streams::sabr::TokenHooks {
+                token: Box::new(|_, _| Some("AQID".into())),
+                discard: Box::new(|| {}),
+            },
+            Box::new(|_| Err(SabrError::Refused)),
+        ));
+        let stream_src = Source {
+            sabr: Some(sabr),
+            ..source("https://rr1.googlevideo.com/videoplayback", 4)
+        };
+        assert!(matches!(
+            fetch_to(stream_src, refresh_to(URL, 4), &mut readonly, Arc::default()),
+            Err(FetchFileError::Io(ref e)) if e.kind() == io::ErrorKind::PermissionDenied
+        ));
+        drop(readonly);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn classifies_stream_errors_into_fetch_file_errors() {
+        let answer = |status: u16| {
+            let response = http::Response::builder().status(status).body("").unwrap();
+            reqwest::Response::from(response)
+                .error_for_status()
+                .map_err(reqwest::Error::without_url)
+                .unwrap_err()
+        };
+        assert!(matches!(
+            classify_error(&answer(403)),
+            FetchFileError::Refused(_)
+        ));
+        assert!(matches!(
+            classify_error(&SabrError::Refused),
+            FetchFileError::Refused(_)
+        ));
+        assert!(matches!(
+            classify_error(&SabrError::Status(403)),
+            FetchFileError::Refused(_)
+        ));
+        assert!(matches!(
+            classify_error(&io::Error::from(io::ErrorKind::ConnectionReset)),
+            FetchFileError::Offline(_)
+        ));
+        assert!(matches!(
+            classify_error(&SabrError::Io(io::Error::from(io::ErrorKind::TimedOut))),
+            FetchFileError::Offline(_)
+        ));
+        assert!(matches!(
+            classify_error(&NoBytes),
+            FetchFileError::NoAudio(_)
+        ));
+        assert!(matches!(
+            classify_error(&SabrError::Stalled),
+            FetchFileError::NoAudio(_)
+        ));
+        assert!(matches!(
+            classify_error(&SabrError::Cancelled),
+            FetchFileError::Cancelled
+        ));
+        assert!(matches!(
+            classify_error(&WholeFile),
+            FetchFileError::Damaged(_)
+        ));
+        assert!(matches!(
+            classify_error(&answer(503)),
+            FetchFileError::Other(_)
+        ));
+        assert!(matches!(
+            classify_error(&SabrError::Malformed),
+            FetchFileError::Damaged(_)
+        ));
+        assert!(is_retryable(&NoBytes));
+        assert!(!is_refused(&NoBytes));
+        assert!(!is_connection(&NoBytes));
+        assert_eq!(FetchFileError::Cancelled.to_string(), "download cancelled");
+        assert!(
+            FetchFileError::Io(io::Error::from(io::ErrorKind::StorageFull))
+                .to_string()
+                .contains("couldn't save it")
+        );
+    }
+
+    #[test]
+    fn file_wait_wakes_on_cancel_and_caps_connection_retries() {
+        let already = crate::streams::sabr::Cancel::default();
+        already.cancel();
+        assert!(!wait_or_cancel(&already, Duration::from_secs(5)));
+
+        let uncancelled = crate::streams::sabr::Cancel::default();
+        assert!(wait_or_cancel(&uncancelled, Duration::from_millis(20)));
+
+        let cancel = Arc::new(crate::streams::sabr::Cancel::default());
+        let trigger = Arc::clone(&cancel);
+        let handle = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(20));
+            trigger.cancel();
+        });
+        let started = Instant::now();
+        assert!(!wait_or_cancel(&cancel, Duration::from_secs(5)));
+        assert!(started.elapsed() < Duration::from_secs(1));
+        handle.join().unwrap();
+
+        assert_eq!(file_connection_delay(0, true), None);
+        assert_eq!(file_connection_delay(0, false), Some(RETRY_DELAY));
+        assert_eq!(file_connection_delay(1, false), Some(RETRY_DELAY * 2));
+        assert_eq!(file_connection_delay(2, false), None);
+    }
+
+    #[test]
+    fn fetch_to_sabr_backoff_exits_early_on_cancel() {
+        let dir = scratch("fetch-to-sabr-cancel");
+        let path = dir.join("out.audio");
+        let mut file = File::create(&path).unwrap();
+        let cancel = Arc::new(crate::streams::sabr::Cancel::default());
+        let trigger = Arc::clone(&cancel);
+        let armed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let sabr = Arc::new(crate::streams::sabr::SabrSession::with_transport(
+            "https://rr1.googlevideo.com/videoplayback".into(),
+            251,
+            4,
+            "ua".into(),
+            crate::streams::sabr::SabrDetails {
+                video_id: "dQw4w9WgXcQ".into(),
+                last_modified: 1,
+                xtags: None,
+                config: vec![1],
+                duration_ms: 1_000,
+            },
+            Box::new(move |_, _, _| {
+                if !armed.swap(true, std::sync::atomic::Ordering::AcqRel) {
+                    let cancel = Arc::clone(&trigger);
+                    thread::spawn(move || {
+                        thread::sleep(Duration::from_millis(20));
+                        cancel.cancel();
+                    });
+                }
+                Ok((503, Box::new(io::Cursor::new(Vec::new()))))
+            }),
+            crate::streams::sabr::TokenHooks {
+                token: Box::new(|_, _| Some("AQID".into())),
+                discard: Box::new(|| {}),
+            },
+            Box::new(|_| Err(SabrError::Refused)),
+        ));
+        let stream_src = Source {
+            sabr: Some(sabr),
+            ..source("https://rr1.googlevideo.com/videoplayback", 4)
+        };
+        let started = Instant::now();
+        let result = fetch_to(stream_src, refresh_to(URL, 4), &mut file, cancel);
+        assert!(matches!(result, Err(FetchFileError::Cancelled)));
+        assert!(started.elapsed() < Duration::from_millis(600));
+        drop(file);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

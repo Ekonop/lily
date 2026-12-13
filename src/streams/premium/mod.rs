@@ -301,6 +301,18 @@ fn choose(
     }
 }
 
+/// Records the client as `web_client`, so plain-client cut-offs never count it.
+fn build_stream(
+    response: &streams::PlayerResponse,
+    format: &streams::Format,
+    url: String,
+    client: &Client,
+) -> ResolvedStream {
+    let mut stream = response.stream(format, url, WEB_USER_AGENT, is_premium_itag(format.itag));
+    stream.web_client = Some(client.name);
+    stream
+}
+
 /// `cookie` is `None` only for dry runs. With `any_format`, a song without a
 /// Premium stream takes the web client's best within `max_kbps`, saving a
 /// second request for a known Premium account, or as the last resort.
@@ -374,12 +386,8 @@ pub async fn resolve(
             requested.as_millis(),
             solve_started.elapsed().as_millis()
         ));
-        let is_premium = PREMIUM_ITAGS.contains(&format.itag);
-        return Ok(Outcome::Stream(Box::new(response.stream(
-            &format,
-            url,
-            WEB_USER_AGENT,
-            is_premium,
+        return Ok(Outcome::Stream(Box::new(build_stream(
+            &response, &format, url, client,
         ))));
     }
     Err(FetchError {
@@ -533,5 +541,30 @@ mod tests {
             player_mask(true, true, "WEB_CREATOR"),
             streams::response::PREMIUM_FORMAT_MASK
         );
+    }
+
+    #[test]
+    fn records_web_client_separately_from_plain_client() {
+        let json = r#"{"playabilityStatus":{"status":"OK"},
+            "streamingData":{"adaptiveFormats":[
+                {"itag":774,"url":"https://a/774","mimeType":"audio/webm; codecs=\"opus\"","bitrate":260000},
+                {"itag":251,"url":"https://a/251","mimeType":"audio/webm; codecs=\"opus\"","bitrate":140000}
+            ]}}"#;
+        let response = streams::parse_response(json).unwrap();
+        let formats = response.audio_formats();
+
+        let premium = build_stream(&response, &formats[0], "https://a/774".into(), &REMIX);
+        assert_eq!(premium.client, None);
+        assert_eq!(premium.web_client, Some("WEB_REMIX"));
+        assert_eq!(premium.serving_client(), Some("WEB_REMIX"));
+        assert!(premium.premium);
+        assert!(!premium.is_lesser());
+
+        let free = build_stream(&response, &formats[1], "https://a/251".into(), &CREATOR);
+        assert_eq!(free.client, None);
+        assert_eq!(free.web_client, Some("WEB_CREATOR"));
+        assert_eq!(free.serving_client(), Some("WEB_CREATOR"));
+        assert!(!free.premium);
+        assert!(!free.is_lesser());
     }
 }

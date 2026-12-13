@@ -268,6 +268,9 @@ pub struct ResolvedStream {
     /// The client it came from, if one.
     #[serde(skip)]
     pub client: Option<&'static str>,
+    /// The web client the Premium path used, kept apart from `client` so cut-offs ignore it.
+    #[serde(skip)]
+    pub web_client: Option<&'static str>,
     /// Its first bytes, once `warm` has them, for its download to start from.
     #[serde(skip)]
     pub head: Arc<OnceLock<Vec<u8>>>,
@@ -296,6 +299,10 @@ impl ResolvedStream {
     pub fn is_lesser(&self) -> bool {
         self.client
             .is_some_and(|name| CLIENTS.iter().any(|c| c.name == name && c.is_lesser))
+    }
+
+    pub fn serving_client(&self) -> Option<&'static str> {
+        self.client.or(self.web_client)
     }
 }
 
@@ -694,6 +701,41 @@ fn player_body(client: &Client, video_id: &str, visitor_data: &str) -> serde_jso
     })
 }
 
+fn plain_player_request(
+    client: &Client,
+    video_id: &str,
+    visitor_data: &str,
+    field_mask: &str,
+) -> reqwest::RequestBuilder {
+    player_post(
+        client.origin,
+        client.user_agent,
+        (client.id, client.version),
+        visitor_data,
+        field_mask,
+    )
+    .body(player_body(client, video_id, visitor_data).to_string())
+}
+
+/// Signed out, so the caption list never depends on the account.
+fn caption_tracks_request(video_id: &str, visitor_data: &str) -> reqwest::RequestBuilder {
+    plain_player_request(
+        &CLIENTS[0],
+        video_id,
+        visitor_data,
+        response::CAPTION_TRACKS_FIELD_MASK,
+    )
+}
+
+/// Fetches only a video's caption tracks, with no retries.
+pub(crate) async fn caption_tracks_json(
+    video_id: &str,
+    visitor_data: &str,
+) -> Result<String, FetchError> {
+    let req = caption_tracks_request(video_id, visitor_data);
+    crate::http::text(req, "caption tracks request failed").await
+}
+
 /// Fetches only YouTube's `-14 LKFS` loudness for `video_id`, skipping formats.
 pub async fn loudness(video_id: &str, visitor_data: &str) -> Result<Option<f32>, FetchError> {
     let client = {
@@ -703,15 +745,13 @@ pub async fn loudness(video_id: &str, visitor_data: &str) -> Result<Option<f32>,
         let (open, _) = split(&order, &cut);
         &CLIENTS[open.first().copied().unwrap_or(0)]
     };
-    let request = player_post(
-        client.origin,
-        client.user_agent,
-        (client.id, client.version),
+    let req = plain_player_request(
+        client,
+        video_id,
         visitor_data,
         response::LOUDNESS_FIELD_MASK,
-    )
-    .body(player_body(client, video_id, visitor_data).to_string());
-    let text = crate::http::text(request, "loudness request failed").await?;
+    );
+    let text = crate::http::text(req, "loudness request failed").await?;
     Ok(response::parse_loudness(&text))
 }
 
@@ -738,15 +778,8 @@ pub(crate) async fn resolve_with(
     max_kbps: Option<u64>,
     itag: Option<u32>,
 ) -> Result<Result<ResolvedStream, FetchError>, FetchError> {
-    let request = player_post(
-        client.origin,
-        client.user_agent,
-        (client.id, client.version),
-        visitor_data,
-        response::PLAIN_FIELD_MASK,
-    )
-    .body(player_body(client, video_id, visitor_data).to_string());
-    let text = crate::http::text(request, "player request failed").await?;
+    let req = plain_player_request(client, video_id, visitor_data, response::PLAIN_FIELD_MASK);
+    let text = crate::http::text(req, "player request failed").await?;
     Ok(
         parse(&text, client.user_agent, max_kbps, itag).map(|stream| ResolvedStream {
             client: Some(client.name),
@@ -779,6 +812,9 @@ fn player_post(
 mod tests {
     use super::head::first_bytes;
     use super::*;
+
+    // standard Chromecast receiver agent used to check plain stream delivery
+    const CAST_RECEIVER_AGENT: &str = "Mozilla/5.0 (X11; Linux aarch64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36 CrKey/1.56.500000";
 
     #[test]
     fn asks_cut_off_clients_last_and_splits_lesser_after_token_path() {
@@ -903,14 +939,14 @@ mod tests {
             ..Default::default()
         };
 
-        // Silent client 0 gets hedged by client 1, and client 0 is demoted.
+        // silent client 0 gets hedged by client 1 and demoted
         let (won, demoted) = rt
             .block_on(first_stream(
                 &[0, 1],
-                Duration::from_millis(30),
+                Duration::from_millis(10),
                 |i| async move {
                     if i == 0 {
-                        tokio::time::sleep(Duration::from_millis(200)).await;
+                        std::future::pending::<()>().await;
                     }
                     Ok(Ok(stream_for(CLIENTS[i].name)))
                 },
@@ -919,26 +955,50 @@ mod tests {
         assert_eq!(won.client, Some("IOS_PRODUCER"));
         assert_eq!(demoted, Some(vec![0]));
 
-        // If client 0 answers after the hedge starts, nobody is demoted.
+        // late first client wins after hedged client 1 fails with a request error
+        let hedged = Arc::new(tokio::sync::Notify::new());
         let (won, demoted) = rt
-            .block_on(first_stream(
-                &[0, 1],
-                Duration::from_millis(20),
-                |i| async move {
-                    let delay = if i == 0 { 40 } else { 150 };
-                    tokio::time::sleep(Duration::from_millis(delay)).await;
+            .block_on(first_stream(&[0, 1], Duration::from_millis(10), |i| {
+                let hedged = Arc::clone(&hedged);
+                async move {
+                    if i == 0 {
+                        hedged.notified().await;
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        Ok(Ok(stream_for(CLIENTS[i].name)))
+                    } else {
+                        hedged.notify_one();
+                        Err(FetchError::from("No connection."))
+                    }
+                }
+            }))
+            .unwrap();
+        assert_eq!(won.client, Some("VISIONOS"));
+        assert_eq!(demoted, Some(vec![1]));
+
+        // if client 0 answers while hedged client 1 is still pending, nobody gets demoted
+        let hedged = Arc::new(tokio::sync::Notify::new());
+        let (won, demoted) = rt
+            .block_on(first_stream(&[0, 1], Duration::from_millis(10), |i| {
+                let hedged = Arc::clone(&hedged);
+                async move {
+                    if i == 0 {
+                        hedged.notified().await;
+                    } else {
+                        hedged.notify_one();
+                        std::future::pending::<()>().await;
+                    }
                     Ok(Ok(stream_for(CLIENTS[i].name)))
-                },
-            ))
+                }
+            }))
             .unwrap();
         assert_eq!(won.client, Some("VISIONOS"));
         assert_eq!(demoted, None);
 
-        // A valid HTTP refusal from client 0 does NOT demote it.
+        // a valid HTTP refusal from client 0 moves straight to client 1 without demoting it
         let (won, demoted) = rt
             .block_on(first_stream(
                 &[0, 1],
-                Duration::from_millis(50),
+                Duration::from_secs(60),
                 |i| async move {
                     if i == 0 {
                         Ok(Err(FetchError::from("age restricted")))
@@ -951,22 +1011,84 @@ mod tests {
         assert_eq!(won.client, Some("IOS_PRODUCER"));
         assert_eq!(demoted, Some(vec![]));
 
-        // Combined errors preserve original client order even if client 1 fails first.
+        // combined errors keep original client order even if hedged client 1 refuses first
+        let hedged = Arc::new(tokio::sync::Notify::new());
         let err = rt
-            .block_on(first_stream(
-                &[0, 1],
-                Duration::from_millis(15),
-                |i| async move {
+            .block_on(first_stream(&[0, 1], Duration::from_millis(10), |i| {
+                let hedged = Arc::clone(&hedged);
+                async move {
                     if i == 0 {
-                        tokio::time::sleep(Duration::from_millis(60)).await;
+                        hedged.notified().await;
+                        tokio::time::sleep(Duration::from_millis(20)).await;
                         Ok(Err(FetchError::from("first client refused")))
                     } else {
+                        hedged.notify_one();
                         Ok(Err(FetchError::from("second client refused")))
                     }
-                },
-            ))
+                }
+            }))
             .unwrap_err();
         assert_eq!(err.message, "first client refused");
+    }
+
+    #[test]
+    fn web_client_serves_without_touching_plain_client_state() {
+        let web = ResolvedStream {
+            web_client: Some("WEB_REMIX"),
+            ..Default::default()
+        };
+        assert_eq!(web.client, None);
+        assert_eq!(web.serving_client(), Some("WEB_REMIX"));
+        assert!(!web.is_lesser());
+        assert!(!is_cut_off("WEB_REMIX"));
+
+        let both = ResolvedStream {
+            client: Some("VISIONOS"),
+            web_client: Some("WEB_REMIX"),
+            ..Default::default()
+        };
+        assert_eq!(both.serving_client(), Some("VISIONOS"));
+        assert_eq!(ResolvedStream::default().serving_client(), None);
+
+        // web_client is runtime-only and never written to sidecars
+        let json = serde_json::to_string(&web).unwrap();
+        assert!(!json.contains("WEB_REMIX"));
+        let roundtrip: ResolvedStream = serde_json::from_str(&json).unwrap();
+        assert_eq!(roundtrip.web_client, None);
+        assert_eq!(roundtrip.serving_client(), None);
+    }
+
+    #[test]
+    fn caption_tracks_request_uses_visionos_and_captions_mask() {
+        let req = caption_tracks_request("dQw4w9WgXcQ", "visitor_tok")
+            .build()
+            .unwrap();
+        assert_eq!(req.method(), reqwest::Method::POST);
+        assert_eq!(
+            req.url().as_str(),
+            "https://music.youtube.com/youtubei/v1/player?prettyPrint=false"
+        );
+        let headers = req.headers();
+        assert_eq!(headers.get("x-youtube-client-name").unwrap(), CLIENTS[0].id);
+        assert_eq!(
+            headers.get("x-youtube-client-version").unwrap(),
+            CLIENTS[0].version
+        );
+        assert_eq!(headers.get("x-goog-visitor-id").unwrap(), "visitor_tok");
+        assert_eq!(
+            headers.get("x-goog-fieldmask").unwrap(),
+            response::CAPTION_TRACKS_FIELD_MASK
+        );
+        assert!(!headers.contains_key("cookie"));
+        assert!(!headers.contains_key("authorization"));
+
+        let bytes = req.body().and_then(reqwest::Body::as_bytes).unwrap();
+        let body: serde_json::Value = serde_json::from_slice(bytes).unwrap();
+        assert_eq!(body["videoId"], "dQw4w9WgXcQ");
+        assert_eq!(body["contentCheckOk"].as_bool(), Some(true));
+        assert_eq!(body["racyCheckOk"].as_bool(), Some(true));
+        assert_eq!(body["context"]["client"]["clientName"], "VISIONOS");
+        assert_eq!(body["context"]["client"]["visitorData"], "visitor_tok");
     }
 
     #[test]
@@ -1162,6 +1284,20 @@ mod tests {
             if whole == 0 {
                 eprintln!("every client is cut off past the first megabyte here");
             }
+            // check Cast receiver delivery too, matching datacentre cut-off tolerance at midpoint
+            match resolve(VIDEO, &visitor, None, None).await {
+                Ok(stream) => match probe_as_cast_receiver(&stream).await {
+                    Ok((start_bytes, Ok(mid_bytes))) => eprintln!(
+                        "cast receiver: 206 at bytes=0- ({start_bytes} B) and bytes={}- ({mid_bytes} B)",
+                        stream.size / 2
+                    ),
+                    Ok((start_bytes, Err(e))) if whole == 0 => eprintln!(
+                        "cast receiver: 206 at bytes=0- ({start_bytes} B), but {e} (cut off here)"
+                    ),
+                    Ok((_, Err(e))) | Err(e) => failures.push(format!("cast receiver: {e}")),
+                },
+                Err(e) => failures.push(format!("cast receiver resolve: {e}")),
+            }
             match premium::load_current().await {
                 Ok(player) => eprintln!("player {}: trims and solves", player.id),
                 Err(e) => failures.push(format!("player: {e}")),
@@ -1204,5 +1340,148 @@ mod tests {
         (partial && !bytes.is_empty())
             .then_some(())
             .ok_or_else(|| "sent nothing past the first megabyte".to_owned())
+    }
+
+    // builds a bare Cast receiver range request with no client or cookie headers
+    fn cast_receiver_request(url: &str, range: &str) -> reqwest::RequestBuilder {
+        crate::http::blocking_client()
+            .get(url)
+            .header(reqwest::header::USER_AGENT, CAST_RECEIVER_AGENT)
+            .header(reqwest::header::RANGE, range)
+    }
+
+    // checks one open-ended range as a Cast receiver, reading only the first chunk
+    async fn probe_cast_range(url: &str, range: &str) -> Result<usize, String> {
+        if !crate::http::allowed(url) {
+            return Err(format!("refused off-allowlist URL for {range}"));
+        }
+        let mut response = cast_receiver_request(url, range)
+            .send()
+            .await
+            .map_err(|e| format!("request failed for {range} ({})", e.without_url()))?;
+        let status = response.status();
+        if status != reqwest::StatusCode::PARTIAL_CONTENT {
+            return Err(format!("got {status} instead of 206 for {range}"));
+        }
+        while let Some(bytes) = response
+            .chunk()
+            .await
+            .map_err(|e| format!("read failed for {range} ({})", e.without_url()))?
+        {
+            if !bytes.is_empty() {
+                return Ok(bytes.len());
+            }
+        }
+        Err(format!("sent no bytes for {range}"))
+    }
+
+    // probes a plain stream at start and midpoint the way a Cast receiver fetches it
+    async fn probe_as_cast_receiver(
+        stream: &ResolvedStream,
+    ) -> Result<(usize, Result<usize, String>), String> {
+        if stream.sabr.is_some() {
+            return Err("resolved to SABR with no plain URL".to_owned());
+        }
+        if stream.size < 2 {
+            return Err("stream has no content length".to_owned());
+        }
+        let start = probe_cast_range(&stream.url, "bytes=0-").await?;
+        let mid_range = format!("bytes={}-", stream.size / 2);
+        let mid = probe_cast_range(&stream.url, &mid_range).await;
+        Ok((start, mid))
+    }
+
+    #[test]
+    fn cast_receiver_request_sets_crkey_agent_and_range_without_client_headers() {
+        assert!(CAST_RECEIVER_AGENT.contains("CrKey/"));
+        let url = "https://rr1.googlevideo.com/videoplayback?id=1";
+        let start_req = cast_receiver_request(url, "bytes=0-").build().unwrap();
+        assert_eq!(start_req.method(), reqwest::Method::GET);
+        assert_eq!(start_req.url().as_str(), url);
+        let headers = start_req.headers();
+        assert_eq!(
+            headers.get(reqwest::header::USER_AGENT).unwrap(),
+            CAST_RECEIVER_AGENT
+        );
+        assert_eq!(headers.get(reqwest::header::RANGE).unwrap(), "bytes=0-");
+        assert!(!headers.contains_key("cookie"));
+        assert!(!headers.contains_key("authorization"));
+        assert!(!headers.contains_key("origin"));
+        assert!(!headers.contains_key("x-youtube-client-name"));
+
+        let mid_req = cast_receiver_request(url, "bytes=1048576-")
+            .build()
+            .unwrap();
+        assert_eq!(
+            mid_req.headers().get(reqwest::header::RANGE).unwrap(),
+            "bytes=1048576-"
+        );
+    }
+
+    #[test]
+    fn cast_receiver_probe_rejects_sabr_zero_size_and_off_allowlist_urls() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let sabr_stream = ResolvedStream {
+            url: "https://rr1.googlevideo.com/videoplayback?id=1".to_owned(),
+            size: 2_000_000,
+            sabr: Some(Box::new(sabr::SabrDetails {
+                video_id: "dQw4w9WgXcQ".to_owned(),
+                last_modified: 1,
+                xtags: None,
+                config: vec![1, 2, 3],
+                duration_ms: 212_000,
+            })),
+            ..Default::default()
+        };
+        let err = rt
+            .block_on(probe_as_cast_receiver(&sabr_stream))
+            .unwrap_err();
+        assert!(err.contains("SABR"), "{err}");
+
+        let empty_stream = ResolvedStream {
+            url: "https://rr1.googlevideo.com/videoplayback?id=1".to_owned(),
+            size: 0,
+            ..Default::default()
+        };
+        let err = rt
+            .block_on(probe_as_cast_receiver(&empty_stream))
+            .unwrap_err();
+        assert!(err.contains("content length"), "{err}");
+
+        let blocked_stream = ResolvedStream {
+            url: "https://example.com/audio.webm".to_owned(),
+            size: 2_000_000,
+            ..Default::default()
+        };
+        let err = rt
+            .block_on(probe_as_cast_receiver(&blocked_stream))
+            .unwrap_err();
+        assert!(err.contains("allowlist"), "{err}");
+    }
+
+    // verifies googlevideo serves a plain URL to a Cast receiver's open-ended ranges
+    #[test]
+    #[ignore = "talks to YouTube; checks plain stream delivery as a Cast receiver"]
+    fn live_stream_as_cast_receiver() {
+        const VIDEO: &str = "dQw4w9WgXcQ";
+        let rt = tokio::runtime::Runtime::new().expect("runtime starts");
+        rt.block_on(async {
+            let api = crate::api::Api::new();
+            let visitor = api.visitor_data(true).await.expect("visitor data");
+            let stream = resolve(VIDEO, &visitor, None, None)
+                .await
+                .expect("stream resolves");
+            let (start_bytes, mid) = probe_as_cast_receiver(&stream)
+                .await
+                .expect("Cast receiver bytes=0- probe");
+            let mid_bytes = mid.expect("Cast receiver midpoint range probe");
+            eprintln!(
+                "cast receiver ({}): {} {} kbps, bytes=0- ({start_bytes} B) and bytes={}- ({mid_bytes} B)",
+                stream.client.unwrap_or("unknown"),
+                stream.codec,
+                stream.bitrate_kbps.round(),
+                stream.size / 2,
+            );
+        });
     }
 }

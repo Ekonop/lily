@@ -1,0 +1,70 @@
+import { ScrollView } from "std-widgets.slint";
+import { Theme } from "../theme.slint";
+import { StatsDialogState } from "../types.slint";
+import { PillButton } from "../widgets/buttons.slint";
+import { Dialog } from "dialog.slint";
+
+// shows live stream, decoder and output stats from the codec badge
+export component StatsForNerdsDialog inherits Dialog {
+    title: @tr("Stats for nerds");
+    dialog-width: 480px;
+    open: StatsDialogState.open;
+    close => { StatsDialogState.close(); }
+
+    if StatsDialogState.rows.length > 0: box := Rectangle {
+        height: min(440px, max(120px, root.height - 220px), rows-box.preferred-height);
+        ScrollView {
+            width: box.width + 14px;
+            height: box.height;
+            content-width: self.visible-width;
+            content-height: rows-box.preferred-height;
+            rows-box := VerticalLayout {
+                width: box.width;
+                spacing: 12px;
+                alignment: start;
+                for row in StatsDialogState.rows: HorizontalLayout {
+                    spacing: 16px;
+                    accessible-role: text;
+                    accessible-label: "\{row.name}: \{row.value}";
+                    Text {
+                        text: row.name;
+                        font-size: 14px;
+                        color: Theme.text-secondary;
+                        horizontal-stretch: 0;
+                        max-width: box.width * 0.55;
+                        wrap: word-wrap;
+                        accessible-role: none;
+                    }
+
+                    Text {
+                        text: row.value;
+                        font-size: 14px;
+                        color: Theme.text;
+                        horizontal-alignment: right;
+                        horizontal-stretch: 1;
+                        min-width: 0px;
+                        wrap: word-wrap;
+                        accessible-role: none;
+                    }
+                }
+            }
+        }
+    }
+
+    HorizontalLayout {
+        alignment: end;
+        spacing: 8px;
+        PillButton {
+            text: @tr("Copy");
+            small: true;
+            enabled: StatsDialogState.rows.length > 0;
+            clicked => { StatsDialogState.copy(); }
+        }
+
+        PillButton {
+            text: @tr("Close");
+            small: true;
+            clicked => { StatsDialogState.close(); }
+        }
+    }
+}
