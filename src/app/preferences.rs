@@ -429,12 +429,17 @@ impl App {
 
     /// Clears the cache Storage lists at `index`, or every one for -1.
     pub(super) fn clear_cache(self: &Rc<Self>, index: i32) {
+        let cache = usize::try_from(index).ok().and_then(|i| Cache::ALL.get(i));
+        // Else songs played lately would still show the cleared lyrics.
+        if index == -1 || matches!(cache, Some(Cache::Lyrics)) {
+            self.state.borrow_mut().lyrics.forget_cached();
+        }
         if index == -1 {
             self.show_storage(|| {
                 AudioCache::default().clear();
                 Cache::ALL.into_iter().for_each(Cache::clear);
             });
-        } else if let Some(&cache) = usize::try_from(index).ok().and_then(|i| Cache::ALL.get(i)) {
+        } else if let Some(&cache) = cache {
             self.show_storage(move || cache.clear());
         }
     }
@@ -1489,7 +1494,13 @@ impl Cache {
         match self {
             // Its own way, so a save in flight can't bring a page back.
             Cache::Pages => settings::remove_pages(),
-            _ => settings::prune(&self.dir(), 0, None, remove, |path| self.counts(path)),
+            _ => {
+                // Likewise a lyrics save in flight can't bring a song back.
+                if matches!(self, Cache::Lyrics) {
+                    crate::lyrics_cache::refuse_older_writes();
+                }
+                settings::prune(&self.dir(), 0, None, remove, |path| self.counts(path));
+            }
         }
     }
 }

@@ -240,6 +240,49 @@ fn word_model(line: &str, words: &[api::lyrics::Word]) -> ModelRc<LyricWord> {
     })))
 }
 
+/// Whether most lines with a letter start in a right-to-left script, so the
+/// panel lays them out from the right.
+fn reads_right_to_left<S: AsRef<str>>(lines: impl IntoIterator<Item = S>) -> bool {
+    let (mut lettered, mut rtl) = (0usize, 0usize);
+    for line in lines {
+        let line = line.as_ref();
+        if line.chars().any(char::is_alphabetic) {
+            lettered += 1;
+            rtl += usize::from(romanise::right_to_left(line));
+        }
+    }
+    rtl * 2 > lettered
+}
+
+/// The vote over the rows translation-only mode shows: each translation, or
+/// the line where it has none.
+pub(super) fn translation_reads_right_to_left(lines: &[String], translations: &[String]) -> bool {
+    reads_right_to_left(lines.iter().enumerate().map(|(i, line)| {
+        translations.get(i).filter(|t| !t.is_empty()).unwrap_or(line)
+    }))
+}
+
+/// Seconds a break must last for dots, as many files put a brief blank line
+/// between verses.
+const MIN_INTERLUDE: f64 = 4.0;
+
+/// Synced break `i`'s span to the next line, when long enough to count out
+/// with dots.
+fn interlude(lyrics: &api::Lyrics, i: usize) -> Option<(f32, f32)> {
+    use api::lyrics::is_break;
+    let background = lyrics.background.get(i).map_or("", String::as_str);
+    let start = *lyrics.starts.get(i)?;
+    if !lyrics.is_synced() || !is_break(&lyrics.lines[i]) || !is_break(background) {
+        return None;
+    }
+    let end = lyrics
+        .starts
+        .get(i + 1)
+        .copied()
+        .unwrap_or_else(|| lyrics.line_end(i));
+    (end - start >= MIN_INTERLUDE).then_some((start as f32, end as f32))
+}
+
 /// The word timing of line `i`, none unless the lyrics are timed by word.
 fn line_words(lyrics: &api::Lyrics, i: usize) -> &[api::lyrics::Word] {
     if lyrics.is_word_synced() {
@@ -357,9 +400,15 @@ impl Lyrics {
         for (_, (_, _, handle)) in self.fetching.drain() {
             handle.abort();
         }
-        self.cache.clear();
+        self.forget_cached();
         picks.continue_from(&self.picks);
         self.picks = picks;
+    }
+
+    /// Drops the lyrics kept in RAM, as once their disk copies are cleared;
+    /// those on screen stay.
+    pub(in crate::app) fn forget_cached(&mut self) {
+        self.cache.clear();
     }
 
     /// `id`'s sung spans by the lyrics kept for its pick, `None` if none are kept.
@@ -1458,6 +1507,7 @@ impl App {
         };
         let lines = lyrics.lines.iter().enumerate().map(|(i, text)| {
             let bg = lyrics.background.get(i).map_or("", String::as_str);
+            let (interlude_start, interlude_end) = interlude(&lyrics, i).unwrap_or_default();
             LyricLine {
                 text: text.into(),
                 translation: extra(&lyrics.translations, i),
@@ -1467,12 +1517,19 @@ impl App {
                 background_words: word_model(bg, lyrics.background_words(i)),
                 trailing: lyrics.trailing.binary_search(&i).is_ok(),
                 pickable: !api::lyrics::is_break(text),
+                interlude_start,
+                interlude_end,
             }
         });
         ui.set_lyrics(ModelRc::new(VecModel::from_iter(lines)));
         // a message has no backing found lyrics so offers neither extras nor sharing
         let found = !self.state.borrow().lyrics.found.is_empty();
         let extras = ui.global::<LyricsExtras>();
+        extras.set_lines_rtl(reads_right_to_left(&lyrics.lines));
+        extras.set_translation_rtl(translation_reads_right_to_left(
+            &lyrics.lines,
+            &lyrics.translations,
+        ));
         extras.set_has_translation(!lyrics.translations.is_empty() || found);
         extras.set_has_romanisation(
             !lyrics.romanised.is_empty() || found && romanise::wanted(&lyrics.lines),
@@ -1525,10 +1582,14 @@ impl App {
                 let own = lyrics.words.get(i).map_or(&[][..], Vec::as_slice);
                 own.iter().chain(lyrics.background_words(i))
             });
+            // A long break runs the same clock, its dots filling by it.
+            let break_end = || interlude(lyrics, line.checked_sub(1)?).map(|span| span.1);
             (
                 line as i32 - 1,
                 lyrics.starts.get(line).copied(),
-                words.and_then(|words| words.map(|w| w.end).reduce(f32::max)),
+                words
+                    .and_then(|words| words.map(|w| w.end).reduce(f32::max))
+                    .or_else(break_end),
                 position,
             )
         };
@@ -1689,6 +1750,55 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn most_lettered_lines_decide_right_to_left() {
+        assert!(reads_right_to_left(["שלום עולם", "אהבה", "Hey"]));
+        assert!(reads_right_to_left(["مرحبا", "حبيبي", "ok", "يا"]));
+        assert!(!reads_right_to_left(["שלום", "مرحبا", "one", "two", "three"]));
+        // Lines without a letter don't vote, and a tie stays left to right.
+        assert!(reads_right_to_left(["♪", "", "2024", "שלום"]));
+        assert!(!reads_right_to_left(["שלום", "one"]));
+        assert!(!reads_right_to_left(["♪", "123"]));
+        assert!(!reads_right_to_left::<&str>([]));
+        // Translation-only shows a line where its translation is missing.
+        let lines = ["שלום".to_owned(), "אהבה".to_owned(), "♪".to_owned()];
+        let translations = ["Hello".to_owned(), String::new(), String::new()];
+        assert!(!translation_reads_right_to_left(&lines, &translations[..1]));
+        assert!(translation_reads_right_to_left(&lines, &[]));
+        assert!(!translation_reads_right_to_left(&lines, &translations));
+        let english = ["Hello".to_owned(), "Love".to_owned()];
+        assert!(!translation_reads_right_to_left(&lines, &english));
+    }
+
+    #[test]
+    fn long_synced_breaks_get_dots() {
+        let lyrics = api::Lyrics {
+            lines: ["", "One", "♪", "Two", "", "Three", ""].map(String::from).into(),
+            starts: vec![0.0, 6.0, 8.0, 13.0, 15.0, 18.0, 20.0],
+            ..api::Lyrics::default()
+        };
+        assert_eq!(interlude(&lyrics, 0), Some((0.0, 6.0)), "first line");
+        assert_eq!(interlude(&lyrics, 1), None, "sung");
+        assert_eq!(interlude(&lyrics, 2), Some((8.0, 13.0)), "♪ for 5 s");
+        assert_eq!(interlude(&lyrics, 4), None, "3 s is a pause");
+        // the last runs to its end, which caps at the line's longest
+        assert_eq!(interlude(&lyrics, 6), Some((20.0, 25.0)), "last line");
+        assert_eq!(interlude(&lyrics, 7), None);
+        let ended = api::Lyrics {
+            ends: vec![1.0, 7.0, 9.0, 14.0, 16.0, 19.0, 23.0],
+            ..lyrics.clone()
+        };
+        assert_eq!(interlude(&ended, 6), None, "last line ending in 3 s");
+        let backed = api::Lyrics {
+            background: ["", "", "ooh", "", "", "", ""].map(String::from).into(),
+            ..lyrics.clone()
+        };
+        assert_eq!(interlude(&backed, 2), None, "background sung over it");
+        assert_eq!(interlude(&backed, 0), Some((0.0, 6.0)));
+        let plain = api::Lyrics::plain("One\n\nTwo", String::new());
+        assert_eq!(interlude(&plain, 1), None, "unsynced");
+    }
 
     #[test]
     fn sung_spans_move_with_the_timing_set_for_the_lyrics_shown() {

@@ -26,6 +26,9 @@ const PRUNE_EVERY: u64 = 20;
 struct Removed {
     entries: BTreeMap<String, u64>,
     forgotten: u64,
+    /// When the folder was last emptied; only cache files heed it, not lyrics
+    /// kept beside downloads.
+    emptied: u64,
 }
 
 impl Removed {
@@ -33,6 +36,7 @@ impl Removed {
         Self {
             entries: BTreeMap::new(),
             forgotten: 0,
+            emptied: 0,
         }
     }
 
@@ -164,6 +168,18 @@ fn invalidate_in(id: &str, gate: &Gate, cap: usize) -> u64 {
     at
 }
 
+/// Refuses every cache file fetched before now, once any under way has landed,
+/// so emptying the folder next can't be undone by a fetch in flight.
+pub fn refuse_older_writes() {
+    refuse_older_writes_in(&GATE);
+}
+
+fn refuse_older_writes_in(gate: &Gate) {
+    let _io = gate.io.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut removed = gate.removed.lock().unwrap_or_else(PoisonError::into_inner);
+    removed.emptied = GENERATION.fetch_add(1, Ordering::AcqRel) + 1;
+}
+
 /// Runs `op` in turn with the cache's writes, unless `id` was dropped after `expected_gen`.
 pub fn if_current<R>(id: &str, expected_gen: u64, op: impl FnOnce() -> R) -> Option<R> {
     if_current_in(id, expected_gen, &GATE, op)
@@ -246,6 +262,11 @@ fn put_unless_removed(
         return false;
     }
     let written = if_current_in(id, expected_gen, gate, || {
+        let removed = gate.removed.lock().unwrap_or_else(PoisonError::into_inner);
+        if removed.emptied > expected_gen {
+            return false;
+        }
+        drop(removed);
         match settings::write_atomic(&path, &bytes) {
             Ok(()) => true,
             Err(e) => {
@@ -386,6 +407,22 @@ mod tests {
         // a fetch started after the drop still saves
         assert!(put("rmvdsongaaa", generation()));
         assert!(dir.join("rmvdsongaaa.json").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn emptying_refuses_every_older_write_in_flight() {
+        let dir = temp_dir("empty");
+        let gate = Gate::new();
+        let hit = vec![api::Lyrics::plain("Hello", "Source: YouTube".into())];
+        let put = |id, at| put_unless_removed(&dir, id, &hit, true, None, at, &gate);
+        let before = generation();
+        refuse_older_writes_in(&gate);
+        assert!(!put("songaaaaaaa", before));
+        assert!(!dir.join("songaaaaaaa.json").exists());
+        let kept = if_current_in("songaaaaaaa", before, &gate, || ());
+        assert!(kept.is_some(), "lyrics beside a download still keep");
+        assert!(put("songaaaaaaa", generation()), "fetched after");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

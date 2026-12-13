@@ -237,7 +237,16 @@ impl App {
 
     /// Sets each row's translation and reading given, `""` leaving it be.
     fn fill_lyric_rows(&self, translations: Option<&[String]>, romanised: Option<&[String]>) {
-        let rows = self.ui().get_lyrics();
+        let ui = self.ui();
+        if let Some(translations) = translations {
+            // Translation-only mode lays the lines out by the script it shows.
+            let state = self.state.borrow();
+            let lines = &state.lyrics.shown.lines;
+            let rtl = super::lyrics::translation_reads_right_to_left(lines, translations);
+            drop(state);
+            ui.global::<LyricsExtras>().set_translation_rtl(rtl);
+        }
+        let rows = ui.get_lyrics();
         // Skips the empty ones, as a `SharedString` of "" still allocates.
         fn at(lines: Option<&[String]>, i: usize) -> Option<&str> {
             let line = lines?.get(i)?;

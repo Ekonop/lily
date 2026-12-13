@@ -18,6 +18,9 @@ export struct LyricLine {
     trailing: bool,
     /// Non-break line that can be picked to share.
     pickable: bool,
+    /// A long break's span in seconds, counted out with dots; both 0 for none.
+    interlude-start: float,
+    interlude-end: float,
 }
 
 /// Which extras the lyrics have, and which are shown; the sources they can be
@@ -29,6 +32,10 @@ export global LyricsExtras {
     /// True when showing translated lines in place of the original lines.
     in property <bool> translate-only;
     in property <bool> romanise;
+    /// Most lines read right to left, so they're laid out from the right;
+    /// the translation's vote is for translation-only mode.
+    in property <bool> lines-rtl;
+    in property <bool> translation-rtl;
     /// The translation shown was made by a service, not the lyrics' own.
     in property <bool> machine-translated;
     /// True when shown lyrics come from a remote source that can be reported wrong.
@@ -229,6 +236,9 @@ export component Lyrics inherits Rectangle {
     vertical-stretch: 1;
     clip: true;
 
+    // Mirrors the lines, a duet's second singer then moving to the left.
+    property <bool> rtl: LyricsExtras.translate-only ? LyricsExtras.translation-rtl : LyricsExtras.lines-rtl;
+
     // An ease-out glide, written on whole pixels as the lists scroll.
     property <length> glide-from;
     property <length> glide-to;
@@ -261,10 +271,11 @@ export component Lyrics inherits Rectangle {
     // window at the screen's own rate (144 Hz or more on some).
     property <float> clock-at: LyricsClock.at;
     property <float> clock-rate: LyricsClock.rate;
-    // Only a word-timed line on screen reads the time, and the clock is left
-    // as it was once the song moves to lyrics without word timing.
-    property <bool> filling: root.shown && !LyricShare.picking && !LyricsExtras.translate-only && root.current >= 0
-        && (root.lines[root.current].words.length > 0 || root.lines[root.current].background-words.length > 0)
+    // Only a word-timed line or a long break on screen reads the time, and the
+    // clock is left as it was once the song moves to lines without either.
+    property <bool> filling: root.shown && !LyricShare.picking && root.current >= 0
+        && ((!LyricsExtras.translate-only && (root.lines[root.current].words.length > 0 || root.lines[root.current].background-words.length > 0))
+            || root.lines[root.current].interlude-end > 0)
         && root.clock-rate > 0 && root.clock-at < LyricsClock.until && !Api.minimised;
     property <duration> clock-set;
     property <duration> clock-now;
@@ -431,10 +442,29 @@ export component Lyrics inherits Rectangle {
                 }
 
                 VerticalLayout {
-                    Sung {
+                    // Three dots lighting in turn across the break; off the sung line all lit.
+                    if line.interlude-end > 0: Rectangle {
+                        property <float> filled: sung ? (root.time - line.interlude-start) / (line.interlude-end - line.interlude-start) * 3 : 3;
+                        height: 28px;
+                        accessible-role: text;
+                        accessible-label: @tr("Instrumental");
+                        HorizontalLayout {
+                            alignment: line.trailing != root.rtl ? end : start;
+                            padding-top: 9px;
+                            padding-bottom: 9px;
+                            spacing: 8px;
+                            for k in 3: Rectangle {
+                                width: 10px;
+                                height: 10px;
+                                border-radius: 5px;
+                                background: Theme.text.with-alpha(alpha * edge * (root.rest-opacity + (1 - root.rest-opacity) * clamp(filled - k, 0, 1)));
+                            }
+                        }
+                    }
+                    if line.interlude-end <= 0: Sung {
                         text: LyricsExtras.translate-only && line.translation != "" ? line.translation : line.text;
                         words: LyricsExtras.translate-only ? [] : line.words;
-                        trailing: line.trailing;
+                        trailing: line.trailing != root.rtl;
                         time: sung ? root.time : 0;
                         current: sung;
                         in-view: in-view;
@@ -448,7 +478,7 @@ export component Lyrics inherits Rectangle {
                     if line.background != "" && !LyricsExtras.translate-only: Sung {
                         text: line.background;
                         words: line.background-words;
-                        trailing: line.trailing;
+                        trailing: line.trailing != root.rtl;
                         time: sung ? root.time : 0;
                         current: sung;
                         in-view: in-view;
@@ -461,14 +491,14 @@ export component Lyrics inherits Rectangle {
                     if LyricsExtras.romanise && !LyricsExtras.translate-only && line.romanised != "": Extra {
                         text: line.romanised;
                         font-size: root.line-size * 0.7;
-                        horizontal-alignment: line.trailing ? right : left;
+                        horizontal-alignment: line.trailing != root.rtl ? right : left;
                         color: Theme.text-secondary.transparentize(1 - edge);
                         opacity: alpha;
                     }
                     if LyricsExtras.translate && !LyricsExtras.translate-only && line.translation != "": Extra {
                         text: line.translation;
                         font-size: root.line-size * 0.7;
-                        horizontal-alignment: line.trailing ? right : left;
+                        horizontal-alignment: line.trailing != root.rtl ? right : left;
                         color: Theme.text-secondary.transparentize(1 - edge);
                         opacity: alpha;
                     }
