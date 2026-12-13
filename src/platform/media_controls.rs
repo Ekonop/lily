@@ -184,9 +184,11 @@ impl Controls {
                 Ok(())
             }
         });
-        this.shuffle_token = (this.controls.ShuffleEnabledChangeRequested(&shuffle_handler))
-            .inspect_err(|e| log::warn!("media shuffle control unavailable: {e:?}"))
-            .ok();
+        this.shuffle_token = (this
+            .controls
+            .ShuffleEnabledChangeRequested(&shuffle_handler))
+        .inspect_err(|e| log::warn!("media shuffle control unavailable: {e:?}"))
+        .ok();
 
         let repeat_handler: TypedEventHandler<
             SystemMediaTransportControls,

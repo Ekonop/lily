@@ -176,7 +176,9 @@ impl Blocked {
     }
 
     pub fn is_tagged(&self, id: &str) -> bool {
-        self.ai.as_ref().is_some_and(|hold| hold.tagged.contains(id))
+        self.ai
+            .as_ref()
+            .is_some_and(|hold| hold.tagged.contains(id))
     }
 
     /// The artist "Mark as AI" acts on and whether they're spared, none while
@@ -192,7 +194,10 @@ impl Blocked {
         }
         // Any spared artist is offered back, as their songs' labels are never asked about.
         let tagged = || open().next().filter(|_| hold.tagged.contains(&track.id));
-        open().find(spared).map(|a| (a, true)).or_else(|| tagged().map(|a| (a, false)))
+        open()
+            .find(spared)
+            .map(|a| (a, true))
+            .or_else(|| tagged().map(|a| (a, false)))
     }
 
     fn blocks_none(&self) -> bool {
@@ -234,8 +239,7 @@ impl Blocked {
         }) || track.artists.iter().any(|a| {
             self.matches_id(a) || {
                 let key = name_key(&a.name);
-                self.matches_name(a, key)
-                    || (listed.is_some_and(|l| l.has(key)) && !spared(a, key))
+                self.matches_name(a, key) || (listed.is_some_and(|l| l.has(key)) && !spared(a, key))
             }
         })
     }
@@ -582,7 +586,10 @@ mod tests {
     fn listed_artists_are_left_out_but_never_blocked_or_saved() {
         let mut blocked = Blocked::default();
         blocked.set_ai_list(["Aria Vale"].into_iter().collect());
-        assert!(blocked.ai_list().is_none(), "only while Block AI music holds it");
+        assert!(
+            blocked.ai_list().is_none(),
+            "only while Block AI music holds it"
+        );
         blocked.hold_ai(Some(&Blocked::default()));
         blocked.set_ai_list(["Aria Vale"].into_iter().collect());
         let listed = by("a", Some("UC1"), "ARIA VALE");
@@ -639,7 +646,10 @@ mod tests {
         assert!(!held.has(&labelled));
         held.tag(&["t".into()]);
         assert!(held.has(&labelled) && held.is_tagged("t"));
-        assert!(!held.has(&by("c", Some("UC1"), "Aria Vale")), "another song by them");
+        assert!(
+            !held.has(&by("c", Some("UC1"), "Aria Vale")),
+            "another song by them"
+        );
         assert_eq!(serde_json::to_string(&held).unwrap(), "[]", "never saved");
 
         let mut spared = holding(&[], &[], &["Aria Vale"]);
@@ -660,7 +670,8 @@ mod tests {
             ..Default::default()
         };
         let pick = |held: &Blocked, track: &Track| {
-            held.ai_artist(track).map(|(a, spared)| (a.name.clone(), spared))
+            held.ai_artist(track)
+                .map(|(a, spared)| (a.name.clone(), spared))
         };
         let both = song("s", &["Mine", "Listed"]);
         assert_eq!(pick(&Blocked::default(), &both), None, "Block AI music off");
@@ -670,14 +681,26 @@ mod tests {
         assert_eq!(pick(&held, &both), Some(("Listed".to_owned(), true)));
         let held = holding(&["Listed"], &["Listed"], &[]);
         assert_eq!(pick(&held, &both), None, "blocked by hand");
-        assert_eq!(pick(&holding(&[], &[], &[]), &both), None, "neither listed nor labelled");
+        assert_eq!(
+            pick(&holding(&[], &[], &[]), &both),
+            None,
+            "neither listed nor labelled"
+        );
 
         let mut held = holding(&[], &[], &["Listed"]);
         held.tag(&["s".into()]);
-        assert_eq!(pick(&held, &both), Some(("Listed".to_owned(), true)), "the one sparing it");
+        assert_eq!(
+            pick(&held, &both),
+            Some(("Listed".to_owned(), true)),
+            "the one sparing it"
+        );
         let mut held = holding(&[], &[], &[]);
         held.tag(&["s".into()]);
-        assert_eq!(pick(&held, &both), Some(("Mine".to_owned(), false)), "the first");
+        assert_eq!(
+            pick(&held, &both),
+            Some(("Mine".to_owned(), false)),
+            "the first"
+        );
         let held = holding(&[], &[], &["Listed"]);
         assert_eq!(
             pick(&held, &both),

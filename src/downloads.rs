@@ -743,7 +743,7 @@ mod tests {
         let mut expected = orphans.to_vec();
         expected.sort();
         assert_eq!(targets, expected);
-        assert_eq!(set_aside_indexes(&index), [aside.clone()]);
+        assert_eq!(set_aside_indexes(&index), std::slice::from_ref(&aside));
 
         sweep_in(&base, &index, &keep).unwrap();
         assert!(orphans.iter().chain([&aside]).all(|p| !p.exists()));

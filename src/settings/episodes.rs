@@ -401,7 +401,10 @@ mod tests {
         assert!(!episodes.is_listened("clip"));
         assert!(episodes.leave("clip", 5.5, 6.0, true));
         assert!(episodes.is_listened("clip"));
-        assert!(!episodes.leave("blip", 0.0, 0.5, true), "not on its first tick");
+        assert!(
+            !episodes.leave("blip", 0.0, 0.5, true),
+            "not on its first tick"
+        );
     }
 
     #[test]

@@ -1233,11 +1233,7 @@ mod tests {
             format!("spotify:playlist:{ID}"),
             format!("  \n https://open.spotify.com/playlist/{ID}\t "),
         ] {
-            assert_eq!(
-                uri(&good),
-                Some(format!("spotify:playlist:{ID}")),
-                "{good}"
-            );
+            assert_eq!(uri(&good), Some(format!("spotify:playlist:{ID}")), "{good}");
         }
         let short = &ID[..21];
         for bad in [

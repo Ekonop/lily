@@ -682,7 +682,8 @@ impl App {
         on!(page_sel.on_download, |app| app.page_select_download());
         on!(page_sel.on_save, |app| app.page_select_save());
         on!(page_sel.on_remove, |app| app.page_select_remove());
-        on!(page_sel.on_play, |app, shuffle| app.page_select_play(shuffle));
+        on!(page_sel.on_play, |app, shuffle| app
+            .page_select_play(shuffle));
         on!(page_sel.on_select_all, |app| app.page_select_all());
 
         let find = ui.global::<PageFind>();

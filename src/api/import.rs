@@ -7,7 +7,9 @@ use std::{borrow::Cow, collections::HashMap, fs::File, io::Read, path::Path};
 use crate::{http::percent_decode, i18n::tr, launch::Link};
 
 use super::{
-    ArtistRef, Result, Track, export::starts_formula, is_video_id,
+    ArtistRef, Result, Track,
+    export::starts_formula,
+    is_video_id,
     lyrics::matching::{all_artists, same_album, same_edition, same_name, same_song},
     parse::seconds,
 };
@@ -743,7 +745,10 @@ mod tests {
     fn reads_semicolon_files_by_their_header() {
         assert_eq!(
             records(b"Title;\"Art;ist\";Duration\n\"a; b\";\"c, d\";3,5\n"),
-            [vec!["Title", "Art;ist", "Duration"], vec!["a; b", "c, d", "3,5"]]
+            [
+                vec!["Title", "Art;ist", "Duration"],
+                vec!["a; b", "c, d", "3,5"]
+            ]
         );
         assert_eq!(
             records(b"\"a;b;c\",d\ne;f,g\n"),

@@ -227,8 +227,9 @@ fn shown_select_keys(
 ) -> HashSet<String> {
     let mut keys = HashSet::new();
     for row in rows.iter() {
-        let Some(Section::Tracks { tracks, .. }) =
-            usize::try_from(row.section).ok().and_then(|s| sections.get(s))
+        let Some(Section::Tracks { tracks, .. }) = usize::try_from(row.section)
+            .ok()
+            .and_then(|s| sections.get(s))
         else {
             continue;
         };

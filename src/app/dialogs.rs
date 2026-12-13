@@ -818,7 +818,13 @@ impl App {
     }
 
     pub(in crate::app) fn pick_local_match(self: &Rc<Self>, index: usize) {
-        let Some(picked) = self.dialogs.borrow().local_match_results.get(index).cloned() else {
+        let Some(picked) = self
+            .dialogs
+            .borrow()
+            .local_match_results
+            .get(index)
+            .cloned()
+        else {
             return;
         };
         let Some((path, Some(picked))) = self.file_or_settle_import(Some(picked)) else {

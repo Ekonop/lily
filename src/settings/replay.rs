@@ -1243,10 +1243,16 @@ impl Replay {
             return None;
         }
         let earlier = start.checked_sub(time::Duration::days(days))?;
-        let opened = earlier.midnight().assume_offset(now.offset()).unix_timestamp();
+        let opened = earlier
+            .midnight()
+            .assume_offset(now.offset())
+            .unix_timestamp();
         // At the cap the oldest months went, and the earlier days with them.
         let gone = self.months.len() >= MONTHS_KEPT
-            && self.months.last().is_some_and(|m| m.month > ReplayMonth::from(earlier));
+            && self
+                .months
+                .last()
+                .is_some_and(|m| m.month > ReplayMonth::from(earlier));
         (self.since? <= opened && !gone).then_some((earlier, start, until))
     }
 
@@ -1264,7 +1270,9 @@ impl Replay {
         for pair in self.months.windows(2) {
             let (newer, older) = (pair[0].month, pair[1].month);
             if older != newer.before()
-                || !self.top_artist(older).is_some_and(|t| eq_lowercased(t, &key))
+                || !self
+                    .top_artist(older)
+                    .is_some_and(|t| eq_lowercased(t, &key))
             {
                 break;
             }
@@ -1286,7 +1294,9 @@ impl Replay {
             .filter(|(artist, _)| artist.id.is_some())
             .collect();
         let top = ranked(artists, 1, |a| (&a.name, a.id.as_deref().unwrap_or("")));
-        top.into_iter().next().map(|(artist, _)| artist.name.as_str())
+        top.into_iter()
+            .next()
+            .map(|(artist, _)| artist.name.as_str())
     }
 
     /// Day 1 at index 0 up to the last recorded day in `month`; empty if none recorded.
@@ -2154,14 +2164,25 @@ mod tests {
         let mut hours = [0; 24];
         hours[0] = 2;
         hours[21] = 11;
-        assert_eq!(replay.period_times(ReplayPeriod::Month(NOVEMBER), EPOCH).hours, hours);
+        assert_eq!(
+            replay
+                .period_times(ReplayPeriod::Month(NOVEMBER), EPOCH)
+                .hours,
+            hours
+        );
         hours[21] = 111;
-        assert_eq!(replay.period_times(ReplayPeriod::AllTime, EPOCH).hours, hours);
+        assert_eq!(
+            replay.period_times(ReplayPeriod::AllTime, EPOCH).hours,
+            hours
+        );
 
         // Round-trip preserves days, hours and since.
         let round: Replay = serde_json::from_str(&serde_json::to_string(&replay).unwrap()).unwrap();
         assert_eq!(round.minutes_by_day(NOVEMBER), [2, 0, 11]);
-        assert_eq!(round.period_times(ReplayPeriod::AllTime, EPOCH).hours, hours);
+        assert_eq!(
+            round.period_times(ReplayPeriod::AllTime, EPOCH).hours,
+            hours
+        );
         assert_eq!(
             round.since(),
             Some(moment(2026, 10, 3, 21).unix_timestamp())
@@ -2171,7 +2192,10 @@ mod tests {
         let legacy = r#"{"months":[{"month":{"year":2026,"month":11},"songs":{"a":{"plays":1,"ms":600000}},"total":{"plays":1,"ms":600000}}],"tracks":{}}"#;
         let old: Replay = serde_json::from_str(legacy).unwrap();
         assert!(old.minutes_by_day(NOVEMBER).is_empty());
-        assert_eq!(old.period_times(ReplayPeriod::AllTime, EPOCH).hours, [0; 24]);
+        assert_eq!(
+            old.period_times(ReplayPeriod::AllTime, EPOCH).hours,
+            [0; 24]
+        );
         assert!(
             old.since().is_some(),
             "legacy file infers since from oldest month"
@@ -2267,7 +2291,10 @@ mod tests {
             replay.minutes_by_day(NOVEMBER),
             [0, 0, 0, 0, 0, 0, 0, 0, 0, 3, 3, 2]
         );
-        assert_eq!(replay.period_times(ReplayPeriod::AllTime, EPOCH).hours[21], 2);
+        assert_eq!(
+            replay.period_times(ReplayPeriod::AllTime, EPOCH).hours[21],
+            2
+        );
         assert!(replay.since().is_none(), "imports don't set since");
         assert!(
             !replay.merge_imported(&read, &found, UTC),
@@ -2349,7 +2376,10 @@ mod tests {
         // Sparse-map hours JSON and `Plays::count_at` / `heard_at` preserve day & hour.
         let sparse = r#"{"months":[{"month":{"year":2026,"month":11},"songs":{},"total":{"plays":1,"ms":120000},"hours":{"9":{"plays":1,"ms":120000}}}],"tracks":{},"imports":[]}"#;
         let parsed: Replay = serde_json::from_str(sparse).unwrap();
-        assert_eq!(parsed.period_times(ReplayPeriod::AllTime, EPOCH).hours[9], 2);
+        assert_eq!(
+            parsed.period_times(ReplayPeriod::AllTime, EPOCH).hours[9],
+            2
+        );
 
         let mut buffered = Plays::default();
         buffered.count_at(
@@ -2361,7 +2391,12 @@ mod tests {
         let mut merged = Replay::default();
         merged.merge(&buffered);
         assert_eq!(merged.minutes_by_day(NOVEMBER), [0, 0, 0, 3]);
-        assert_eq!(merged.period_times(ReplayPeriod::Month(NOVEMBER), EPOCH).hours[8], 3);
+        assert_eq!(
+            merged
+                .period_times(ReplayPeriod::Month(NOVEMBER), EPOCH)
+                .hours[8],
+            3
+        );
         assert_eq!(
             merged.since(),
             Some(moment(2026, 11, 4, 8).unix_timestamp())
@@ -2527,8 +2562,16 @@ mod tests {
         }
         assert_eq!(run(&replay, 4), None, "a single month is no run");
         play(&mut replay, &other_x, 2, 60, month(2026, 5));
-        assert_eq!(run(&replay, 5), Some(("x".into(), 2)), "by name, broken by March");
-        assert_eq!(run(&replay, 6), Some(("x".into(), 2)), "last month still counts");
+        assert_eq!(
+            run(&replay, 5),
+            Some(("x".into(), 2)),
+            "by name, broken by March"
+        );
+        assert_eq!(
+            run(&replay, 6),
+            Some(("x".into(), 2)),
+            "last month still counts"
+        );
         assert_eq!(run(&replay, 7), None, "the latest month is too old");
         play(&mut replay, &x, 2, 60, month(2026, 3));
         assert_eq!(run(&replay, 5), Some(("x".into(), 5)), "the gap filled");
@@ -2554,12 +2597,20 @@ mod tests {
         let now = moment(2026, 12, 15, 12);
         let change = |replay: &Replay, period| replay.period_times(period, now).change;
         let nov = ReplayPeriod::Month(NOVEMBER);
-        assert_eq!(change(&replay, nov), None, "Lily's first play came after 2 Oct");
+        assert_eq!(
+            change(&replay, nov),
+            None,
+            "Lily's first play came after 2 Oct"
+        );
         replay.record(&a, Duration::from_secs(60), moment(2026, 9, 20, 12));
         assert_eq!(change(&replay, nov), Some((0.5, 30)));
         assert_eq!(change(&replay, ReplayPeriod::AllTime), None);
         let last_week = ReplayDays::new(date(2026, 11, 25), date(2026, 11, 30));
-        assert_eq!(change(&replay, ReplayPeriod::Days(last_week)), None, "under a week");
+        assert_eq!(
+            change(&replay, ReplayPeriod::Days(last_week)),
+            None,
+            "under a week"
+        );
         // December so far is 14 days, against 17 Nov to 30 Nov.
         replay.record(&a, Duration::from_secs(600), moment(2026, 12, 5, 12));
         let dec = ReplayPeriod::Month(month(2026, 12));

@@ -282,7 +282,11 @@ mod tests {
         assert!(!limiter.drained(), "still holding the faded music");
         let mut after = vec![0.5; 400];
         limiter.process(&mut after, RATE, 1);
-        assert!(after[0] < last && after[0] > 0.9 * last, "{} {last}", after[0]);
+        assert!(
+            after[0] < last && after[0] > 0.9 * last,
+            "{} {last}",
+            after[0]
+        );
         assert!(after[..held].windows(2).all(|w| w[1] < w[0]), "falling");
         assert!(after[held - 1] < 0.01, "{}", after[held - 1]);
         assert!(after[held..].iter().all(|&s| s == 0.5), "no limiting after");

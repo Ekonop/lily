@@ -140,7 +140,10 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let old = dir.join("song-versions.json");
-        let entries = [("v1".to_owned(), Some(track("s1"))), ("v2".to_owned(), None)];
+        let entries = [
+            ("v1".to_owned(), Some(track("s1"))),
+            ("v2".to_owned(), None),
+        ];
         crate::settings::save_json(&old, &entries, "test song versions");
 
         // A folder in the new file's place fails the save, so the old file stays.
@@ -152,7 +155,10 @@ mod tests {
 
         let loaded = SongVersionsCache::load_in(&dir);
         assert_eq!(loaded.peek("v1").unwrap().unwrap().id, "s1");
-        assert!(loaded.peek("v2").is_none(), "asked again with today's match");
+        assert!(
+            loaded.peek("v2").is_none(),
+            "asked again with today's match"
+        );
         assert!(!old.exists());
         crate::settings::save_json(&old, &entries, "test song versions");
         let carried = SongVersionsCache::load_in(&dir);

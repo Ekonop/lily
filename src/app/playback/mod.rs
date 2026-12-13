@@ -1190,7 +1190,12 @@ impl App {
         if !skips {
             // Never the song playing, as on repeat-one, which only its own start judges;
             // nothing is fetched for one taken out.
-            let playing = self.state.borrow().queue.current().is_some_and(|t| t.id == next.id);
+            let playing = self
+                .state
+                .borrow()
+                .queue
+                .current()
+                .is_some_and(|t| t.id == next.id);
             if !playing && self.check_ai_label(&next, false) {
                 return;
             }

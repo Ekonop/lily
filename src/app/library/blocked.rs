@@ -333,7 +333,10 @@ impl App {
                 load.abort();
             }
             let state = &mut *self.state.borrow_mut();
-            state.ai_label_looking.drain().for_each(|(_, (handle, _))| handle.abort());
+            state
+                .ai_label_looking
+                .drain()
+                .for_each(|(_, (handle, _))| handle.abort());
             state.ai_unlabelled.clear();
         }
     }
@@ -344,7 +347,9 @@ impl App {
         let next = {
             let state = self.state.borrow();
             let current = state.queue.current().map(|t| t.id.as_str());
-            (state.queue.peek_next()).filter(|t| Some(t.id.as_str()) != current).cloned()
+            (state.queue.peek_next())
+                .filter(|t| Some(t.id.as_str()) != current)
+                .cloned()
         };
         if let Some(next) = next.filter(|_| !self.skips_prefetch()) {
             // The version picked by hand plays, so it's the one judged.
@@ -462,7 +467,10 @@ impl App {
     /// A song row's entry sparing the artist Block AI music holds it back for.
     pub(in crate::app) fn track_spare_label(&self, section: usize, index: usize) -> SharedString {
         let state = self.state.borrow();
-        spare_label(&state.settings.blocked_artists, row_track(&state, section, index))
+        spare_label(
+            &state.settings.blocked_artists,
+            row_track(&state, section, index),
+        )
     }
 
     /// The same for a song by ID.
@@ -473,13 +481,19 @@ impl App {
 
     /// Sparing lifts only Block AI music's hold, so its toasts are blocking's.
     pub(in crate::app) fn toggle_spared(self: &Rc<Self>, track: &Track) {
-        let found = self.state.borrow().settings.blocked_artists.ai_artist(track);
+        let found = self
+            .state
+            .borrow()
+            .settings
+            .blocked_artists
+            .ai_artist(track);
         let Some((artist, was_spared)) = found.map(|(a, spared)| (a.clone(), spared)) else {
             return;
         };
         self.update_settings(|s| {
             s.spared_artists.toggle(artist.clone());
-            s.blocked_artists.hold_ai(s.block_ai.then_some(&s.spared_artists));
+            s.blocked_artists
+                .hold_ai(s.block_ai.then_some(&s.spared_artists));
         });
         if was_spared {
             self.toast(tr!("Blocked {}", artist.name));
@@ -494,7 +508,10 @@ impl App {
     pub(in crate::app) fn leave_out_unspared(self: &Rc<Self>, was: &Blocked) {
         let unspared: Blocked = {
             let spared = &self.state.borrow().settings.spared_artists;
-            (was.artists().iter()).filter(|a| !spared.matches(a)).cloned().collect()
+            (was.artists().iter())
+                .filter(|a| !spared.matches(a))
+                .cloned()
+                .collect()
         };
         if !unspared.artists().is_empty() {
             let held = |t: &Track| self.state.borrow().settings.blocked_artists.has(t);
@@ -512,7 +529,9 @@ impl App {
                 return;
             }
             // From launch too, so YouTube's label counts while the list loads.
-            settings.blocked_artists.hold_ai(Some(&settings.spared_artists));
+            settings
+                .blocked_artists
+                .hold_ai(Some(&settings.spared_artists));
             settings.blocked_artists.ai_list()
         };
         let load = self.spawn(crate::ai_artists::load(held), move |app, listed| {
@@ -685,8 +704,7 @@ mod tests {
         let (song, video) = (track("s", false, "Artist"), track("v", true, "Artist"));
         let none = Blocked::default();
         let asked = |entry: &Track, known: Option<&Track>, may_swap, spared: &Blocked| {
-            ai_label_song(entry, known, may_swap, spared, |id| id == "picked")
-                .map(|t| t.id.clone())
+            ai_label_song(entry, known, may_swap, spared, |id| id == "picked").map(|t| t.id.clone())
         };
         assert_eq!(asked(&song, None, false, &none).as_deref(), Some("s"));
         assert_eq!(
@@ -694,8 +712,16 @@ mod tests {
             Some("s"),
             "a video by the song that would play in its place"
         );
-        assert_eq!(asked(&video, None, true, &none), None, "never a video itself");
-        assert_eq!(asked(&video, Some(&song), false, &none), None, "a video staying itself");
+        assert_eq!(
+            asked(&video, None, true, &none),
+            None,
+            "never a video itself"
+        );
+        assert_eq!(
+            asked(&video, Some(&song), false, &none),
+            None,
+            "a video staying itself"
+        );
         let other_video = track("w", true, "Artist");
         assert_eq!(asked(&video, Some(&other_video), true, &none), None);
 
@@ -705,9 +731,17 @@ mod tests {
         }]
         .into_iter()
         .collect();
-        assert_eq!(asked(&song, None, false, &spared), None, "a spared artist's");
+        assert_eq!(
+            asked(&song, None, false, &spared),
+            None,
+            "a spared artist's"
+        );
         let by_other = track("s", false, "Other");
-        assert_eq!(asked(&video, Some(&by_other), true, &spared), None, "spared on the video");
+        assert_eq!(
+            asked(&video, Some(&by_other), true, &spared),
+            None,
+            "spared on the video"
+        );
 
         let upload = Track {
             upload: true,
@@ -718,7 +752,11 @@ mod tests {
         assert_eq!(asked(&picked, None, false, &none), None, "picked by hand");
         let picked_video = track("picked", true, "Artist");
         assert_eq!(asked(&picked_video, Some(&song), true, &none), None);
-        assert_eq!(asked(&video, Some(&picked), true, &none), None, "a version picked");
+        assert_eq!(
+            asked(&video, Some(&picked), true, &none),
+            None,
+            "a version picked"
+        );
     }
 
     #[test]

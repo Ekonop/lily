@@ -674,7 +674,10 @@ impl App {
         }
         let mut import = self.import.borrow_mut();
         let generation = import.generation;
-        import.run.as_mut().map(|run| f(generation, &mut run.search))
+        import
+            .run
+            .as_mut()
+            .map(|run| f(generation, &mut run.search))
     }
 
     /// Opens the song picker on a row of a settled import, to match it by hand.
@@ -854,12 +857,17 @@ mod tests {
         assert_eq!(search.counts, [0, 0, 0, 4]);
         search.settle_alike(0, Some(song("picked")));
         search.settle_alike(2, Some(song("pickedB")));
-        assert_eq!(search.counts, [0, 2, 0, 2], "another album isn't the same song");
+        assert_eq!(
+            search.counts,
+            [0, 2, 0, 2],
+            "another album isn't the same song"
+        );
         assert!(search.can_retry());
 
         assert!(search.retry());
         assert_eq!(
-            search.asking, [0],
+            search.asking,
+            [0],
             "a search whose rows are all picked isn't asked"
         );
         assert_eq!(ids(&search), ["picked", "", "pickedB", ""]);

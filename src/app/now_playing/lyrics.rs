@@ -259,7 +259,10 @@ fn reads_right_to_left<S: AsRef<str>>(lines: impl IntoIterator<Item = S>) -> boo
 /// the line where it has none.
 pub(super) fn translation_reads_right_to_left(lines: &[String], translations: &[String]) -> bool {
     reads_right_to_left(lines.iter().enumerate().map(|(i, line)| {
-        translations.get(i).filter(|t| !t.is_empty()).unwrap_or(line)
+        translations
+            .get(i)
+            .filter(|t| !t.is_empty())
+            .unwrap_or(line)
     }))
 }
 
@@ -1755,7 +1758,13 @@ mod tests {
     fn most_lettered_lines_decide_right_to_left() {
         assert!(reads_right_to_left(["שלום עולם", "אהבה", "Hey"]));
         assert!(reads_right_to_left(["مرحبا", "حبيبي", "ok", "يا"]));
-        assert!(!reads_right_to_left(["שלום", "مرحبا", "one", "two", "three"]));
+        assert!(!reads_right_to_left([
+            "שלום",
+            "مرحبا",
+            "one",
+            "two",
+            "three"
+        ]));
         // Lines without a letter don't vote, and a tie stays left to right.
         assert!(reads_right_to_left(["♪", "", "2024", "שלום"]));
         assert!(!reads_right_to_left(["שלום", "one"]));
@@ -1774,7 +1783,9 @@ mod tests {
     #[test]
     fn long_synced_breaks_get_dots() {
         let lyrics = api::Lyrics {
-            lines: ["", "One", "♪", "Two", "", "Three", ""].map(String::from).into(),
+            lines: ["", "One", "♪", "Two", "", "Three", ""]
+                .map(String::from)
+                .into(),
             starts: vec![0.0, 6.0, 8.0, 13.0, 15.0, 18.0, 20.0],
             ..api::Lyrics::default()
         };

@@ -700,7 +700,12 @@ fn sort_tracks(tracks: &mut [Track], sort: LibrarySort) {
         LibrarySort::Album => {
             tracks.sort_by_cached_key(|t| {
                 let album = t.album_name();
-                (album.is_empty(), api::sort_key(album), t.track_nr.is_none(), t.track_nr)
+                (
+                    album.is_empty(),
+                    api::sort_key(album),
+                    t.track_nr.is_none(),
+                    t.track_nr,
+                )
             });
         }
         LibrarySort::Duration => tracks.sort_by_key(|t| (t.duration.is_none(), t.duration)),
@@ -2300,9 +2305,8 @@ impl App {
                                 }
                                 _ => None,
                             };
-                            let selected = track.is_some_and(|t| {
-                                state.page_selected.contains(track_select_key(t))
-                            });
+                            let selected = track
+                                .is_some_and(|t| state.page_selected.contains(track_select_key(t)));
                             if shown && track.is_some() {
                                 any_shown = true;
                                 all_selected &= selected;

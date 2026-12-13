@@ -797,8 +797,7 @@ impl App {
         extras.set_empty(empty);
         extras.set_empty_message(tr!("Play some music and your Replay builds here.").into());
 
-        let calendar = (data.days.as_ref())
-            .and_then(|(month, mins)| calendar_grid(*month, mins));
+        let calendar = (data.days.as_ref()).and_then(|(month, mins)| calendar_grid(*month, mins));
         if let Some((cells, rows, peak, peak_mins)) = calendar {
             extras.set_has_calendar(true);
             extras.set_calendar_peak(peak.into());
@@ -1362,8 +1361,11 @@ mod tests {
         // 9 November 2026 is a Monday, so This week collapses into Today
         let monday = date(2026, 11, 9);
         assert_eq!(week_start(monday), monday);
-        let mon_choices =
-            replay_choices(ReplayPeriod::Month(ReplayMonth::from(monday)), &replay, monday);
+        let mon_choices = replay_choices(
+            ReplayPeriod::Month(ReplayMonth::from(monday)),
+            &replay,
+            monday,
+        );
         let mon_labels: Vec<String> = mon_choices.iter().map(|&p| title(p, monday)).collect();
         assert_eq!(
             mon_labels,

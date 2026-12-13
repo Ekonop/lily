@@ -355,7 +355,10 @@ mod tests {
         );
         assert!(!swaps(&video("Song (With Strings)"), &song("Song")));
         assert!(!swaps(&video("Song"), &song("Song (With Strings)")));
-        assert!(swaps(&video("Song (With Strings)"), &song("Song (With Strings)")));
+        assert!(swaps(
+            &video("Song (With Strings)"),
+            &song("Song (With Strings)")
+        ));
         assert!(swaps(&video("Song (with X)"), &featured("Song")));
         assert!(swaps(&video("Song (with Lyrics)"), &song("Song")));
     }

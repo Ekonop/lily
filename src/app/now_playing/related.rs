@@ -126,7 +126,8 @@ impl App {
             }
         };
         self.show_related(items, cached_rows);
-        ui.global::<ApiGlobal>().set_related_loading(fetch.is_some());
+        ui.global::<ApiGlobal>()
+            .set_related_loading(fetch.is_some());
         let Some((key, ask, account)) = fetch else {
             return;
         };
@@ -299,14 +300,29 @@ mod tests {
         related
             .cache
             .set(cache_key(&japanese, "song".into()), Shown::default());
-        assert!(related.cache.get(&cache_key(&japanese, "song".into())).is_some());
-        assert!(related.cache.get(&cache_key(&english, "song".into())).is_none());
+        assert!(
+            related
+                .cache
+                .get(&cache_key(&japanese, "song".into()))
+                .is_some()
+        );
+        assert!(
+            related
+                .cache
+                .get(&cache_key(&english, "song".into()))
+                .is_none()
+        );
         for i in 0..CACHE_LIMIT {
             related
                 .cache
                 .set(cache_key(&english, i.to_string()), Shown::default());
         }
-        assert!(related.cache.get(&cache_key(&japanese, "song".into())).is_none());
+        assert!(
+            related
+                .cache
+                .get(&cache_key(&japanese, "song".into()))
+                .is_none()
+        );
         assert_eq!(related.cache.len(), CACHE_LIMIT);
     }
 }

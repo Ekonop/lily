@@ -280,13 +280,25 @@ mod tests {
         let explicit =
             r#"{"musicInlineBadgeRenderer":{"icon":{"iconType":"MUSIC_EXPLICIT_BADGE"}}}"#;
         assert!(labelled(&ai));
-        assert!(labelled(&format!("{explicit},{ai}")), "after the explicit badge");
-        assert!(labelled(&format!(r#"{{"other":1}},{ai}"#)), "past an odd badge");
+        assert!(
+            labelled(&format!("{explicit},{ai}")),
+            "after the explicit badge"
+        );
+        assert!(
+            labelled(&format!(r#"{{"other":1}},{ai}"#)),
+            "past an odd badge"
+        );
         assert!(!labelled(explicit));
         assert!(!labelled(""));
-        assert!(!labelled(&badge("INFO_OUTLINE", r#"{"text":"KI"}"#)), "another language");
+        assert!(
+            !labelled(&badge("INFO_OUTLINE", r#"{"text":"KI"}"#)),
+            "another language"
+        );
         assert!(!labelled(&badge("INFO_OUTLINE", r#"{"text":"ai"}"#)));
-        assert!(!labelled(&badge("OTHER_BADGE", r#"{"text":"AI"}"#)), "text alone");
+        assert!(
+            !labelled(&badge("OTHER_BADGE", r#"{"text":"AI"}"#)),
+            "text alone"
+        );
         assert!(!labelled(&badge("INFO_OUTLINE", "")), "no runs");
         assert!(!labelled_ai(r#"{"playerOverlays":{"playerOverlayRenderer":{}}}"#).unwrap());
         assert!(!labelled_ai("{}").unwrap());
