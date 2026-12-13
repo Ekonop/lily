@@ -566,7 +566,8 @@ impl App {
     /// Shows the stream's quality, and fills in a length the track lacked.
     pub(super) fn show_stream(&self, stream: &ResolvedStream) {
         let ui = self.ui();
-        ui.set_np_premium(stream.premium);
+        // A cached or downloaded copy drops `premium` but keeps its itag.
+        ui.set_np_premium(stream.premium || crate::streams::premium::is_premium_itag(stream.itag));
         ui.set_np_quality(quality_label(stream).into());
         if let Some(duration) = stream.duration.filter(|&d| d.is_finite() && d > 0.0) {
             let mut state = self.state.borrow_mut();
