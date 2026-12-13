@@ -71,12 +71,18 @@ pub(super) fn take_matching_handle(
     key: &str,
     id: Option<tokio::task::Id>,
 ) -> bool {
-    if map.get(key).is_some_and(|handle| Some(handle.id()) == id) {
-        map.remove(key);
-        true
-    } else {
-        false
-    }
+    take_matching(map, key, id, |handle| handle).is_some()
+}
+
+/// `take_matching_handle` for values that carry their handle, handing the value back.
+pub(super) fn take_matching<V>(
+    map: &mut HashMap<String, V>,
+    key: &str,
+    id: Option<tokio::task::Id>,
+    handle: impl Fn(&V) -> &AbortHandle,
+) -> Option<V> {
+    map.get(key).filter(|v| Some(handle(v).id()) == id)?;
+    map.remove(key)
 }
 
 fn prefetch_delay(position: f64, duration: f64) -> Duration {
@@ -1740,6 +1746,13 @@ mod tests {
         assert!(take_matching_handle(&mut handles, "v1", Some(second_id)));
         assert!(!handles.contains_key("v1"));
         assert!(!take_matching_handle(&mut handles, "v1", Some(second_id)));
+
+        // A value carrying its handle comes back whole once it matches.
+        let mut looking = HashMap::from([("v2".to_owned(), (first.abort_handle(), 7))]);
+        assert!(take_matching(&mut looking, "v2", Some(second_id), |(h, _)| h).is_none());
+        let taken = take_matching(&mut looking, "v2", Some(first_id), |(h, _)| h);
+        assert_eq!(taken.map(|(_, n)| n), Some(7));
+        assert!(looking.is_empty());
 
         first.abort();
         second.abort();

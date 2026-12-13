@@ -13,6 +13,7 @@ use crate::{
     app::{
         App,
         browse::actions::{card_kind, find_song, row_track},
+        playback::take_matching,
         undo::Edit,
     },
     i18n::tr,
@@ -428,13 +429,8 @@ impl App {
                     let state = &mut *app.state.borrow_mut();
                     // An abort misses an answer already waiting its turn.
                     let looking = &mut state.ai_label_looking;
-                    if !looking
-                        .get(&asked_id)
-                        .is_some_and(|(h, _)| Some(h.id()) == my_id.get())
-                    {
-                        return;
-                    }
-                    let Some((_, ids)) = looking.remove(&asked_id) else {
+                    let taken = take_matching(looking, &asked_id, my_id.get(), |(h, _)| h);
+                    let Some((_, ids)) = taken else {
                         return;
                     };
                     match labelled {

@@ -162,11 +162,22 @@ pub(in crate::api) struct Recording {
 impl Recording {
     pub(in crate::api) fn new(track: &Track) -> Self {
         let title = song_title(track);
-        let (kept, tail, names) = cut(title);
+        let (kept, tail, mut names) = cut(title);
+        // The names a video's "A & B - " gave are credits too, so a solo song won't pass.
+        names.push(',');
+        names.push_str(&track.title[..title.as_ptr().addr() - track.title.as_ptr().addr()]);
+        // Not a bracketed credit's words, as "Clean" in "(feat. Clean Bandit)"; a bare
+        // credit runs on, so its words still count, lest it hide an "acapella".
+        let mut versions = 0;
+        scan(title, |part, bracketed| {
+            if !bracketed || credit_names(part).is_none() {
+                versions |= version_bits(part);
+            }
+        });
         let tail = key(&tail);
         Self {
             name: tidy(title, &kept).to_lowercase(),
-            versions: version_bits(title),
+            versions,
             tail: if is_packaging(&tail) {
                 String::new()
             } else {
@@ -758,6 +769,28 @@ mod tests {
         assert_ne!(bits("Song ft. X Clean"), bits("Song"));
         assert_ne!(bits("Song (8D)"), bits("Song"));
         assert_eq!(bits("Song ft. X"), bits("Song"));
+        assert_eq!(bits("Song (feat. Clean Bandit)"), bits("Song"));
+        assert_ne!(bits("Song (Clean) (feat. Clean Bandit)"), bits("Song"));
+    }
+
+    #[test]
+    fn a_videos_leading_names_must_be_the_songs() {
+        let video = Recording::new(&Track {
+            video: true,
+            ..track(
+                "Kygo & Whitney Houston - Higher Love",
+                &["Kygo", "Whitney Houston"],
+                200,
+            )
+        });
+        let song = |artists: &[&str]| Recording::new(&track("Higher Love", artists, 200));
+        assert!(!video.same_as(&song(&["Whitney Houston"])), "her solo song");
+        assert!(video.same_as(&song(&["Kygo", "Whitney Houston"])));
+        let credited = track("Higher Love (with Kygo)", &["Whitney Houston"], 200);
+        assert!(
+            video.same_as(&Recording::new(&credited)),
+            "credited in the title"
+        );
     }
 
     #[test]

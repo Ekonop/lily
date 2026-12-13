@@ -70,7 +70,8 @@ pub struct Controls {
     pos: TimeSpan,
     button_token: i64,
     position_token: i64,
-    // None when Windows refused the handler, which only hides that control.
+    // None when Windows refused the handler. That control's state is then never set,
+    // as setting it would show a control that does nothing.
     shuffle_token: Option<i64>,
     repeat_token: Option<i64>,
     // What Windows was last told, even if it failed, so unchanged modes cost no COM calls.
@@ -216,14 +217,17 @@ impl Controls {
         if self.modes.replace((shuffle, repeat)) == Some((shuffle, repeat)) {
             return;
         }
-        if let Err(e) = self.update_modes(shuffle, repeat) {
-            log::debug!("could not update media modes: {e:?}");
+        // Each on its own, so one failing never keeps the other stale.
+        if self.shuffle_token.is_some()
+            && let Err(e) = self.controls.SetShuffleEnabled(shuffle)
+        {
+            log::debug!("could not update media shuffle: {e:?}");
         }
-    }
-
-    fn update_modes(&self, shuffle: bool, repeat: Repeat) -> Result<()> {
-        self.controls.SetShuffleEnabled(shuffle)?;
-        self.controls.SetAutoRepeatMode(repeat_mode(repeat))
+        if self.repeat_token.is_some()
+            && let Err(e) = self.controls.SetAutoRepeatMode(repeat_mode(repeat))
+        {
+            log::debug!("could not update media repeat: {e:?}");
+        }
     }
 
     pub fn set_track(

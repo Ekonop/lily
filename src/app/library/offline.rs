@@ -696,29 +696,32 @@ impl App {
 
     /// Stops the song downloading and drops those waiting; finished ones stay.
     pub(in crate::app) fn cancel_downloads(self: &Rc<Self>) {
-        self.disarm_downloads_online_wait();
-        {
-            let state = &mut *self.state.borrow_mut();
-            if let Some((_, cancel)) = &state.downloading {
-                cancel.cancel();
-            }
-            // a paused queue lists its waiting song as failed, which a cancel takes back
-            if (state.download_paused_offline || state.download_out_of_room)
-                && let Some(waiting) = state.download_queue.front()
-            {
-                state.download_failed.remove(&waiting.id);
-            }
-            // drop the queued batch now so a fresh download counts only its own tracks
-            state.download_queue.clear();
-            state.download_total = 0;
-            state.download_page = None;
-            state.download_paused_offline = false;
-            state.download_out_of_room = false;
-        }
+        self.drop_download_queue();
         self.show_downloaded();
         if self.show_download_progress() {
             self.refresh_downloads_page();
         }
+    }
+
+    /// `cancel_downloads` without showing it, for a caller that shows more.
+    fn drop_download_queue(&self) {
+        self.disarm_downloads_online_wait();
+        let state = &mut *self.state.borrow_mut();
+        if let Some((_, cancel)) = &state.downloading {
+            cancel.cancel();
+        }
+        // a paused queue lists its waiting song as failed, which a cancel takes back
+        if (state.download_paused_offline || state.download_out_of_room)
+            && let Some(waiting) = state.download_queue.front()
+        {
+            state.download_failed.remove(&waiting.id);
+        }
+        // drop the queued batch now so a fresh download counts only its own tracks
+        state.download_queue.clear();
+        state.download_total = 0;
+        state.download_page = None;
+        state.download_paused_offline = false;
+        state.download_out_of_room = false;
     }
 
     /// Waits for Windows to say the internet is back. While it says online,
@@ -1068,30 +1071,39 @@ impl App {
         if downloads::held() {
             return self.reread_downloads(Self::remove_all_downloads);
         }
-        let keep: HashSet<String> = (self.state.borrow().downloading.iter())
-            .map(|(id, _)| id.clone())
-            .collect();
-        self.cancel_downloads();
-        let ids = {
-            let mut state = self.state.borrow_mut();
-            let ids = state.downloads.take_all();
-            // Till the sweep says otherwise, so a failed save or sweep leaves Remove all offered.
-            state.downloads.set_leftovers(true);
-            for id in &ids {
-                state.playback.prefetched.remove(id.as_str());
-            }
-            ids
-        };
-        for id in &ids {
-            self.drop_download_lyrics(id);
-        }
-        // Saved empty before any file goes, so it never names a deleted one; should
-        // that fail, the files stay for the old list, which the next launch reads.
-        if !self.downloads_changed() {
+        // A linked folder is refused before anything's forgotten, so the list stays whole.
+        if let Err(e) = downloads::sweepable() {
+            log::warn!("could not remove every download: {e}");
             return self.toast(tr!("Couldn't remove every download"));
         }
+        let (keep, taken, saved) = {
+            let mut state = self.state.borrow_mut();
+            let keep = state.downloading.as_ref().map(|(id, _)| id.clone());
+            let taken = state.downloads.take_all();
+            // Saved empty before any file goes, so it never names a deleted one.
+            let saved = state.downloads.save();
+            (keep, taken, saved)
+        };
+        if !saved {
+            self.state.borrow_mut().downloads.restore(taken);
+            return self.toast(tr!("Couldn't remove every download"));
+        }
+        self.drop_download_queue();
+        for track in taken.iter() {
+            self.state
+                .borrow_mut()
+                .playback
+                .prefetched
+                .remove(track.id.as_str());
+            self.drop_download_lyrics(&track.id);
+        }
+        self.show_download_progress();
+        self.show_downloaded();
+        self.refresh_downloads_page();
         self.state.borrow_mut().removing_downloads += 1;
-        let sweep = self.rt.spawn_blocking(move || downloads::sweep(&keep));
+        let sweep = self
+            .rt
+            .spawn_blocking(move || downloads::sweep(keep.as_deref()));
         self.spawn(sweep, |app, swept| {
             let swept = swept.unwrap_or_else(|_| Err(std::io::Error::other("the sweep stopped")));
             {

@@ -724,7 +724,9 @@ impl App {
         {
             let mut state = self.state.borrow_mut();
             state.songs_revision += 1;
-            // A like saves the song too, so the menu asks afresh rather than offer to save it.
+            // A like saves the song too, so the menu asks afresh rather than offer to save it;
+            // the bump stops an answer from before the like landing.
+            state.song_library_generation += 1;
             state.song_library = None;
         }
         self.forget_page(&Route::Playlist("LM".into()));
