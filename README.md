@@ -38,13 +38,13 @@ Turn on **Animated artwork** in **Settings ▸ Appearance** and the full-screen 
 <td width="33%" valign="top">
 
 ### Lyrics, word by word
-Synced lyrics beside the page or full screen, lit up word by word where Apple Music, QQ Music or KuGou time them so, with duets' second voice and backing vocals set apart. Click a line to jump to it, or pick another source and nudge the timing. Any lyrics can be translated, those in other scripts romanised, and a few lines shared as a picture.
+Synced lyrics beside the page or full screen, lit up word by word where Apple Music, QQ Music or KuGou time them so, with duets' second voice and backing vocals set apart. Click a line to jump to it, pick another source, search LRCLIB and NetEase by hand, or fall back to YouTube's captions, and nudge the timing. **Fill in censored words** restores asterisked words from agreeing sites; any lyrics can be translated, other scripts romanised, and a few lines shared as a picture.
 
 </td>
 <td width="33%" valign="top">
 
 ### Automix
-Blends each song into the next like a DJ: over a fade-out or a quiet intro, on the beat and the bar when the tempos match, trading the bass so only one plays, and, where lyrics are timed, keeping the singers apart. Turn it on, or a plain crossfade, in **Settings ▸ Playback**; otherwise songs follow on gaplessly.
+Blends each song into the next like a DJ: over a fade-out or a quiet intro, on the beat and the bar when the tempos match (with optional on-device beat detection), trading the bass so only one plays, and, where lyrics are timed, keeping the singers apart. Turn it on, or a plain crossfade, in **Settings ▸ Playback**; otherwise songs follow on gaplessly.
 
 </td>
 </tr>
@@ -52,13 +52,13 @@ Blends each song into the next like a DJ: over a fade-out or a quiet intro, on t
 <td width="33%" valign="top">
 
 ### Sound
-256 kbps Opus with Premium, volume levelling, a ten-band equaliser with AutoEq's correction for your headphones, room, hall and cathedral reverb, crossfeed, mono and balance, and a speed control that keeps the pitch.
+256 kbps Opus with Premium, a live codec and bitrate badge opening **Stats for nerds**, volume levelling, a ten-band equaliser with AutoEq's correction for your headphones, room, hall and cathedral reverb, crossfeed, mono and balance, and a speed control that keeps the pitch.
 
 </td>
 <td width="33%" valign="top">
 
 ### Keeps playing offline
-Download songs, albums and playlists, and play your own music folders beside them. With **Play your FLAC files** on, songs you own as FLAC play from the file in place of the stream. While a song plays, the next ones are read ahead in full, so a dropped connection needn't stop the music.
+Download songs, albums and playlists, and play your own music folders beside them; failed downloads show why they stopped so you can retry one or all of them. With **Play your own audio files** on, matching FLAC and M4A files from your folders play in place of the stream. While a song plays, the next ones are read ahead in full, so a dropped connection needn't stop the music.
 
 </td>
 <td width="33%" valign="top">
@@ -72,13 +72,13 @@ Click shuffle until it sparkles and Lily slips a recommended song, marked with a
 <td width="33%" valign="top">
 
 ### Replay and Release Radar
-**Replay** counts what you play on your PC: your top songs, artists and albums for a month, a year or all time, and a year's story to flick through and share. **Release Radar** gathers the new releases of the artists you follow and play.
+**Replay** counts what you play on your PC: your top songs, artists and albums for Today, Yesterday, This week, Last week, a month, a year, all time or custom dates, per-artist stats (**You and this artist**) on artist pages, and a year's story to flick through and share. **Release Radar** gathers the new releases of the artists you follow and play.
 
 </td>
 <td width="33%" valign="top">
 
 ### Bring your playlists
-Import a playlist straight from Spotify once you've signed in to it for moving covers, or from a CSV file from Google Takeout or Exportify. Each song is matched to the same recording on YouTube Music, leaving out karaoke and sped-up versions.
+Import a playlist straight from Spotify once you've signed in to it for moving covers, or from a CSV, M3U, M3U8 or text file (including Google Takeout and Exportify), and export any playlist to CSV, JSON or M3U8. Each imported song is matched to the same recording on YouTube Music, leaving out karaoke and sped-up versions.
 
 </td>
 <td width="33%" valign="top">
@@ -96,13 +96,18 @@ A single exe in Rust, drawn by the GPU, with a mini player that stays on top. It
 
 ## And more
 
+- **Google Cast**: send playback to Cast speakers and TVs on your local network, with synced queue and volume.
 - **Podcasts**: search and save shows, each episode picks up where you left it, and any show can keep its own speed.
+- **SponsorBlock**: skip non-music parts of music videos, and sponsors, promos, intros or outros in podcast episodes.
 - **Block artists**: an artist's songs stay out of every queue unless you pick one yourself, and **Block AI music** keeps out the artists a community list names as AI.
 - **Most replayed**: YouTube's heat map sits faintly under the seek bar, and **Best part** jumps to the song's peak.
-- **Sleep timer**: stop after a set time, at the end of the song, or after a few more songs.
+- **Sleep timer**: stop after a preset or custom duration up to 12 hours, at the end of the song, or after a few more songs.
+- **Queue options**: avoid duplicates when queuing tracks, or keep your queue intact when clicking a song in a list.
+- **Browsing and search**: filter tracks on any page with **Find in this page** (`Ctrl+Shift+F`), search across Settings, pick your **Start page**, and hide cards from **Listen again** (restorable in Settings).
+- **Keep screen on**: keep the display awake while playing in the full player or with lyrics open, yielding to Windows Battery Saver.
 - **History**: remove a play, with Undo, or pause history altogether.
 - **Fade on skip**: turn it on in Settings and Next and Previous fade the song out rather than cut it.
-- **Backup**: save your settings to a file and restore them on another PC.
+- **Backup**: save your settings (and, if you choose, local playlists, Replay stats, hand-picked lyrics and song versions, and episode positions) to a file and restore them on another PC.
 
 ## Make it yours
 
@@ -127,13 +132,13 @@ Both keep themselves up to date, checking each download against the release's SH
 
 ## Your account
 
-Lily works signed out. Choose **Sign in** in the sidebar, then **Sign in with Google**, and sign in on Google's own page. Home, Library and history become yours, and you can save albums and playlists, subscribe to artists, edit your own playlists, and pin songs, albums, playlists, shows and artists to the top of Library; pinned playlists also lead the sidebar. Library's **More** menu opens Replay, Release Radar, your uploads and playlist import. What you play counts towards your YouTube history unless you turn off **YouTube history** in **Settings ▸ Account**. The sign-in is kept encrypted for your Windows account only. Signing in uses Microsoft Edge WebView2, which comes with Windows 11 and most Windows 10 PCs.
+Lily works signed out. Choose **Sign in** in the sidebar, then **Sign in with Google**, and sign in on Google's own page. You can sign in to more than one Google account and switch between accounts or brand channels in **Settings ▸ Account**. Home, Library and history become yours, and you can save albums and playlists, subscribe to artists, edit your own playlists, and pin songs, albums, playlists, shows and artists to the top of Library; pinned playlists also lead the sidebar. Library's **More** menu opens Replay, Release Radar, your uploads and playlist import. What you play counts towards your YouTube history unless you turn off **YouTube history** in **Settings ▸ Account**. Sign-ins are kept encrypted for your Windows account only. Signing in uses Microsoft Edge WebView2, which comes with Windows 11 and most Windows 10 PCs.
 
-Discord's status and Last.fm and ListenBrainz scrobbling are in **Settings ▸ Account** too.
+Discord's status and Last.fm and ListenBrainz scrobbling are in **Settings ▸ Account** too, including loving liked songs on Last.fm and setting the scrobble threshold.
 
 ## Under the hood
 
-Everything you see and hear is native code, written in Rust. A browser engine appears only to show Google's or Spotify's sign-in page, and, out of sight, for the lyrics hub's Cloudflare check.
+Everything you see and hear is native code, written in Rust. A browser engine (WebView2) appears only to show Google's or Spotify's sign-in page, and, out of sight, for the lyrics hub's Cloudflare check and to mint BotGuard PO tokens offline.
 
 <details>
 <summary><b>How it works</b></summary>
@@ -142,7 +147,7 @@ Everything you see and hear is native code, written in Rust. A browser engine ap
 ```mermaid
 flowchart LR
     yt(["YouTube Music"]) -->|InnerTube API| pages["Pages, search,<br/>radio, lyrics"]
-    yt -->|player endpoint| url["Stream URL<br/>visionOS, then Android VR, then iOS"]
+    yt -->|player endpoint| url["Stream URL<br/>visionOS, WEB_REMIX (PO token),<br/>then IOS_PRODUCER"]
     premium["Premium<br/>web player's code, cut down by oxc,<br/>run in a throwaway QuickJS"] -.-> url
     url --> dl["Download<br/>1 MB ranges, into memory"]
     dl --> dec["Decode<br/>Symphonia, libopus"]
@@ -151,11 +156,11 @@ flowchart LR
     pages --> ui["Slint UI<br/>Skia on Direct3D 12"]
 ```
 
-Most YouTube clients get stream URLs that YouTube's player JavaScript has to unscramble. The visionOS client gets plain ones, so the app asks as that client and needs no JavaScript engine, falling back to Android VR and iOS if YouTube changes it. With Premium, the app unscrambles the web player's URLs itself, in a short-lived QuickJS context with a cut-down copy of the player.
+Most YouTube clients get stream URLs that YouTube's player JavaScript has to unscramble. The visionOS client gets plain ones, so the app asks as that client and needs no JavaScript engine; if visionOS stops working, it falls back to the web client (`WEB_REMIX`) with an offline BotGuard PO token, and then to YouTube's iPhone producer app (`IOS_PRODUCER`). With Premium, the app unscrambles the web player's URLs itself, in a short-lived QuickJS context with a cut-down copy of the player.
 
-The app talks only to YouTube's hosts, checked against an allowlist, plus GitHub for updates (and, with **Block AI music** on, for the list of AI artists), Apple Music's, Spotify's, Deezer's and Tidal's for moving covers (with the setting on, sent the playing song's title, artist and album; Deezer only where Apple Music has none, Tidal then only the song's ISRC), Better Lyrics' hub, lrc.red, LRCLIB and KuGou (Tencent Music, in China) for lyrics (sent a song's title, artist and length while lyrics are open, and the hub its video ID too; KuGou only when the others have no word timing), Better Lyrics' translation service and then Google Translate once you turn on **Translation** for lyrics without their own (sent the lyrics' lines and your Windows language), and Last.fm and ListenBrainz if you connect them. Romanisation is made on the PC.
+The app talks only to YouTube's hosts, checked against an allowlist, plus GitHub for updates, AutoEq headphone corrections, the optional Beat This! beat model (`models-v1`) and, with **Block AI music** on, the list of AI artists; Apple Music's, Spotify's, Deezer's and Tidal's for moving covers (with the setting on, sent the playing song's title, artist and album; Deezer only where Apple Music has none, Tidal then only the song's ISRC); Better Lyrics' hub, lrc.red, LRCLIB, KuGou (Tencent Music, in China) and NetEase Cloud Music (`music.163.com`, in China) for lyrics (sent a song's title, artist and length while lyrics are open, and the hub its video ID too; KuGou only when the others have no word timing, NetEase only when the others have no timed lines or when you search by hand alongside LRCLIB); Better Lyrics' translation service and then Google Translate once you turn on **Translation** for lyrics without their own (sent the lyrics' lines and your Windows language); SponsorBlock (`sponsor.ajay.app`, sent only a short hash prefix of the video ID); and Last.fm and ListenBrainz if you connect them. Google Cast talks only to receivers on your local network over mDNS and TLS. Romanisation is made on the PC.
 
-It follows a proxy set by hand in Windows' settings, or one of your own in **Settings ▸ About**, used from Lily's next start, and keeps everything in `%APPDATA%\Lily`.
+It follows a proxy set by hand in Windows' settings, or one of your own in **Settings ▸ Account**, used from Lily's next start, and keeps everything in `%APPDATA%\Lily`.
 
 </details>
 
@@ -163,7 +168,7 @@ It follows a proxy set by hand in Windows' settings, or one of your own in **Set
 <summary><b>Building from source</b></summary>
 <br>
 
-You need Rust with the MSVC toolchain. Two of Slint's crates are built from `vendor/` with a patch from `patches/` applied, so vendor them once after cloning, and again after updating Slint:
+You need Rust with the MSVC toolchain. Five crates (four of Slint's and `symphonia-format-mkv`) are built from `vendor/` with patches from `patches/` applied, so vendor them once after cloning, and again after updating Slint or Symphonia:
 
 ```powershell
 ./scripts/vendor-patched.ps1
@@ -185,7 +190,9 @@ Lily is free software under the [GNU General Public License, version 3](LICENSE)
 
 Lyrics come partly from [Better Lyrics](https://github.com/better-lyrics/better-lyrics)' lyrics hub. Thanks to Better Lyrics for it.
 
-**Block AI music** in **Settings ▸ Library** uses the list of AI artists from [spotify-ai-blocker](https://github.com/CennoxX/spotify-ai-blocker), which includes [loved.music](https://loved.music)'s AI Artists list under CC BY 4.0. Thanks to both.
+Headphone corrections come from [AutoEq](https://github.com/jaakkopasanen/AutoEq) under the MIT licence. Skip segments come from [SponsorBlock](https://sponsor.ajay.app) under CC BY-NC-SA 4.0. Optional neural beat detection uses [Beat This!](https://github.com/CPJKU/beat_this) under the MIT licence.
+
+**Block AI music** in **Settings ▸ Playback** uses the list of AI artists from [spotify-ai-blocker](https://github.com/CennoxX/spotify-ai-blocker), which includes [loved.music](https://loved.music)'s AI Artists list under CC BY 4.0. Thanks to all of them.
 
 <br>
 
