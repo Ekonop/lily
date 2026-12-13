@@ -459,6 +459,7 @@ impl App {
             avatars.shrink_to_fit();
         }
         self.clear_ratings();
+        self.forget_related();
         crate::streams::evict_po_tokens();
         if !signed_in {
             crate::streams::evict_solver();

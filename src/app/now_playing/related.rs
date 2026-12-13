@@ -121,18 +121,25 @@ impl App {
                 None => (None, Shown::default()),
                 Some(key) => match related.cache.get(&key) {
                     Some(hit) => (None, hit.clone()),
-                    None => (Some((key, related.ask)), Shown::default()),
+                    None => (Some((key, related.ask, state.account)), Shown::default()),
                 },
             }
         };
         self.show_related(items, cached_rows);
         ui.global::<ApiGlobal>().set_related_loading(fetch.is_some());
-        let Some((key, ask)) = fetch else {
+        let Some((key, ask, account)) = fetch else {
             return;
         };
         let api = self.api.clone();
         let id = key.2.clone();
         self.spawn(async move { api.related(&id).await }, move |app, result| {
+            // The account before's answer is never kept; a tab still waiting on it asks again.
+            if app.state.borrow().account != account {
+                if app.related.borrow().ask == ask {
+                    app.retry_related();
+                }
+                return;
+            }
             let shown = result.map(|sections| {
                 let shown = rows(sections);
                 // Kept even when the song has moved on, for going back to it.
@@ -159,6 +166,13 @@ impl App {
     /// Asks again for the playing song's Related tab after a failure.
     pub(in crate::app) fn retry_related(self: &Rc<Self>) {
         self.related.borrow_mut().for_id = None;
+        self.load_related();
+    }
+
+    /// Drops the last account's rows, shown and kept; an open tab asks again.
+    pub(in crate::app) fn forget_related(self: &Rc<Self>) {
+        self.related.borrow_mut().cache.clear();
+        self.leave_related();
         self.load_related();
     }
 
