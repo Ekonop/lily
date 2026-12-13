@@ -23,12 +23,12 @@ repo=${GITHUB_REPOSITORY:-Visxoz/lily}
 # Outside the sections' pipelines, so a bad ref still fails the release.
 subjects=$(git log --format='%s' --reverse "$previous_ref..$ref")
 
-# Each subject as a sentence, with its type taken off and a full stop added.
+# Each subject as a sentence, with its type and any scope taken off and a full stop added.
 found=
 section() {
     local lines
-    lines=$(printf '%s\n' "$subjects" | grep -E "^($2): " \
-        | sed -E -e 's/^[a-z]+: /- /' -e 's/([^.!?])$/\1./' || true)
+    lines=$(printf '%s\n' "$subjects" | grep -E "^($2)(\([^)]*\))?: " \
+        | sed -E -e 's/^[a-z]+(\([^)]*\))?: /- /' -e 's/([^.!?])$/\1./' || true)
     if [ -n "$lines" ]; then
         found=1
         printf '## %s\n\n%s\n\n' "$1" "$lines"
