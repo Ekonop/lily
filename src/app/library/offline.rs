@@ -699,7 +699,7 @@ impl App {
         self.disarm_downloads_online_wait();
         {
             let state = &mut *self.state.borrow_mut();
-            if let Some(cancel) = &state.downloading {
+            if let Some((_, cancel)) = &state.downloading {
                 cancel.cancel();
             }
             // a paused queue lists its waiting song as failed, which a cancel takes back
@@ -810,7 +810,7 @@ impl App {
                 return;
             };
             let cancel = Arc::new(Cancel::default());
-            state.downloading = Some(Arc::clone(&cancel));
+            state.downloading = Some((track.id.clone(), Arc::clone(&cancel)));
             let quality = state.settings.quality;
             let allow_premium = state.signed_in
                 && !track.video
@@ -895,7 +895,7 @@ impl App {
             .borrow_mut()
             .downloading
             .take()
-            .is_some_and(|c| c.is_cancelled());
+            .is_some_and(|(_, c)| c.is_cancelled());
         match result {
             // Finished before the cancel reached it, so the file stays.
             Ok(saved) => {
@@ -1068,14 +1068,9 @@ impl App {
         if downloads::held() {
             return self.reread_downloads(Self::remove_all_downloads);
         }
-        let keep: HashSet<String> = {
-            let state = self.state.borrow();
-            let downloading = state.downloading.as_ref();
-            (downloading.and(state.download_queue.front()))
-                .map(|t| t.id.clone())
-                .into_iter()
-                .collect()
-        };
+        let keep: HashSet<String> = (self.state.borrow().downloading.iter())
+            .map(|(id, _)| id.clone())
+            .collect();
         self.cancel_downloads();
         let ids = {
             let mut state = self.state.borrow_mut();
@@ -1083,14 +1078,17 @@ impl App {
             for id in &ids {
                 state.playback.prefetched.remove(id.as_str());
             }
-            state.removing_downloads += 1;
             ids
         };
         for id in &ids {
             self.drop_download_lyrics(id);
         }
-        // Saved empty before any file goes, so it never names a deleted one.
-        self.downloads_changed();
+        // Saved empty before any file goes, so it never names a deleted one; should
+        // that fail, the files stay for the old list, which the next launch reads.
+        if !self.downloads_changed() {
+            return self.toast(tr!("Couldn't remove every download"));
+        }
+        self.state.borrow_mut().removing_downloads += 1;
         let sweep = self.rt.spawn_blocking(move || downloads::sweep(&keep));
         self.spawn(sweep, |app, swept| {
             let swept = swept.unwrap_or_else(|_| Err(std::io::Error::other("the sweep stopped")));
@@ -1113,10 +1111,12 @@ impl App {
         });
     }
 
-    fn downloads_changed(self: &Rc<Self>) {
-        self.state.borrow().downloads.save();
+    /// Whether the index saved.
+    fn downloads_changed(self: &Rc<Self>) -> bool {
+        let saved = self.state.borrow().downloads.save();
         self.show_downloaded();
         self.refresh_downloads_page();
+        saved
     }
 
     /// Marks the rows and the playing song as downloaded, failed or not, after one changed.

@@ -401,8 +401,8 @@ pub(super) struct State {
     pub(super) downloads: Downloads,
     /// Songs waiting to download; the first is downloading while `downloading` isn't cancelled.
     pub(super) download_queue: VecDeque<Track>,
-    /// Stops the song downloading, should one be.
-    pub(super) downloading: Option<Arc<Cancel>>,
+    /// The song downloading and what stops it, its id kept past a cancel so Remove all spares its files.
+    pub(super) downloading: Option<(String, Arc<Cancel>)>,
     /// Songs queued since the queue was last empty, for "n of m".
     pub(super) download_total: usize,
     /// The album or playlist page the latest batch was started from.

@@ -332,7 +332,12 @@ fn sweep_in(base: &Path, index: &Path, keep: &HashSet<String>) -> io::Result<()>
         return Err(e);
     }
     for path in set_aside_indexes(index) {
-        std::fs::remove_file(path)?;
+        // Another Remove all may have got there first.
+        if let Err(e) = std::fs::remove_file(path)
+            && e.kind() != io::ErrorKind::NotFound
+        {
+            return Err(e);
+        }
     }
     Ok(())
 }
@@ -499,12 +504,11 @@ impl Downloads {
             .collect()
     }
 
-    /// On the UI thread, as it changes only as a song finishes or is removed.
-    pub fn save(&self) {
+    /// On the UI thread, as it changes only as a song finishes or is removed. Whether it saved.
+    pub fn save(&self) -> bool {
         let path = index_path();
-        if KEEP_INDEX.allows::<Self>(&path, INDEX_MAX, "the downloads index") {
-            settings::save_json(&path, self, "the downloads");
-        }
+        KEEP_INDEX.allows::<Self>(&path, INDEX_MAX, "the downloads index")
+            && settings::save_json(&path, self, "the downloads")
     }
 
     pub fn contains(&self, id: &str) -> bool {
@@ -705,7 +709,7 @@ mod tests {
 
     #[test]
     fn a_sweep_frees_orphans_and_a_set_aside_index_but_nothing_else() {
-        let root = std::env::temp_dir().join(format!("lily-sweep-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("lily-dl-sweep-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let base = root.join("downloads");
         std::fs::create_dir_all(base.join("bbbbbbbbbbb.webm")).unwrap();
