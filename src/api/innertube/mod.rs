@@ -1046,9 +1046,65 @@ async fn fetch_visitor() -> Result<String, Error> {
         return Ok(answer.response_context.visitor_data);
     }
     log::warn!("the visitor_id endpoint answered in another shape; trying the home page");
-    let html = crate::http::text(home_page(), "YouTube Music's page").await?;
-    version::learn(version::find(html.as_bytes()));
-    extract_visitor(&html).ok_or_else(|| Error::Failed("YouTube gave no visitor ID".into()))
+    let response = home_page()
+        .send()
+        .await
+        .and_then(reqwest::Response::error_for_status)
+        .map_err(Error::request)?;
+    let (mut found_version, mut found_visitor) = (None, None);
+    let read = scan_page(response, version::PAGE_LIMIT, SCAN_OVERLAP, |text| {
+        if found_version.is_none() {
+            found_version = version::find(text.as_bytes()).map(str::to_owned);
+        }
+        if found_visitor.is_none() {
+            found_visitor = extract_visitor(text);
+        }
+        found_version.is_some() && found_visitor.is_some()
+    })
+    .await;
+    version::learn(found_version.as_deref());
+    match (found_visitor, read) {
+        (Some(visitor), _) => Ok(visitor),
+        (None, Err(e)) => Err(Error::request(e)),
+        (None, Ok(())) => Err(Error::Failed("YouTube gave no visitor ID".into())),
+    }
+}
+
+/// Far longer than any key and quoted value read off a page.
+const SCAN_OVERLAP: usize = 1 << 10;
+
+/// Reads a page a stretch at a time until `scan` has what it needs, the page ends or
+/// more than `limit` bytes are in, so the rest of the page is never downloaded.
+async fn scan_page(
+    mut response: reqwest::Response,
+    limit: usize,
+    overlap: usize,
+    mut scan: impl FnMut(&str) -> bool,
+) -> reqwest::Result<()> {
+    let mut window = Vec::new();
+    let mut read = 0;
+    while let Some(chunk) = response.chunk().await? {
+        read += chunk.len();
+        if scan_chunk(&mut window, &chunk, overlap, &mut scan) || read > limit {
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// Hands `scan` the new chunk after the last `overlap` bytes before it, so a key and
+/// value split across chunks are still seen whole, then keeps only that tail again.
+fn scan_chunk(
+    window: &mut Vec<u8>,
+    chunk: &[u8],
+    overlap: usize,
+    scan: &mut impl FnMut(&str) -> bool,
+) -> bool {
+    window.extend_from_slice(chunk);
+    // A cut can split a character, but never one in the keys and values read, all ASCII.
+    let done = scan(&String::from_utf8_lossy(window));
+    window.drain(..window.len().saturating_sub(overlap));
+    done
 }
 
 /// YouTube Music's home page, signed out.
@@ -1200,6 +1256,23 @@ mod tests {
         let empty = r#"{"responseContext":{"visitorData":""}}"#;
         assert_eq!(extract_visitor(empty), None);
         assert_eq!(extract_visitor("{}"), None);
+    }
+
+    #[test]
+    fn scans_keys_split_across_chunks() {
+        let page = r#"<head>é<script>ytcfg.set({"visitorData":"CgtHtml99%3D"});</script>"#;
+        for cut in 1..page.len() {
+            let (mut window, mut found) = (Vec::new(), None);
+            let mut scan = |text: &str| {
+                found = extract_visitor(text);
+                found.is_some()
+            };
+            let (head, tail) = page.as_bytes().split_at(cut);
+            let done = scan_chunk(&mut window, head, 32, &mut scan)
+                || scan_chunk(&mut window, tail, 32, &mut scan);
+            assert!(done && window.len() <= 32, "cut at {cut}");
+            assert_eq!(found.as_deref(), Some("CgtHtml99%3D"), "cut at {cut}");
+        }
     }
 
     #[test]

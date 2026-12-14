@@ -426,6 +426,11 @@ impl Api {
         playlist::library_playlists(&self.query()).await
     }
 
+    /// Artist channel IDs and raw names across Library > Songs, using the stripped mask.
+    pub async fn library_song_artists(&self) -> Result<(HashSet<String>, HashSet<String>)> {
+        library::library_song_artists(&self.query()).await
+    }
+
     /// Fetches the next step of `page.more`, leaving `more` set while another
     /// follows; keeps what arrived on a failure, and says whether all came.
     pub async fn complete(&self, mut page: Page) -> (Page, bool) {
@@ -601,11 +606,9 @@ impl Api {
         if let Some(cached) = self.cache.credits(&hl, video_id) {
             return Ok(cached);
         }
-        let generation = self.cache.generation();
-        let list = credits::credits(&q, video_id).await?;
         self.cache
-            .store_credits(&hl, video_id, list.clone(), generation);
-        Ok(list)
+            .coalesce_credits(&hl, video_id, || credits::credits(&q, video_id))
+            .await
     }
 
     /// Other song and video takes of `track`, filtered by work title and artist.
@@ -786,7 +789,13 @@ impl Api {
 
     /// Replays heat map, with chapter markers included only when requested.
     pub async fn markers_for(&self, id: &str, include_chapters: bool) -> Result<Markers> {
-        replays::markers(&self.query(), id, include_chapters).await
+        let id = super::video_id(id)?;
+        let q = self.query();
+        self.cache
+            .coalesce_markers(id, include_chapters, || {
+                replays::markers(&q, id, include_chapters)
+            })
+            .await
     }
 
     pub async fn suggestions(&self, query: &str) -> Vec<String> {
@@ -800,13 +809,9 @@ impl Api {
         if let Some(cached) = self.cache.suggestions(hl, gl, query) {
             return cached;
         }
-        let generation = self.cache.generation();
-        let Some(items) = next::suggestions(&q, query).await else {
-            return Vec::new();
-        };
         self.cache
-            .store_suggestions(hl, gl, query, items.clone(), generation);
-        items
+            .coalesce_suggestions(hl, gl, query, || next::suggestions(&q, query))
+            .await
     }
 }
 

@@ -51,10 +51,11 @@ async fn ask(q: &Query, query: &str, kind: Option<SearchKind>) -> Result<String>
     if let Some(kind) = kind {
         body["params"] = params(kind).into();
     }
-    let mask = if kind.is_some() {
-        masks::SEARCH_FILTERED
-    } else {
-        masks::SEARCH_TOP_RESULT
+    let mask = match kind {
+        None => masks::SEARCH_TOP_RESULT,
+        Some(k) if k.scoped() => masks::SEARCH_FILTERED_SCOPED,
+        Some(k) if k.songs() => masks::SEARCH_FILTERED_TRACKS,
+        Some(_) => masks::SEARCH_FILTERED_CARDS,
     };
     q.clone()
         .without_visitor()
@@ -339,7 +340,11 @@ pub(super) async fn search_more(
     token: &str,
     section: &mut Section,
 ) -> Result<Option<String>> {
-    let q = q.pinned().field_mask(masks::SEARCH_CONTINUATION);
+    let mask = match section {
+        Section::Tracks { .. } => masks::SEARCH_CONT_TRACKS,
+        Section::Cards { .. } => masks::SEARCH_CONT_CARDS,
+    };
+    let q = q.pinned().field_mask(mask);
     let lang = q.hl();
     let json = q.continuation("search", token).await.map_err(err)?;
     Ok(add_to_in(&shelf(&json)?, section, &lang))

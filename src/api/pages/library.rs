@@ -1,12 +1,12 @@
 //! The account's library and history, asked signed in.
 
-use std::borrow::Cow;
+use std::{borrow::Cow, collections::HashSet};
 
 use crate::api::{
     Card, CardKind, LibraryList, LibrarySort, Result, Track, err,
     innertube::{Query, masks},
     of_account,
-    parse::{Browsed, UNEXPECTED, continued},
+    parse::{Browsed, List, UNEXPECTED, continued},
     signed_in,
 };
 
@@ -21,7 +21,9 @@ pub(super) async fn library_cards(
     token: &str,
     kind: CardKind,
 ) -> Result<(Vec<Card>, Option<String>)> {
-    let q = signed_in(q)?.pinned().field_mask(masks::LIBRARY_SHELF);
+    let q = signed_in(q)?
+        .pinned()
+        .field_mask(masks::LIBRARY_CARDS_SHELF);
     let lang = q.hl();
     let json = q.continuation("browse", token).await;
     read_cards(&of_account(json.map_err(err)?)?, kind, &lang)
@@ -32,13 +34,65 @@ pub(super) async fn library_songs(
     q: &Query,
     sort: LibrarySort,
 ) -> Result<(Vec<Track>, Option<String>)> {
-    let q = signed_in(q)?.pinned().field_mask(masks::LIBRARY_SHELF);
+    let q = signed_in(q)?
+        .pinned()
+        .field_mask(masks::LIBRARY_SONGS_SHELF);
     let lang = q.hl();
     let token = LibraryList::Songs.token(sort);
     let json = q.continuation("browse", &token).await;
     let body = of_account(json.map_err(err)?)?;
     let list = continued(&body)?.ok_or(UNEXPECTED)?;
     Ok(super::playlist::rows_in(&list, &lang))
+}
+
+/// Crawls all of `Library > Songs` with the stripped artist-only mask for Explore's
+/// "Your artists" filter, skipping thumbnails, menus, overlays and durations.
+pub(super) async fn library_song_artists(q: &Query) -> Result<(HashSet<String>, HashSet<String>)> {
+    let q = signed_in(q)?
+        .pinned()
+        .field_mask(masks::LIBRARY_SONG_ARTISTS_SHELF);
+    let lang = q.hl();
+    let mut ids = HashSet::new();
+    let mut names = HashSet::new();
+    let mut seen_tokens = HashSet::new();
+    let mut token = Some(LibraryList::Songs.token(LibrarySort::Added));
+    while let Some(asked) = token {
+        if !seen_tokens.insert(asked.clone()) {
+            break;
+        }
+        let json = q.continuation("browse", &asked).await;
+        let body = of_account(json.map_err(err)?)?;
+        let list = continued(&body)?.ok_or(UNEXPECTED)?;
+        let added = collect_song_artists(&list, &lang, &mut ids, &mut names);
+        token = list.next().filter(|_| added > 0);
+    }
+    Ok((ids, names))
+}
+
+fn collect_song_artists(
+    list: &List,
+    language: &str,
+    ids: &mut HashSet<String>,
+    names: &mut HashSet<String>,
+) -> usize {
+    let mut rows = 0;
+    for item in list.items() {
+        let Some(track) = item.track_in(language) else {
+            continue;
+        };
+        rows += 1;
+        for artist in track.artists {
+            if let Some(id) = artist.id
+                && !id.is_empty()
+            {
+                ids.insert(id);
+            }
+            if !artist.name.is_empty() {
+                names.insert(artist.name);
+            }
+        }
+    }
+    rows
 }
 
 /// An unknown shape is an error, not an empty library.
@@ -428,5 +482,29 @@ mod tests {
         assert_eq!(removal_token(&row(&"A".repeat(1025))), None, "too long");
         let no_menu = r#"{"musicResponsiveListItemRenderer":{}}"#;
         assert_eq!(removal_token(no_menu), None);
+    }
+
+    #[test]
+    fn collects_song_artists_from_stripped_library_rows() {
+        let json = r#"{"continuationContents":{"musicShelfContinuation":{"contents":[
+            {"musicResponsiveListItemRenderer":{"playlistItemData":{"videoId":"vid1"},
+              "flexColumns":[
+                {"musicResponsiveListItemFlexColumnRenderer":{"text":{"runs":[{"text":"Track 1"}]}}},
+                {"musicResponsiveListItemFlexColumnRenderer":{"text":{"runs":[
+                  {"text":"Lead","navigationEndpoint":{"browseEndpoint":{"browseId":"UClead"}}},
+                  {"text":" & "},{"text":"Guest"},{"text":" • "},{"text":"Album","navigationEndpoint":{"browseEndpoint":{"browseId":"MPREb_1"}}}
+                ]}}}
+              ]}}
+        ]}}}"#;
+        let list = continued(json).unwrap().unwrap();
+        let mut ids = HashSet::new();
+        let mut names = HashSet::new();
+        let count = collect_song_artists(&list, "en", &mut ids, &mut names);
+        assert_eq!(count, 1);
+        assert_eq!(ids, HashSet::from(["UClead".to_owned()]));
+        assert_eq!(
+            names,
+            HashSet::from(["Lead".to_owned(), "Guest".to_owned()])
+        );
     }
 }

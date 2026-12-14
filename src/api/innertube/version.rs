@@ -1,5 +1,5 @@
 //! Keeps `WEB_REMIX`'s client version current, read from music.youtube.com's
-//! ytcfg at most once a day, as YouTube turns away versions that fall behind.
+//! ytcfg at most once a week, as YouTube turns away versions that fall far behind.
 
 use std::{
     cmp::Ordering,
@@ -9,11 +9,13 @@ use std::{
 
 use super::REMIX;
 
-const CHECK_EVERY: Duration = Duration::from_secs(24 * 60 * 60);
+const CHECK_EVERY: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+/// A failed check, say while offline, tries again this soon.
+const RETRY_AFTER: Duration = Duration::from_secs(60 * 60);
 /// Keeps the check well clear of start-up's own requests.
 const CHECK_DELAY: Duration = Duration::from_secs(60);
 /// The ytcfg sits in the page's head, far inside this.
-const PAGE_LIMIT: usize = 2 << 20;
+pub(super) const PAGE_LIMIT: usize = 2 << 20;
 const KEY: &[u8] = b"\"INNERTUBE_CLIENT_VERSION\":\"";
 const MAX_LEN: usize = 24;
 
@@ -46,12 +48,12 @@ pub fn seed(saved: Option<(String, Duration)>) {
     state.due = Some(next_check(age));
 }
 
-/// A day after the last check; counted forward, as `Instant` restarts at boot.
+/// A week after the last check; counted forward, as `Instant` restarts at boot.
 fn next_check(since_last: Duration) -> Instant {
     Instant::now() + CHECK_EVERY.saturating_sub(since_last)
 }
 
-/// Starts a background check when the last is a day old; never blocks the caller.
+/// Starts a background check when the last is a week old; never blocks the caller.
 pub(super) fn check_if_due() {
     let due = |s: &State| !s.checking && s.due.is_none_or(|t| Instant::now() >= t);
     if !due(&read()) {
@@ -72,42 +74,38 @@ pub(super) fn check_if_due() {
     });
 }
 
-/// Keeps `found` if it's newer, ending the day's check either way.
+/// Keeps `found` if it's newer, ending this check either way.
 pub(super) fn learn(found: Option<&str>) {
     let mut state = write();
     state.checking = false;
+    let Some(found) = found else {
+        // Unsaved, so the next launch tries again too; a later check isn't pulled forward.
+        state.due = state.due.max(Some(Instant::now() + RETRY_AFTER));
+        return;
+    };
     state.due = Some(next_check(Duration::ZERO));
-    if let Some(found) = found {
-        adopt(&mut state, found);
-    }
+    adopt(&mut state, found);
     let saved = state.fresh.unwrap_or(REMIX.version);
     drop(state);
-    // Saved even when unchanged or failed, so the file's time marks the check.
+    // Saved even when unchanged, so the file's time marks the check.
     tokio::task::spawn_blocking(move || crate::settings::save_client_version(saved));
 }
 
 /// Reads the page only as far as the version, as it sits near the top.
 async fn fetch() -> Option<String> {
-    let mut response = super::home_page()
+    let response = super::home_page()
         .send()
         .await
         .and_then(reqwest::Response::error_for_status)
         .ok()?;
-    let mut window = Vec::new();
-    let mut read = 0;
-    while let Some(chunk) = response.chunk().await.ok()? {
-        read += chunk.len();
-        window.extend_from_slice(&chunk);
-        if let Some(found) = find(&window) {
-            return Some(found.to_owned());
-        }
-        if read > PAGE_LIMIT {
-            return None;
-        }
-        // Keeps just enough tail for a key or value split across chunks.
-        window.drain(..window.len().saturating_sub(KEY.len() + MAX_LEN));
-    }
-    None
+    let mut found = None;
+    super::scan_page(response, PAGE_LIMIT, KEY.len() + MAX_LEN, |text| {
+        found = find(text.as_bytes()).map(str::to_owned);
+        found.is_some()
+    })
+    .await
+    .ok()?;
+    found
 }
 
 /// The ytcfg's `INNERTUBE_CLIENT_VERSION`, once its closing quote is in.
@@ -180,12 +178,12 @@ mod tests {
     }
 
     #[test]
-    fn checks_a_day_after_the_last_whatever_the_uptime() {
+    fn checks_a_week_after_the_last_whatever_the_uptime() {
         let hour = Duration::from_secs(60 * 60);
         let now = Instant::now();
-        let soon = next_check(23 * hour);
+        let soon = next_check(7 * 24 * hour - hour);
         assert!(soon > now && soon <= Instant::now() + hour);
-        assert!(next_check(48 * hour) <= Instant::now(), "overdue");
+        assert!(next_check(8 * 24 * hour) <= Instant::now(), "overdue");
         assert!(next_check(Duration::ZERO) >= now + CHECK_EVERY);
     }
 

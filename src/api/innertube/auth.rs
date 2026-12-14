@@ -720,12 +720,26 @@ pub(super) async fn session(cookie: String) -> Result<Option<Login>, Error> {
     if response.url().host_str() != Some("www.youtube.com") {
         return Err(unexpected());
     }
-    let html = crate::http::read_text(response, 16 << 20)
-        .await
-        .map_err(fail)?;
-    if !html.contains("\"USER_SESSION_ID\":\"") {
+    let (mut session_id, mut signed_out) = (false, false);
+    let (mut datasync_id, mut session_index) = (None, None);
+    super::scan_page(response, 16 << 20, super::SCAN_OVERLAP, |html| {
+        session_id = session_id || html.contains("\"USER_SESSION_ID\":\"");
+        signed_out = signed_out || html.contains("\"LOGGED_IN\":false");
+        let take = |found: &mut Option<String>, key: &str| {
+            if found.is_none() {
+                *found = quoted(html, key).map(str::to_owned);
+            }
+            found.is_some()
+        };
+        let has_datasync = take(&mut datasync_id, "\"datasyncId\":\"");
+        let has_index = take(&mut session_index, "\"SESSION_INDEX\":\"");
+        // Never stops at "LOGGED_IN":false, as the session ID may still follow it.
+        session_id && has_datasync && has_index
+    })
+    .await
+    .map_err(|e| fail(e.into()))?;
+    if !session_id {
         // Only a page saying so signs out, not a consent page or a renamed key.
-        let signed_out = html.contains("\"LOGGED_IN\":false");
         return if signed_out {
             Ok(None)
         } else {
@@ -733,10 +747,11 @@ pub(super) async fn session(cookie: String) -> Result<Option<Login>, Error> {
         };
     }
     // "channel||user" for a brand channel, "user||" for the login's own.
-    let (first, second) = quoted(&html, "\"datasyncId\":\"")
+    let (first, second) = datasync_id
+        .as_deref()
         .and_then(|id| id.split_once("||"))
         .ok_or_else(unexpected)?;
-    let session_index = quoted(&html, "\"SESSION_INDEX\":\"")
+    let session_index = session_index
         .filter(|i| !i.is_empty() && i.bytes().all(|b| b.is_ascii_digit()))
         .ok_or_else(unexpected)?;
     let page = match second {
@@ -748,7 +763,7 @@ pub(super) async fn session(cookie: String) -> Result<Option<Login>, Error> {
     Ok(Some(Login {
         cookie,
         page,
-        session_index: Some(session_index.to_owned()),
+        session_index: Some(session_index),
     }))
 }
 

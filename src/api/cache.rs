@@ -14,7 +14,8 @@ use std::{
 use tokio::sync::watch;
 
 use super::{
-    Credit, Lyrics, Page, Rating, Result, SearchKind, lyrics::AndroidLyricsOutcome, pages::TabIds,
+    Credit, Lyrics, Markers, Page, Rating, Result, SearchKind, lyrics::AndroidLyricsOutcome,
+    pages::TabIds,
 };
 use crate::lru::LruCache;
 
@@ -184,6 +185,9 @@ pub(super) struct ApiCache {
     rating_inflight: Coalescer<(u64, String), Result<RatingResult>>,
     tab_ids_inflight: Coalescer<(u64, String), Result<TabIds>>,
     android_lyrics_inflight: Coalescer<(u64, String), Result<AndroidLyricsOutcome>>,
+    credits_inflight: Coalescer<(u64, String, String), Result<Vec<Credit>>>,
+    suggestions_inflight: Coalescer<(u64, String, String, String), Option<Vec<String>>>,
+    markers_inflight: Coalescer<(u64, String, bool), Result<Markers>>,
 }
 
 impl ApiCache {
@@ -199,6 +203,9 @@ impl ApiCache {
             rating_inflight: Coalescer::new(),
             tab_ids_inflight: Coalescer::new(),
             android_lyrics_inflight: Coalescer::new(),
+            credits_inflight: Coalescer::new(),
+            suggestions_inflight: Coalescer::new(),
+            markers_inflight: Coalescer::new(),
         }
     }
 
@@ -235,26 +242,38 @@ impl ApiCache {
             .clear();
     }
 
-    // Clears cold caches and trims warm LRU caches down to the newest entries.
+    /// Drops cold session caches on idle and trims the rest to keep background RAM low.
     pub(crate) fn trim_idle(&self) {
-        self.search_shelves
+        let mut shelves = self
+            .search_shelves
             .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clear();
-        self.suggestions
+            .unwrap_or_else(PoisonError::into_inner);
+        shelves.clear();
+        shelves.shrink_to_fit();
+        drop(shelves);
+
+        let mut suggestions = self
+            .suggestions
             .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clear();
-        self.credits
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clear();
+            .unwrap_or_else(PoisonError::into_inner);
+        suggestions.clear();
+        suggestions.shrink_to_fit();
+        drop(suggestions);
+
+        let mut credits = self.credits.lock().unwrap_or_else(PoisonError::into_inner);
+        credits.clear();
+        credits.shrink_to_fit();
+        drop(credits);
+
         trim_lru(&self.lyrics_browse_ids, LYRICS_BROWSE_IDLE_KEEP);
         trim_lru(&self.related_browse_ids, RELATED_BROWSE_IDLE_KEEP);
         trim_lru(&self.timed_lyrics, TIMED_LYRICS_IDLE_KEEP);
         self.rating_inflight.shrink_to_fit();
         self.tab_ids_inflight.shrink_to_fit();
         self.android_lyrics_inflight.shrink_to_fit();
+        self.credits_inflight.shrink_to_fit();
+        self.suggestions_inflight.shrink_to_fit();
+        self.markers_inflight.shrink_to_fit();
     }
 
     /// Cached Lyrics tab browse ID: `None` = uncached, `Some(None)` = confirmed unavailable.
@@ -324,7 +343,7 @@ impl ApiCache {
             .cloned()
     }
 
-    pub fn store_credits(&self, hl: &str, video_id: &str, credits: Vec<Credit>, expected_gen: u64) {
+    fn store_credits(&self, hl: &str, video_id: &str, credits: Vec<Credit>, expected_gen: u64) {
         if self.generation() != expected_gen {
             return;
         }
@@ -343,7 +362,7 @@ impl ApiCache {
             .cloned()
     }
 
-    pub fn store_suggestions(
+    fn store_suggestions(
         &self,
         hl: &str,
         gl: &str,
@@ -440,7 +459,7 @@ impl ApiCache {
         cache.set(key, (page, now));
     }
 
-    /// Coalesces `/next` (`RATING` mask) and warms the tab browse IDs from the reply.
+    /// Coalesces `/next` (`RATING` mask) and caches harvested tab browse IDs.
     pub async fn coalesce_rating<F, Fut>(&self, video_id: &str, fetch: F) -> Result<Rating>
     where
         F: FnMut() -> Fut,
@@ -507,6 +526,69 @@ impl ApiCache {
             self.store_timed_lyrics(browse_id, lyrics.as_deref().cloned(), generation);
         }
         Ok(outcome)
+    }
+
+    /// Coalesces `MPTC` credits lookups and caches successful answers (including empty 404s).
+    pub async fn coalesce_credits<F, Fut>(
+        &self,
+        hl: &str,
+        video_id: &str,
+        fetch: F,
+    ) -> Result<Vec<Credit>>
+    where
+        F: FnMut() -> Fut,
+        Fut: Future<Output = Result<Vec<Credit>>>,
+    {
+        let generation = self.generation();
+        let list = self
+            .credits_inflight
+            .run((generation, hl.to_owned(), video_id.to_owned()), fetch)
+            .await?;
+        self.store_credits(hl, video_id, list.clone(), generation);
+        Ok(list)
+    }
+
+    /// Coalesces autocomplete suggestion requests and caches non-failed replies.
+    pub async fn coalesce_suggestions<F, Fut>(
+        &self,
+        hl: &str,
+        gl: &str,
+        query: &str,
+        fetch: F,
+    ) -> Vec<String>
+    where
+        F: FnMut() -> Fut,
+        Fut: Future<Output = Option<Vec<String>>>,
+    {
+        let generation = self.generation();
+        let key = (
+            generation,
+            hl.to_owned(),
+            gl.to_owned(),
+            normalise_query(query),
+        );
+        let Some(items) = self.suggestions_inflight.run(key, fetch).await else {
+            return Vec::new();
+        };
+        self.store_suggestions(hl, gl, query, items.clone(), generation);
+        items
+    }
+
+    /// Coalesces concurrent `WEB /next` replay/chapter lookups for the same track.
+    pub async fn coalesce_markers<F, Fut>(
+        &self,
+        video_id: &str,
+        include_chapters: bool,
+        fetch: F,
+    ) -> Result<Markers>
+    where
+        F: FnMut() -> Fut,
+        Fut: Future<Output = Result<Markers>>,
+    {
+        let generation = self.generation();
+        self.markers_inflight
+            .run((generation, video_id.to_owned(), include_chapters), fetch)
+            .await
     }
 }
 

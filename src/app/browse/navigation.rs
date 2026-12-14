@@ -38,11 +38,15 @@ fn shows_expired(page: &Page) -> bool {
     page.more.is_none()
 }
 
-/// Own playlists have `editable`/`saved`/`save_id` stripped on disk, so they always revalidate.
+/// Legacy disk copies of own playlists had `editable` stripped without `entry_ids`,
+/// so those still revalidate once to upgrade onto the editable persisted format.
 fn is_stripped_own_playlist(route: &Route, page: &Page, signed_in: bool) -> bool {
     signed_in
         && matches!(route, Route::Playlist(id) if id.starts_with("PL"))
-        && page.header.as_ref().is_some_and(|h| h.saved.is_none())
+        && page
+            .header
+            .as_ref()
+            .is_some_and(|h| !h.editable && h.saved.is_none())
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -726,7 +730,7 @@ impl App {
                 };
                 let liked_fut = async {
                     if fetch_liked {
-                        Some(fetch_whole_library_list(&api, LibraryList::Songs).await)
+                        Some(api.library_song_artists().await)
                     } else {
                         None
                     }
@@ -782,30 +786,16 @@ impl App {
                         state.liked_artist_ids = ids;
                         state.liked_artist_names = names;
                         state.liked_artists_rev = Some((account, songs_rev));
-                    } else if let Some(Ok(page)) = liked_res
+                    } else if let Some(Ok((ids, raw_names))) = liked_res
                         && state
                             .liked_artists_rev
                             .is_none_or(|(acc, r)| acc != account || r <= songs_rev)
                     {
-                        let mut ids = HashSet::new();
-                        let mut names = HashSet::new();
-                        for section in &page.sections {
-                            if let Section::Tracks { tracks, .. } = section {
-                                for track in tracks {
-                                    for artist in &track.artists {
-                                        if let Some(id) = artist.id.as_deref()
-                                            && !id.is_empty()
-                                        {
-                                            ids.insert(id.to_owned());
-                                        }
-                                        let folded = super::page::fold_artist_name(&artist.name);
-                                        if !folded.is_empty() {
-                                            names.insert(folded);
-                                        }
-                                    }
-                                }
-                            }
-                        }
+                        let names = raw_names
+                            .into_iter()
+                            .map(|name| super::page::fold_artist_name(&name))
+                            .filter(|folded| !folded.is_empty())
+                            .collect();
                         state.liked_artist_ids = ids;
                         state.liked_artist_names = names;
                         state.liked_artists_rev = Some((account, songs_rev));
@@ -1074,7 +1064,7 @@ impl App {
                         return;
                     }
                 };
-                let (ours, current, swap, adopt) = {
+                let (ours, swap, adopt) = {
                     let state = app.state.borrow();
                     // Gone, as after a like or signing out, it is to load
                     // afresh. Still ours, it is cached even once the user has
@@ -1114,7 +1104,7 @@ impl App {
                     } else {
                         (false, false)
                     };
-                    (ours, current, swap, adopt)
+                    (ours, swap, adopt)
                 };
                 if ours && home && page.more.is_none() {
                     app.save_home(&page);
@@ -1134,9 +1124,7 @@ impl App {
                 let page = Rc::new(page);
                 if !swap && !adopt {
                     if ours {
-                        if home && current {
-                            app.prefetch_home_art(&page);
-                        }
+                        // Home refreshes never swap on screen, so don't prefetch artwork for an unshown copy.
                         app.cache_page(route, page);
                     }
                     return;
@@ -1893,8 +1881,21 @@ mod tests {
             }),
             ..Default::default()
         };
+        let persisted_own = Page {
+            header: Some(Header {
+                title: "My Mix".into(),
+                editable: true,
+                saved: None,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
         let pl = Route::Playlist("PL123".into());
         assert!(is_stripped_own_playlist(&pl, &own_disk, true));
+        assert!(
+            !is_stripped_own_playlist(&pl, &persisted_own, true),
+            "persisted editable own playlists honour TTL"
+        );
         assert!(!is_stripped_own_playlist(&pl, &own_disk, false));
         assert!(!is_stripped_own_playlist(&pl, &other_disk, true));
         assert!(!is_stripped_own_playlist(

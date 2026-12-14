@@ -492,16 +492,29 @@ async fn later(
 /// Fetches up to `limit` tracks with the lightweight track mask, and reports if all pages came.
 async fn fetch_tracks(q: &Query, id: &str, limit: usize) -> Result<(Vec<Track>, bool)> {
     let signed_in = q.is_signed_in();
-    let q = q
-        .pinned()
-        .field_mask(masks::playlist_tracks(signed_in, false));
+    let q = q.pinned();
     let lang = q.hl();
-    let body = q.browse(&format!("VL{id}"), None).await.map_err(err)?;
+    let first_q = q
+        .clone()
+        .field_mask(masks::playlist_tracks_first(signed_in));
+    let body = first_q
+        .browse(&format!("VL{id}"), None)
+        .await
+        .map_err(err)?;
     let (first, token) = Detail::read(&body)?.rows_in(&lang);
     let fetched = first.len();
     let mut seen = HashSet::new();
     let mut tracks = unseen(&mut seen, first);
-    let (more, _, whole) = later(&q, token, fetched, limit, &mut seen, &mut HashSet::new()).await;
+    let cont_q = q.field_mask(masks::playlist_tracks_cont(signed_in, false));
+    let (more, _, whole) = later(
+        &cont_q,
+        token,
+        fetched,
+        limit,
+        &mut seen,
+        &mut HashSet::new(),
+    )
+    .await;
     tracks.extend(more);
     Ok((keep_entries(tracks, false), whole))
 }
@@ -639,7 +652,7 @@ pub(super) async fn playlist_rest(
 ) -> (Vec<Track>, Option<MoreTracks>, bool) {
     let q = q.clone().signed_in();
     let signed_in = q.is_signed_in();
-    let q = q.field_mask(masks::playlist_tracks(signed_in, include_delete_menu));
+    let q = q.field_mask(masks::playlist_tracks_cont(signed_in, include_delete_menu));
     let limit = shown.saturating_add(PLAYLIST_STEP).min(more.cap);
     let token = std::mem::take(&mut more.token);
     let (tracks, left, whole) = later(
@@ -710,8 +723,11 @@ fn list_video_ids(list: &List) -> (Vec<(String, Option<String>)>, Option<String>
 pub(in crate::api) async fn playlist_video_ids(q: &Query, id: &str) -> Result<HashSet<String>> {
     q.as_user(|q| async move {
         let signed_in = q.is_signed_in();
-        let q = q.field_mask(masks::video_ids_only(signed_in));
-        let body = q.browse(&format!("VL{id}"), None).await.map_err(err)?;
+        let first_q = q.clone().field_mask(masks::video_ids_first(signed_in));
+        let body = first_q
+            .browse(&format!("VL{id}"), None)
+            .await
+            .map_err(err)?;
         let detail = Detail::read(&body)?;
         let (first, mut token) = detail
             .shelf
@@ -727,12 +743,13 @@ pub(in crate::api) async fn playlist_video_ids(q: &Query, id: &str) -> Result<Ha
                 ids.insert(vid);
             }
         }
+        let cont_q = q.field_mask(masks::video_ids_cont(signed_in));
         let cap = cap_for(id);
         while fetched < cap
             && let Some(next) = token.take()
             && used.insert(token_hash(&next))
         {
-            let page = q.continuation("browse", &next).await.map_err(err)?;
+            let page = cont_q.continuation("browse", &next).await.map_err(err)?;
             let list = continued(&page)?.ok_or(UNEXPECTED)?;
             let (batch, after) = list_video_ids(&list);
             if batch.is_empty() && !after.as_ref().is_some_and(|a| *a != next) {

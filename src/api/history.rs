@@ -45,8 +45,8 @@ fn tracking(json: &str) -> Option<Tracking> {
 
 /// Tracking stays reusable across replays and loops for an hour.
 const TRACKING_FRESH_FOR: Duration = Duration::from_secs(60 * 60);
-/// Songs prefetched and then skipped leave theirs behind.
-const TRACKING_LIMIT: usize = 32;
+/// Songs prefetched and then skipped leave theirs behind; 128 covers long listening sessions.
+const TRACKING_LIMIT: usize = 128;
 
 /// Kept playback tracking for signed-in web player answers, so replays and
 /// cold reports skip extra `/player` calls while the entry is fresh.

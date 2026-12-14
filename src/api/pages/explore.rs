@@ -175,7 +175,7 @@ pub struct ExploreFeed {
 
 pub(super) async fn explore_feed(q: &Query) -> Result<ExploreFeed> {
     let q = q.pinned();
-    let page = browse_with_mask(&q, "FEmusic_explore", None, masks::browse(false)).await?;
+    let page = browse_with_mask(&q, "FEmusic_explore", None, masks::EXPLORE_BROWSE).await?;
     read_explore_feed(&page, &q.hl())
 }
 
@@ -315,7 +315,7 @@ pub struct Charts {
 }
 
 pub(super) async fn charts(q: &Query) -> Result<Charts> {
-    let q = q.pinned().field_mask(masks::browse(false));
+    let q = q.pinned().field_mask(masks::EXPLORE_BROWSE);
     let locale = q.resolved_locale();
     let form = locale
         .gl()
@@ -372,7 +372,7 @@ fn read_charts(page: &Browsed, language: &str) -> Result<Charts> {
 pub(super) async fn new_release_albums(q: &Query, limit: usize) -> Result<Vec<Card>> {
     let q = q.pinned();
     let lang = q.hl();
-    let page = browse_with_mask(&q, "FEmusic_new_releases", None, masks::browse(false)).await?;
+    let page = browse_with_mask(&q, "FEmusic_new_releases", None, masks::EXPLORE_BROWSE).await?;
     read_new_release_albums(&page, &lang, limit)
 }
 
@@ -417,7 +417,7 @@ pub(super) async fn new_albums(q: &Query) -> Result<Vec<Card>> {
         &q,
         "FEmusic_new_releases_albums",
         None,
-        masks::browse(false),
+        masks::EXPLORE_GRID_ALBUMS,
     )
     .await?;
     let list = first_list(&page)?;
@@ -433,7 +433,7 @@ pub(super) async fn new_videos(q: &Query) -> Result<Vec<Track>> {
         &q,
         "FEmusic_new_releases_videos",
         None,
-        masks::browse(false),
+        masks::EXPLORE_GRID_VIDEOS,
     )
     .await?;
     let list = first_list(&page)?;

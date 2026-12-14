@@ -35,6 +35,10 @@ const UNKNOWN_BYTES: u64 = u64::MAX;
 struct Kept {
     header: Option<Header>,
     sections: Vec<Section>,
+    /// Own-playlist `set_video_id` entry IDs alongside `sections[0]`, so `Track.set_video_id`
+    /// stays skipped in session/history JSON while own playlists stay editable from disk.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    entry_ids: Option<Vec<Option<String>>>,
     /// Unix seconds when fetched; absent in legacy files (treated as stale).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     fetched_at: Option<u64>,
@@ -55,10 +59,24 @@ struct SaveOpts<'a> {
 impl Kept {
     fn from_page(page: Page, opts: &SaveOpts<'_>) -> Self {
         let mut header = page.header;
-        unkept(&mut header);
+        let entry_ids = if let Some(h) = header.as_mut().filter(|h| h.editable) {
+            // Own playlists stay editable on disk, while library save flags never apply to them.
+            h.saved = None;
+            h.save_id = None;
+            let ids = match page.sections.first() {
+                Some(Section::Tracks { tracks, .. }) => {
+                    tracks.iter().map(|t| t.set_video_id.clone()).collect()
+                }
+                _ => Vec::new(),
+            };
+            Some(ids)
+        } else {
+            None
+        };
         Self {
             header,
             sections: page.sections,
+            entry_ids,
             fetched_at: Some(opts.fetched_at),
             language: Some(opts.language.to_owned()),
             region: opts.region.map(str::to_owned),
@@ -453,7 +471,24 @@ fn load_in(
         return None;
     }
     let path = dir.join(name);
-    let kept: Kept = read_json_within(&path, MOST_INFLATED)?;
+    let mut kept: Kept = read_json_within(&path, MOST_INFLATED)?;
+    // Restore per-track entry IDs for own playlists; strip editability if missing or mismatched.
+    let mut restored_entries = false;
+    if let Some(ids) = kept.entry_ids.take() {
+        match kept.sections.first_mut() {
+            Some(Section::Tracks { tracks, .. }) if tracks.len() == ids.len() => {
+                for (track, id) in tracks.iter_mut().zip(ids) {
+                    track.set_video_id = id;
+                }
+                restored_entries = true;
+            }
+            None if ids.is_empty() => restored_entries = true,
+            _ => {}
+        }
+    }
+    if !restored_entries && kept.header.as_ref().is_some_and(|h| h.editable) {
+        unkept(&mut kept.header);
+    }
     // mtime tracks LRU eviction only; freshness uses the stored `fetched_at`.
     let stale_mtime = fs::metadata(&path)
         .and_then(|m| m.modified())
@@ -725,12 +760,15 @@ mod tests {
         assert_eq!(fetched_at, Some(1_000));
         let header = saved.header.as_ref().unwrap();
         assert_eq!(header.title, "Mine");
-        assert!(!header.editable, "its entry IDs aren't saved");
+        assert!(header.editable, "own playlists persist entry IDs on disk");
         assert_eq!(
             header.saved, None,
             "nor offered to the library, as it is own"
         );
-        assert_eq!(saved.header_tracks()[0].set_video_id, None);
+        assert_eq!(
+            saved.header_tracks()[0].set_video_id.as_deref(),
+            Some("entry")
+        );
         assert_eq!(title(&dir, &theirs), None, "differing in case");
         assert!(!keeps_page(&Route::Library));
 
@@ -875,7 +913,11 @@ mod tests {
         save_in(&dir, &own, Some(page("Renamed own", 2)), town, opts(70_000));
         let (updated_own, own_at) = load_in(&dir, &own, "en", None).unwrap();
         assert_eq!(updated_own.header.as_ref().unwrap().title, "Renamed own");
-        assert!(!updated_own.header.as_ref().unwrap().editable);
+        assert!(updated_own.header.as_ref().unwrap().editable);
+        assert_eq!(
+            updated_own.header_tracks()[0].set_video_id.as_deref(),
+            Some("entry")
+        );
         assert_eq!(own_at, Some(70_000));
 
         let tedit = page_ticket(&own);
