@@ -38,6 +38,24 @@ fn dimensions_ok((w, h): (u32, u32)) -> Option<(u32, u32)> {
     Some((w, h))
 }
 
+/// Checks whether raw image bytes begin with a WebP RIFF header.
+pub(super) fn is_webp(bytes: &[u8]) -> bool {
+    bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP"
+}
+
+/// Transcodes WebP artwork bytes into JPEG for Windows WIC consumers (SMTC and Toasts),
+/// which fail on WebP when the optional Store WebP extension is absent.
+pub(super) fn webp_to_jpeg(bytes: &[u8]) -> Option<Vec<u8>> {
+    let rgb = decode_image(bytes)?.into_rgb8();
+    let mut out = Vec::with_capacity(bytes.len().saturating_mul(2).max(4096));
+    let encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 85);
+    image::DynamicImage::ImageRgb8(rgb)
+        .write_with_encoder(encoder)
+        .map_err(|e| log::debug!("could not re-encode WebP artwork as JPEG: {e}"))
+        .ok()?;
+    Some(out)
+}
+
 /// Checks image header dimensions without decoding pixels to block 16M-pixel and aspect bombs.
 pub(crate) fn valid_image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     image::ImageReader::new(Cursor::new(bytes))
@@ -1282,5 +1300,25 @@ mod tests {
         let (look_accent, _, _, _) = look_from_rgba(&red_buf).unwrap();
         assert_eq!(accent, look_accent);
         assert!(accent_from_rgba(&Pixels::new(0, 0)).is_none());
+    }
+
+    #[test]
+    fn webp_to_jpeg_transcodes_valid_webp_for_windows_consumers() {
+        let img = image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(
+            16,
+            16,
+            image::Rgb([220, 60, 40]),
+        ));
+        let mut webp = Cursor::new(Vec::new());
+        img.write_to(&mut webp, image::ImageFormat::WebP).unwrap();
+        let webp = webp.into_inner();
+        assert!(is_webp(&webp));
+        assert!(!is_webp(&encode_png(&img)));
+
+        let jpeg = webp_to_jpeg(&webp).expect("transcodes WebP to JPEG");
+        assert!(jpeg.starts_with(&[0xFF, 0xD8, 0xFF]), "valid JPEG SOI");
+        assert!(!is_webp(&jpeg));
+        assert_eq!(valid_image_dimensions(&jpeg), Some((16, 16)));
+        assert!(webp_to_jpeg(b"RIFF\x00\x00\x00\x00WEBPbad").is_none());
     }
 }

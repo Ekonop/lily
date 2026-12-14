@@ -77,7 +77,7 @@ impl App {
     }
 
     /// Stops any clip, plays a disk-cached one straight away, or arms a 1.5 s settle
-    /// timer for a network lookup while actively playing off metered/Battery Saver.
+    /// timer for a network lookup while visibly playing off metered/Battery Saver.
     pub(in crate::app) fn refresh_motion(self: &Rc<Self>) {
         self.refresh_motion_inner(None);
     }
@@ -85,6 +85,79 @@ impl App {
     /// Like `refresh_motion`, reusing an already-probed disk clip (`Some(None)` = known miss).
     pub(super) fn refresh_motion_with(self: &Rc<Self>, probed: Option<PathBuf>) {
         self.refresh_motion_inner(Some(probed));
+    }
+
+    /// True when the full player isn't actually visible to the user (minimised, covered by an
+    /// overlay, cloaked onto another virtual desktop, or occluded behind another window).
+    fn motion_view_hidden(&self, ui: &crate::AppWindow) -> bool {
+        if !super::super::window::is_shown(ui) {
+            return true;
+        }
+        let covered = ui.get_settings_open()
+            || ui.global::<LyricShare>().get_open()
+            || ui.global::<ReplayStory>().get_open();
+        covered
+            || super::super::window::is_cloaked(ui)
+            || (!self.in_front() && crate::app::window::is_occluded(ui))
+    }
+
+    fn schedule_motion_fetch(
+        self: &Rc<Self>,
+        track: crate::api::Track,
+        generation: u64,
+        delay: Duration,
+        waited_visible: bool,
+    ) {
+        self.after(&self.motion_delay_timer, delay, move |app| {
+            if app.motion_generation.get() != generation {
+                return;
+            }
+            let ui = app.ui();
+            let still_playing =
+                ui.global::<ApiGlobal>().get_is_playing() && !app.is_paused() && !app.stopped();
+            if !still_playing
+                || app.skips_prefetch()
+                || !ui.get_full_player()
+                || !super::super::window::is_shown(&ui)
+            {
+                return;
+            }
+            // No download while hidden; once visible again, settle afresh before fetching.
+            if app.motion_view_hidden(&ui) {
+                app.schedule_motion_fetch(track.clone(), generation, CLOAKED_POLL, false);
+                return;
+            }
+            if !waited_visible {
+                app.schedule_motion_fetch(track.clone(), generation, MOTION_SETTLE, true);
+                return;
+            }
+            let motion = app.motion.clone();
+            let track = track.clone();
+            let handle = app.spawn(
+                async move { motion.clip(&track).await },
+                move |app, found| {
+                    if app.motion_generation.get() != generation {
+                        return;
+                    }
+                    app.motion_fetch.set(None);
+                    // Spotify may have taken its sign-in back.
+                    app.ui()
+                        .set_spotify_signed_in(app.motion.spotify_signed_in());
+                    match found {
+                        Ok(Some(clip)) => app.start_motion(clip),
+                        Ok(None) => {}
+                        Err(e) => log::warn!("{e}"),
+                    }
+                },
+            );
+            if app.motion_generation.get() == generation {
+                if let Some(old) = app.motion_fetch.replace(Some(handle)) {
+                    old.abort();
+                }
+            } else {
+                handle.abort();
+            }
+        });
     }
 
     fn refresh_motion_inner(self: &Rc<Self>, probed: Option<Option<PathBuf>>) {
@@ -121,48 +194,7 @@ impl App {
         if !playing || self.skips_prefetch() || !super::super::window::is_shown(&ui) {
             return;
         }
-        let generation = self.motion_generation.get();
-        self.after(&self.motion_delay_timer, MOTION_SETTLE, move |app| {
-            if app.motion_generation.get() != generation {
-                return;
-            }
-            let ui = app.ui();
-            let still_playing =
-                ui.global::<ApiGlobal>().get_is_playing() && !app.is_paused() && !app.stopped();
-            if !still_playing
-                || app.skips_prefetch()
-                || !ui.get_full_player()
-                || !super::super::window::is_shown(&ui)
-            {
-                return;
-            }
-            let motion = app.motion.clone();
-            let track = track.clone();
-            let handle = app.spawn(
-                async move { motion.clip(&track).await },
-                move |app, found| {
-                    if app.motion_generation.get() != generation {
-                        return;
-                    }
-                    app.motion_fetch.set(None);
-                    // Spotify may have taken its sign-in back.
-                    app.ui()
-                        .set_spotify_signed_in(app.motion.spotify_signed_in());
-                    match found {
-                        Ok(Some(clip)) => app.start_motion(clip),
-                        Ok(None) => {}
-                        Err(e) => log::warn!("{e}"),
-                    }
-                },
-            );
-            if app.motion_generation.get() == generation {
-                if let Some(old) = app.motion_fetch.replace(Some(handle)) {
-                    old.abort();
-                }
-            } else {
-                handle.abort();
-            }
-        });
+        self.schedule_motion_fetch(track, self.motion_generation.get(), MOTION_SETTLE, true);
     }
 
     pub(in crate::app) fn stop_motion(&self) {

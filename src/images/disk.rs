@@ -2,7 +2,7 @@
 //! so the next launch shows it without downloading.
 
 use std::{
-    collections::{HashMap, hash_map::Entry},
+    collections::{HashMap, VecDeque, hash_map::Entry},
     io,
     path::{Path, PathBuf},
     sync::{
@@ -176,9 +176,53 @@ pub(super) fn read(dir: &Path, url: &str) -> Option<Vec<u8>> {
     }
 }
 
-/// Reads cached raw artwork bytes for `url` from the default disk cache, if present.
-pub(crate) fn read_cached(url: &str) -> Option<Vec<u8>> {
-    read(disk_dir(), url).filter(|bytes| !bytes.is_empty())
+/// Per-artwork JPEG path for Windows Toast notifications when cached art is WebP.
+/// The `_toast_` prefix stays outside `DiskIndex` so it never collides with hashed entries.
+pub(super) fn toast_jpeg_path(dir: &Path, key: &str) -> PathBuf {
+    dir.join(format!("_toast_{}.jpg", hash_to_name(&disk_hash(key))))
+}
+
+/// Writes a per-artwork JPEG copy for Windows Toast notifications and prunes older copies,
+/// keeping the last few intact so quick skips never race Windows reading the previous URI.
+pub(super) fn save_toast_jpeg(dir: &Path, key: &str, jpeg: &[u8]) -> Option<PathBuf> {
+    const KEEP_TOASTS: usize = 3;
+    static RECENT: OnceLock<Mutex<VecDeque<PathBuf>>> = OnceLock::new();
+    static SWEPT: AtomicBool = AtomicBool::new(false);
+
+    let path = toast_jpeg_path(dir, key);
+    if !path.is_file() {
+        std::fs::create_dir_all(dir)
+            .and_then(|()| crate::settings::write_atomic(&path, jpeg))
+            .map_err(|e| log::debug!("could not keep toast artwork copy: {e}"))
+            .ok()?;
+    }
+    if dir == disk_dir() {
+        let mut recent = RECENT
+            .get_or_init(Default::default)
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if !SWEPT.swap(true, Ordering::AcqRel)
+            && let Ok(entries) = std::fs::read_dir(dir)
+        {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let Some(name) = name.to_str() else {
+                    continue;
+                };
+                if name.starts_with("_toast") && name.ends_with(".jpg") && entry.path() != path {
+                    let _ = std::fs::remove_file(entry.path());
+                }
+            }
+        }
+        recent.retain(|p| p != &path);
+        recent.push_back(path.clone());
+        while recent.len() > KEEP_TOASTS {
+            if let Some(old) = recent.pop_front() {
+                let _ = std::fs::remove_file(old);
+            }
+        }
+    }
+    Some(path)
 }
 
 pub(super) fn save(dir: &Path, url: &str, bytes: &[u8]) {

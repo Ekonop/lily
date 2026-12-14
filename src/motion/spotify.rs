@@ -749,7 +749,8 @@ impl<'a> TrackQuery<'a> {
             Self {
                 operation: "fetchPlaylistContents",
                 hash: config.playlist.as_deref(),
-                variables: json!({"uri": uri, "includeEpisodeContentRatingsV2": true}),
+                // Episodes are skipped by `row()`, so omit their content-rating metadata.
+                variables: json!({"uri": uri, "includeEpisodeContentRatingsV2": false}),
                 list: "/data/playlistV2/content",
                 entry: "itemV2",
             }

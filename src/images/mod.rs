@@ -1,8 +1,10 @@
 //! Loads artwork off the UI thread and caches decoded images on it.
 
 use std::{
+    borrow::Cow,
     cell::{Cell, RefCell},
     collections::HashMap,
+    io::Read,
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, OnceLock, PoisonError,
@@ -21,12 +23,14 @@ use tokio::{
 mod colour;
 mod disk;
 
-use colour::{Decoded, Pixels, downscale, look_for_edge};
+use colour::{Decoded, Pixels, downscale, is_webp, look_for_edge, webp_to_jpeg};
 pub use colour::{accent_from_rgba, frost_from_rgba, frost_scrim, look_from_rgba, readable, vivid};
 pub(crate) use colour::{decode, valid_image_dimensions};
-pub(crate) use disk::read_cached;
 pub use disk::{disk_dir, forget_disk_index, prune_disk};
-use disk::{disk_name, has_in_index, is_index_ready, read as read_disk, save};
+use disk::{
+    disk_name, has_in_index, is_index_ready, read as read_disk, save, save_toast_jpeg,
+    toast_jpeg_path,
+};
 
 // Logical sizes artwork is drawn at.
 pub const ROW: u32 = 48;
@@ -50,6 +54,8 @@ const LARGE: usize = 256 * 1024;
 const LARGE_UNUSED_FOR: Duration = Duration::from_secs(60);
 /// Thumbnails are tiny over HTTP/2, so a page's worth can fetch widely in parallel.
 const PARALLEL_FETCHES: usize = 16;
+/// Highest canonical square artwork tier (640 px), derived without duplicating `api::convert`.
+const TOP_TIER: u32 = crate::api::ARTWORK_TIERS[crate::api::ARTWORK_TIERS.len() - 1];
 /// Low-concurrency lane so background prefetch never starves on-demand visible art.
 const PREFETCH_SLOTS: usize = 4;
 /// Global cap on concurrent blocking decode, downscale, and disk-tier tasks.
@@ -94,7 +100,7 @@ pub fn evict(url: &str) {
     if url.is_empty() {
         return;
     }
-    let canon = crate::api::canonical_key(url);
+    let canon = cache_canonical_key(url);
     clear_failed_for(&canon);
     CACHE.with(|c| {
         let mut cache = c.borrow_mut();
@@ -480,55 +486,75 @@ fn claim_in_flight(key: &str, tier: u32) -> Claim {
     })
 }
 
-fn failed_cache() -> &'static Mutex<HashMap<String, Instant>> {
-    static FAILED: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DownloadError {
+    /// Format or missing-variant HTTP status where JPEG fallback is worthwhile.
+    Fallback,
+    /// Permanent client error where JPEG fallback would fail the same way.
+    Permanent,
+    /// Transient transport, timeout, rate-limit, or server error; never double-download.
+    Transient,
+}
+
+fn classify_http_error(status: reqwest::StatusCode) -> DownloadError {
+    match status.as_u16() {
+        400 | 404 | 406 | 415 => DownloadError::Fallback,
+        408 | 429 => DownloadError::Transient,
+        _ if status.is_client_error() => DownloadError::Permanent,
+        _ => DownloadError::Transient,
+    }
+}
+
+fn failed_cache() -> &'static Mutex<HashMap<String, (Instant, bool)>> {
+    static FAILED: OnceLock<Mutex<HashMap<String, (Instant, bool)>>> = OnceLock::new();
     FAILED.get_or_init(Default::default)
 }
 
-fn is_failed(req_url: &str) -> bool {
+/// Returns `Some(allow_fallback)` when `req_url` is within its negative-cache TTL.
+fn failure_state(req_url: &str) -> Option<bool> {
     let now = Instant::now();
     let mut map = failed_cache()
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
     match map.get(req_url) {
-        Some(&until) if now < until => true,
+        Some(&(until, allow_fallback)) if now < until => Some(allow_fallback),
         Some(_) => {
             map.remove(req_url);
-            false
+            None
         }
-        None => false,
+        None => None,
     }
 }
 
-fn record_failed(req_url: &str, permanent: bool) {
+fn record_failed(req_url: &str, err: DownloadError) {
     let now = Instant::now();
-    let ttl = if permanent {
-        FAILED_PERMANENT_TTL
-    } else {
-        FAILED_TRANSIENT_TTL
+    let ttl = match err {
+        DownloadError::Transient => FAILED_TRANSIENT_TTL,
+        DownloadError::Fallback | DownloadError::Permanent => FAILED_PERMANENT_TTL,
     };
+    let allow_fallback = err == DownloadError::Fallback;
     let mut map = failed_cache()
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
     if map.len() >= FAILED_CAP && !map.contains_key(req_url) {
-        map.retain(|_, &mut until| now < until);
+        map.retain(|_, &mut (until, _)| now < until);
         if map.len() >= FAILED_CAP
             && let Some(oldest) = map
                 .iter()
-                .min_by_key(|(_, until)| **until)
+                .min_by_key(|(_, (until, _))| *until)
                 .map(|(k, _)| k.clone())
         {
             map.remove(&oldest);
         }
     }
-    map.insert(req_url.to_owned(), now + ttl);
+    map.insert(req_url.to_owned(), (now + ttl, allow_fallback));
 }
 
 fn clear_failed_for(canon: &str) {
     let mut map = failed_cache()
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
-    map.retain(|req_url, _| crate::api::canonical_key(req_url) != canon);
+    map.retain(|req_url, _| cache_canonical_key(req_url) != canon);
 }
 
 /// Returns a cached image without fetching. `edge` is in logical pixels.
@@ -547,7 +573,7 @@ pub fn cached(url: &str, edge: u32) -> Option<Image> {
         }
         if edge != BANNER {
             let tier = crate::api::snap_artwork_tier(pixels);
-            let canon = crate::api::canonical_key(url);
+            let canon = cache_canonical_key(url);
             if let Some(adj_key) = cache.adjacent_larger_key(&canon, tier) {
                 if cache.needs_look(&adj_key, edge) {
                     return None;
@@ -570,15 +596,76 @@ pub fn cached_or_empty(url: Option<&str>, edge: u32) -> Image {
         .unwrap_or_default()
 }
 
-// Reads the largest already-cached cover bytes from disk without network or decoding.
+/// Reads the largest already-cached cover bytes from disk for Windows SMTC,
+/// transcoding WebP to JPEG locally when needed so WIC always decodes it.
 pub fn cached_bytes(url: &str) -> Option<Vec<u8>> {
-    std::fs::read(cached_file(url)?)
+    let bytes = std::fs::read(cached_file_raw(url)?)
         .ok()
-        .filter(|bytes| !bytes.is_empty())
+        .filter(|bytes| !bytes.is_empty())?;
+    if is_webp(&bytes) {
+        webp_to_jpeg(&bytes)
+    } else {
+        Some(bytes)
+    }
 }
 
-// The largest already-cached cover file on disk, for Windows to read itself.
+/// The largest already-cached cover file on disk, for Windows Toast notifications.
+/// WebP entries are transcoded to a per-artwork JPEG copy so WIC never fails silently.
 pub fn cached_file(url: &str) -> Option<PathBuf> {
+    let path = cached_file_raw(url)?;
+    if !file_is_webp(&path) {
+        return Some(path);
+    }
+    let dir = disk_dir();
+    let existing = toast_jpeg_path(dir, url);
+    if existing.is_file() {
+        return Some(existing);
+    }
+    let bytes = std::fs::read(&path).ok()?;
+    let jpeg = webp_to_jpeg(&bytes)?;
+    save_toast_jpeg(dir, url, &jpeg)
+}
+
+/// Reads cached cover bytes for offline downloads (`downloads.rs`), checking exact URL
+/// and falling back to our cached 640 px tier so 544 px download covers don't re-fetch.
+pub(crate) fn read_cached(url: &str) -> Option<Vec<u8>> {
+    read_cached_in(disk_dir(), url)
+}
+
+fn read_cached_in(dir: &Path, url: &str) -> Option<Vec<u8>> {
+    if url.is_empty() {
+        return None;
+    }
+    let bytes = read_disk(dir, &disk_cache_key(url))
+        .filter(|b| !b.is_empty())
+        .or_else(|| {
+            if is_fife_rewritable(url) {
+                let (webp, jpeg) = tier_urls(url, TOP_TIER);
+                read_disk(dir, &webp)
+                    .or_else(|| jpeg.as_deref().and_then(|j| read_disk(dir, j)))
+                    .filter(|b| !b.is_empty())
+            } else {
+                cached_file_in(dir, url)
+                    .and_then(|p| std::fs::read(p).ok())
+                    .filter(|b| !b.is_empty())
+            }
+        })?;
+    if is_webp(&bytes) {
+        webp_to_jpeg(&bytes)
+    } else {
+        Some(bytes)
+    }
+}
+
+fn file_is_webp(path: &Path) -> bool {
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut head = [0u8; 12];
+    file.read_exact(&mut head).is_ok() && is_webp(&head)
+}
+
+fn cached_file_raw(url: &str) -> Option<PathBuf> {
     if url.is_empty() || crate::local::owns(Path::new(url)) {
         return None;
     }
@@ -588,9 +675,109 @@ pub fn cached_file(url: &str) -> Option<PathBuf> {
     cached_file_in(disk_dir(), url)
 }
 
-/// True when `resize_thumb` definitely left a non-FIFE URL untouched (e.g. `i.ytimg.com`).
-fn is_non_fife(raw_url: &str, req_url: &str) -> bool {
-    req_url == raw_url && !raw_url.ends_with("-l80-rj")
+/// True when `api::resize_thumb` recognises and rewrites `raw_url` as a Google FIFE URL.
+fn is_fife_rewritable(raw_url: &str) -> bool {
+    crate::api::resize_thumb(raw_url, 64) != crate::api::resize_thumb(raw_url, 96)
+}
+
+/// Rewrites a Google FIFE `-l80-rj` JPEG URL to WebP (`-l80-rw`).
+fn fife_webp(jpeg_url: &str) -> Option<String> {
+    let stem = jpeg_url.strip_suffix("-l80-rj")?;
+    Some(format!("{stem}-l80-rw"))
+}
+
+/// Rewrites unsigned `i.ytimg.com/vi/<id>/<variant>.jpg` URLs to `/vi_webp/` WebP,
+/// stepping oversized variants down to clean 16:9 `mqdefault.webp` (320x180) for small tiers.
+fn ytimg_webp_url(url: &str, target: u32) -> Option<String> {
+    let rest = url.strip_prefix("https://i.ytimg.com/vi/")?;
+    // Leave signed `?sqp=...&rs=...` URLs intact so we never break HMAC signatures or crops.
+    if rest.contains(['?', '#']) {
+        return None;
+    }
+    let (id, file) = rest.split_once('/')?;
+    if id.is_empty()
+        || !id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return None;
+    }
+    let name = file.strip_suffix(".jpg")?;
+    if !matches!(
+        name,
+        "default" | "mqdefault" | "hqdefault" | "sddefault" | "maxresdefault"
+    ) {
+        return None;
+    }
+    // `mqdefault.webp` is 320x180 (180 px square after crop), so keep it to <= 96 px tiers.
+    let chosen = if target <= 96 && matches!(name, "hqdefault" | "sddefault" | "maxresdefault") {
+        "mqdefault"
+    } else {
+        name
+    };
+    Some(format!("https://i.ytimg.com/vi_webp/{id}/{chosen}.webp"))
+}
+
+/// Strips YouTube's rotating `rs=` signature parameter from `i.ytimg.com` cache keys while
+/// keeping `sqp=` crop parameters intact, so signature rotation doesn't bust our caches.
+fn strip_ytimg_rs(url: &str) -> Cow<'_, str> {
+    if !url.starts_with("https://i.ytimg.com/") {
+        return Cow::Borrowed(url);
+    }
+    let (without_frag, frag) = match url.split_once('#') {
+        Some((before, after)) => (before, Some(after)),
+        None => (url, None),
+    };
+    let Some((base, query)) = without_frag.split_once('?') else {
+        return Cow::Borrowed(url);
+    };
+    if !query
+        .split('&')
+        .any(|part| part.split_once('=').is_some_and(|(k, _)| k == "rs") || part == "rs")
+    {
+        return Cow::Borrowed(url);
+    }
+    let mut out = String::with_capacity(url.len());
+    out.push_str(base);
+    let mut first = true;
+    for part in query.split('&') {
+        if part.is_empty() {
+            continue;
+        }
+        let key = part.split_once('=').map_or(part, |(k, _)| k);
+        if key == "rs" {
+            continue;
+        }
+        out.push(if first { '?' } else { '&' });
+        out.push_str(part);
+        first = false;
+    }
+    if let Some(frag) = frag {
+        out.push('#');
+        out.push_str(frag);
+    }
+    Cow::Owned(out)
+}
+
+fn cache_canonical_key(url: &str) -> String {
+    let canon = crate::api::canonical_key(url);
+    strip_ytimg_rs(&canon).into_owned()
+}
+
+fn disk_cache_key(url: &str) -> Cow<'_, str> {
+    strip_ytimg_rs(url)
+}
+
+/// Primary (WebP when supported) and optional JPEG fallback URLs for a square tier.
+fn tier_urls(raw_url: &str, tier: u32) -> (String, Option<String>) {
+    let jpeg = crate::api::resize_thumb(raw_url, tier);
+    if let Some(webp) = fife_webp(&jpeg) {
+        (webp, Some(jpeg))
+    } else if let Some(webp) = ytimg_webp_url(&jpeg, tier) {
+        (webp, Some(jpeg))
+    } else {
+        (jpeg, None)
+    }
 }
 
 fn cached_file_in(dir: &Path, url: &str) -> Option<PathBuf> {
@@ -599,32 +786,38 @@ fn cached_file_in(dir: &Path, url: &str) -> Option<PathBuf> {
     }
     // An index hit is still checked, as a clear in Settings can delete files behind it.
     let found = |candidate: &str| {
-        if has_in_index(dir, candidate) == Some(false) {
+        let key = disk_cache_key(candidate);
+        if has_in_index(dir, &key) == Some(false) {
             return None;
         }
-        let file = dir.join(disk_name(candidate));
+        let file = dir.join(disk_name(&key));
         std::fs::metadata(&file)
             .is_ok_and(|meta| meta.len() > 0)
             .then_some(file)
     };
-    let mut last: Option<String> = None;
-    for tier in crate::api::ARTWORK_TIERS.into_iter().rev() {
-        let req_url = crate::api::resize_thumb(url, tier);
-        if last.as_deref() == Some(req_url.as_str()) {
-            break;
+    if is_fife_rewritable(url) {
+        for tier in crate::api::ARTWORK_TIERS.into_iter().rev() {
+            let (primary, fallback) = tier_urls(url, tier);
+            if let Some(file) = found(&primary) {
+                return Some(file);
+            }
+            if let Some(fb) = fallback.as_deref()
+                && let Some(file) = found(fb)
+            {
+                return Some(file);
+            }
         }
-        if let Some(file) = found(&req_url) {
-            return Some(file);
-        }
-        if is_non_fife(url, &req_url) {
-            return None;
-        }
-        last = Some(req_url);
-    }
-    if last.as_deref() != Some(url) {
         return found(url);
     }
-    None
+    // Non-FIFE (e.g. `i.ytimg.com`): check highest WebP variant first, then small WebP, then raw.
+    for tier in [TOP_TIER, crate::api::ARTWORK_TIERS[0]] {
+        if let Some(webp) = ytimg_webp_url(url, tier)
+            && let Some(file) = found(&webp)
+        {
+            return Some(file);
+        }
+    }
+    found(url)
 }
 
 /// A colour from the artwork for backgrounds behind it, once loaded.
@@ -638,7 +831,7 @@ pub fn accent(url: &str, edge: u32) -> Option<Color> {
         }
         if edge != BANNER {
             let tier = crate::api::snap_artwork_tier(pixels);
-            let canon = crate::api::canonical_key(url);
+            let canon = cache_canonical_key(url);
             if let Some(adj_key) = cache.adjacent_larger_key(&canon, tier) {
                 return cache.accents.get(&adj_key).copied();
             }
@@ -659,7 +852,7 @@ pub fn backdrop(url: &str, edge: u32) -> Option<Image> {
         }
         if edge != BANNER {
             let tier = crate::api::snap_artwork_tier(pixels);
-            let canon = crate::api::canonical_key(url);
+            let canon = cache_canonical_key(url);
             if let Some(adj_key) = cache.adjacent_larger_key(&canon, tier) {
                 return cache
                     .backdrops
@@ -690,7 +883,7 @@ fn square_key(canonical: &str, tier: u32) -> String {
 }
 
 fn key_for(url: &str, edge: u32, pixels: u32) -> String {
-    let canon = crate::api::canonical_key(url);
+    let canon = cache_canonical_key(url);
     if edge == BANNER {
         let (w, h) = banner_size(pixels);
         format!("banner:{w}x{h}:{canon}")
@@ -699,12 +892,12 @@ fn key_for(url: &str, edge: u32, pixels: u32) -> String {
     }
 }
 
-fn flight_key_and_tier(url: &str, req_url: &str, edge: u32, pixels: u32) -> (String, u32) {
-    let canon = crate::api::canonical_key(url);
+fn flight_key_and_tier(url: &str, edge: u32, pixels: u32) -> (String, u32) {
+    let canon = cache_canonical_key(url);
     if edge == BANNER {
         let (w, h) = banner_size(pixels);
         (format!("banner:{w}x{h}:{canon}"), h)
-    } else if is_non_fife(url, req_url) {
+    } else if !is_fife_rewritable(url) && ytimg_webp_url(url, 64).is_none() {
         (canon, u32::MAX)
     } else {
         (canon, crate::api::snap_artwork_tier(pixels))
@@ -718,14 +911,24 @@ fn larger_tiers(tier: u32) -> impl Iterator<Item = u32> {
         .filter(move |&candidate| candidate > tier)
 }
 
-/// URL requested from the CDN and disk cache for `url` at `edge` and `pixels`.
-fn request_url(url: &str, edge: u32, pixels: u32) -> String {
+/// Primary (WebP when supported) and optional JPEG fallback URLs requested for `url`.
+fn request_urls(url: &str, edge: u32, pixels: u32) -> (String, Option<String>) {
     if edge == BANNER {
         let (w, h) = banner_size(pixels);
-        crate::api::cropped(url, w, h)
+        let jpeg = crate::api::cropped(url, w, h);
+        if let Some(webp) = fife_webp(&jpeg) {
+            (webp, Some(jpeg))
+        } else {
+            (jpeg, None)
+        }
     } else {
-        crate::api::resize_thumb(url, crate::api::snap_artwork_tier(pixels))
+        tier_urls(url, crate::api::snap_artwork_tier(pixels))
     }
+}
+
+#[cfg(test)]
+fn request_url(url: &str, edge: u32, pixels: u32) -> String {
+    request_urls(url, edge, pixels).0
 }
 
 fn physical(edge: u32) -> u32 {
@@ -738,6 +941,14 @@ pub(crate) fn target_pixels(edge: u32) -> u32 {
         banner_size(pixels).1
     } else {
         crate::api::snap_artwork_tier(pixels)
+    }
+}
+
+fn skip_failed(req_url: &str, fallback_url: Option<&str>) -> bool {
+    match failure_state(req_url) {
+        None => false,
+        Some(false) => true,
+        Some(true) => fallback_url.is_none_or(|fb| failure_state(fb).is_some()),
     }
 }
 
@@ -760,7 +971,7 @@ pub async fn load(
     // 384 for 256) directly with zero resize and zero extra cache slot.
     if edge != BANNER {
         let tier = crate::api::snap_artwork_tier(pixels);
-        let canon = crate::api::canonical_key(url);
+        let canon = cache_canonical_key(url);
         if let Some((adj_key, image)) = CACHE.with(|c| {
             let mut cache = c.borrow_mut();
             let adj_key = cache.adjacent_larger_key(&canon, tier)?;
@@ -805,7 +1016,7 @@ pub async fn load(
     } else if edge != BANNER
         && let Some(rgba) = {
             let tier = crate::api::snap_artwork_tier(pixels);
-            let canon = crate::api::canonical_key(url);
+            let canon = cache_canonical_key(url);
             CACHE
                 .with(|c| c.borrow().larger_cached(&canon, tier))
                 .and_then(|img| img.to_rgba8_premultiplied())
@@ -871,23 +1082,29 @@ async fn fill_look(rt: &Handle, key: &str, edge: u32, image: &Image) {
     }
 }
 
-/// True when `req_url` or any larger canonical square tier already sits on disk.
-fn disk_has_tier(dir: &Path, raw_url: &str, req_url: &str, tier: u32) -> bool {
+/// True when `req_url`, its JPEG fallback, or any larger canonical square tier already sits on disk.
+fn disk_has_tier(
+    dir: &Path,
+    raw_url: &str,
+    req_url: &str,
+    fallback_url: Option<&str>,
+    tier: u32,
+) -> bool {
     let present = |candidate: &str| {
-        has_in_index(dir, candidate).unwrap_or_else(|| dir.join(disk_name(candidate)).is_file())
+        let key = disk_cache_key(candidate);
+        has_in_index(dir, &key).unwrap_or_else(|| dir.join(disk_name(&key)).is_file())
     };
-    if present(req_url) {
+    if present(req_url) || fallback_url.is_some_and(present) {
         return true;
     }
-    if is_non_fife(raw_url, req_url) {
-        return false;
+    if !is_fife_rewritable(raw_url) {
+        // Reuse a cached full-resolution `i.ytimg.com` WebP for smaller tiers instead of fetching mqdefault.
+        return ytimg_webp_url(raw_url, TOP_TIER)
+            .is_some_and(|larger| larger != req_url && present(&larger));
     }
     for larger in larger_tiers(tier) {
-        let larger_url = crate::api::resize_thumb(raw_url, larger);
-        if larger_url == req_url {
-            break;
-        }
-        if present(&larger_url) {
+        let (larger_webp, larger_jpeg) = tier_urls(raw_url, larger);
+        if present(&larger_webp) || larger_jpeg.as_deref().is_some_and(present) {
             return true;
         }
     }
@@ -898,14 +1115,18 @@ fn disk_has_tier_for_edge(
     dir: &Path,
     raw_url: &str,
     req_url: &str,
+    fallback_url: Option<&str>,
     edge: u32,
     target: u32,
 ) -> bool {
     if edge == BANNER {
-        return has_in_index(dir, req_url)
-            .unwrap_or_else(|| dir.join(disk_name(req_url)).is_file());
+        let present = |candidate: &str| {
+            let key = disk_cache_key(candidate);
+            has_in_index(dir, &key).unwrap_or_else(|| dir.join(disk_name(&key)).is_file())
+        };
+        return present(req_url) || fallback_url.is_some_and(present);
     }
-    disk_has_tier(dir, raw_url, req_url, target)
+    disk_has_tier(dir, raw_url, req_url, fallback_url, target)
 }
 
 /// Warms `url` at logical square `edge` into the disk cache using the prefetch lane,
@@ -913,7 +1134,7 @@ fn disk_has_tier_for_edge(
 pub fn prefetch(rt: &Handle, url: &str, edge: u32) -> Option<AbortHandle> {
     let pixels = physical(edge);
     let tier = crate::api::snap_artwork_tier(pixels);
-    let canon = crate::api::canonical_key(url);
+    let canon = cache_canonical_key(url);
     let key = square_key(&canon, tier);
     let in_ram = CACHE.with(|c| {
         let cache = c.borrow();
@@ -925,11 +1146,11 @@ pub fn prefetch(rt: &Handle, url: &str, edge: u32) -> Option<AbortHandle> {
     if crate::downloads::cover(url).is_some() || crate::local::owns(url.as_ref()) {
         return None;
     }
-    let req_url = crate::api::resize_thumb(url, tier);
-    if !crate::http::allowed(&req_url) || is_failed(&req_url) {
+    let (req_url, fallback_url) = tier_urls(url, tier);
+    if !crate::http::allowed(&req_url) || skip_failed(&req_url, fallback_url.as_deref()) {
         return None;
     }
-    let (flight_key, flight_tier) = flight_key_and_tier(url, &req_url, edge, pixels);
+    let (flight_key, flight_tier) = flight_key_and_tier(url, edge, pixels);
     if in_flight()
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
@@ -945,12 +1166,27 @@ pub fn prefetch(rt: &Handle, url: &str, edge: u32) -> Option<AbortHandle> {
             return;
         };
         let on_disk = if is_index_ready(disk_dir()) {
-            disk_has_tier(disk_dir(), &raw_url, &req_url, tier)
+            disk_has_tier(
+                disk_dir(),
+                &raw_url,
+                &req_url,
+                fallback_url.as_deref(),
+                tier,
+            )
         } else {
             tokio::task::spawn_blocking({
                 let raw_url = raw_url.clone();
                 let req_url = req_url.clone();
-                move || disk_has_tier(disk_dir(), &raw_url, &req_url, tier)
+                let fallback_url = fallback_url.clone();
+                move || {
+                    disk_has_tier(
+                        disk_dir(),
+                        &raw_url,
+                        &req_url,
+                        fallback_url.as_deref(),
+                        tier,
+                    )
+                }
             })
             .await
             .unwrap_or(false)
@@ -964,50 +1200,99 @@ pub fn prefetch(rt: &Handle, url: &str, edge: u32) -> Option<AbortHandle> {
         let Claim::Owned(guard) = claim_in_flight(&flight_key, flight_tier) else {
             return;
         };
-        let bytes = match download(&req_url).await {
-            Ok(bytes) => Arc::new(bytes),
-            Err(permanent) => {
-                record_failed(&req_url, permanent);
-                return;
-            }
+        let Some((used_url, bytes)) =
+            download_with_fallback(&req_url, fallback_url.as_deref()).await
+        else {
+            return;
         };
+        let bytes = Arc::new(bytes);
         // Header check + disk save run off-thread without taking a decode slot so
         // background prefetch never stalls visible artwork decodes.
-        let _ = tokio::task::spawn_blocking(move || {
-            if valid_image_dimensions(&bytes).is_some() {
-                // Hand bytes directly to any coalesced `fetch()` waiter in RAM before writing disk.
-                guard.finish(Some(Arc::clone(&bytes)));
-                save(disk_dir(), &req_url, &bytes);
-            } else {
-                record_failed(&req_url, true);
-                guard.finish(None);
-            }
+        let valid = tokio::task::spawn_blocking({
+            let bytes = Arc::clone(&bytes);
+            move || valid_image_dimensions(&bytes).is_some()
         })
-        .await;
+        .await
+        .unwrap_or(false);
+        if valid {
+            guard.finish(Some(Arc::clone(&bytes)));
+            let _ = tokio::task::spawn_blocking(move || {
+                save(disk_dir(), &disk_cache_key(&used_url), &bytes);
+            })
+            .await;
+            return;
+        }
+        let used_primary = used_url == req_url;
+        record_failed(
+            &used_url,
+            if used_primary {
+                DownloadError::Fallback
+            } else {
+                DownloadError::Permanent
+            },
+        );
+        if used_primary
+            && let Some(fb) = fallback_url.as_deref()
+            && failure_state(fb).is_none()
+            && crate::http::allowed(fb)
+        {
+            match download(fb).await {
+                Ok(fb_bytes) => {
+                    let fb_bytes = Arc::new(fb_bytes);
+                    let fb_url = fb.to_owned();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        if valid_image_dimensions(&fb_bytes).is_some() {
+                            guard.finish(Some(Arc::clone(&fb_bytes)));
+                            save(disk_dir(), &disk_cache_key(&fb_url), &fb_bytes);
+                        } else {
+                            record_failed(&fb_url, DownloadError::Permanent);
+                            guard.finish(None);
+                        }
+                    })
+                    .await;
+                    return;
+                }
+                Err(err) => record_failed(fb, err),
+            }
+        }
+        guard.finish(None);
     });
     Some(task.abort_handle())
 }
 
-// Reads raw cached bytes for `req_url` or a larger canonical square tier from `dir`.
+// Reads raw cached bytes for `req_url`, its JPEG fallback, or a larger canonical square tier.
 fn read_disk_tier_bytes(
     dir: &Path,
     raw_url: &str,
     req_url: &str,
+    fallback_url: Option<&str>,
     edge: u32,
     target: u32,
 ) -> Option<Vec<u8>> {
-    if let Some(bytes) = read_disk(dir, req_url) {
+    if let Some(bytes) = read_disk(dir, &disk_cache_key(req_url)) {
         return Some(bytes);
     }
-    if edge == BANNER || is_non_fife(raw_url, req_url) {
+    if let Some(fb) = fallback_url
+        && let Some(bytes) = read_disk(dir, &disk_cache_key(fb))
+    {
+        return Some(bytes);
+    }
+    if edge == BANNER {
         return None;
     }
+    if !is_fife_rewritable(raw_url) {
+        return ytimg_webp_url(raw_url, TOP_TIER)
+            .filter(|larger| larger != req_url)
+            .and_then(|larger| read_disk(dir, &larger));
+    }
     for larger in larger_tiers(target) {
-        let larger_url = crate::api::resize_thumb(raw_url, larger);
-        if larger_url == req_url {
-            break;
+        let (larger_webp, larger_jpeg) = tier_urls(raw_url, larger);
+        if let Some(bytes) = read_disk(dir, &larger_webp) {
+            return Some(bytes);
         }
-        if let Some(bytes) = read_disk(dir, &larger_url) {
+        if let Some(fb) = larger_jpeg.as_deref()
+            && let Some(bytes) = read_disk(dir, fb)
+        {
             return Some(bytes);
         }
     }
@@ -1017,18 +1302,33 @@ fn read_disk_tier_bytes(
 async fn read_disk_tier_bounded(
     url: String,
     req_url: String,
+    fallback_url: Option<String>,
     edge: u32,
     target: u32,
 ) -> Option<Decoded> {
     // When DiskIndex is ready, skip the blocking-pool hop entirely on cache miss.
     if is_index_ready(disk_dir())
-        && !disk_has_tier_for_edge(disk_dir(), &url, &req_url, edge, target)
+        && !disk_has_tier_for_edge(
+            disk_dir(),
+            &url,
+            &req_url,
+            fallback_url.as_deref(),
+            edge,
+            target,
+        )
     {
         return None;
     }
     // Probe disk cache before grabbing a decode slot so misses never stall real decodes.
     let bytes = tokio::task::spawn_blocking(move || {
-        read_disk_tier_bytes(disk_dir(), &url, &req_url, edge, target)
+        read_disk_tier_bytes(
+            disk_dir(),
+            &url,
+            &req_url,
+            fallback_url.as_deref(),
+            edge,
+            target,
+        )
     })
     .await
     .ok()??;
@@ -1042,23 +1342,56 @@ async fn read_disk_tier_bounded(
 }
 
 /// The artwork at `req_url`, capped so a misbehaving host can't balloon memory.
-/// Returns `Err(true)` for permanent client errors (4xx except 408/429) and `Err(false)`
-/// for transient network/server errors.
-async fn download(req_url: &str) -> Result<Vec<u8>, bool> {
+/// Classifies failures so only format or missing-variant statuses fall back to JPEG.
+async fn download(req_url: &str) -> Result<Vec<u8>, DownloadError> {
     const LIMIT: usize = 16 << 20;
     let response = crate::http::client()
         .get(req_url)
+        // Artwork is already compressed (WebP/JPEG/PNG); ask proxies not to re-encode it.
+        .header(reqwest::header::ACCEPT_ENCODING, "identity")
         .timeout(Duration::from_secs(20))
         .send()
         .await
-        .map_err(|_| false)?;
+        .map_err(|_| DownloadError::Transient)?;
     let status = response.status();
     if !status.is_success() {
-        let permanent =
-            status.is_client_error() && status.as_u16() != 408 && status.as_u16() != 429;
-        return Err(permanent);
+        return Err(classify_http_error(status));
     }
-    crate::http::body(response, LIMIT).await.map_err(|_| false)
+    crate::http::body(response, LIMIT)
+        .await
+        .map_err(|_| DownloadError::Transient)
+}
+
+/// Tries `req_url` (WebP) first, falling back to `fallback_url` (JPEG) only on
+/// format or missing-variant HTTP statuses so timeouts never double-download.
+async fn download_with_fallback(
+    req_url: &str,
+    fallback_url: Option<&str>,
+) -> Option<(String, Vec<u8>)> {
+    match failure_state(req_url) {
+        None => match download(req_url).await {
+            Ok(bytes) => return Some((req_url.to_owned(), bytes)),
+            Err(err) => {
+                record_failed(req_url, err);
+                if err != DownloadError::Fallback {
+                    return None;
+                }
+            }
+        },
+        Some(false) => return None,
+        Some(true) => {}
+    }
+    let fb = fallback_url?;
+    if failure_state(fb).is_some() || !crate::http::allowed(fb) {
+        return None;
+    }
+    match download(fb).await {
+        Ok(bytes) => Some((fb.to_owned(), bytes)),
+        Err(err) => {
+            record_failed(fb, err);
+            None
+        }
+    }
 }
 
 async fn fetch(
@@ -1090,19 +1423,25 @@ async fn fetch(
             .await
             .ok()?;
     }
-    let req_url = request_url(&url, edge, pixels);
+    let (req_url, fallback_url) = request_urls(&url, edge, pixels);
     if !crate::http::allowed(&req_url) {
         log::debug!("skipped artwork from a host YouTube does not use");
         return None;
     }
-    if is_failed(&req_url) {
+    if skip_failed(&req_url, fallback_url.as_deref()) {
         return None;
     }
-    let (flight_key, flight_tier) = flight_key_and_tier(&url, &req_url, edge, pixels);
+    let (flight_key, flight_tier) = flight_key_and_tier(&url, edge, pixels);
     rt.spawn(async move {
         let _permit = permit;
-        if let Some(decoded) =
-            read_disk_tier_bounded(url.clone(), req_url.clone(), edge, target).await
+        if let Some(decoded) = read_disk_tier_bounded(
+            url.clone(),
+            req_url.clone(),
+            fallback_url.clone(),
+            edge,
+            target,
+        )
+        .await
         {
             return Some(decoded);
         }
@@ -1122,12 +1461,18 @@ async fn fetch(
                     .await
                     .ok()?;
                 }
-                if let Some(decoded) =
-                    read_disk_tier_bounded(url.clone(), req_url.clone(), edge, target).await
+                if let Some(decoded) = read_disk_tier_bounded(
+                    url.clone(),
+                    req_url.clone(),
+                    fallback_url.clone(),
+                    edge,
+                    target,
+                )
+                .await
                 {
                     return Some(decoded);
                 }
-                if is_failed(&req_url) {
+                if skip_failed(&req_url, fallback_url.as_deref()) {
                     return None;
                 }
                 match claim_in_flight(&flight_key, flight_tier) {
@@ -1146,30 +1491,75 @@ async fn fetch(
                 }
             }
         };
-        let bytes = match download(&req_url).await {
-            Ok(bytes) => Arc::new(bytes),
-            Err(permanent) => {
-                record_failed(&req_url, permanent);
-                return None;
-            }
-        };
+        let (used_url, raw_bytes) =
+            download_with_fallback(&req_url, fallback_url.as_deref()).await?;
+        let bytes = Arc::new(raw_bytes);
         let slot = acquire_decode_slot().await?;
         // Release the decode slot right after decoding so disk save and prune never hold it.
-        tokio::task::spawn_blocking(move || {
-            let decoded = decode(&bytes, target, edge);
-            drop(slot);
-            let Some(decoded) = decoded else {
-                record_failed(&req_url, true);
-                guard.finish(None);
-                return None;
-            };
-            // Broadcast verified bytes in RAM to coalesced waiters before writing to disk.
-            guard.finish(Some(Arc::clone(&bytes)));
-            save(disk_dir(), &req_url, &bytes);
-            Some(decoded)
+        let decoded = tokio::task::spawn_blocking({
+            let bytes = Arc::clone(&bytes);
+            move || {
+                let _slot = slot;
+                decode(&bytes, target, edge)
+            }
         })
         .await
-        .ok()?
+        .ok()
+        .flatten();
+        if let Some(decoded) = decoded {
+            // Broadcast verified bytes in RAM to coalesced waiters before writing to disk.
+            guard.finish(Some(Arc::clone(&bytes)));
+            let _ = tokio::task::spawn_blocking(move || {
+                save(disk_dir(), &disk_cache_key(&used_url), &bytes);
+            })
+            .await;
+            return Some(decoded);
+        }
+        let used_primary = used_url == req_url;
+        record_failed(
+            &used_url,
+            if used_primary {
+                DownloadError::Fallback
+            } else {
+                DownloadError::Permanent
+            },
+        );
+        // If WebP returned undecodable bytes, fall back once to JPEG before giving up.
+        if used_primary
+            && let Some(fb) = fallback_url.as_deref()
+            && failure_state(fb).is_none()
+            && crate::http::allowed(fb)
+        {
+            match download(fb).await {
+                Ok(fb_bytes) => {
+                    let fb_bytes = Arc::new(fb_bytes);
+                    let slot = acquire_decode_slot().await?;
+                    let fb_decoded = tokio::task::spawn_blocking({
+                        let fb_bytes = Arc::clone(&fb_bytes);
+                        move || {
+                            let _slot = slot;
+                            decode(&fb_bytes, target, edge)
+                        }
+                    })
+                    .await
+                    .ok()
+                    .flatten();
+                    if let Some(fb_decoded) = fb_decoded {
+                        guard.finish(Some(Arc::clone(&fb_bytes)));
+                        let fb_url = fb.to_owned();
+                        let _ = tokio::task::spawn_blocking(move || {
+                            save(disk_dir(), &disk_cache_key(&fb_url), &fb_bytes);
+                        })
+                        .await;
+                        return Some(fb_decoded);
+                    }
+                    record_failed(fb, DownloadError::Permanent);
+                }
+                Err(err) => record_failed(fb, err),
+            }
+        }
+        guard.finish(None);
+        None
     })
     .await
     .ok()?
@@ -1332,13 +1722,26 @@ mod tests {
             "150% cards and 100% headers share the 256 tier key"
         );
         assert_eq!(
+            request_url(small_url, ROW, ROW),
+            "https://lh3.googleusercontent.com/abc=w64-h64-l80-rw"
+        );
+        assert_eq!(
+            request_url(small_url, CARD, CARD),
+            "https://lh3.googleusercontent.com/abc=w192-h192-l80-rw"
+        );
+        assert_eq!(
             request_url(small_url, COVER, COVER),
-            "https://lh3.googleusercontent.com/abc=w640-h640-l80-rj"
+            "https://lh3.googleusercontent.com/abc=w640-h640-l80-rw"
         );
         assert_eq!(
             request_url(small_url, COVER, (COVER as f32 * 1.5).round() as u32),
-            "https://lh3.googleusercontent.com/abc=w640-h640-l80-rj",
-            "150% DPI cover stays capped at the 640 tier"
+            "https://lh3.googleusercontent.com/abc=w640-h640-l80-rw",
+            "150% DPI cover stays capped at the 640 tier in WebP"
+        );
+        assert_eq!(
+            request_urls(small_url, COVER, COVER).1.as_deref(),
+            Some("https://lh3.googleusercontent.com/abc=w640-h640-l80-rj"),
+            "JPEG fallback stays wired if WebP ever fails"
         );
     }
 
@@ -1405,11 +1808,18 @@ mod tests {
         ))
         .write_to(&mut png, image::ImageFormat::Png)
         .unwrap();
-        let url_640 = crate::api::resize_thumb(url, crate::api::PLAYER_TIER);
-        let url_64 = crate::api::resize_thumb(url, crate::api::SMALL_TIER);
+        let (url_640, _) = tier_urls(url, crate::api::PLAYER_TIER);
+        let (url_64, fb_64) = tier_urls(url, crate::api::SMALL_TIER);
         save(&dir, &url_640, &png.into_inner());
-        let bytes = read_disk_tier_bytes(&dir, url, &url_64, ROW, crate::api::SMALL_TIER)
-            .expect("reads the larger 640 tier bytes from disk");
+        let bytes = read_disk_tier_bytes(
+            &dir,
+            url,
+            &url_64,
+            fb_64.as_deref(),
+            ROW,
+            crate::api::SMALL_TIER,
+        )
+        .expect("reads the larger 640 tier bytes from disk");
         let (buf, ..) = decode(&bytes, crate::api::SMALL_TIER, ROW)
             .expect("decodes from the larger 640 tier on disk");
         assert_eq!((buf.width(), buf.height()), (64, 64));
@@ -1431,11 +1841,15 @@ mod tests {
         let url = "https://lh3.googleusercontent.com/artist=w2880-h1200-p-l90-rj";
         assert_eq!(
             request_url(url, BANNER, BANNER),
-            "https://lh3.googleusercontent.com/artist=w1408-h384-p-l80-rj"
+            "https://lh3.googleusercontent.com/artist=w1408-h384-p-l80-rw"
         );
         assert_eq!(
             request_url(url, BANNER, BANNER * 2),
-            "https://lh3.googleusercontent.com/artist=w2048-h704-p-l80-rj"
+            "https://lh3.googleusercontent.com/artist=w2048-h704-p-l80-rw"
+        );
+        assert_eq!(
+            request_urls(url, BANNER, BANNER).1.as_deref(),
+            Some("https://lh3.googleusercontent.com/artist=w1408-h384-p-l80-rj")
         );
     }
 
@@ -1486,14 +1900,39 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("lily-prefetch-disk-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let disk_url = "https://lh3.googleusercontent.com/prefetch-disk=w120-h120-l80-rj";
-        let url_small = crate::api::resize_thumb(disk_url, SMALL_TIER);
-        let url_card = crate::api::resize_thumb(disk_url, CARD_TIER);
-        let url_player = crate::api::resize_thumb(disk_url, PLAYER_TIER);
-        assert!(!disk_has_tier(&dir, disk_url, &url_card, CARD_TIER));
-        save(&dir, &url_card, &[1, 2, 3]);
-        assert!(disk_has_tier(&dir, disk_url, &url_card, CARD_TIER));
-        assert!(disk_has_tier(&dir, disk_url, &url_small, SMALL_TIER));
-        assert!(!disk_has_tier(&dir, disk_url, &url_player, PLAYER_TIER));
+        let (url_small, fb_small) = tier_urls(disk_url, SMALL_TIER);
+        let (url_card, fb_card) = tier_urls(disk_url, CARD_TIER);
+        let (url_player, fb_player) = tier_urls(disk_url, PLAYER_TIER);
+        assert!(!disk_has_tier(
+            &dir,
+            disk_url,
+            &url_card,
+            fb_card.as_deref(),
+            CARD_TIER
+        ));
+        // Legacy JPEG on disk still satisfies WebP tier lookups cleanly.
+        save(&dir, fb_card.as_deref().unwrap(), &[1, 2, 3]);
+        assert!(disk_has_tier(
+            &dir,
+            disk_url,
+            &url_card,
+            fb_card.as_deref(),
+            CARD_TIER
+        ));
+        assert!(disk_has_tier(
+            &dir,
+            disk_url,
+            &url_small,
+            fb_small.as_deref(),
+            SMALL_TIER
+        ));
+        assert!(!disk_has_tier(
+            &dir,
+            disk_url,
+            &url_player,
+            fb_player.as_deref(),
+            PLAYER_TIER
+        ));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1634,5 +2073,150 @@ mod tests {
                 .unwrap_or_else(PoisonError::into_inner)
                 .contains_key(key)
         );
+    }
+
+    #[test]
+    fn rewrites_unsigned_ytimg_to_right_sized_webp_and_strips_rotating_rs_from_keys() {
+        let hq = "https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg";
+        let (row_url, row_fb) = request_urls(hq, ROW, ROW);
+        assert_eq!(
+            row_url, "https://i.ytimg.com/vi_webp/dQw4w9WgXcQ/mqdefault.webp",
+            "small tiers downgrade hqdefault to clean 16:9 mqdefault WebP"
+        );
+        assert_eq!(row_fb.as_deref(), Some(hq));
+
+        let (card_url, card_fb) = request_urls(hq, CARD, CARD);
+        assert_eq!(
+            card_url, "https://i.ytimg.com/vi_webp/dQw4w9WgXcQ/hqdefault.webp",
+            "card and header tiers keep full resolution so 180 px mqdefault is never upscaled"
+        );
+        assert_eq!(card_fb.as_deref(), Some(hq));
+
+        let (cover_url, cover_fb) = request_urls(hq, COVER, COVER);
+        assert_eq!(
+            cover_url, "https://i.ytimg.com/vi_webp/dQw4w9WgXcQ/hqdefault.webp",
+            "large tiers keep full resolution in WebP"
+        );
+        assert_eq!(cover_fb.as_deref(), Some(hq));
+
+        // Signed `?sqp=...&rs=...` URLs go untouched on the wire, but drop rotating `rs=` in cache keys.
+        let signed_a = "https://i.ytimg.com/vi/dQw4w9WgXcQ/sddefault.jpg?sqp=-oaymwEW&rs=AAA111";
+        let signed_b = "https://i.ytimg.com/vi/dQw4w9WgXcQ/sddefault.jpg?sqp=-oaymwEW&rs=BBB222";
+        assert_eq!(
+            request_urls(signed_a, ROW, ROW),
+            (signed_a.to_owned(), None)
+        );
+        assert_eq!(
+            cache_canonical_key(signed_a),
+            "https://i.ytimg.com/vi/dQw4w9WgXcQ/sddefault.jpg?sqp=-oaymwEW"
+        );
+        assert_eq!(cache_canonical_key(signed_a), cache_canonical_key(signed_b));
+        assert_eq!(disk_cache_key(signed_a), disk_cache_key(signed_b));
+        assert_eq!(key_for(signed_a, ROW, ROW), key_for(signed_b, ROW, ROW));
+
+        // A cached full-res `i.ytimg.com` WebP satisfies a smaller row tier without a second fetch.
+        let dir = std::env::temp_dir().join(format!("lily-ytimg-reuse-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        save(&dir, &cover_url, b"hq-webp");
+        assert!(disk_has_tier(
+            &dir,
+            hq,
+            &row_url,
+            row_fb.as_deref(),
+            crate::api::SMALL_TIER
+        ));
+        assert_eq!(
+            read_disk_tier_bytes(
+                &dir,
+                hq,
+                &row_url,
+                row_fb.as_deref(),
+                ROW,
+                crate::api::SMALL_TIER
+            )
+            .as_deref(),
+            Some(b"hq-webp".as_slice())
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_cached_reuses_640px_webp_for_544px_download_covers_as_jpeg() {
+        use std::io::Cursor;
+
+        let dir = std::env::temp_dir().join(format!("lily-read-cached-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let img = image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(
+            32,
+            32,
+            image::Rgb([40, 120, 220]),
+        ));
+        let mut webp = Cursor::new(Vec::new());
+        img.write_to(&mut webp, image::ImageFormat::WebP).unwrap();
+        let webp = webp.into_inner();
+
+        let cover_640_webp = "https://lh3.googleusercontent.com/dl-reuse=w640-h640-l80-rw";
+        save(&dir, cover_640_webp, &webp);
+
+        // `downloads.rs` asks for `track.large_thumb()` (544 px JPEG), which previously always missed.
+        let download_544 = "https://lh3.googleusercontent.com/dl-reuse=w544-h544-l80-rj";
+        let bytes = read_cached_in(&dir, download_544).expect("reuses cached 640 px WebP");
+        assert!(
+            bytes.starts_with(&[0xFF, 0xD8, 0xFF]),
+            "transcoded to JPEG for Windows"
+        );
+        assert_eq!(valid_image_dimensions(&bytes), Some((32, 32)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn jpeg_fallback_fires_only_for_format_or_missing_errors() {
+        use reqwest::StatusCode;
+
+        for status in [
+            StatusCode::BAD_REQUEST,
+            StatusCode::NOT_FOUND,
+            StatusCode::NOT_ACCEPTABLE,
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+        ] {
+            assert_eq!(classify_http_error(status), DownloadError::Fallback);
+        }
+        for status in [
+            StatusCode::UNAUTHORIZED,
+            StatusCode::FORBIDDEN,
+            StatusCode::GONE,
+        ] {
+            assert_eq!(classify_http_error(status), DownloadError::Permanent);
+        }
+        for status in [
+            StatusCode::REQUEST_TIMEOUT,
+            StatusCode::TOO_MANY_REQUESTS,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            StatusCode::BAD_GATEWAY,
+            StatusCode::SERVICE_UNAVAILABLE,
+        ] {
+            assert_eq!(classify_http_error(status), DownloadError::Transient);
+        }
+
+        let webp = "https://lh3.googleusercontent.com/fallback-policy=w64-h64-l80-rw";
+        let jpeg = "https://lh3.googleusercontent.com/fallback-policy=w64-h64-l80-rj";
+        let canon = cache_canonical_key(webp);
+
+        clear_failed_for(&canon);
+        assert!(!skip_failed(webp, Some(jpeg)));
+
+        // Transient or non-format errors suppress JPEG fallback so timeouts don't double-fetch.
+        record_failed(webp, DownloadError::Transient);
+        assert!(skip_failed(webp, Some(jpeg)));
+        record_failed(webp, DownloadError::Permanent);
+        assert!(skip_failed(webp, Some(jpeg)));
+
+        // Format/missing errors allow falling back to JPEG until JPEG also fails.
+        record_failed(webp, DownloadError::Fallback);
+        assert!(!skip_failed(webp, Some(jpeg)));
+        record_failed(jpeg, DownloadError::Transient);
+        assert!(skip_failed(webp, Some(jpeg)));
+
+        clear_failed_for(&canon);
     }
 }

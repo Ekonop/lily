@@ -3,7 +3,7 @@
 
 use std::{
     cell::{Cell, RefCell},
-    collections::{HashSet, VecDeque},
+    collections::{HashMap, VecDeque, hash_map::Entry},
     rc::Rc,
     time::Duration,
 };
@@ -59,10 +59,23 @@ fn story_missing_art(story: &ReplayStory<'_>) -> bool {
         || story_rows_missing_art(&story.get_albums())
 }
 
-/// Collects bounded first-viewport artwork URLs and logical edges from Home sections.
+/// Collects bounded first-viewport artwork URLs and logical edges from Home sections,
+/// each cover once at the largest edge it's shown at.
 fn home_prefetch_urls(page: &Page) -> Vec<(&str, u32)> {
-    let mut urls = Vec::new();
-    let mut seen: HashSet<(String, u32)> = HashSet::new();
+    let mut urls: Vec<(&str, u32)> = Vec::new();
+    let mut seen: HashMap<String, usize> = HashMap::new();
+    let mut add = |url, edge| match seen.entry(api::canonical_key(url)) {
+        Entry::Occupied(at) => {
+            let slot = &mut urls[*at.get()];
+            if edge > slot.1 {
+                *slot = (url, edge);
+            }
+        }
+        Entry::Vacant(at) => {
+            at.insert(urls.len());
+            urls.push((url, edge));
+        }
+    };
     let mut card_shelves = 0usize;
     let mut saw_tracks = false;
     for section in &page.sections {
@@ -74,9 +87,7 @@ fn home_prefetch_urls(page: &Page) -> Vec<(&str, u32)> {
                     .filter_map(|c| c.thumb.as_deref())
                     .take(HOME_CARDS_PER_SHELF)
                 {
-                    if seen.insert((api::canonical_key(url), images::CARD)) {
-                        urls.push((url, images::CARD));
-                    }
+                    add(url, images::CARD);
                     added += 1;
                 }
                 if added > 0 {
@@ -90,9 +101,7 @@ fn home_prefetch_urls(page: &Page) -> Vec<(&str, u32)> {
                     .filter_map(|t| t.thumb.as_deref())
                     .take(HOME_TRACKS_LIMIT)
                 {
-                    if seen.insert((api::canonical_key(url), images::ROW)) {
-                        urls.push((url, images::ROW));
-                    }
+                    add(url, images::ROW);
                     added += 1;
                 }
                 if added > 0 {
@@ -498,6 +507,8 @@ fn has(image: &Image) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
+
     use super::*;
 
     #[test]
@@ -607,10 +618,17 @@ mod tests {
                         .collect(),
                     layout: CardLayout::Carousel,
                 },
-                // Track shelf 1: 12 tracks -> capped at 9 at images::ROW.
+                // Track shelf 1: 12 tracks -> capped at 9 at images::ROW; `c0` and `s2_0` are also
+                // on cards, before and after, so both are fetched once at the larger CARD edge.
                 Section::Tracks {
                     title: "Quick picks".into(),
-                    tracks: (0..12).map(|i| track(&format!("t{i}"))).collect(),
+                    tracks: (0..12)
+                        .map(|i| match i {
+                            0 => track("c0"),
+                            1 => track("s2_0"),
+                            _ => track(&format!("t{i}")),
+                        })
+                        .collect(),
                     mode: QueueMode::Radio,
                     numbered: false,
                 },
@@ -648,8 +666,10 @@ mod tests {
             .map(|(u, _)| *u)
             .collect();
         // Shelf 1 took 6 thumbs (5 unique) + Shelf 2 took 6 unique = 11 unique CARD URLs.
+        // Tracks 0 and 1 share covers with cards, so 7 unique ROW URLs remain.
         assert_eq!(card_urls.len(), 11);
-        assert_eq!(track_urls.len(), HOME_TRACKS_LIMIT);
+        assert_eq!(track_urls.len(), HOME_TRACKS_LIMIT - 2);
+        assert!(card_urls.iter().any(|u| u.contains("/s2_0=")));
         assert!(!card_urls.iter().any(|u| u.contains("skip_card")));
         assert!(!track_urls.iter().any(|u| u.contains("skip_track")));
     }
