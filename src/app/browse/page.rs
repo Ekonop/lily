@@ -165,8 +165,7 @@ impl LazyArtState {
         self.order.clear();
     }
 
-    fn clear_loaded(&mut self) {
-        self.populated.clear();
+    fn clear_requested_all(&mut self) {
         self.requested.clear();
     }
 
@@ -2569,7 +2568,7 @@ impl App {
         });
     }
 
-    // Reloads header, eager top-card, and visible lazy artwork once a hidden window returns.
+    // Resumes any missing header, eager top-card, and visible lazy artwork once a hidden window returns.
     pub(in crate::app) fn load_page_art(self: &Rc<Self>) {
         let ui = self.ui();
         if ui.get_page_loading() || !ui.get_page_error().is_empty() {
@@ -2581,7 +2580,7 @@ impl App {
             let thumb = header.and_then(|h| h.thumb.clone());
             (state.page_generation, thumb, header_edge(header))
         };
-        LAZY_ART.with_borrow_mut(LazyArtState::clear_loaded);
+        LAZY_ART.with_borrow_mut(LazyArtState::clear_requested_all);
         let mut card_art = Vec::new();
         {
             let state = self.state.borrow();
@@ -2597,15 +2596,34 @@ impl App {
                     state.page.sections.get(row.section as usize)
                 {
                     let n = row.cards.row_count().min(cards.len());
-                    card_art.push((
-                        row.cards,
-                        card_thumbs(&cards[..n]),
-                        row_card_edge(row.kind, row.compact_grid, layout),
-                    ));
+                    let urls: Vec<Option<String>> = card_thumbs(&cards[..n])
+                        .into_iter()
+                        .enumerate()
+                        .map(|(i, url)| {
+                            row.cards
+                                .row_data(i)
+                                .is_none_or(|c| c.art.size().width == 0)
+                                .then_some(url)
+                                .flatten()
+                        })
+                        .collect();
+                    if urls.iter().any(Option::is_some) {
+                        card_art.push((
+                            row.cards,
+                            urls,
+                            row_card_edge(row.kind, row.compact_grid, layout),
+                        ));
+                    }
                 }
             }
         }
-        self.load_header_art(thumb, edge, generation);
+        let hdr = ui.global::<PageHeaderState>();
+        let needs_header = thumb.is_some()
+            && (hdr.get_art().size().width == 0
+                || (edge == images::HEADER && hdr.get_backdrop().size().width == 0));
+        if needs_header {
+            self.load_header_art(thumb, edge, generation);
+        }
         self.load_art(card_art, generation);
         self.load_grids();
     }
@@ -3750,6 +3768,12 @@ mod tests {
         assert!(!state.has_row(3));
         assert!(!state.has_row(4));
         assert_eq!(state.order, VecDeque::from([1, 2]));
+
+        // Clearing pending requests on restore preserves already-populated rows.
+        state.clear_requested_all();
+        assert!(state.requested.is_empty());
+        assert!(state.populated.contains_key(&1));
+        assert!(state.populated.contains_key(&2));
     }
 
     #[test]

@@ -85,7 +85,6 @@ impl SidebarArt {
             self.hold(index);
         }
         self.requested.clear();
-        self.populated.clear();
     }
 
     fn clear_requested(&mut self, generation: u64, index: usize) {
@@ -1084,7 +1083,7 @@ impl App {
         }
     }
 
-    // Clears populated sidebar tracking while hidden and holds any in-flight rows for restore.
+    // Holds any in-flight sidebar artwork loads while hidden, keeping populated rows tracked.
     pub(super) fn hide_sidebar_art(&self) {
         SIDEBAR_ART.with_borrow_mut(SidebarArt::hide);
     }
@@ -1556,6 +1555,14 @@ mod tests {
         assert!(art.requested.contains(&70));
         art.clear_requested(generation, 70);
         assert!(!art.requested.contains(&70));
+
+        // Hiding holds in-flight requests and keeps populated rows tracked.
+        let populated_before = art.populated.clone();
+        art.requested.insert(71);
+        art.hide();
+        assert!(art.requested.is_empty());
+        assert_eq!(art.populated, populated_before);
+        assert!(art.held.contains(&71));
     }
 
     #[test]

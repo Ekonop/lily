@@ -691,13 +691,17 @@ impl App {
         self.idle_trim_timer.stop();
         self.close_cast_picker();
         self.hide_art(true);
-        *self.channels.borrow_mut() = None;
+        if !self.accounts_tab_shown() {
+            *self.channels.borrow_mut() = None;
+        }
         crate::images::trim_idle();
         self.api.trim_caches();
         self.player.trim_idle();
         crate::streams::evict_po_tokens();
         crate::settings::Replay::drop_cached();
-        self.leave_lyrics();
+        if !ui.get_lyrics_shown() {
+            self.leave_lyrics();
+        }
         let playing = ui.global::<ApiGlobal>().get_is_playing();
         self.shrink_idle_state(playing, true);
         if !playing {
