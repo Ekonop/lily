@@ -2,6 +2,7 @@
 //! for kanji, which ICU reads as Mandarin; a Windows without them goes without.
 
 use std::{
+    collections::HashMap,
     ffi::c_void,
     ptr::{NonNull, null, null_mut},
     sync::OnceLock,
@@ -54,63 +55,84 @@ fn transliterable(c: char) -> bool {
 
 /// Kana or kanji, the only text a Japanese reading changes.
 fn reads_in_japanese(text: &str) -> bool {
-    text.chars().any(|c| within(&KANA, c) || within(&HAN, c))
+    !text.is_ascii() && text.chars().any(|c| within(&KANA, c) || within(&HAN, c))
 }
 
 fn has_kana(text: &str) -> bool {
-    text.chars().any(|c| within(&KANA, c))
+    !text.is_ascii() && text.chars().any(|c| within(&KANA, c))
 }
 
 /// Whether any line would come out differently, so Romanisation is offered.
 /// By script alone, as ICU loads off the UI thread; every Windows Lily runs
 /// on has it.
 pub fn wanted(lines: &[String]) -> bool {
-    lines
-        .iter()
-        .any(|line| has_kana(line) || line.chars().any(transliterable) || online(line))
+    lines.iter().any(|line| {
+        if line.is_ascii() {
+            return false;
+        }
+        line.chars().any(|c| {
+            within(&KANA, c) || transliterable(c) || within(&RIGHT_TO_LEFT, c) || within(&INDIC, c)
+        })
+    })
 }
 
 /// Whether `line` is in a script only Google reads, for when `romanised` left it unread.
 pub fn online(line: &str) -> bool {
+    if line.is_ascii() {
+        return false;
+    }
     line.chars()
         .any(|c| within(&RIGHT_TO_LEFT, c) || within(&INDIC, c))
 }
 
 /// Whether `text` reads right to left, by its first letter.
 pub fn right_to_left(text: &str) -> bool {
+    if text.is_ascii() {
+        return false;
+    }
     (text.chars().find(|c| c.is_alphabetic())).is_some_and(|c| within(&RIGHT_TO_LEFT, c))
 }
 
 /// Each line in Latin letters, `""` where already or unreadable; blocks.
 /// Kana anywhere make the song Japanese, as Chinese lyrics seldom hold any.
 pub fn romanised(lines: &[String]) -> Vec<String> {
-    let Some(latin) = icu().and_then(|icu| Transliterator::new(icu, "Any-Latin")) else {
-        return vec![String::new(); lines.len()];
-    };
-    let japanese = lines.iter().any(|line| has_kana(line));
-    // The analyser is single-threaded, so wants this thread's apartment.
-    // SAFETY: paired with `CoUninitialize` below only if it succeeded.
-    let apartment = japanese && unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok();
-    let read = lines
-        .iter()
-        .map(|line| {
-            let read = if is_break(line) {
+    LATIN.with(|latin| {
+        let Some(latin) = latin.as_ref() else {
+            return vec![String::new(); lines.len()];
+        };
+        let japanese = lines.iter().any(|line| has_kana(line));
+        // The analyser is single-threaded, so wants this thread's apartment.
+        // SAFETY: paired with `CoUninitialize` below only if it succeeded.
+        let apartment =
+            japanese && unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok();
+        let mut read: Vec<String> = Vec::with_capacity(lines.len());
+        let mut seen: HashMap<&str, usize> = HashMap::with_capacity(lines.len());
+        let mut yomi_buf: Vec<u16> = Vec::new();
+        let mut scratch: Vec<u16> = Vec::new();
+        for line in lines {
+            if let Some(&first) = seen.get(line.as_str()) {
+                read.push(read[first].clone());
+                continue;
+            }
+            let out = if line.is_ascii() || is_break(line) {
                 None
             } else if japanese && reads_in_japanese(line) {
-                read_japanese(line, &latin)
+                read_japanese(line, latin, &mut yomi_buf, &mut scratch)
             } else if line.chars().any(transliterable) {
-                latin.apply(line)
+                latin.apply_with(line, &mut scratch)
             } else {
                 None
             };
-            read.filter(|read| read != line).unwrap_or_default()
-        })
-        .collect();
-    if apartment {
-        // SAFETY: this thread's own, set up above; nothing of it is kept.
-        unsafe { CoUninitialize() };
-    }
-    read
+            let idx = read.len();
+            read.push(out.filter(|r| r != line).unwrap_or_default());
+            seen.insert(line.as_str(), idx);
+        }
+        if apartment {
+            // SAFETY: this thread's own, set up above; nothing of it is kept.
+            unsafe { CoUninitialize() };
+        }
+        read
+    })
 }
 
 /// The most the analyser reads at once, in characters.
@@ -119,7 +141,12 @@ const ANALYSED: usize = 100;
 /// Word by word, spaced apart. Only the Japanese runs go to the analyser, as it
 /// widens other text ("ｈｅｙ！"); the rest stays as written. Kana alone go
 /// through ICU where the analyser reads nothing, as without Windows' Japanese.
-fn read_japanese(line: &str, latin: &Transliterator) -> Option<String> {
+fn read_japanese(
+    line: &str,
+    latin: &Transliterator,
+    yomi_buf: &mut Vec<u16>,
+    scratch: &mut Vec<u16>,
+) -> Option<String> {
     let mut read = String::with_capacity(line.len() * 2);
     let mut after_japanese = false;
     for (japanese, run) in runs(line) {
@@ -132,22 +159,29 @@ fn read_japanese(line: &str, latin: &Transliterator) -> Option<String> {
             after_japanese = false;
             continue;
         }
-        let mut spaced = after_word;
+        yomi_buf.clear();
+        let mut any_phoneme = false;
         for piece in pieces(run, ANALYSED) {
             let words = JapanesePhoneticAnalyzer::GetWords(&piece.into()).ok()?;
             if words.Size().ok()? == 0 {
                 return (!line.chars().any(|c| within(&HAN, c)))
-                    .then(|| latin.apply(line))
+                    .then(|| latin.apply_with(line, scratch))
                     .flatten();
             }
             for phoneme in &words {
-                let yomi = phoneme.YomiText().ok()?.to_string_lossy();
-                if spaced {
-                    read.push(' ');
+                let yomi = phoneme.YomiText().ok()?;
+                if any_phoneme {
+                    yomi_buf.push(0x0020u16);
                 }
-                read.push_str(&latin.apply(&yomi)?);
-                spaced = true;
+                yomi_buf.extend_from_slice(&yomi);
+                any_phoneme = true;
             }
+        }
+        if any_phoneme {
+            if after_word {
+                read.push(' ');
+            }
+            read.push_str(&latin.apply_utf16(yomi_buf, scratch)?);
         }
         after_japanese = true;
     }
@@ -258,19 +292,63 @@ impl Transliterator {
     }
 
     fn apply(&self, text: &str) -> Option<String> {
-        let text: Vec<u16> = text.encode_utf16().collect();
+        let mut scratch = Vec::new();
+        self.apply_with(text, &mut scratch)
+    }
+
+    fn apply_with(&self, text: &str, scratch: &mut Vec<u16>) -> Option<String> {
+        scratch.clear();
+        scratch.extend(text.encode_utf16());
+        let input_len = scratch.len();
         // Room for Han's syllables at the first try, more should it ask.
-        let mut capacity = text.len() * 8 + 16;
+        let mut capacity = input_len * 8 + 16;
         loop {
-            let mut buffer = text.clone();
-            buffer.resize(capacity, 0);
-            let (mut length, mut limit, mut status) = (text.len() as i32, text.len() as i32, 0);
-            // SAFETY: `buffer` holds `capacity` units, the first `length` of
+            scratch.resize(capacity, 0);
+            let (mut length, mut limit, mut status) = (input_len as i32, input_len as i32, 0);
+            // SAFETY: `scratch` holds `capacity` units, the first `length` of
             // them the text; ICU writes within it and reports the new length.
             unsafe {
                 (self.icu.transliterate)(
                     self.handle.as_ptr(),
-                    buffer.as_mut_ptr(),
+                    scratch.as_mut_ptr(),
+                    &mut length,
+                    capacity as i32,
+                    0,
+                    &mut limit,
+                    &mut status,
+                );
+            }
+            match status {
+                BUFFER_OVERFLOW if (length as usize) > capacity => {
+                    capacity = length as usize;
+                    scratch.clear();
+                    scratch.extend(text.encode_utf16());
+                }
+                ..=0 => {
+                    let len = usize::try_from(length).ok()?.min(capacity);
+                    return Some(String::from_utf16_lossy(&scratch[..len]));
+                }
+                _ => return None,
+            }
+        }
+    }
+
+    fn apply_utf16(&self, input: &[u16], scratch: &mut Vec<u16>) -> Option<String> {
+        let input_len = input.len();
+        // Room for Han's syllables at the first try, more should it ask.
+        let mut capacity = input_len * 8 + 16;
+        loop {
+            scratch.clear();
+            scratch.reserve(capacity);
+            scratch.extend_from_slice(input);
+            scratch.resize(capacity, 0);
+            let (mut length, mut limit, mut status) = (input_len as i32, input_len as i32, 0);
+            // SAFETY: `scratch` holds `capacity` units, the first `length` of
+            // them the text; ICU writes within it and reports the new length.
+            unsafe {
+                (self.icu.transliterate)(
+                    self.handle.as_ptr(),
+                    scratch.as_mut_ptr(),
                     &mut length,
                     capacity as i32,
                     0,
@@ -281,8 +359,8 @@ impl Transliterator {
             match status {
                 BUFFER_OVERFLOW if (length as usize) > capacity => capacity = length as usize,
                 ..=0 => {
-                    buffer.truncate(usize::try_from(length).ok()?.min(capacity));
-                    return Some(String::from_utf16_lossy(&buffer));
+                    let len = usize::try_from(length).ok()?.min(capacity);
+                    return Some(String::from_utf16_lossy(&scratch[..len]));
                 }
                 _ => return None,
             }
@@ -300,8 +378,10 @@ impl Drop for Transliterator {
 /// Whether `text` holds a letter outside Latin, the only text Any-Latin changes,
 /// so callers can skip ICU, and stay on the UI thread, for everything else.
 pub fn needs_latin(text: &str) -> bool {
-    text.chars()
-        .any(|c| u32::from(c) >= 0x250 && c.is_alphabetic())
+    !text.is_ascii()
+        && text
+            .chars()
+            .any(|c| u32::from(c) >= 0x250 && c.is_alphabetic())
 }
 
 thread_local! {

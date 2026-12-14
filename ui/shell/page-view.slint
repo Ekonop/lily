@@ -117,6 +117,7 @@ export component PageView inherits Rectangle {
         animate background { duration: 500ms; }
         // Hidden under a header's blurred artwork, as it runs further down.
         opacity: PageHeaderState.backdrop.width > 0 ? 0 : 1;
+        visible: self.opacity > 0 && -root.page-scroll < self.height;
         animate opacity { duration: 400ms; }
 
         // Two soft glows, the accent's and a violet's, after the icon's gradient.

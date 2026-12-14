@@ -61,7 +61,12 @@ fn check_skia_safe(lock: &str) {
 
 /// Rust's own strings in each language, as `i18n` looks them up: only those
 /// the template says `src/` uses, so Slint's aren't carried twice.
+/// Emitted column-major as contiguous UTF-8 blobs + `(u32, u16)` byte spans so
+/// the PE image carries O(N) relocations instead of thousands and unused
+/// languages stay cold on disk.
 fn bundle_strings() {
+    use std::fmt::Write;
+
     println!("cargo:rerun-if-changed=lang");
     let parse = |path: &str| po::parse(&read(path)).unwrap_or_else(|e| panic!("{path}: {e}"));
     let template = parse("lang/lily.pot");
@@ -83,38 +88,147 @@ fn bundle_strings() {
                 .collect()
         })
         .collect();
-    let mut strings = Vec::new();
-    let mut plurals = Vec::new();
+    let mut string_ids: Vec<&str> = Vec::new();
+    let mut plural_ids: Vec<&str> = Vec::new();
     let used = |e: &&po::Entry| e.context.is_none() && e.refs.contains("src/");
     for entry in template.iter().filter(used) {
-        let found = catalogues.iter().map(|c| c.get(&entry.id));
         if entry.plural.is_some() {
-            let forms: Vec<String> = found
-                .map(|e| format!("&{:?}", e.map_or(&[][..], |e| &e.strs)))
-                .collect();
-            let forms = forms.join(", ");
-            plurals.push((&entry.id, format!("({:?}, [{forms}])", entry.id)));
+            plural_ids.push(&entry.id);
         } else {
-            let strs: Vec<&str> = found.map(|e| e.map_or("", |e| &e.strs[0])).collect();
-            strings.push((&entry.id, format!("({:?}, {strs:?})", entry.id)));
+            string_ids.push(&entry.id);
         }
     }
     // By id, for `i18n`'s binary search.
-    strings.sort();
-    plurals.sort();
-    let join = |rows: Vec<(&String, String)>| rows.into_iter().map(|r| r.1).collect::<Vec<_>>();
-    let (strings, plurals) = (join(strings), join(plurals));
+    string_ids.sort_unstable();
+    plural_ids.sort_unstable();
+
+    let append_span = |blob: &mut String, s: &str| -> (u32, u16) {
+        if s.is_empty() {
+            return (0, 0);
+        }
+        let off = u32::try_from(blob.len()).expect("i18n blob fits u32");
+        let len = u16::try_from(s.len()).expect("i18n string fits u16");
+        blob.push_str(s);
+        (off, len)
+    };
+    let write_spans = |out: &mut String, spans: &[(u32, u16)]| {
+        out.push('[');
+        for (i, &(off, len)) in spans.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            write!(out, "({off},{len})").unwrap();
+        }
+        out.push(']');
+    };
+
     let n = codes.len();
+    let m = string_ids.len();
+    let p = plural_ids.len();
+    let mut code = String::with_capacity(64 * 1024);
+    writeln!(code, "pub const CODES: [&str; {n}] = {codes:?};").unwrap();
+
+    // Non-plural string keys.
+    let mut string_keys_blob = String::new();
+    let string_keys: Vec<(u32, u16)> = string_ids
+        .iter()
+        .map(|&id| append_span(&mut string_keys_blob, id))
+        .collect();
+    writeln!(
+        code,
+        "static STRING_KEYS_BLOB: &str = {string_keys_blob:?};"
+    )
+    .unwrap();
+    write!(code, "static STRING_KEYS: [(u32, u16); {m}] = ").unwrap();
+    write_spans(&mut code, &string_keys);
+    code.push_str(";\n");
+
+    // Per-language string blobs and offset tables (column-major).
+    for (lang_idx, cat) in catalogues.iter().enumerate() {
+        let mut blob = String::new();
+        let offs: Vec<(u32, u16)> = string_ids
+            .iter()
+            .map(|&id| {
+                let s = cat.get(id).map_or("", |e| e.strs[0].as_str());
+                append_span(&mut blob, s)
+            })
+            .collect();
+        writeln!(code, "const LANG_BLOB_{lang_idx}: &str = {blob:?};").unwrap();
+        write!(code, "static LANG_OFFS_{lang_idx}: [(u32, u16); {m}] = ").unwrap();
+        write_spans(&mut code, &offs);
+        code.push_str(";\n");
+    }
+    writeln!(code, "static LANG_TABLES: [LangStrings; {n}] = [").unwrap();
+    for lang_idx in 0..n {
+        writeln!(
+            code,
+            "    LangStrings {{ blob: LANG_BLOB_{lang_idx}, offs: &LANG_OFFS_{lang_idx} }},"
+        )
+        .unwrap();
+    }
+    code.push_str("];\n");
+
+    // Plural keys.
+    let mut plural_keys_blob = String::new();
+    let plural_keys: Vec<(u32, u16)> = plural_ids
+        .iter()
+        .map(|&id| append_span(&mut plural_keys_blob, id))
+        .collect();
+    writeln!(
+        code,
+        "static PLURAL_KEYS_BLOB: &str = {plural_keys_blob:?};"
+    )
+    .unwrap();
+    write!(code, "static PLURAL_KEYS: [(u32, u16); {p}] = ").unwrap();
+    write_spans(&mut code, &plural_keys);
+    code.push_str(";\n");
+
+    // Per-language plural blobs, form spans, and (first, count) indices.
+    for (lang_idx, cat) in catalogues.iter().enumerate() {
+        let mut blob = String::new();
+        let mut forms: Vec<(u32, u16)> = Vec::new();
+        let mut index: Vec<(u16, u8)> = Vec::with_capacity(p);
+        for &id in &plural_ids {
+            if let Some(entry) = cat.get(id) {
+                let first = u16::try_from(forms.len()).expect("plural forms fit u16");
+                let count = u8::try_from(entry.strs.len()).expect("plural form count fits u8");
+                for form in &entry.strs {
+                    forms.push(append_span(&mut blob, form));
+                }
+                index.push((first, count));
+            } else {
+                index.push((0, 0));
+            }
+        }
+        writeln!(code, "const PLURAL_BLOB_{lang_idx}: &str = {blob:?};").unwrap();
+        write!(
+            code,
+            "static PLURAL_FORMS_{lang_idx}: [(u32, u16); {}] = ",
+            forms.len()
+        )
+        .unwrap();
+        write_spans(&mut code, &forms);
+        code.push_str(";\n");
+        write!(code, "static PLURAL_INDEX_{lang_idx}: [(u16, u8); {p}] = [").unwrap();
+        for (i, &(first, count)) in index.iter().enumerate() {
+            if i > 0 {
+                code.push(',');
+            }
+            write!(code, "({first},{count})").unwrap();
+        }
+        code.push_str("];\n");
+    }
+    writeln!(code, "static PLURAL_TABLES: [LangPlurals; {n}] = [").unwrap();
+    for lang_idx in 0..n {
+        writeln!(
+            code,
+            "    LangPlurals {{ blob: PLURAL_BLOB_{lang_idx}, forms: &PLURAL_FORMS_{lang_idx}, index: &PLURAL_INDEX_{lang_idx} }},"
+        )
+        .unwrap();
+    }
+    code.push_str("];\n");
+
     let out = std::path::Path::new(&std::env::var("OUT_DIR").unwrap()).join("strings.rs");
-    let code = format!(
-        "pub const CODES: [&str; {n}] = {codes:?};\n\
-         static STRINGS: [(&str, [&str; {n}]); {}] = [{}];\n\
-         static PLURALS: [(&str, [&[&str]; {n}]); {}] = [{}];\n",
-        strings.len(),
-        strings.join(",\n"),
-        plurals.len(),
-        plurals.join(",\n"),
-    );
     std::fs::write(out, code).expect("string tables write");
 }
 
@@ -138,6 +252,7 @@ fn main() {
             "setupapi.dll",
             "shell32.dll",
             "uiautomationcore.dll",
+            "iphlpapi.dll",
         ] {
             println!("cargo:rustc-link-arg=/DELAYLOAD:{dll}");
         }

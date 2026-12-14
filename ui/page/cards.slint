@@ -288,7 +288,7 @@ export component Card {
     }
 
     Rectangle {
-        visible: root.card.kind != "folder";
+        visible: root.card.kind != "folder" && self.opacity > 0;
         x: root.pad + root.art-size - self.width - (root.compact ? 6px : 8px);
         y: root.pad + root.art-size - self.height - (root.hot ? (root.compact ? 6px : 8px) : 0px);
         width: root.compact ? 36px : 48px;

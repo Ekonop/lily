@@ -440,7 +440,7 @@ impl App {
         self.spawn(
             async move { service.scrobble(&session, &sent).await },
             move |app, result| {
-                let more = {
+                let (more, save) = {
                     let link = &mut *app.link_mut(service);
                     link.sending = false;
                     let more = match &result {
@@ -467,11 +467,18 @@ impl App {
                     };
                     let more = (!link.pending.is_empty()).then_some(more);
                     // Once the drain stops; the exit save covers a crash mid-drain.
-                    if more != Some(true) {
-                        link.pending.save();
-                    }
-                    more
+                    let save = (more != Some(true))
+                        .then(|| link.pending.save_later())
+                        .flatten();
+                    (more, save)
                 };
+                if let Some(save) = save {
+                    app.spawn(app.rt.spawn_blocking(save), move |app, saved| {
+                        if !matches!(saved, Ok(true)) {
+                            app.link_mut(service).pending.save_failed();
+                        }
+                    });
+                }
                 app.scrobble_answered(service, result, generation);
                 match more {
                     Some(true) => app.send_scrobbles_to(service),

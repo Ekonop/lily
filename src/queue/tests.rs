@@ -202,6 +202,16 @@ fn replaces_in_place_through_shuffle() {
 }
 
 #[test]
+fn adding_while_shuffled_keeps_the_upcoming_order() {
+    let mut q = queue(20);
+    q.set_shuffle(true);
+    let before: Vec<u32> = items(&q)[1..].to_vec();
+    q.extend(20..40);
+    let kept: Vec<u32> = items(&q)[1..].iter().copied().filter(|&t| t < 20).collect();
+    assert_eq!(kept, before);
+}
+
+#[test]
 fn shuffle_keeps_current_and_restores_order() {
     let mut q = queue(20);
     q.jump(5);

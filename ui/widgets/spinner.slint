@@ -29,11 +29,22 @@ export component Spinner {
         height: 100%;
         viewbox-width: 24;
         viewbox-height: 24;
-        commands: "M 12 2 A 10 10 0 " + (root.sweep > 180deg ? "1" : "0") + " 1 " + root.end-x + " " + root.end-y;
         stroke: root.color;
         stroke-width: root.size / 12;
         stroke-line-cap: round;
         transform-rotation: root.spin;
+        MoveTo {
+            x: 12;
+            y: 2;
+        }
+        ArcTo {
+            radius-x: 10;
+            radius-y: 10;
+            large-arc: root.sweep > 180deg;
+            sweep: true;
+            x: root.end-x;
+            y: root.end-y;
+        }
     }
 }
 

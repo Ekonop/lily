@@ -105,7 +105,7 @@ impl App {
         let mut guard = self.state.borrow_mut();
         let state = &mut *guard;
         let (panel, settings) = (&mut state.lyrics, &state.settings);
-        let id = panel.shown_song().map(str::to_owned);
+        let has_song = panel.shown_song().is_some();
         let (made, shown) = (&mut panel.made, &panel.shown);
         let translate_on = settings.translates_lyrics();
         let translate_only = settings.lyrics_translation == LyricsTranslation::Only;
@@ -126,18 +126,13 @@ impl App {
             && !translate_only
             && shown.romanised.is_empty()
             && made.romanisation.idle();
-        let Some(id) = id.filter(|_| translate || romanise) else {
+        if !(has_song && (translate || romanise)) {
             return;
-        };
+        }
         let lines = Arc::new(shown.lines.clone());
         if translate {
-            let (generation, lines, source) = (
-                made.translation.generation,
-                Arc::clone(&lines),
-                shown.source.clone(),
-            );
-            let work =
-                async move { Ok::<_, String>(translate::translate(&id, &source, &lines).await) };
+            let (generation, lines) = (made.translation.generation, Arc::clone(&lines));
+            let work = async move { Ok::<_, String>(translate::translate(&lines).await) };
             made.translation.task = Some(self.spawn(work, move |app, found| {
                 app.lyrics_translated(generation, found);
             }));
@@ -210,24 +205,22 @@ impl App {
     fn romanise_online(self: &Rc<Self>) {
         let mut guard = self.state.borrow_mut();
         let panel = &mut guard.lyrics;
-        let id = panel.shown_song().map(str::to_owned);
+        let has_song = panel.shown_song().is_some();
         let (made, shown) = (&mut panel.made, &panel.shown);
         let waiting = made.translation.task.is_some() || made.romanisation.task.is_some();
         let wanted = (made.read.iter().zip(&shown.lines))
             .any(|(read, line)| read.is_empty() && romanise::online(line));
-        let Some(id) = id.filter(|_| made.romanisation.made && !waiting && !made.online && wanted)
-        else {
+        if !(has_song && made.romanisation.made && !waiting && !made.online && wanted) {
             return;
-        };
+        }
         made.online = true;
-        let (generation, source, lines, mut read) = (
+        let (generation, lines, mut read) = (
             made.romanisation.generation,
-            shown.source.clone(),
             shown.lines.clone(),
             made.read.clone(),
         );
         let work = async move {
-            translate::romanise_online(&id, &source, &lines, &mut read).await;
+            translate::romanise_online(&lines, &mut read).await;
             Ok::<_, String>(read)
         };
         made.romanisation.task = Some(self.spawn(work, move |app, read| {
@@ -254,10 +247,10 @@ impl App {
         }
         for i in 0..rows.row_count() {
             let (translation, romanised) = (at(translations, i), at(romanised, i));
-            let Some(mut row) = rows
-                .row_data(i)
-                .filter(|_| translation.is_some() || romanised.is_some())
-            else {
+            if translation.is_none() && romanised.is_none() {
+                continue;
+            }
+            let Some(mut row) = rows.row_data(i) else {
                 continue;
             };
             if let Some(translation) = translation {

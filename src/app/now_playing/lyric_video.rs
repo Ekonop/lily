@@ -3,6 +3,7 @@
 
 use std::{
     ffi::c_void,
+    ops::RangeInclusive,
     path::{Path, PathBuf},
     sync::{
         Arc, OnceLock,
@@ -59,9 +60,15 @@ pub(super) fn frame_count(start: f64, end: f64) -> u32 {
     (((end - start).max(0.0) * f64::from(FPS)).ceil() as u32).max(1)
 }
 
+/// One frame sent to the encoder: a freshly rendered `Lines` layer or a repeat of the previous frame.
+pub(super) enum VideoFrame {
+    Lines(Picture),
+    Repeat,
+}
+
 /// Running background video export; drop `frames` once all frames are sent.
 pub(super) struct Export {
-    pub(super) frames: SyncSender<Picture>,
+    pub(super) frames: SyncSender<VideoFrame>,
     pub(super) cancel: Arc<AtomicBool>,
     pub(super) done: oneshot::Receiver<std::result::Result<(), VideoError>>,
 }
@@ -69,7 +76,7 @@ pub(super) struct Export {
 /// Spawns a dedicated Media Foundation encoder thread writing `still` + incoming
 /// `Lines` layers atomically to `path`.
 pub(super) fn start(path: PathBuf, still: Picture, expected_frames: u32) -> Export {
-    let (tx, rx) = sync_channel(1);
+    let (tx, rx) = sync_channel(4);
     let (done_tx, mut done_rx) = oneshot::channel();
     let cancel = Arc::new(AtomicBool::new(false));
     let cancel_worker = Arc::clone(&cancel);
@@ -97,6 +104,8 @@ struct StillNv12 {
     height: usize,
     still: Picture,
     nv12: Vec<u8>,
+    /// Active 2×2 block spans `(by, min_bx..=max_bx)` recorded on the first non-empty frame.
+    dirty_spans: Option<Vec<(usize, RangeInclusive<usize>)>>,
 }
 
 impl StillNv12 {
@@ -139,16 +148,18 @@ impl StillNv12 {
             height: h,
             still,
             nv12,
+            dirty_spans: None,
         })
     }
 
+    #[cfg(test)]
     fn byte_len(&self) -> usize {
         self.nv12.len()
     }
 
     /// Composites straight-alpha `lines` over `self.still` into BT.709 NV12 `out`.
     fn composite_into(
-        &self,
+        &mut self,
         lines: &Picture,
         out: &mut [u8],
     ) -> std::result::Result<(), VideoError> {
@@ -166,40 +177,81 @@ impl StillNv12 {
         let bg = self.still.as_slice();
         let fg = lines.as_slice();
         let w = self.width;
-        for by in 0..self.height / 2 {
-            let row0 = (by * 2) * w;
-            let row1 = row0 + w;
-            let uv_row = by * w;
-            for bx in 0..w / 2 {
-                let x0 = bx * 2;
-                let x1 = x0 + 1;
-                let f00 = fg[row0 + x0];
-                let f01 = fg[row0 + x1];
-                let f10 = fg[row1 + x0];
-                let f11 = fg[row1 + x1];
-                // Most of the card is untouched background, so skip empty 2×2 blocks outright.
-                if (f00.a | f01.a | f10.a | f11.a) == 0 {
-                    continue;
+        let bw = w / 2;
+        if let Some(spans) = &self.dirty_spans {
+            for (by, bx_range) in spans {
+                let row0 = (*by * 2) * w;
+                let row1 = row0 + w;
+                let uv_row = *by * w;
+                for bx in bx_range.clone() {
+                    composite_block(row0, row1, uv_row, bx, fg, bg, y_plane, uv_plane);
                 }
-                let c00 = blend_over(f00, bg[row0 + x0]);
-                let c01 = blend_over(f01, bg[row0 + x1]);
-                let c10 = blend_over(f10, bg[row1 + x0]);
-                let c11 = blend_over(f11, bg[row1 + x1]);
-                y_plane[row0 + x0] = y_bt709(c00[0], c00[1], c00[2]);
-                y_plane[row0 + x1] = y_bt709(c01[0], c01[1], c01[2]);
-                y_plane[row1 + x0] = y_bt709(c10[0], c10[1], c10[2]);
-                y_plane[row1 + x1] = y_bt709(c11[0], c11[1], c11[2]);
-                let (u, v) = uv_bt709_quad(
-                    [c00[0], c01[0], c10[0], c11[0]],
-                    [c00[1], c01[1], c10[1], c11[1]],
-                    [c00[2], c01[2], c10[2], c11[2]],
-                );
-                uv_plane[uv_row + x0] = u;
-                uv_plane[uv_row + x1] = v;
+            }
+        } else {
+            let mut spans = Vec::new();
+            for by in 0..self.height / 2 {
+                let row0 = (by * 2) * w;
+                let row1 = row0 + w;
+                let uv_row = by * w;
+                let mut min_bx = usize::MAX;
+                let mut max_bx = 0usize;
+                for bx in 0..bw {
+                    if composite_block(row0, row1, uv_row, bx, fg, bg, y_plane, uv_plane) {
+                        min_bx = min_bx.min(bx);
+                        max_bx = bx;
+                    }
+                }
+                if min_bx != usize::MAX {
+                    // Pad each active row by 1 block horizontally for anti-aliasing headroom.
+                    spans.push((by, min_bx.saturating_sub(1)..=(max_bx + 1).min(bw - 1)));
+                }
+            }
+            if !spans.is_empty() {
+                self.dirty_spans = Some(spans);
             }
         }
         Ok(())
     }
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn composite_block(
+    row0: usize,
+    row1: usize,
+    uv_row: usize,
+    bx: usize,
+    fg: &[Rgba8Pixel],
+    bg: &[Rgba8Pixel],
+    y_plane: &mut [u8],
+    uv_plane: &mut [u8],
+) -> bool {
+    let x0 = bx * 2;
+    let x1 = x0 + 1;
+    let f00 = fg[row0 + x0];
+    let f01 = fg[row0 + x1];
+    let f10 = fg[row1 + x0];
+    let f11 = fg[row1 + x1];
+    // Most of the card is untouched background, so skip empty 2×2 blocks outright.
+    if (f00.a | f01.a | f10.a | f11.a) == 0 {
+        return false;
+    }
+    let c00 = blend_over(f00, bg[row0 + x0]);
+    let c01 = blend_over(f01, bg[row0 + x1]);
+    let c10 = blend_over(f10, bg[row1 + x0]);
+    let c11 = blend_over(f11, bg[row1 + x1]);
+    y_plane[row0 + x0] = y_bt709(c00[0], c00[1], c00[2]);
+    y_plane[row0 + x1] = y_bt709(c01[0], c01[1], c01[2]);
+    y_plane[row1 + x0] = y_bt709(c10[0], c10[1], c10[2]);
+    y_plane[row1 + x1] = y_bt709(c11[0], c11[1], c11[2]);
+    let (u, v) = uv_bt709_quad(
+        [c00[0], c01[0], c10[0], c11[0]],
+        [c00[1], c01[1], c10[1], c11[1]],
+        [c00[2], c01[2], c10[2], c11[2]],
+    );
+    uv_plane[uv_row + x0] = u;
+    uv_plane[uv_row + x1] = v;
+    true
 }
 
 /// Straight-alpha `fg` composited over opaque `bg`.
@@ -209,9 +261,12 @@ fn blend_over(fg: Rgba8Pixel, bg: Rgba8Pixel) -> [u8; 3] {
         0 => [bg.r, bg.g, bg.b],
         255 => [fg.r, fg.g, fg.b],
         alpha => {
-            let a = u16::from(alpha);
+            let a = u32::from(alpha);
             let inv = 255 - a;
-            let mix = |f: u8, b: u8| ((u16::from(f) * a + u16::from(b) * inv + 127) / 255) as u8;
+            let mix = |f: u8, b: u8| {
+                let x = u32::from(f) * a + u32::from(b) * inv + 128;
+                ((x + (x >> 8)) >> 8) as u8
+            };
             [mix(fg.r, bg.r), mix(fg.g, bg.g), mix(fg.b, bg.b)]
         }
     }
@@ -237,10 +292,10 @@ fn encode_to_path(
     target: &Path,
     still: Picture,
     expected_frames: u32,
-    frames: Receiver<Picture>,
+    frames: Receiver<VideoFrame>,
     cancel: &AtomicBool,
 ) -> std::result::Result<(), VideoError> {
-    let base = StillNv12::new(still)?;
+    let mut base = StillNv12::new(still)?;
     let mf = Mf::load()?;
     // Dropped in reverse: writer, then Media Foundation, then COM.
     let _com = media_foundation::init_com(windows::Win32::System::Com::COINIT_MULTITHREADED)
@@ -250,7 +305,7 @@ fn encode_to_path(
         .start()
         .map_err(|e| VideoError::Encode(format!("Media Foundation didn't start: {e}")))?;
     let temp = settings::partial(target, "tmp.mp4");
-    let encoded = write_mp4(mf, &temp, &base, expected_frames, frames, cancel);
+    let encoded = write_mp4(mf, &temp, &mut base, expected_frames, frames, cancel);
     match encoded {
         Ok(()) => std::fs::rename(&temp, target).map_err(|e| {
             let _ = std::fs::remove_file(&temp);
@@ -266,9 +321,9 @@ fn encode_to_path(
 fn write_mp4(
     mf: &Mf,
     temp: &Path,
-    base: &StillNv12,
+    base: &mut StillNv12,
     expected_frames: u32,
-    frames: Receiver<Picture>,
+    frames: Receiver<VideoFrame>,
     cancel: &AtomicBool,
 ) -> std::result::Result<(), VideoError> {
     let (width, height) = (base.width as u32, base.height as u32);
@@ -281,12 +336,16 @@ fn write_mp4(
                 .map_err(|err| VideoError::Encode(err.to_string()))?
         }
     };
+    let mut last_nv12 = base.nv12.clone();
     let mut written = 0u32;
-    for lines in frames {
+    for frame in frames {
         if cancel.load(Ordering::Acquire) {
             return Err(VideoError::Cancelled);
         }
-        let sample = make_sample(mf, base, &lines, written)?;
+        if let VideoFrame::Lines(lines) = frame {
+            base.composite_into(&lines, &mut last_nv12)?;
+        }
+        let sample = make_sample(mf, &last_nv12, written)?;
         // SAFETY: `writer` and `sample` are live COM interfaces on this thread.
         unsafe { writer.WriteSample(stream, &sample) }
             .map_err(|e| VideoError::Encode(e.to_string()))?;
@@ -358,13 +417,8 @@ unsafe fn set_video_common(
     }
 }
 
-fn make_sample(
-    mf: &Mf,
-    base: &StillNv12,
-    lines: &Picture,
-    frame: u32,
-) -> std::result::Result<IMFSample, VideoError> {
-    let byte_len = base.byte_len();
+fn make_sample(mf: &Mf, nv12: &[u8], frame: u32) -> std::result::Result<IMFSample, VideoError> {
+    let byte_len = nv12.len();
     let sample_time = i64::from(frame) * TICKS_PER_SEC / i64::from(FPS);
     let next_time = i64::from(frame + 1) * TICKS_PER_SEC / i64::from(FPS);
     let duration = next_time - sample_time;
@@ -379,7 +433,13 @@ fn make_sample(
             .Lock(&mut ptr, Some(&mut max_len), None)
             .map_err(|e| VideoError::Encode(e.to_string()))?;
         let dst = std::slice::from_raw_parts_mut(ptr, max_len as usize);
-        let written = base.composite_into(lines, dst);
+        let written = match dst.get_mut(..byte_len) {
+            Some(slice) => {
+                slice.copy_from_slice(nv12);
+                Ok(())
+            }
+            None => Err(VideoError::Encode("encoder buffer too small".into())),
+        };
         let unlocked = buffer
             .Unlock()
             .map_err(|e| VideoError::Encode(e.to_string()));
@@ -502,7 +562,7 @@ mod tests {
     #[test]
     fn composites_lines_over_still_into_bt709_nv12() {
         let still = solid_picture(4, 4, Rgba8Pixel::new(0, 0, 0, 255));
-        let base = StillNv12::new(still).unwrap();
+        let mut base = StillNv12::new(still).unwrap();
         assert_eq!(base.byte_len(), 4 * 4 * 3 / 2);
 
         // Pure transparent lines layer leaves black background untouched (Y=16, U=128, V=128).
@@ -542,6 +602,11 @@ mod tests {
         assert_eq!(out[10], 16);
         assert_eq!(out[16 + 6], 128);
         assert_eq!(out[16 + 7], 128);
+        // Dirty spans are now cached; re-compositing produces identical bytes.
+        assert!(base.dirty_spans.is_some());
+        let mut second = vec![0u8; base.byte_len()];
+        base.composite_into(&lines, &mut second).unwrap();
+        assert_eq!(second, out);
     }
 
     fn encode_synthetic(tag: &str, width: u32, height: u32) {
@@ -549,7 +614,7 @@ mod tests {
             std::env::temp_dir().join(format!("lily-lyric-video-{tag}-{}.mp4", std::process::id()));
         let _ = std::fs::remove_file(&path);
         let still = solid_picture(width, height, Rgba8Pixel::new(32, 48, 96, 255));
-        let export = start(path.clone(), still, 5);
+        let export = start(path.clone(), still, 6);
         for i in 0..5usize {
             let mut lines = solid_picture(width, height, Rgba8Pixel::new(0, 0, 0, 0));
             let px = lines.make_mut_slice();
@@ -558,8 +623,9 @@ mod tests {
                     px[y * width as usize + x] = Rgba8Pixel::new(255, 255, 255, 255);
                 }
             }
-            export.frames.send(lines).unwrap();
+            export.frames.send(VideoFrame::Lines(lines)).unwrap();
         }
+        export.frames.send(VideoFrame::Repeat).unwrap();
         drop(export.frames);
         let result = export.done.blocking_recv().unwrap();
         assert!(result.is_ok(), "{tag} H.264 encode failed: {result:?}");
@@ -587,7 +653,11 @@ mod tests {
         let export = start(cancel_path.clone(), still, 10);
         export
             .frames
-            .send(solid_picture(160, 200, Rgba8Pixel::new(0, 0, 0, 0)))
+            .send(VideoFrame::Lines(solid_picture(
+                160,
+                200,
+                Rgba8Pixel::new(0, 0, 0, 0),
+            )))
             .unwrap();
         export.cancel.store(true, Ordering::Release);
         drop(export.frames);
@@ -606,7 +676,11 @@ mod tests {
         let export = start(short_path.clone(), still, 10);
         export
             .frames
-            .send(solid_picture(160, 200, Rgba8Pixel::new(0, 0, 0, 0)))
+            .send(VideoFrame::Lines(solid_picture(
+                160,
+                200,
+                Rgba8Pixel::new(0, 0, 0, 0),
+            )))
             .unwrap();
         drop(export.frames);
         let result = export.done.blocking_recv().unwrap();

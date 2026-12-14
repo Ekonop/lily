@@ -5,6 +5,7 @@ use std::{
     collections::{HashMap, HashSet},
     future::Future,
     rc::Rc,
+    sync::Arc,
 };
 
 use tokio::{sync::mpsc, task::JoinSet};
@@ -143,7 +144,7 @@ async fn fetch_release_date(
 async fn read_artist(
     api: api::Api,
     id: String,
-    before: Radar,
+    before: Arc<Radar>,
     now: u64,
 ) -> (
     String,
@@ -197,11 +198,16 @@ async fn read(
     updates: mpsc::UnboundedSender<Radar>,
 ) -> bool {
     for chunk in due.chunks(READS_AT_ONCE) {
-        let before = radar.clone();
+        let before = Arc::new(radar.clone());
         let before_cards = before.releases_cards();
         let mut reads = JoinSet::new();
         for id in chunk {
-            reads.spawn(read_artist(api.clone(), id.clone(), before.clone(), now));
+            reads.spawn(read_artist(
+                api.clone(),
+                id.clone(),
+                Arc::clone(&before),
+                now,
+            ));
         }
         let mut offline = false;
         while let Some(joined) = reads.join_next().await {
@@ -251,11 +257,16 @@ impl App {
     /// what that read finds incrementally per chunk.
     fn read_radar(self: &Rc<Self>, mut radar: Radar, account: u64) {
         let now = now();
+        if self.state.borrow().radar_reading {
+            return;
+        }
+        // Skip loading Replay / scanning subscribed & heard pools when daily read budget is spent.
+        if radar.reads_left(now) == 0 {
+            self.show_radar(radar, false, false);
+            return;
+        }
         let (subscribed, heard, blocked, fetch_unsorted_artists, artists_complete) = {
             let state = self.state.borrow();
-            if state.radar_reading {
-                return;
-            }
             let blocked = state.settings.blocked_artists.clone();
             let library = state.page_cache.get(&Route::Library).map(|(page, _)| page);
             let subscribed: Vec<String> = (library.into_iter())
@@ -274,9 +285,8 @@ impl App {
                 .collect();
             // When Library's Artists are sorted A-Z, fetch recently-added order so A-artists don't crowd the pool.
             let artists_sort = state.settings.library_sort(LibraryList::Artists);
-            let fetch_unsorted = library.is_some()
-                && LibraryList::Artists.sorted_by_youtube(artists_sort)
-                && radar.reads_left(now) > 0;
+            let fetch_unsorted =
+                library.is_some() && LibraryList::Artists.sorted_by_youtube(artists_sort);
             let artists_complete = library.is_some_and(|page| {
                 !matches!(&page.more, Some(More::Library(rest))
                     if rest.iter().any(|(kind, _)| *kind == CardKind::Artist))

@@ -143,7 +143,7 @@ impl<T: Clone + Spread> Queue<T> {
     pub fn remove_many(&mut self, indices: impl IntoIterator<Item = usize>) -> Taken<T> {
         let mut taken = Taken {
             entries: Vec::new(),
-            unshuffled: None,
+            unshuffled: TakenOrder::None,
             revision: self.revision,
         };
         let Some(current) = self.current else {
@@ -159,7 +159,6 @@ impl<T: Clone + Spread> Queue<T> {
         if count == 0 {
             return taken;
         }
-        taken.unshuffled.clone_from(&self.unshuffled);
         let mut kept = Vec::with_capacity(self.entries.len() - count);
         taken.entries.reserve_exact(count);
         for (index, entry) in std::mem::take(&mut self.entries).into_iter().enumerate() {
@@ -172,8 +171,12 @@ impl<T: Clone + Spread> Queue<T> {
         self.entries = kept;
         if let Some(order) = &mut self.unshuffled {
             if let [(_, entry)] = taken.entries.as_slice() {
-                order.retain(|&u| u != entry.uid);
+                if let Some(pos) = order.iter().position(|&u| u == entry.uid) {
+                    order.remove(pos);
+                    taken.unshuffled = TakenOrder::Single(pos, entry.uid);
+                }
             } else {
+                taken.unshuffled = TakenOrder::Full(order.clone());
                 let uids: HashSet<u64> = taken.entries.iter().map(|(_, e)| e.uid).collect();
                 order.retain(|u| !uids.contains(u));
             }
@@ -203,7 +206,17 @@ impl<T: Clone + Spread> Queue<T> {
         self.entries = entries;
         // Found by uid, as a song may have ended meanwhile.
         self.current = current.and_then(|uid| self.find_uid(uid));
-        self.unshuffled = taken.unshuffled;
+        match taken.unshuffled {
+            TakenOrder::None => {}
+            TakenOrder::Single(pos, uid) => {
+                if let Some(order) = &mut self.unshuffled {
+                    order.insert(pos.min(order.len()), uid);
+                }
+            }
+            TakenOrder::Full(order) => {
+                self.unshuffled = Some(order);
+            }
+        }
         self.revision += 1;
         true
     }
@@ -340,7 +353,10 @@ impl<T: Clone + Spread> Queue<T> {
         if kept >= self.entries.len() {
             return None;
         }
-        let unshuffled = self.unshuffled.clone();
+        let unshuffled = self
+            .unshuffled
+            .clone()
+            .map_or(TakenOrder::None, TakenOrder::Full);
         self.revision += 1;
         if let Some(order) = &mut self.unshuffled {
             if kept == 1 {
@@ -429,11 +445,19 @@ impl<T: Clone + Spread + Identity> Queue<T> {
     }
 }
 
+/// How `Taken` restores `Queue::unshuffled` on `put_back` without cloning
+/// the full order vector when a single track is removed.
+enum TakenOrder {
+    None,
+    Single(usize, u64),
+    Full(Vec<u64>),
+}
+
 /// Entries taken out of a queue, with where each was, its shuffle order
 /// before and the revision they left it at.
 pub struct Taken<T> {
     entries: Vec<(usize, Entry<T>)>,
-    unshuffled: Option<Vec<u64>>,
+    unshuffled: TakenOrder,
     revision: u64,
 }
 

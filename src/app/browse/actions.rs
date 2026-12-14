@@ -1248,12 +1248,15 @@ impl App {
             return Rc::new(page);
         };
         super::page::keep_library_state(&mut page, Some(cached.as_ref()));
+        let complete = page.more.is_none();
         let rc = Rc::new(page);
         *cached = Rc::clone(&rc);
         state.page_stamp_seq += 1;
         stamp.version = state.page_stamp_seq;
         drop(guard);
-        self.keep_on_disk(route);
+        if complete {
+            self.keep_on_disk(route);
+        }
         rc
     }
 

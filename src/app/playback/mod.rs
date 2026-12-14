@@ -22,7 +22,7 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
-use slint::{ComponentHandle, SharedString, Timer};
+use slint::{ComponentHandle, SharedString, Timer, TimerMode};
 use tokio::task::AbortHandle;
 
 use super::{App, State};
@@ -391,7 +391,7 @@ impl App {
         }
 
         let ui = self.ui();
-        ui.set_np_loading(true);
+        self.show_loading(true);
         ui.set_np_quality(SharedString::new());
         ui.set_np_premium(false);
         self.refresh_stats();
@@ -660,7 +660,7 @@ impl App {
         if tries == 1 {
             self.toast(tr!("Lost the connection; trying again"));
         }
-        self.ui().set_np_loading(true);
+        self.show_loading(true);
         let weak = Rc::downgrade(self);
         Timer::single_shot(REOPEN_AFTER * tries, move || {
             let Some(app) = weak.upgrade() else { return };
@@ -682,7 +682,7 @@ impl App {
             }
             if app.player.is_paused() {
                 // Play then opens it.
-                app.ui().set_np_loading(false);
+                app.show_loading(false);
             } else {
                 app.start_current();
             }
@@ -896,7 +896,7 @@ impl App {
                         log::info!("{line}");
                     }
                 }
-                self.ui().set_np_loading(false);
+                self.show_loading(false);
                 self.sync_eq();
                 self.refresh_stats();
                 self.flush_deferred(None);
@@ -1445,9 +1445,75 @@ impl App {
         }
     }
 
+    /// Cheap `Cell`-only visibility check for hot tick paths (no Win32 `IsIconic` syscall).
+    fn ui_visible(&self) -> bool {
+        !self.art_hidden.get() && !self.hidden_paused.get()
+    }
+
+    fn desired_tick_interval(&self) -> Duration {
+        if !self.ui_visible() && self.mini.borrow().is_none() {
+            super::TICK_HIDDEN
+        } else {
+            super::TICK
+        }
+    }
+
+    /// Adjusts `self.tick` between 250 ms (visible or mini player open) and 1000 ms (hidden).
+    pub(in crate::app) fn sync_tick_interval(&self) {
+        if !self.tick.running() {
+            return;
+        }
+        let want = self.desired_tick_interval();
+        if self.tick.interval() != want {
+            self.tick.set_interval(want);
+        }
+    }
+
+    /// Syncs playback UI properties that `on_tick` skips while the main window is hidden.
+    pub(in crate::app) fn sync_visible_playback(self: &Rc<Self>) {
+        let ui = self.ui();
+        if !ui.get_has_track() {
+            return;
+        }
+        let (started, duration) = {
+            let playback = &self.state.borrow().playback;
+            (playback.started, playback.duration)
+        };
+        let casting = self.is_casting();
+        if casting {
+            if self.is_casting_playing() {
+                let position = cast::clamped_position(self.cast_position(), duration);
+                ui.set_np_position(position as f32);
+                self.show_lyric_line(position);
+                self.update_active_chapter(position);
+            }
+        } else if started {
+            let position = self.player.position();
+            ui.set_np_position(position as f32);
+            self.show_lyric_line(position);
+            self.update_active_chapter(position);
+            let buffered = self.player.buffered();
+            self.np_buffered.set(buffered);
+            ui.set_np_buffered(buffered);
+            ui.set_np_loading(self.np_loading.get());
+        }
+    }
+
+    /// Every write goes through here, as the tick pushes only flips of `np_loading`.
+    pub(super) fn show_loading(&self, loading: bool) {
+        self.np_loading.set(loading);
+        self.ui().set_np_loading(loading);
+        self.sync_mini_loading(loading);
+    }
+
     pub(super) fn on_tick(self: &Rc<Self>) {
         self.close_cast_if_cloaked();
         let ui = self.ui();
+        let settings_open = ui.get_settings_open();
+        if self.settings_was_open.replace(settings_open) && !settings_open {
+            self.on_settings_closed();
+        }
+        let ui_visible = self.ui_visible();
         let status = self.premium.status();
         if self.premium_shown.replace(status) != status {
             if status == PREMIUM_YES {
@@ -1481,30 +1547,46 @@ impl App {
         };
         let casting = self.is_casting();
         let mut filling = false;
+        let mut tick_position = None;
         if casting {
             if ui.get_has_track() && self.is_casting_playing() {
                 let position = cast::clamped_position(self.cast_position(), duration);
-                ui.set_np_position(position as f32);
-                self.show_lyric_line(position);
-                self.update_active_chapter(position);
+                tick_position = Some(position);
+                if ui_visible {
+                    ui.set_np_position(position as f32);
+                    self.show_lyric_line(position);
+                    self.update_active_chapter(position);
+                }
                 self.listened(position);
                 self.maybe_extend_autoplay(position, duration);
             }
         } else if ui.get_has_track() && started {
             let position = self.player.position();
-            ui.set_np_position(position as f32);
-            self.show_lyric_line(position);
-            self.update_active_chapter(position);
+            tick_position = Some(position);
+            if ui_visible {
+                ui.set_np_position(position as f32);
+                self.show_lyric_line(position);
+                self.update_active_chapter(position);
+            }
             self.listened(position);
             if !self.player.is_paused() {
                 self.check_sponsorblock(position);
             }
             let buffered = self.player.buffered();
             // Only while it moves, as a long stream's or a stalled one's never fills.
-            filling = buffered < 1.0 && buffered != ui.get_np_buffered();
-            ui.set_np_buffered(buffered);
+            let prev_buffered = self.np_buffered.replace(buffered);
+            filling = buffered < 1.0 && buffered != prev_buffered;
+            if ui_visible && buffered != prev_buffered {
+                ui.set_np_buffered(buffered);
+            }
             let stalled = self.player.is_buffering() && !self.player.is_paused();
-            ui.set_np_loading(stalled && filling);
+            let loading = stalled && filling;
+            if self.np_loading.replace(loading) != loading {
+                if ui_visible {
+                    ui.set_np_loading(loading);
+                }
+                self.sync_mini_loading(loading);
+            }
             // Only when a stall may have started or ended, as the full check asks Windows.
             if stalled == self.eq_timer.running() {
                 self.sync_eq();
@@ -1517,7 +1599,9 @@ impl App {
             self.maybe_extend_autoplay(position, duration);
         }
         self.maybe_schedule_automix_save();
-        self.sync_mini();
+        if let Some(position) = tick_position {
+            self.sync_mini_progress(position, duration);
+        }
         let local_active = !casting && started && !self.player.is_paused();
         let busy = tick_busy(TickBusy {
             casting,
@@ -1526,12 +1610,14 @@ impl App {
             filling,
             mini_open: self.mini.borrow().is_some(),
             playing_now: self.is_playing_now(),
-            settings_visible: ui.get_settings_open() && super::window::is_shown(&ui),
+            settings_visible: ui_visible && settings_open,
         });
         let idle = if busy { 0 } else { self.tick_idle.get() + 1 };
         self.tick_idle.set(idle);
         if idle >= IDLE_TICKS {
             self.tick.stop();
+        } else {
+            self.sync_tick_interval();
         }
     }
 
@@ -1540,14 +1626,29 @@ impl App {
     /// waiting out a whole tick.
     pub(in crate::app) fn wake_tick(self: &Rc<Self>) {
         self.tick_idle.set(0);
+        let interval = self.desired_tick_interval();
         if !self.tick.running() {
-            self.tick.restart();
+            if self.tick.interval().is_zero() {
+                let weak = Rc::downgrade(self);
+                self.tick.start(TimerMode::Repeated, interval, move || {
+                    if let Some(app) = weak.upgrade() {
+                        app.on_tick();
+                    }
+                });
+            } else {
+                if self.tick.interval() != interval {
+                    self.tick.set_interval(interval);
+                }
+                self.tick.restart();
+            }
             let weak = Rc::downgrade(self);
             Timer::single_shot(Duration::ZERO, move || {
                 if let Some(app) = weak.upgrade() {
                     app.on_tick();
                 }
             });
+        } else if self.tick.interval() != interval {
+            self.tick.set_interval(interval);
         }
     }
 }

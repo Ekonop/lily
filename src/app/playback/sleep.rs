@@ -160,9 +160,9 @@ impl App {
         if let Some(track) = next {
             self.apply_speed();
             self.present_as(&track, position, false);
+            self.show_loading(false);
             // Unknown until it plays.
             let ui = self.ui();
-            ui.set_np_loading(false);
             ui.set_np_quality(SharedString::new());
             ui.set_np_premium(false);
             self.report_playback_at(position);

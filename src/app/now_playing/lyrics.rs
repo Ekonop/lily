@@ -350,6 +350,60 @@ fn should_check_lyrics_pass(
     needs_words && (!from_cache || !whole)
 }
 
+/// Partition index (`starts[..idx] <= position < starts[idx..]`) with O(1) cursor fast path.
+fn find_lyric_line(starts: &[f64], position: f64, last_line: i32) -> usize {
+    if let Some(prev_idx) = last_line
+        .checked_add(1)
+        .and_then(|v| usize::try_from(v).ok())
+        && prev_idx <= starts.len()
+    {
+        if (prev_idx == 0 || starts[prev_idx - 1] <= position)
+            && (prev_idx == starts.len() || starts[prev_idx] > position)
+        {
+            return prev_idx;
+        }
+        let next_idx = prev_idx + 1;
+        if next_idx <= starts.len()
+            && starts[next_idx - 1] <= position
+            && (next_idx == starts.len() || starts[next_idx] > position)
+        {
+            return next_idx;
+        }
+    }
+    starts.partition_point(|&start| start <= position)
+}
+
+/// Drift-gates `LyricsClock` updates: pushes on line/rate/until changes, once on passing `until`
+/// so Slint stops its 60 Hz fill timer, or when active playback drifts past 25 ms.
+fn should_push_clock(
+    last: Option<(Instant, f64, f32, f32)>,
+    line_changed: bool,
+    now: Instant,
+    position: f64,
+    rate: f32,
+    until: f32,
+) -> bool {
+    if line_changed {
+        return true;
+    }
+    let Some((pushed_at, pushed_pos, pushed_rate, pushed_until)) = last else {
+        return true;
+    };
+    if pushed_rate != rate || pushed_until != until {
+        return true;
+    }
+    let until_f64 = f64::from(until);
+    if position >= until_f64 {
+        return pushed_pos < until_f64;
+    }
+    if pushed_pos >= until_f64 {
+        return true;
+    }
+    let predicted =
+        pushed_pos + now.saturating_duration_since(pushed_at).as_secs_f64() * f64::from(rate);
+    (predicted - position).abs() > 0.025
+}
+
 pub(in crate::app) struct Lyrics {
     /// The song whose lyrics are shown or loading.
     shown_for: Option<String>,
@@ -369,6 +423,12 @@ pub(in crate::app) struct Lyrics {
     keeping: Option<(String, AbortHandle)>,
     /// The shown lyrics' translation and romanisation, where they lack them.
     pub(in crate::app) made: super::lyric_extras::Made,
+    /// Active line index last pushed to the UI (`-1` before the first line / reset).
+    last_line: i32,
+    /// Cached end of word/interlude filling for `last_line`.
+    last_line_until: Option<f32>,
+    /// Last `LyricsClock` anchor `(wall_time, position, rate, until)` for drift gating.
+    last_clock: Option<(Instant, f64, f32, f32)>,
 }
 
 impl Default for Lyrics {
@@ -385,6 +445,9 @@ impl Default for Lyrics {
             keep_queue: VecDeque::new(),
             keeping: None,
             made: super::lyric_extras::Made::default(),
+            last_line: -1,
+            last_line_until: None,
+            last_clock: None,
         }
     }
 }
@@ -487,8 +550,15 @@ impl Lyrics {
         self.found.clear();
         self.offset = 0.0;
         self.made.forget();
+        self.reset_cursor();
         self.shown_for = track.as_ref().map(|t| t.id.clone());
         track
+    }
+
+    fn reset_cursor(&mut self) {
+        self.last_line = -1;
+        self.last_line_until = None;
+        self.last_clock = None;
     }
 
     /// Songs looked up without the hub's pass went without its lyrics, so
@@ -657,6 +727,7 @@ impl App {
             return;
         }
         self.load_lyrics();
+        self.state.borrow_mut().lyrics.last_clock = None;
         self.show_lyric_line(f64::from(ui.get_np_position()));
     }
 
@@ -668,6 +739,8 @@ impl App {
         let mut guard = self.state.borrow_mut();
         let state = &mut *guard;
         let lyrics = &mut state.lyrics;
+        // Re-anchor `LyricsClock` whenever the panel or full player reopens.
+        lyrics.last_clock = None;
         let Some(track) = state.queue.current() else {
             drop(guard);
             // The same song played again then loads afresh.
@@ -721,6 +794,7 @@ impl App {
             lyrics.found.clear();
             lyrics.offset = 0.0;
             lyrics.made.forget();
+            lyrics.reset_cursor();
         }
         let ui = self.ui();
         ui.set_lyrics(ModelRc::default());
@@ -1528,11 +1602,13 @@ impl App {
         // a message has no backing found lyrics so offers neither extras nor sharing
         let found = !self.state.borrow().lyrics.found.is_empty();
         let extras = ui.global::<LyricsExtras>();
-        extras.set_lines_rtl(reads_right_to_left(&lyrics.lines));
-        extras.set_translation_rtl(translation_reads_right_to_left(
-            &lyrics.lines,
-            &lyrics.translations,
-        ));
+        let lines_rtl = reads_right_to_left(&lyrics.lines);
+        extras.set_lines_rtl(lines_rtl);
+        extras.set_translation_rtl(if lyrics.translations.is_empty() {
+            lines_rtl
+        } else {
+            translation_reads_right_to_left(&lyrics.lines, &lyrics.translations)
+        });
         extras.set_has_translation(!lyrics.translations.is_empty() || found);
         extras.set_has_romanisation(
             !lyrics.romanised.is_empty() || found && romanise::wanted(&lyrics.lines),
@@ -1558,6 +1634,7 @@ impl App {
             let panel = &mut self.state.borrow_mut().lyrics;
             panel.shown = lyrics;
             panel.made.forget();
+            panel.reset_cursor();
         }
         self.make_lyrics_extras();
         // The bar's position, which is the restored one before playing.
@@ -1573,42 +1650,70 @@ impl App {
             return;
         }
         let speed = self.effective_speed();
-        let (line, next_start, sung_until, position) = {
-            let state = self.state.borrow();
-            let lyrics = &state.lyrics.shown;
-            if !lyrics.is_synced() {
+        let playing = self.is_playing_now();
+        let rate = if playing { speed as f32 } else { 0.0 };
+        let now = Instant::now();
+        let (line, line_changed, next_start, push_clock, position) = {
+            let mut state = self.state.borrow_mut();
+            let offset = state.settings.lyrics_offset;
+            let panel = &mut state.lyrics;
+            if !panel.shown.is_synced() {
                 return;
             }
-            let position = state.lyrics.time(position, state.settings.lyrics_offset);
-            let line = lyrics.starts.partition_point(|&start| start <= position);
-            let words = line.checked_sub(1).map(|i| {
-                let own = lyrics.words.get(i).map_or(&[][..], Vec::as_slice);
-                own.iter().chain(lyrics.background_words(i))
-            });
-            // A long break runs the same clock, its dots filling by it.
-            let break_end = || interlude(lyrics, line.checked_sub(1)?).map(|span| span.1);
-            (
-                line as i32 - 1,
-                lyrics.starts.get(line).copied(),
-                words
+            let position = panel.time(position, offset);
+            let lyrics = &panel.shown;
+            let line_idx = find_lyric_line(&lyrics.starts, position, panel.last_line);
+            let line = line_idx as i32 - 1;
+            let line_changed = line != panel.last_line;
+            if line_changed {
+                panel.last_line = line;
+                let words = line_idx.checked_sub(1).map(|i| {
+                    let own = lyrics.words.get(i).map_or(&[][..], Vec::as_slice);
+                    own.iter().chain(lyrics.background_words(i))
+                });
+                // A long break runs the same clock, its dots filling by it.
+                let break_end = || interlude(lyrics, line_idx.checked_sub(1)?).map(|span| span.1);
+                panel.last_line_until = words
                     .and_then(|words| words.map(|w| w.end).reduce(f32::max))
-                    .or_else(break_end),
+                    .or_else(break_end);
+            }
+            let push_clock = match panel.last_line_until {
+                Some(until) => {
+                    if should_push_clock(panel.last_clock, line_changed, now, position, rate, until)
+                    {
+                        panel.last_clock = Some((now, position, rate, until));
+                        Some(until)
+                    } else {
+                        None
+                    }
+                }
+                None => {
+                    panel.last_clock = None;
+                    None
+                }
+            };
+            (
+                line,
+                line_changed,
+                lyrics.starts.get(line_idx).copied(),
+                push_clock,
                 position,
             )
         };
-        ui.set_lyrics_current(line);
-        let playing = self.is_playing_now();
-        if let Some(until) = sung_until {
+        if line_changed {
+            ui.set_lyrics_current(line);
+        }
+        if let Some(until) = push_clock {
             let clock = ui.global::<LyricsClock>();
             clock.set_until(until);
             clock.set_at(position as f32);
-            clock.set_rate(if playing { speed as f32 } else { 0.0 });
+            clock.set_rate(rate);
         }
         if let Some(wait) = lyric_timer_wait(next_start, position, speed, playing) {
             self.after(&self.lyric_timer, wait, |app| {
                 app.show_lyric_line(app.position())
             });
-        } else {
+        } else if self.lyric_timer.running() {
             self.lyric_timer.stop();
         }
     }
@@ -2621,5 +2726,61 @@ mod tests {
         );
         assert!(!keep_task.is_finished());
         keep_task.abort();
+    }
+
+    #[test]
+    fn find_lyric_line_matches_partition_point_and_drift_gates_clock() {
+        let starts = [1.0, 4.0, 4.0, 9.0];
+        for pos in [0.0, 1.0, 2.5, 4.0, 6.0, 9.0, 12.0] {
+            let expected = starts.partition_point(|&s| s <= pos);
+            for last in -1..=starts.len() as i32 {
+                assert_eq!(find_lyric_line(&starts, pos, last), expected);
+            }
+        }
+
+        let t0 = Instant::now();
+        let anchor = Some((t0, 2.0, 1.0, 5.0));
+        assert!(!should_push_clock(
+            anchor,
+            false,
+            t0 + Duration::from_millis(250),
+            2.26,
+            1.0,
+            5.0
+        ));
+        assert!(should_push_clock(
+            anchor,
+            false,
+            t0 + Duration::from_millis(250),
+            2.30,
+            1.0,
+            5.0
+        ));
+        // Crossing `until` pushes once to stop Slint's timer, then stays quiet until line change.
+        assert!(should_push_clock(
+            anchor,
+            false,
+            t0 + Duration::from_secs(3),
+            5.1,
+            1.0,
+            5.0
+        ));
+        let past = Some((t0 + Duration::from_secs(3), 5.1, 1.0, 5.0));
+        assert!(!should_push_clock(
+            past,
+            false,
+            t0 + Duration::from_secs(4),
+            6.1,
+            1.0,
+            5.0
+        ));
+        assert!(should_push_clock(
+            past,
+            true,
+            t0 + Duration::from_secs(4),
+            6.1,
+            1.0,
+            8.0
+        ));
     }
 }

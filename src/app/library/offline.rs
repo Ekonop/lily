@@ -5,7 +5,10 @@ use std::{
     collections::{HashMap, HashSet, hash_map::Entry},
     path::{Path, PathBuf},
     rc::Rc,
-    sync::{Arc, Mutex, PoisonError},
+    sync::{
+        Arc, Mutex, PoisonError,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -39,6 +42,42 @@ const OWN_FLAC_WAIT: Duration = Duration::from_secs(2);
 const DOWNLOAD_RETRY_REST: Duration = Duration::from_secs(60);
 /// Timed retries before only the user or Windows coming back online starts them again.
 const DOWNLOAD_RETRIES: u32 = 4;
+/// Coalesces rapid `downloads.json` writes while a batch download is actively draining.
+const DOWNLOADS_SAVE_DEBOUNCE: Duration = Duration::from_secs(2);
+
+/// Serialises off-thread and synchronous `downloads.json` writes in ticket order so a stale
+/// background save never overwrites a newer index or a `remove_all_downloads` empty write.
+struct DownloadSaves {
+    issued: AtomicU64,
+    written: Mutex<u64>,
+}
+
+impl DownloadSaves {
+    const fn new() -> Self {
+        Self {
+            issued: AtomicU64::new(0),
+            written: Mutex::new(0),
+        }
+    }
+
+    fn ticket(&self) -> u64 {
+        self.issued.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    fn save_with(&self, ticket: u64, write: impl FnOnce() -> bool) -> bool {
+        let mut written = self.written.lock().unwrap_or_else(PoisonError::into_inner);
+        if ticket < *written {
+            return true;
+        }
+        let saved = write();
+        if saved {
+            *written = ticket;
+        }
+        saved
+    }
+}
+
+static DOWNLOADS_SAVES: DownloadSaves = DownloadSaves::new();
 
 /// Reads the folders' music, saving what changed, with the library's
 /// revision. The folders are read once locked, so a scan waiting behind
@@ -194,17 +233,51 @@ fn is_download_incomplete(
     !all_downloaded && any_failed
 }
 
-pub(in crate::app) fn page_download_incomplete(
+fn page_download_incomplete_with_queued(
     state: &State,
     route: &Route,
     tracks: &[Track],
+    queued_ids: &HashSet<String>,
 ) -> bool {
+    if state.download_failed.is_empty() {
+        return false;
+    }
     is_download_incomplete(
         route,
         tracks,
         |id| state.downloads.contains(id),
         |id| state.download_failed_contains(id),
-        |id| state.download_queue.iter().any(|queued| queued.id == id),
+        |id| queued_ids.contains(id),
+    )
+}
+
+pub(in crate::app) fn page_download_incomplete(
+    state: &State,
+    route: &Route,
+    tracks: &[Track],
+) -> bool {
+    if state.download_failed.is_empty()
+        || tracks.is_empty()
+        || !matches!(route, Route::Album(_) | Route::Playlist(_))
+    {
+        return false;
+    }
+    if state.download_queue.is_empty() {
+        return is_download_incomplete(
+            route,
+            tracks,
+            |id| state.downloads.contains(id),
+            |id| state.download_failed_contains(id),
+            |_| false,
+        );
+    }
+    let queued: HashSet<&str> = state.download_queue.iter().map(|t| t.id.as_str()).collect();
+    is_download_incomplete(
+        route,
+        tracks,
+        |id| state.downloads.contains(id),
+        |id| state.download_failed_contains(id),
+        |id| queued.contains(id),
     )
 }
 
@@ -446,7 +519,7 @@ impl App {
             },
             move |app, decoded| {
                 if let Some((buf, accent)) = decoded {
-                    apply(app, slint::Image::from_rgba8(buf), accent);
+                    apply(app, slint::Image::from_rgba8_premultiplied(buf), accent);
                 }
             },
         );
@@ -653,12 +726,14 @@ impl App {
             let before = state.download_queue.len();
             let mut waiting = false;
             let mut failed_changed = false;
+            let mut queued_ids = self.download_queued_ids.borrow_mut();
             for track in tracks {
                 streams::forget_refusal(&track.id);
                 failed_changed |= state.download_failed.remove(&track.id).is_some();
-                if state.download_queue.iter().any(|t| t.id == track.id) {
+                if queued_ids.contains(&track.id) {
                     waiting = true;
                 } else if !state.downloads.contains(&track.id) && api::is_video_id(&track.id) {
+                    queued_ids.insert(track.id.clone());
                     state.download_queue.push_back(track);
                 }
             }
@@ -718,6 +793,7 @@ impl App {
         }
         // drop the queued batch now so a fresh download counts only its own tracks
         state.download_queue.clear();
+        self.download_queued_ids.borrow_mut().clear();
         state.download_total = 0;
         state.download_page = None;
         state.download_paused_offline = false;
@@ -839,7 +915,11 @@ impl App {
                 }
             });
             self.spawn(adopt, move |app, result| match result {
-                Ok(Some(saved)) => app.download_done(Ok(saved)),
+                Ok(Some(saved)) => {
+                    app.download_done(Ok(saved));
+                    // The cache's copy is gone, so index it now rather than lose it to a crash.
+                    app.schedule_downloads_save(false);
+                }
                 _ if cancel.is_cancelled() => {
                     app.download_done(Err((track, DownloadError::Cancelled)))
                 }
@@ -908,8 +988,8 @@ impl App {
                     let mut state_guard = self.state.borrow_mut();
                     let state = &mut *state_guard;
                     // A cancel already cleared the old queue.
-                    if !cancelled {
-                        state.download_queue.pop_front();
+                    if !cancelled && let Some(popped) = state.download_queue.pop_front() {
+                        self.download_queued_ids.borrow_mut().remove(&popped.id);
                     }
                     state.download_failed.remove(&track.id);
                     state.download_out_of_room = false;
@@ -932,6 +1012,9 @@ impl App {
                 self.download_next();
             }
             Err((_, error)) if cancelled || error == DownloadError::Cancelled => {
+                if self.downloads_dirty.get() {
+                    self.save_downloads_async();
+                }
                 if self.show_download_progress() {
                     self.refresh_downloads_page();
                 }
@@ -955,6 +1038,9 @@ impl App {
                         !std::mem::replace(&mut state.download_out_of_room, true)
                     }
                 };
+                if self.downloads_dirty.get() {
+                    self.save_downloads_async();
+                }
                 if first_full {
                     self.toast(tr!(
                         "There's no room to download more songs. Free some space and try again."
@@ -969,15 +1055,22 @@ impl App {
             }
             Err((track, error)) => {
                 log::warn!("couldn't download {} ({}): {error}", track.title, track.id);
-                {
+                let empty = {
                     let mut state = self.state.borrow_mut();
-                    state.download_queue.pop_front();
+                    if let Some(popped) = state.download_queue.pop_front() {
+                        self.download_queued_ids.borrow_mut().remove(&popped.id);
+                    }
                     if !state.downloads.contains(&track.id) {
                         record_download_failure(&mut state.download_failed, track, error);
                     }
-                    if state.download_queue.is_empty() {
+                    let empty = state.download_queue.is_empty();
+                    if empty {
                         state.download_page = None;
                     }
+                    empty
+                };
+                if empty && self.downloads_dirty.get() {
+                    self.save_downloads_async();
                 }
                 self.show_downloaded();
                 self.show_download_progress();
@@ -1076,12 +1169,20 @@ impl App {
             log::warn!("could not remove every download: {e}");
             return self.toast(tr!("Couldn't remove every download"));
         }
+        self.downloads_save_timer.stop();
         let (keep, taken, saved) = {
             let mut state = self.state.borrow_mut();
             let keep = state.downloading.as_ref().map(|(id, _)| id.clone());
             let taken = state.downloads.take_all();
             // Saved empty before any file goes, so it never names a deleted one.
-            let saved = state.downloads.save();
+            let ticket = DOWNLOADS_SAVES.ticket();
+            let saved = DOWNLOADS_SAVES.save_with(ticket, || state.downloads.save());
+            if saved {
+                self.downloads_dirty.set(false);
+                self.downloads_pending_ticket.set(ticket);
+                self.downloads_saved_ticket
+                    .fetch_max(ticket, Ordering::Release);
+            }
             (keep, taken, saved)
         };
         if !saved {
@@ -1123,12 +1224,61 @@ impl App {
         });
     }
 
-    /// Whether the index saved.
-    fn downloads_changed(self: &Rc<Self>) -> bool {
-        let saved = self.state.borrow().downloads.save();
+    fn save_downloads_async(&self) {
+        self.downloads_save_timer.stop();
+        self.downloads_dirty.set(false);
+        let Some(bytes) = self.state.borrow().downloads.index_bytes() else {
+            return;
+        };
+        let ticket = DOWNLOADS_SAVES.ticket();
+        self.downloads_pending_ticket.set(ticket);
+        let saved_ticket = Arc::clone(&self.downloads_saved_ticket);
+        self.rt.spawn_blocking(move || {
+            if DOWNLOADS_SAVES.save_with(ticket, || downloads::save_index(&bytes)) {
+                saved_ticket.fetch_max(ticket, Ordering::Release);
+            }
+        });
+    }
+
+    fn schedule_downloads_save(self: &Rc<Self>, debounce: bool) {
+        if !debounce {
+            self.save_downloads_async();
+            return;
+        }
+        self.downloads_dirty.set(true);
+        if !self.downloads_save_timer.running() {
+            self.after(&self.downloads_save_timer, DOWNLOADS_SAVE_DEBOUNCE, |app| {
+                if app.downloads_dirty.get() {
+                    app.save_downloads_async();
+                }
+            });
+        }
+    }
+
+    /// Flushes any debounced or in-flight `downloads.json` write synchronously, on exit.
+    pub(in crate::app) fn flush_downloads_now(&self) {
+        self.downloads_save_timer.stop();
+        let pending = self.downloads_saved_ticket.load(Ordering::Acquire)
+            < self.downloads_pending_ticket.get();
+        if !self.downloads_dirty.get() && !pending {
+            return;
+        }
+        let ticket = DOWNLOADS_SAVES.ticket();
+        let saved = DOWNLOADS_SAVES.save_with(ticket, || self.state.borrow().downloads.save());
+        if saved {
+            self.downloads_dirty.set(false);
+            self.downloads_pending_ticket.set(ticket);
+            self.downloads_saved_ticket
+                .fetch_max(ticket, Ordering::Release);
+        }
+    }
+
+    /// Saves the index off the UI thread (debounced mid-batch) and refreshes download badges.
+    fn downloads_changed(self: &Rc<Self>) {
+        let batching = !self.state.borrow().download_queue.is_empty();
+        self.schedule_downloads_save(batching);
         self.show_downloaded();
         self.refresh_downloads_page();
-        saved
     }
 
     /// Marks the rows and the playing song as downloaded, failed or not, after one changed.
@@ -1152,7 +1302,12 @@ impl App {
         {
             let header = state.page.header_tracks();
             let all = !header.is_empty() && header.iter().all(|t| state.downloads.contains(&t.id));
-            let incomplete = page_download_incomplete(&state, &state.route, header);
+            let incomplete = page_download_incomplete_with_queued(
+                &state,
+                &state.route,
+                header,
+                &self.download_queued_ids.borrow(),
+            );
             let hdr = ui.global::<PageHeaderState>();
             if hdr.get_downloaded() != all {
                 hdr.set_downloaded(all);
@@ -1334,18 +1489,33 @@ impl App {
         let read = (self.own_flacs.borrow().as_ref()).map(|(revision, _)| *revision);
         self.local_check.set(Some(false));
         let check = self.rt.spawn_blocking(move || {
-            let scanned = scan.as_deref().map(scan_library);
-            let flacs = scan.zip(overrides).and_then(|(library, overrides)| {
-                let library = library.lock().unwrap_or_else(PoisonError::into_inner);
-                let library = library.as_ref()?;
-                let revision = library.revision();
-                (read != Some(revision)).then(|| {
-                    (
-                        revision,
-                        Arc::new(local::Matches::with_overrides(library, &overrides)),
-                    )
-                })
-            });
+            let (scanned, flacs) = if let Some(library) = scan {
+                let mut guard = library.lock().unwrap_or_else(PoisonError::into_inner);
+                let lib = guard.get_or_insert_with(local::Library::load);
+                let (tracks, changed) = lib.scan(&local::folders());
+                if changed {
+                    lib.save();
+                }
+                let revision = lib.revision();
+                // Drop discarded track clones immediately off the UI thread when Local files isn't open.
+                let scanned = if shown {
+                    Some((tracks, revision))
+                } else {
+                    drop(tracks);
+                    None
+                };
+                let flacs = overrides.and_then(|overrides| {
+                    (read != Some(revision)).then(|| {
+                        (
+                            revision,
+                            Arc::new(local::Matches::with_overrides(lib, &overrides)),
+                        )
+                    })
+                });
+                (scanned, flacs)
+            } else {
+                (None, None)
+            };
             (local::gone(paths), scanned, flacs)
         });
         self.spawn(check, move |app, result| {

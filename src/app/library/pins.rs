@@ -2,7 +2,7 @@
 //! Library's Pinned row, the mark on its other cards, and the sidebar's
 //! pinned playlists. Pins are kept on this PC only.
 
-use std::rc::Rc;
+use std::{collections::HashMap, rc::Rc};
 
 use slint::{Model, ModelRc, SharedString, VecModel};
 
@@ -37,10 +37,23 @@ pub(in crate::app) fn find_card<'a>(
 /// Library's Pinned row, first pinned first, with Library's own card where it
 /// lists one; an older version's untitled pin shows only there.
 pub(in crate::app) fn pinned_cards(pins: &Pins, sections: &[Section]) -> Vec<Card> {
-    (pins.cards().iter())
+    let pin_cards = pins.cards();
+    if pin_cards.is_empty() {
+        return Vec::new();
+    }
+    let card_count: usize = sections.iter().map(|s| s.cards().len()).sum();
+    let mut by_key: HashMap<(u8, &str), &Card> = HashMap::with_capacity(card_count);
+    for card in sections.iter().flat_map(Section::cards) {
+        by_key
+            .entry((card.kind as u8, card.id.as_str()))
+            .or_insert(card);
+    }
+    pin_cards
+        .iter()
         .filter_map(|pin| {
-            (sections.iter().flat_map(Section::cards))
-                .find(|c| c.kind == pin.kind && c.id == pin.id)
+            by_key
+                .get(&(pin.kind as u8, pin.id.as_str()))
+                .copied()
                 .or((!pin.title.is_empty()).then_some(pin))
         })
         .cloned()

@@ -11,8 +11,8 @@ use crate::app::{App, HistoryEntry, HomeAheadOutcome, library, s, state::PageSta
 use crate::{
     Api as ApiGlobal, AppWindow, PageFind,
     api::{
-        self, Card, CardKind, CardLayout, Header, HomeChip, LibraryList, LibrarySort, Page,
-        QueueMode, ReplayPeriod, Route, Section, UploadList,
+        self, Card, CardLayout, Header, HomeChip, LibraryList, LibrarySort, Page, QueueMode,
+        ReplayPeriod, Route, Section, UploadList,
     },
     i18n::{self, tr, trn},
     launch::Link,
@@ -485,22 +485,29 @@ impl App {
                 .iter()
                 .find(|f| f.id == id)
                 .map(|folder| {
-                    let fresh_card = |kind: CardKind, card_id: &str| -> Option<&Card> {
-                        [Route::Library, Route::LibraryPlaylists]
+                    let mut fresh: HashMap<(u8, &str), &Card> = HashMap::new();
+                    if !folder.playlists.is_empty() {
+                        for card in [Route::Library, Route::LibraryPlaylists]
                             .iter()
                             .filter_map(|r| state.page_cache.get(r))
                             .flat_map(|(p, _)| p.sections.iter())
                             .flat_map(Section::cards)
                             .chain(&state.library)
-                            .find(|c| c.kind == kind && c.id == card_id)
-                    };
+                        {
+                            fresh
+                                .entry((card.kind as u8, card.id.as_str()))
+                                .or_insert(card);
+                        }
+                    }
                     let cards: Vec<Card> = folder
                         .playlists
                         .iter()
                         .map(|card| {
-                            fresh_card(card.kind, &card.id)
-                                .cloned()
-                                .unwrap_or_else(|| card.clone())
+                            fresh
+                                .get(&(card.kind as u8, card.id.as_str()))
+                                .copied()
+                                .unwrap_or(card)
+                                .clone()
                         })
                         .collect();
                     let count = cards.len() as u64;

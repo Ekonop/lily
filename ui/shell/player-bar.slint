@@ -99,6 +99,8 @@ export component PlayerBar inherits Rectangle {
     property <length> time-width: 50px;
     // the drag's value while seeking, so both times follow the thumb
     property <float> shown-position: seek-bar.pending ? seek-bar.shown * root.np-duration : root.np-position;
+    // Whole second so sub-second playback ticks skip timestamp reformatting and text shaping.
+    property <int> shown-second: floor(root.shown-position);
 
     property <string> block-label;
     property <string> spare-label;
@@ -322,6 +324,7 @@ export component PlayerBar inherits Rectangle {
             alignment: start;
             spacing: 14px;
             opacity: root.has-track ? 1 : 0;
+            visible: self.opacity > 0;
             animate opacity { duration: Theme.normal; }
             Art {
                 y: (parent.height - self.height) / 2;
@@ -462,7 +465,7 @@ export component PlayerBar inherits Rectangle {
             spacing: 8px;
             Text {
                 width: root.time-width;
-                text: root.fmt(root.shown-position);
+                text: root.fmt(root.shown-second);
                 horizontal-alignment: right;
                 vertical-alignment: center;
                 font-size: 12px;
@@ -520,7 +523,7 @@ export component PlayerBar inherits Rectangle {
                 end-time := Text {
                     width: 100%;
                     // floored apart so played and left add up to the length
-                    text: root.show-time-left && root.np-duration > 0 ? "-" + root.fmt(floor(root.np-duration) - floor(root.shown-position)) : root.fmt(root.np-duration);
+                    text: root.show-time-left && root.np-duration > 0 ? "-" + root.fmt(floor(root.np-duration) - root.shown-second) : root.fmt(root.np-duration);
                     vertical-alignment: center;
                     font-size: 12px;
                     color: end-time-ta.has-hover ? Theme.text : Theme.text-secondary;

@@ -532,7 +532,7 @@ impl App {
         self.show_stream(&stream);
         (self.state.borrow_mut().playback).set_playing(id, stream, resolved_at);
         self.refresh_stats();
-        self.ui().set_np_loading(false);
+        self.show_loading(false);
         self.update_media_state();
         self.maybe_schedule_automix_save();
         self.check_sponsorblock(0.0);

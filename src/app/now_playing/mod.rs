@@ -138,6 +138,7 @@ impl App {
             state.playback.reach(state.queue.current_uid());
         }
         self.show_track_details(&ui, track, position);
+        self.np_buffered.set(0.0);
         ui.set_np_buffered(0.0);
         let had_media = self.media.borrow().is_some();
         self.show_playing(playing);
@@ -151,7 +152,7 @@ impl App {
         self.refresh_queue();
         self.persist_soon();
         if defer {
-            ui.set_np_loading(true);
+            self.show_loading(true);
         }
         self.update_presence();
         self.prepare_sponsorblock(track, new_song);

@@ -145,18 +145,44 @@ fn put_entries(page: &mut Page, taken: &[(usize, Track)]) -> Vec<(usize, Track)>
     let Some(tracks) = songs(page) else {
         return Vec::new();
     };
-    let mut restored = Vec::with_capacity(taken.len());
-    for (at, track) in taken {
-        if tracks.iter().any(|t| t.set_video_id == track.set_video_id) {
-            continue;
+    let mut to_insert: Vec<(usize, usize)> = Vec::with_capacity(taken.len());
+    {
+        let mut existing: HashSet<Option<&str>> =
+            HashSet::with_capacity(tracks.len() + taken.len());
+        for t in tracks.iter() {
+            existing.insert(t.set_video_id.as_deref());
         }
-        let pos = (*at).min(tracks.len());
-        tracks.insert(pos, track.clone());
-        restored.push((pos, track.clone()));
+        for (idx, (at, track)) in taken.iter().enumerate() {
+            if existing.insert(track.set_video_id.as_deref()) {
+                to_insert.push((*at, idx));
+            }
+        }
     }
-    if !restored.is_empty() {
-        recount(page, restored.len() as i64);
+    if to_insert.is_empty() {
+        return Vec::new();
     }
+    let mut restored = Vec::with_capacity(to_insert.len());
+    if to_insert.len() > 1 && to_insert.windows(2).all(|w| w[0].0 < w[1].0) {
+        let mut kept = std::mem::take(tracks).into_iter();
+        let mut merged = Vec::with_capacity(kept.len() + to_insert.len());
+        for (at, idx) in to_insert {
+            merged.extend(kept.by_ref().take(at.saturating_sub(merged.len())));
+            let pos = merged.len();
+            let track = &taken[idx].1;
+            merged.push(track.clone());
+            restored.push((pos, track.clone()));
+        }
+        merged.extend(kept);
+        *tracks = merged;
+    } else {
+        for (at, idx) in to_insert {
+            let track = &taken[idx].1;
+            let pos = at.min(tracks.len());
+            tracks.insert(pos, track.clone());
+            restored.push((pos, track.clone()));
+        }
+    }
+    recount(page, restored.len() as i64);
     restored
 }
 

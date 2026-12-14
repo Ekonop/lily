@@ -7,11 +7,13 @@ import { Layout } from "../page/layout.slint";
 component Placeholder inherits Rectangle {
     in property <bool> loading: true;
     property <bool> due;
-    out property <float> pulse: root.due && !Api.minimised ? 0.5 - 0.5 * cos(mod(animation-tick() / 1600ms, 1) * 360deg) : 0;
-    opacity: root.due && root.loading ? 1 : 0;
+    // Multiplied into each block's brush instead of container opacity to avoid a full-window GPU save_layer.
+    out property <float> alpha: root.due && root.loading ? 1 : 0;
+    out property <float> pulse: root.due && root.alpha > 0 && !Api.minimised ? 0.5 - 0.5 * cos(mod(animation-tick() / 1600ms, 1) * 360deg) : 0;
+    visible: root.alpha > 0;
     clip: true;
     // Leaves quicker, so it doesn't show through the page.
-    animate opacity { duration: root.loading ? 260ms : 180ms; }
+    animate alpha { duration: root.loading ? 260ms : 180ms; }
     Timer {
         interval: 150ms;
         running: !root.due && root.loading;
@@ -22,8 +24,9 @@ component Placeholder inherits Rectangle {
 
 component Block inherits Rectangle {
     in property <float> pulse;
+    in property <float> alpha: 1;
     border-radius: 4px;
-    background: Theme.ink.with-alpha(0.06 + 0.05 * root.pulse);
+    background: Theme.ink.with-alpha((0.06 + 0.05 * root.pulse) * root.alpha);
 }
 
 /// A section's title.
@@ -36,6 +39,7 @@ component Heading inherits Block {
 /// A titled carousel.
 component Shelf inherits Rectangle {
     in property <float> pulse;
+    in property <float> alpha: 1;
     /// Artists' round artwork.
     in property <bool> round;
     property <length> pad: Theme.page-padding;
@@ -48,6 +52,7 @@ component Shelf inherits Rectangle {
         Heading {
             y: 36px;
             pulse: root.pulse;
+            alpha: root.alpha;
         }
         for c in (root.width - root.pad) / root.step + 1: Block {
             x: root.pad + c * root.step;
@@ -56,6 +61,7 @@ component Shelf inherits Rectangle {
             height: self.width;
             border-radius: root.round ? self.width / 2 : 6px;
             pulse: root.pulse;
+            alpha: root.alpha;
         }
     }
 }
@@ -130,6 +136,7 @@ export component PagePlaceholder inherits Placeholder {
         height: Layout.header-art;
         border-radius: 8px;
         pulse: root.pulse;
+        alpha: root.alpha;
     }
     if root.art-height > 0: Block {
         x: root.title-x;
@@ -138,6 +145,7 @@ export component PagePlaceholder inherits Placeholder {
         width: min(360px, (root.width - self.x - root.pad) * 0.6);
         height: 44px;
         pulse: root.pulse;
+        alpha: root.alpha;
     }
     if root.played: Block {
         x: root.title-x;
@@ -145,6 +153,7 @@ export component PagePlaceholder inherits Placeholder {
         width: min(200px, (root.width - self.x - root.pad) * 0.4);
         height: 14px;
         pulse: root.pulse;
+        alpha: root.alpha;
     }
     if root.played: Block {
         x: root.inline ? root.title-x : root.pad;
@@ -154,6 +163,7 @@ export component PagePlaceholder inherits Placeholder {
         height: 48px;
         border-radius: 24px;
         pulse: root.pulse;
+        alpha: root.alpha;
     }
     // The date, then the greeting.
     if root.greeted: Block {
@@ -162,6 +172,7 @@ export component PagePlaceholder inherits Placeholder {
         width: 160px;
         height: 12px;
         pulse: root.pulse;
+        alpha: root.alpha;
     }
     if root.greeted: Block {
         x: root.pad;
@@ -169,10 +180,12 @@ export component PagePlaceholder inherits Placeholder {
         width: 340px;
         height: 36px;
         pulse: root.pulse;
+        alpha: root.alpha;
     }
     if root.top-result: Heading {
         y: 36px;
         pulse: root.pulse;
+        alpha: root.alpha;
     }
     if root.top-result: Block {
         x: root.pad;
@@ -181,6 +194,7 @@ export component PagePlaceholder inherits Placeholder {
         height: Layout.top-height - 36px;
         border-radius: 8px;
         pulse: root.pulse;
+        alpha: root.alpha;
     }
     if root.top-result: Block {
         x: root.pad + 20px;
@@ -189,14 +203,17 @@ export component PagePlaceholder inherits Placeholder {
         height: 96px;
         border-radius: 6px;
         pulse: root.pulse;
+        alpha: root.alpha;
     }
     if root.titled: Heading {
         y: root.header - 32px;
         pulse: root.pulse;
+        alpha: root.alpha;
     }
     if root.chips: Heading {
         y: root.header + Layout.tile-rows * root.step + 68px - 32px;
         pulse: root.pulse;
+        alpha: root.alpha;
     }
 
     if root.home: Shelf {
@@ -204,6 +221,7 @@ export component PagePlaceholder inherits Placeholder {
         y: Layout.greeting-height;
         height: root.shelf-height;
         pulse: root.pulse;
+        alpha: root.alpha;
     }
 
     // Below the songs: New releases and Top artists signed out, more mixes signed in.
@@ -211,6 +229,7 @@ export component PagePlaceholder inherits Placeholder {
         y: root.header + root.count * root.step + 8px + i * root.shelf-height;
         height: root.shelf-height;
         pulse: root.pulse;
+        alpha: root.alpha;
         round: root.charts && i == 1;
     }
 
@@ -219,6 +238,7 @@ export component PagePlaceholder inherits Placeholder {
         height: root.step;
         if root.genre: Shelf {
             pulse: root.pulse;
+            alpha: root.alpha;
         }
         for c in root.columns: Block {
             x: root.pad + c * (root.cell + root.gap);
@@ -227,6 +247,7 @@ export component PagePlaceholder inherits Placeholder {
             height: root.chips ? Layout.chip-height : self.width;
             border-radius: root.chips ? 14px : 6px;
             pulse: root.pulse;
+            alpha: root.alpha;
         }
         // One column of songs, or a shelf's columns side by side.
         for c in !root.songs ? 0 : root.greeted ? root.song-columns : 1: Rectangle {
@@ -238,6 +259,7 @@ export component PagePlaceholder inherits Placeholder {
                 width: 40px;
                 height: 40px;
                 pulse: root.pulse;
+                alpha: root.alpha;
             }
             Block {
                 x: root.text-x;
@@ -245,6 +267,7 @@ export component PagePlaceholder inherits Placeholder {
                 width: (parent.width - self.x - root.text-end) * (0.3 + 0.08 * mod(i * 5 + c * 3, 4));
                 height: 14px;
                 pulse: root.pulse;
+                alpha: root.alpha;
             }
             Block {
                 x: root.text-x;
@@ -252,6 +275,7 @@ export component PagePlaceholder inherits Placeholder {
                 width: (parent.width - self.x - root.text-end) * (root.greeted ? 0.3 : 0.18);
                 height: 12px;
                 pulse: root.pulse;
+                alpha: root.alpha;
             }
         }
     }
@@ -267,6 +291,7 @@ export component LyricsPlaceholder inherits Placeholder {
         width: (root.width - 48px) * share;
         height: root.line-size * 0.9;
         pulse: root.pulse;
+        alpha: root.alpha;
     }
 }
 
@@ -281,5 +306,6 @@ export component ListPlaceholder inherits Placeholder {
         width: (root.width - 24px) * (0.45 + 0.1 * mod(i * 3, 4));
         height: 14px;
         pulse: root.pulse;
+        alpha: root.alpha;
     }
 }

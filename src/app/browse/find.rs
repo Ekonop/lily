@@ -126,6 +126,15 @@ fn card_search_text(card: &Card) -> String {
     format!("{}\n{}", card.title, card.subtitle)
 }
 
+/// Only signed-in Library shows a Pinned section, so other routes skip scanning pins.
+fn find_pinned_cards(state: &State) -> Vec<Card> {
+    if state.route == Route::Library && state.signed_in {
+        visible_pinned_cards(state)
+    } else {
+        Vec::new()
+    }
+}
+
 fn has_searchable_items(state: &State) -> bool {
     if !state.route.searches_rows() {
         return false;
@@ -447,7 +456,7 @@ impl App {
         let expected = self.find_generation.fetch_add(1, Ordering::AcqRel) + 1;
         let (page_gen, snapshot) = {
             let state = self.state.borrow();
-            let pinned = visible_pinned_cards(&state);
+            let pinned = find_pinned_cards(&state);
             let ctx = FindContext::from_state(&state, &pinned);
             let texts = FIND.with_borrow_mut(|find| {
                 let page = Rc::downgrade(&state.page);
@@ -534,7 +543,7 @@ impl App {
         } else {
             let (rows, shown) = {
                 let state = self.state.borrow();
-                let pinned = visible_pinned_cards(&state);
+                let pinned = find_pinned_cards(&state);
                 let ctx = FindContext::from_state(&state, &pinned);
                 build_find_rows(&ctx, &sources, &matches, query, |id| {
                     state.download_failed_reason(id)

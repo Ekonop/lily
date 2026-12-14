@@ -65,6 +65,8 @@ use preferences::{proxy_detail, proxy_mode};
 use state::{HistoryEntry, State};
 
 const TICK: Duration = Duration::from_millis(250);
+/// Slower tick while the main window is hidden/minimised and the mini player is closed.
+const TICK_HIDDEN: Duration = Duration::from_millis(1_000);
 /// In the order Settings lists them.
 const SPEEDS: [f32; 6] = [0.8, 0.9, 1.0, 1.1, 1.2, 1.3];
 /// Equaliser animation step; a few frames a second keeps repaints cheap.
@@ -157,7 +159,7 @@ pub struct App {
     eq_gains: Rc<VecModel<f32>>,
     /// Queue revision the queue model shows.
     queue_shown: Cell<Option<u64>>,
-    selection: Cell<now_playing::queue_panel::Selection>,
+    selection: RefCell<now_playing::queue_panel::Selection>,
     /// The page's and the queue's row artwork.
     row_art: RowArt,
     queue_art: RowArt,
@@ -368,6 +370,25 @@ pub struct App {
     picker_filter_gen: Cell<u64>,
     // bumped on folder dialog open, close, or filter to drop stale matches
     folder_filter_gen: Cell<u64>,
+    /// Last `np_buffered` / `np_loading` values pushed to Slint so unchanged ticks skip UI setters.
+    np_buffered: Cell<f32>,
+    np_loading: Cell<bool>,
+    /// `(playback.generation, position_secs)` last passed to `episodes.leave` on a tick (1 Hz).
+    last_place_sec: Cell<Option<(u64, u64)>>,
+    /// Tracks unsaved settings mutations and async save completion for skip-if-clean exit persist.
+    settings_dirty: Cell<bool>,
+    settings_pending_ticket: Cell<u64>,
+    settings_saved_ticket: Arc<AtomicU64>,
+    saved_volume: Cell<(f32, bool)>,
+    /// Tracks Settings open->closed transitions to trim transient caches (e.g. AutoEq).
+    settings_was_open: Cell<bool>,
+    /// O(1) mirror of `state.download_queue` track IDs to avoid O(N^2)/O(N^3) batch scans.
+    download_queued_ids: RefCell<HashSet<String>>,
+    /// Debounces `downloads.json` writes during active batches and tracks off-thread flush state.
+    downloads_save_timer: Timer,
+    downloads_dirty: Cell<bool>,
+    downloads_pending_ticket: Cell<u64>,
+    downloads_saved_ticket: Arc<AtomicU64>,
 }
 
 /// Startup Home prefetch outcome: a fresh disk snapshot or a live YouTube fetch.
@@ -465,6 +486,7 @@ impl App {
         let presence = PresenceHandle::spawn().expect("presence thread spawns");
         let mut queue = Queue::new();
         queue.repeat = Repeat::from_index(settings.repeat);
+        let initial_volume = (settings.volume, settings.muted);
         let edit_api = RefCell::new(api.pinned());
 
         let app = Rc::new(Self {
@@ -510,7 +532,7 @@ impl App {
             queue_model: Rc::new(VecModel::default()),
             eq_gains: Rc::new(VecModel::from(vec![0.0; eq::BANDS.len()])),
             queue_shown: Cell::new(None),
-            selection: Cell::new(now_playing::queue_panel::Selection::default()),
+            selection: RefCell::default(),
             row_art: RowArt::default(),
             queue_art: RowArt::default(),
             related: RefCell::default(),
@@ -634,6 +656,19 @@ impl App {
             settings_search_gen: Cell::new(0),
             picker_filter_gen: Cell::new(0),
             folder_filter_gen: Cell::new(0),
+            np_buffered: Cell::new(0.0),
+            np_loading: Cell::new(false),
+            last_place_sec: Cell::new(None),
+            settings_dirty: Cell::new(false),
+            settings_pending_ticket: Cell::new(0),
+            settings_saved_ticket: Arc::new(AtomicU64::new(0)),
+            saved_volume: Cell::new(initial_volume),
+            settings_was_open: Cell::new(false),
+            download_queued_ids: RefCell::default(),
+            downloads_save_timer: Timer::default(),
+            downloads_dirty: Cell::new(false),
+            downloads_pending_ticket: Cell::new(0),
+            downloads_saved_ticket: Arc::new(AtomicU64::new(0)),
         });
         app.bind(ui);
         // let the lyrics hub ask the UI thread to run a Turnstile pass check
@@ -1153,9 +1188,9 @@ impl App {
                 app.follow_beat_model();
             }
         });
-        let app = Rc::clone(self);
-        self.tick
-            .start(TimerMode::Repeated, TICK, move || app.on_tick());
+        if self.is_playing_active() || self.ui().get_np_loading() || self.is_casting() {
+            self.wake_tick();
+        }
 
         let weak = self.ui.clone();
         self.eq_timer.start(TimerMode::Repeated, EQ_FRAME, move || {

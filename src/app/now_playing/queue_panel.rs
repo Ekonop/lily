@@ -1,6 +1,6 @@
 //! Panel edits change rows in place, so a long queue is never rebuilt for one move.
 
-use std::rc::Rc;
+use std::{collections::BTreeSet, rc::Rc};
 
 use slint::{ComponentHandle, Model};
 
@@ -12,12 +12,29 @@ use crate::queue::Taken;
 
 const REBUILD_PAST: usize = 64;
 
-/// The rows picked with Ctrl- and Shift-click are flagged on the rows
-/// themselves; this is how many, and where a Shift-click selects from.
-#[derive(Clone, Copy, Default)]
+/// The rows picked with Ctrl- and Shift-click are tracked in `rows` alongside
+/// their UI flags, so clearing or reading selection touches only selected rows.
+#[derive(Default)]
 pub(in crate::app) struct Selection {
-    count: usize,
+    rows: BTreeSet<usize>,
     anchor: Option<usize>,
+}
+
+impl Selection {
+    fn shift_inserted(&mut self, at: usize) {
+        if let Some(anchor) = self.anchor.as_mut()
+            && *anchor >= at
+        {
+            *anchor += 1;
+        }
+        if self.rows.is_empty() {
+            return;
+        }
+        let tail = self.rows.split_off(&at);
+        for row in tail {
+            self.rows.insert(row + 1);
+        }
+    }
 }
 
 impl App {
@@ -32,22 +49,17 @@ impl App {
             }
             return;
         }
-        match self.selection.get().anchor {
+        let anchor = self.selection.borrow().anchor;
+        match anchor {
             Some(anchor) if shift => {
                 for row in anchor.min(index)..=anchor.max(index) {
                     self.select(row, true);
                 }
             }
             _ => {
-                let on = !self
-                    .queue_model
-                    .row_data(index)
-                    .is_some_and(|item| item.selected);
+                let on = !self.selection.borrow().rows.contains(&index);
                 self.select(index, on);
-                self.selection.set(Selection {
-                    anchor: Some(index),
-                    ..self.selection.get()
-                });
+                self.selection.borrow_mut().anchor = Some(index);
             }
         }
         self.show_selection();
@@ -62,46 +74,55 @@ impl App {
         }
         item.selected = on;
         self.queue_model.set_row_data(row, item);
-        let mut selection = self.selection.get();
+        let mut selection = self.selection.borrow_mut();
         if on {
-            selection.count += 1;
+            selection.rows.insert(row);
         } else {
-            selection.count -= 1;
+            selection.rows.remove(&row);
         }
-        self.selection.set(selection);
     }
 
     fn show_selection(&self) {
         self.ui()
-            .set_queue_selected(self.selection.get().count as i32);
+            .set_queue_selected(self.selection.borrow().rows.len() as i32);
     }
 
     pub(in crate::app) fn clear_selection(&self) {
-        if self.selection.get().count > 0 {
-            for row in 0..self.queue_model.row_count() {
-                self.select(row, false);
+        let rows = {
+            let mut selection = self.selection.borrow_mut();
+            selection.anchor = None;
+            if selection.rows.is_empty() {
+                return;
+            }
+            std::mem::take(&mut selection.rows)
+        };
+        for row in rows {
+            if let Some(mut item) = self.queue_model.row_data(row)
+                && item.selected
+            {
+                item.selected = false;
+                self.queue_model.set_row_data(row, item);
             }
         }
-        self.forget_selection();
+        self.show_selection();
     }
 
     /// The rows were rebuilt or cleared, and carry no flags any more.
     pub(in crate::app) fn forget_selection(&self) {
-        self.selection.set(Selection::default());
-        self.show_selection();
+        let had = {
+            let mut selection = self.selection.borrow_mut();
+            let had = !selection.rows.is_empty();
+            selection.rows.clear();
+            selection.anchor = None;
+            had
+        };
+        if had || self.ui().get_queue_selected() != 0 {
+            self.show_selection();
+        }
     }
 
     pub(in crate::app) fn selected_rows(&self) -> Vec<usize> {
-        if self.selection.get().count == 0 {
-            return Vec::new();
-        }
-        (0..self.queue_model.row_count())
-            .filter(|&row| {
-                self.queue_model
-                    .row_data(row)
-                    .is_some_and(|item| item.selected)
-            })
-            .collect()
+        self.selection.borrow().rows.iter().copied().collect()
     }
 
     pub(in crate::app) fn queue_move(self: &Rc<Self>, from: usize, to: usize) {
@@ -113,6 +134,7 @@ impl App {
             // Landing in the queued run makes a pick the user's own.
             state.queue.is_recommended(to)
         };
+        self.clear_selection();
         if let Some(mut item) = self.queue_model.row_data(from) {
             item.recommended = recommended;
             self.queue_model.remove(from);
@@ -131,6 +153,7 @@ impl App {
         if removed.is_empty() {
             return;
         }
+        self.clear_selection();
         // Each removal moves every row after it, so many are rebuilt at once.
         if removed.len() > REBUILD_PAST {
             self.refresh_queue();
@@ -171,6 +194,7 @@ impl App {
                 .collect();
             (current, recommended)
         };
+        self.clear_selection();
         // Already next, only their flags changed.
         if rows
             .iter()
@@ -241,6 +265,7 @@ impl App {
             let current = state.queue.current_index() == Some(index);
             queue_item(track, &state.downloads, current, false)
         };
+        self.clear_selection();
         self.queue_model.insert(index, item);
         self.queue_edited();
     }
@@ -261,7 +286,7 @@ impl App {
             self.refresh_queue();
             return;
         }
-        let mut selection = self.selection.get();
+        let mut selection = self.selection.borrow_mut();
         let ui = self.ui();
         let mut dragged = ui.global::<Drag>().get_from();
         {
@@ -272,11 +297,7 @@ impl App {
                 };
                 let item = queue_item(track, &state.downloads, false, true);
                 self.queue_model.insert(i, item);
-                if let Some(anchor) = selection.anchor.as_mut()
-                    && *anchor >= i
-                {
-                    *anchor += 1;
-                }
+                selection.shift_inserted(i);
                 if dragged >= i as i32 {
                     dragged += 1;
                 }
@@ -284,7 +305,7 @@ impl App {
             self.queue_shown.set(Some(state.queue.revision()));
             ui.set_queue_queued_end(state.queue.queued_end() as i32);
         }
-        self.selection.set(selection);
+        drop(selection);
         ui.global::<Drag>().set_from(dragged);
     }
 
@@ -347,5 +368,25 @@ impl App {
         let today = crate::app::local_now();
         let title = tr!("Queue {} {}", i18n::day_month(today.date()), today.year());
         self.save_playlist(title, ids, thumb, |_, _| {});
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn selection_shifts_indices_and_anchor_around_inserted_rows() {
+        let mut sel = Selection {
+            rows: BTreeSet::from([1, 3, 5]),
+            anchor: Some(3),
+        };
+        sel.shift_inserted(3);
+        assert_eq!(sel.rows.iter().copied().collect::<Vec<_>>(), [1, 4, 6]);
+        assert_eq!(sel.anchor, Some(4));
+
+        sel.shift_inserted(5);
+        assert_eq!(sel.rows.iter().copied().collect::<Vec<_>>(), [1, 4, 7]);
+        assert_eq!(sel.anchor, Some(4));
     }
 }

@@ -8,7 +8,7 @@ use std::{
     time::Duration,
 };
 
-use slint::{ComponentHandle, Image, Model, ModelRc, Timer, VecModel};
+use slint::{ComponentHandle, Image, Model, ModelRc, Timer, TimerMode, VecModel};
 use tokio::task::AbortHandle;
 
 use super::App;
@@ -122,6 +122,8 @@ fn home_prefetch_urls(page: &Page) -> Vec<(&str, u32)> {
 }
 
 /// A list's rows asking for their artwork.
+type PendingRow = (fn(&Rc<App>, usize), usize);
+
 #[derive(Default)]
 pub(super) struct RowArt {
     /// How many have asked, so a download left waiting by a fast scroll is skipped.
@@ -133,6 +135,12 @@ pub(super) struct RowArt {
     /// Rows that asked while the window was hidden, to load once shown, as a
     /// row asks only as its art goes.
     held: RefCell<Vec<usize>>,
+    /// Coalesced `(loader, row)` asks waiting for the current Slint layout pass to end.
+    pending_rows: RefCell<Vec<PendingRow>>,
+    /// Single reusable 0 ms timer flushing `pending_rows`.
+    flush_timer: Timer,
+    /// Whether `flush_timer` has already been started with its callback.
+    flush_armed: Cell<bool>,
 }
 
 impl RowArt {
@@ -238,8 +246,39 @@ impl App {
 
     /// Rows ask during Slint's layout pass, so the model is changed once it ends.
     pub(super) fn on_row_art(self: &Rc<Self>, load: fn(&Rc<Self>, usize), row: i32) {
-        let app = Rc::clone(self);
-        Timer::single_shot(Duration::ZERO, move || load(&app, row as usize));
+        let Ok(row) = usize::try_from(row) else {
+            return;
+        };
+        {
+            let mut pending = self.row_art.pending_rows.borrow_mut();
+            if !pending
+                .iter()
+                .any(|&(f, r)| r == row && std::ptr::fn_addr_eq(f, load))
+            {
+                pending.push((load, row));
+            }
+        }
+        if !self.row_art.flush_timer.running() {
+            if self.row_art.flush_armed.get() {
+                self.row_art.flush_timer.restart();
+            } else {
+                self.row_art.flush_armed.set(true);
+                let weak = Rc::downgrade(self);
+                self.row_art
+                    .flush_timer
+                    .start(TimerMode::SingleShot, Duration::ZERO, move || {
+                        if let Some(app) = weak.upgrade() {
+                            app.flush_row_art();
+                        }
+                    });
+            }
+        }
+    }
+
+    fn flush_row_art(self: &Rc<Self>) {
+        for (load, row) in self.row_art.pending_rows.take() {
+            load(self, row);
+        }
     }
 
     /// A list row's artwork, asked for by `row` once on screen, put in by

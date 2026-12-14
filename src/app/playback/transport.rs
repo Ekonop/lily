@@ -225,7 +225,7 @@ impl App {
         }
         let ui = self.ui();
         self.show_playing(false);
-        ui.set_np_loading(false);
+        self.show_loading(false);
         self.report_playback();
         self.report_watchtime(if reopening { Flush::Now } else { Flush::Last });
         if !window::is_shown(&ui) {

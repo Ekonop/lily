@@ -12,11 +12,15 @@ use slint::{
     winit_030::{WinitWindowAccessor, winit::window::Window},
 };
 use windows_sys::Win32::{
+    Foundation::{HWND, RECT},
     Graphics::Dwm::{
         DWMWA_CLOAKED, DWMWA_TRANSITIONS_FORCEDISABLED, DwmGetWindowAttribute,
         DwmSetWindowAttribute,
     },
-    UI::WindowsAndMessaging::GetForegroundWindow,
+    UI::WindowsAndMessaging::{
+        GW_HWNDPREV, GWL_EXSTYLE, GetForegroundWindow, GetWindow, GetWindowLongW, GetWindowRect,
+        IsIconic, IsWindowVisible, WS_EX_LAYERED, WS_EX_TRANSPARENT,
+    },
 };
 
 use super::App;
@@ -123,26 +127,91 @@ pub(super) fn is_shown(ui: &AppWindow) -> bool {
     ui.window().is_visible() && !crate::is_minimized(ui)
 }
 
+fn hwnd_is_cloaked(hwnd: HWND) -> bool {
+    let mut cloaked = 0u32;
+    // SAFETY: `hwnd` is a non-null Win32 window handle; DWM writes one DWORD into
+    // `cloaked`, which outlives the call.
+    let hr = unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED as u32,
+            (&raw mut cloaked).cast(),
+            size_of::<u32>() as u32,
+        )
+    };
+    hr >= 0 && cloaked != 0
+}
+
+fn rect_contains(outer: &RECT, inner: &RECT) -> bool {
+    outer.left <= inner.left
+        && outer.top <= inner.top
+        && outer.right >= inner.right
+        && outer.bottom >= inner.bottom
+}
+
 /// Cloaked, as on another virtual desktop, which neither hides nor minimises it.
 pub(super) fn is_cloaked(ui: &AppWindow) -> bool {
     ui.window()
         .with_winit_window(|window| {
             let hwnd = crate::hwnd(window)?;
-            let mut cloaked = 0u32;
-            // SAFETY: `hwnd` is this live window's; DWM writes one DWORD into
-            // `cloaked`, which outlives the call.
-            let hr = unsafe {
-                DwmGetWindowAttribute(
-                    hwnd,
-                    DWMWA_CLOAKED as u32,
-                    (&raw mut cloaked).cast(),
-                    size_of::<u32>() as u32,
-                )
-            };
-            Some(hr >= 0 && cloaked != 0)
+            Some(hwnd_is_cloaked(hwnd))
         })
         .flatten()
         .unwrap_or(false)
+}
+
+/// True when any single opaque higher top-level window completely covers Lily's window rect.
+pub(in crate::app) fn is_occluded(ui: &AppWindow) -> bool {
+    const MAX_WALK: usize = 64;
+    let Some(hwnd) = ui.window().with_winit_window(crate::hwnd).flatten() else {
+        return false;
+    };
+    let mut own = RECT {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
+    // SAFETY: `hwnd` is this live window's handle and `own` is a valid stack `RECT`.
+    let got_own = unsafe { GetWindowRect(hwnd, &raw mut own) };
+    if got_own == 0 || own.right <= own.left || own.bottom <= own.top {
+        return false;
+    }
+    let mut cur = hwnd;
+    for _ in 0..MAX_WALK {
+        // SAFETY: `cur` is a non-null HWND from `crate::hwnd` or the previous `GetWindow` step.
+        cur = unsafe { GetWindow(cur, GW_HWNDPREV) };
+        if cur.is_null() {
+            break;
+        }
+        // SAFETY: `cur` is non-null; `IsWindowVisible` only queries window flags.
+        let visible = unsafe { IsWindowVisible(cur) };
+        if visible == 0 {
+            continue;
+        }
+        // SAFETY: `cur` is non-null; `IsIconic` only queries window state.
+        let iconic = unsafe { IsIconic(cur) };
+        if iconic != 0 || hwnd_is_cloaked(cur) {
+            continue;
+        }
+        // SAFETY: `cur` is non-null; `GetWindowLongW` only reads extended style bits.
+        let ex_style = unsafe { GetWindowLongW(cur, GWL_EXSTYLE) } as u32;
+        if ex_style & (WS_EX_LAYERED | WS_EX_TRANSPARENT) != 0 {
+            continue;
+        }
+        let mut rect = RECT {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
+        // SAFETY: `cur` is non-null and `rect` is a valid stack `RECT`.
+        let got_rect = unsafe { GetWindowRect(cur, &raw mut rect) };
+        if got_rect != 0 && rect_contains(&rect, &own) {
+            return true;
+        }
+    }
+    false
 }
 
 impl App {
@@ -473,6 +542,7 @@ impl App {
     /// Stops hidden timers, animated art, transient pickers, the wake lock and lyrics checks.
     fn pause_hidden_work(&self) {
         self.hidden_paused.set(true);
+        self.sync_tick_interval();
         self.lyric_timer.stop();
         self.pause_motion_hidden();
         self.stop_lyrics_pass();
@@ -498,8 +568,10 @@ impl App {
             return;
         }
         self.hide_art(false);
+        self.sync_tick_interval();
         self.resume_motion();
         self.restore_lyrics();
+        self.sync_visible_playback();
         self.load_related();
         self.load_replays();
         self.sync_lyric_preview();
@@ -592,6 +664,9 @@ impl App {
         if !keep_local && let Ok(mut local) = self.local.try_lock() {
             *local = None;
         }
+        if hidden || !self.ui().get_hp_open() {
+            crate::autoeq::trim_cache();
+        }
         if let Ok(mut grid) = self.grid_lines.try_borrow_mut() {
             grid.shrink_to_fit();
         }
@@ -600,6 +675,9 @@ impl App {
         }
         if let Ok(mut checked) = self.embedded_cover_checked.try_borrow_mut() {
             checked.shrink_to_fit();
+        }
+        if let Ok(mut queued) = self.download_queued_ids.try_borrow_mut() {
+            queued.shrink_to_fit();
         }
     }
 
@@ -721,7 +799,11 @@ impl App {
     }
 
     fn save_geometry(&self, ui: &AppWindow) {
-        let window = crate::current_geometry(ui, self.state.borrow().settings.window);
+        let before = self.state.borrow().settings.window;
+        let window = crate::current_geometry(ui, before);
+        if window == before {
+            return;
+        }
         self.update_settings(|s| s.window = window);
     }
 }
@@ -917,6 +999,45 @@ mod tests {
             true,
             || false,
             no_cloak
+        ));
+    }
+
+    #[test]
+    fn rect_contains_checks_full_occlusion() {
+        let own = RECT {
+            left: 100,
+            top: 100,
+            right: 900,
+            bottom: 700,
+        };
+        assert!(rect_contains(&own, &own));
+        assert!(rect_contains(
+            &RECT {
+                left: 0,
+                top: 0,
+                right: 1920,
+                bottom: 1080,
+            },
+            &own
+        ));
+        // partial overlap on any edge does not occlude the window
+        assert!(!rect_contains(
+            &RECT {
+                left: 101,
+                top: 100,
+                right: 900,
+                bottom: 700,
+            },
+            &own
+        ));
+        assert!(!rect_contains(
+            &RECT {
+                left: 100,
+                top: 100,
+                right: 899,
+                bottom: 700,
+            },
+            &own
         ));
     }
 }

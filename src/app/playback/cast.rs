@@ -792,7 +792,7 @@ impl App {
             (at, entry, state.account)
         };
         let generation = self.reset_cast_playback_track(&track, position, playing);
-        self.ui().set_np_loading(true);
+        self.show_loading(true);
 
         let connected = self.is_cast_connected();
         let ready = {
@@ -906,7 +906,7 @@ impl App {
                     }
                     // pause the receiver so the previous song doesn't play on under this song's title
                     session.set_playing(false);
-                    app.ui().set_np_loading(false);
+                    app.show_loading(false);
                     app.playback_failed(&track.title, &err);
                 }
             },
@@ -952,7 +952,7 @@ impl App {
             link.seek = None;
         }
         log::warn!("the Cast device never confirmed the song it was sent");
-        self.ui().set_np_loading(false);
+        self.show_loading(false);
     }
 
     pub(super) fn cast_set_paused(self: &Rc<Self>, paused: bool) {
@@ -1127,7 +1127,7 @@ impl App {
         let ui = self.ui();
         ui.set_volume(volume);
         ui.set_muted(muted);
-        ui.set_np_loading(false);
+        self.show_loading(false);
         ui.set_np_position(pos as f32);
         self.show_playing(false);
         self.show_lyric_line(pos);
@@ -1245,7 +1245,7 @@ impl App {
         };
         let ui = self.ui();
         let was_ui_playing = ui.global::<ApiGlobal>().get_is_playing();
-        ui.set_np_loading(false);
+        self.show_loading(false);
         ui.set_np_position(shown_pos as f32);
         self.show_lyric_line(shown_pos);
         self.update_active_chapter(shown_pos);
@@ -1338,7 +1338,7 @@ impl App {
         let ui = self.ui();
         let buffering = status.state == CastMediaState::Buffering;
         if ui.get_np_loading() != buffering {
-            ui.set_np_loading(buffering);
+            self.show_loading(buffering);
         }
         let was_ui_playing = ui.global::<ApiGlobal>().get_is_playing();
         match status.state {
@@ -1458,7 +1458,7 @@ impl App {
         if !marked {
             return;
         }
-        self.ui().set_np_loading(false);
+        self.show_loading(false);
         let title = self
             .state
             .borrow()

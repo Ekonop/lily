@@ -57,6 +57,7 @@ export component TopResult inherits Rectangle {
         width: 52px;
         height: 52px;
         opacity: root.hot ? 1 : 0;
+        visible: self.opacity > 0;
         animate y, opacity {
             duration: Theme.normal;
             easing: ease-out;
@@ -343,6 +344,7 @@ export component PageHeader {
             source: PageHeaderState.art;
             image-fit: cover;
             opacity: PageHeaderState.art.width > 0 ? 1 : 0;
+            visible: self.opacity > 0;
             animate opacity { duration: 400ms; }
         }
 

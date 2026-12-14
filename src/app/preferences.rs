@@ -2,9 +2,10 @@
 //! music folders, the output device, the proxy and backups.
 
 use std::{
+    cell::RefCell,
     path::{Path, PathBuf},
     rc::Rc,
-    sync::{Mutex, PoisonError},
+    sync::{Arc, Mutex, PoisonError, atomic::Ordering},
 };
 
 use slint::{
@@ -263,6 +264,7 @@ impl App {
     }
 
     pub(super) fn update_settings(&self, change: impl FnOnce(&mut Settings)) {
+        self.settings_dirty.set(true);
         change(&mut self.state.borrow_mut().settings);
         if !self.restoring.get() {
             self.save_settings_async();
@@ -273,9 +275,16 @@ impl App {
     /// A copy taken here, written off the UI thread in ticket order.
     pub(super) fn save_settings_async(&self) {
         let snapshot = self.state.borrow().settings.clone();
+        self.saved_volume.set((snapshot.volume, snapshot.muted));
         let ticket = settings::SETTINGS_SAVES.ticket();
+        self.settings_pending_ticket.set(ticket);
+        self.settings_dirty.set(false);
+        let saved_ticket = Arc::clone(&self.settings_saved_ticket);
         self.rt.spawn_blocking(move || {
-            snapshot.save_ticket(ticket);
+            // A failed write leaves the ticket pending, so exit saves again.
+            if snapshot.save_ticket(ticket) {
+                saved_ticket.fetch_max(ticket, Ordering::Release);
+            }
         });
     }
 
@@ -285,8 +294,16 @@ impl App {
         if save {
             self.update_settings(change);
         } else {
+            self.settings_dirty.set(true);
             change(&mut self.state.borrow_mut().settings);
             self.apply_settings_to_ui(&self.ui());
+        }
+    }
+
+    /// Drops transient caches once the Settings dialog closes.
+    pub(super) fn on_settings_closed(&self) {
+        if !self.ui().get_hp_open() {
+            crate::autoeq::trim_cache();
         }
     }
 
@@ -1213,11 +1230,18 @@ impl App {
         }
         self.restoring.set(false);
         let snapshot = self.state.borrow().settings.clone();
-        writes.push(restore_write(
-            &settings::SETTINGS_SAVES,
-            snapshot,
-            Settings::save_restored,
-        ));
+        let ticket = settings::SETTINGS_SAVES.ticket();
+        self.saved_volume.set((snapshot.volume, snapshot.muted));
+        self.settings_pending_ticket.set(ticket);
+        self.settings_dirty.set(false);
+        let saved_ticket = Arc::clone(&self.settings_saved_ticket);
+        writes.push(Box::new(move || {
+            let saved = snapshot.save_restored(ticket);
+            if saved {
+                saved_ticket.fetch_max(ticket, Ordering::Release);
+            }
+            saved
+        }));
         let locals_restored = locals_write.is_some();
         let replay_restored = replay_write.is_some();
         let write = self.rt.spawn_blocking(move || {
@@ -1363,57 +1387,102 @@ pub(super) fn eq_band_label(hz: f64) -> String {
     }
 }
 
+struct CachedLocaleEntry {
+    code: &'static str,
+    code_lower: String,
+    name: SharedString,
+    name_lower: String,
+}
+
+struct CachedLocales {
+    ui_locale: &'static str,
+    default_name: &'static str,
+    default_lower: String,
+    entries: Vec<CachedLocaleEntry>,
+}
+
+impl CachedLocales {
+    fn build(region: bool) -> Self {
+        let ui_locale = i18n::code();
+        let default_name = if region {
+            tr!("Follow Windows")
+        } else {
+            tr!("Follow app language")
+        };
+        let codes: &[&'static str] = if region {
+            &i18n::CONTENT_REGIONS
+        } else {
+            &i18n::CONTENT_LANGUAGES
+        };
+        let mut entries: Vec<CachedLocaleEntry> = codes
+            .iter()
+            .map(|&code| {
+                let name = if region {
+                    i18n::content_region_name(code)
+                } else {
+                    i18n::content_language_name(code)
+                };
+                let name_lower = name.to_lowercase();
+                CachedLocaleEntry {
+                    code,
+                    code_lower: code.to_lowercase(),
+                    name: name.into(),
+                    name_lower,
+                }
+            })
+            .collect();
+        entries.sort_unstable_by(|a, b| {
+            a.name_lower
+                .cmp(&b.name_lower)
+                .then_with(|| a.code.cmp(b.code))
+        });
+        Self {
+            ui_locale,
+            default_name,
+            default_lower: default_name.to_lowercase(),
+            entries,
+        }
+    }
+}
+
+thread_local! {
+    /// Pre-sorted Music language (`.0`) and region (`.1`) lists cached per UI locale.
+    static LOCALE_CACHE: RefCell<(Option<CachedLocales>, Option<CachedLocales>)> =
+        const { RefCell::new((None, None)) };
+}
+
 /// Filtered, alphabetically sorted options for the Music language or region picker.
 fn locale_options(region: bool, current: Option<&str>, query: &str) -> Vec<LocaleOption> {
     let needle = query.trim().to_lowercase();
-    let default_name = if region {
-        tr!("Follow Windows")
-    } else {
-        tr!("Follow app language")
-    };
-    let codes: &[&str] = if region {
-        &i18n::CONTENT_REGIONS
-    } else {
-        &i18n::CONTENT_LANGUAGES
-    };
-    let mut entries: Vec<(&str, String)> = codes
-        .iter()
-        .map(|&code| {
-            let name = if region {
-                i18n::content_region_name(code)
-            } else {
-                i18n::content_language_name(code)
-            };
-            (code, name)
-        })
-        .collect();
-    entries.sort_unstable_by(|a, b| {
-        a.1.to_lowercase()
-            .cmp(&b.1.to_lowercase())
-            .then_with(|| a.0.cmp(b.0))
-    });
-
-    let mut out = Vec::with_capacity(entries.len() + 1);
-    if needle.is_empty() || default_name.to_lowercase().contains(&needle) {
-        out.push(LocaleOption {
-            code: SharedString::new(),
-            name: default_name.into(),
-            selected: current.is_none(),
-        });
-    }
-    for (code, name) in entries {
-        if needle.is_empty()
-            || name.to_lowercase().contains(&needle)
-            || code.to_lowercase().contains(&needle)
-        {
+    let ui_locale = i18n::code();
+    LOCALE_CACHE.with_borrow_mut(|cache| {
+        let slot = if region { &mut cache.1 } else { &mut cache.0 };
+        if slot.as_ref().is_none_or(|c| c.ui_locale != ui_locale) {
+            *slot = Some(CachedLocales::build(region));
+        }
+        let cached = slot.as_ref().expect("locale cache populated above");
+        let mut out = Vec::with_capacity(cached.entries.len() + 1);
+        if needle.is_empty() || cached.default_lower.contains(&needle) {
             out.push(LocaleOption {
-                code: code.into(),
-                name: name.into(),
-                selected: current == Some(code),
+                code: SharedString::new(),
+                name: cached.default_name.into(),
+                selected: current.is_none(),
             });
         }
-    }
-    out
+        for entry in &cached.entries {
+            if needle.is_empty()
+                || entry.name_lower.contains(&needle)
+                || entry.code_lower.contains(&needle)
+            {
+                out.push(LocaleOption {
+                    code: entry.code.into(),
+                    name: entry.name.clone(),
+                    selected: current == Some(entry.code),
+                });
+            }
+        }
+        out
+    })
 }
 
 /// A size in decimal units, as the audio cache's are offered.
@@ -1505,6 +1574,10 @@ impl Cache {
                     crate::lyrics_cache::refuse_older_writes();
                 }
                 settings::prune(&self.dir(), 0, None, remove, |path| self.counts(path));
+                // The index would otherwise keep answering for the deleted files.
+                if matches!(self, Cache::Artwork) {
+                    images::forget_disk_index();
+                }
             }
         }
     }

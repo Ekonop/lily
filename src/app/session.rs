@@ -1,5 +1,6 @@
 use std::{
     rc::Rc,
+    sync::atomic::Ordering,
     time::{Duration, Instant},
 };
 
@@ -281,7 +282,7 @@ impl App {
             self.save_replay_soon();
         }
         // Saved each minute heard, so a crash loses a minute at most.
-        if self.keep_place() && minute {
+        if self.keep_place_at(position, minute) && minute {
             self.persist_soon();
         }
         self.scrobble_heard(heard, length);
@@ -590,8 +591,23 @@ impl App {
         }
         state.searches.save();
         state.scrobbler.save();
-        state.settings.save();
+        let volume_changed =
+            self.saved_volume.get() != (state.settings.volume, state.settings.muted);
+        let pending_settings =
+            self.settings_saved_ticket.load(Ordering::Acquire) < self.settings_pending_ticket.get();
+        let ticket = settings::SETTINGS_SAVES.ticket();
+        if (self.settings_dirty.get() || volume_changed || pending_settings)
+            && state.settings.save_ticket(ticket)
+        {
+            self.settings_dirty.set(false);
+            self.saved_volume
+                .set((state.settings.volume, state.settings.muted));
+            self.settings_pending_ticket.set(ticket);
+            self.settings_saved_ticket
+                .fetch_max(ticket, Ordering::Release);
+        }
         drop(state);
+        self.flush_downloads_now();
         self.save_replay_now();
         self.save_automix_now();
         self.save_song_versions_now();
@@ -629,7 +645,25 @@ impl App {
         }
     }
 
-    /// Keeps, in memory each tick, where the episode or long track got to once it
+    /// Keeps where the episode or long track got to on a tick, throttled to 1 Hz
+    /// (whole-second changes) unless `force` is set (e.g. minute boundary).
+    fn keep_place_at(&self, position: f64, force: bool) -> bool {
+        let state = &mut *self.state.borrow_mut();
+        let playback = &state.playback;
+        let Some(track) = (state.queue.current()).filter(|t| Episodes::keeps(t, playback.duration))
+        else {
+            return false;
+        };
+        let stamp = (playback.generation, position.max(0.0) as u64);
+        if !force && self.last_place_sec.get() == Some(stamp) {
+            return false;
+        }
+        self.last_place_sec.set(Some(stamp));
+        let length = playback.duration;
+        (state.episodes).leave(&track.id, position, length, track.is_episode())
+    }
+
+    /// Keeps, in memory, where the episode or long track got to once it
     /// sounded or knows its start; returns whether that moved.
     pub(super) fn keep_place(&self) -> bool {
         let cast_pos = self.is_casting().then(|| self.cast_position());
@@ -649,6 +683,8 @@ impl App {
                 _ => return false,
             }
         };
+        self.last_place_sec
+            .set(Some((playback.generation, position.max(0.0) as u64)));
         let length = playback.duration;
         (state.episodes).leave(&track.id, position, length, track.is_episode())
     }

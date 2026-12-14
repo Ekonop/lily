@@ -15,9 +15,19 @@ use windows_sys::Win32::Globalization::{GetUserPreferredUILanguages, MUI_LANGUAG
 #[cfg(test)]
 mod po;
 
-// `CODES`, each bundled language's folder in `lang/`, sorted; `STRINGS` and
-// `PLURALS`, Rust's strings by English id with each language's ("" or none
-// where untranslated).
+struct LangStrings {
+    blob: &'static str,
+    offs: &'static [(u32, u16)],
+}
+
+struct LangPlurals {
+    blob: &'static str,
+    forms: &'static [(u32, u16)],
+    index: &'static [(u16, u8)],
+}
+
+// `CODES`, each bundled language's folder in `lang/`, sorted; column-major
+// string and plural blobs + `(offset, len)` span tables indexed by sorted key.
 include!(concat!(env!("OUT_DIR"), "/strings.rs"));
 
 /// Each language of `CODES` in its own name, for Settings.
@@ -63,7 +73,7 @@ pub fn code() -> &'static str {
 
 /// Language tags without repeats: the app's language, then Windows' display languages.
 pub fn preferred_languages() -> Vec<String> {
-    preferred_languages_from(code(), &windows_languages())
+    preferred_languages_from(code(), windows_languages())
 }
 
 fn preferred_languages_from(active: &str, windows: &str) -> Vec<String> {
@@ -127,14 +137,7 @@ pub fn content_region_name(code: &str) -> String {
 }
 
 fn display_name_language() -> &'static str {
-    static UI_LANG: OnceLock<String> = OnceLock::new();
-    let win = UI_LANG.get_or_init(|| {
-        windows_languages()
-            .split('\0')
-            .next()
-            .unwrap_or_default()
-            .to_owned()
-    });
+    let win = windows_languages().split('\0').next().unwrap_or_default();
     if win.is_empty() { code() } else { win }
 }
 
@@ -174,7 +177,7 @@ fn language() -> Option<usize> {
 /// Lily has.
 pub fn choose(setting: &str) {
     let index = match choice(setting) {
-        0 => best(&windows_languages()),
+        0 => best(windows_languages()),
         chosen => chosen - 1,
     };
     LANGUAGE.store(index, Ordering::Relaxed);
@@ -215,30 +218,38 @@ pub fn apply_to_ui() {
     }
 }
 
-/// The user's display languages in order, NUL-separated.
-fn windows_languages() -> String {
-    let (mut count, mut len) = (0, 0);
-    // SAFETY: with a null buffer it only writes the length needed to `len`.
-    let asked = unsafe {
-        GetUserPreferredUILanguages(
-            MUI_LANGUAGE_NAME,
-            &mut count,
-            std::ptr::null_mut(),
-            &mut len,
-        )
-    };
-    if asked == 0 {
-        return String::new();
-    }
-    let mut buffer = vec![0u16; len as usize];
-    // SAFETY: `buffer` holds the `len` UTF-16 units it says it can take.
-    let read = unsafe {
-        GetUserPreferredUILanguages(MUI_LANGUAGE_NAME, &mut count, buffer.as_mut_ptr(), &mut len)
-    };
-    if read == 0 {
-        return String::new();
-    }
-    String::from_utf16_lossy(&buffer)
+/// The user's display languages in order, NUL-separated (cached once per process).
+fn windows_languages() -> &'static str {
+    static LANGUAGES: OnceLock<String> = OnceLock::new();
+    LANGUAGES.get_or_init(|| {
+        let (mut count, mut len) = (0, 0);
+        // SAFETY: with a null buffer it only writes the length needed to `len`.
+        let asked = unsafe {
+            GetUserPreferredUILanguages(
+                MUI_LANGUAGE_NAME,
+                &mut count,
+                std::ptr::null_mut(),
+                &mut len,
+            )
+        };
+        if asked == 0 {
+            return String::new();
+        }
+        let mut buffer = vec![0u16; len as usize];
+        // SAFETY: `buffer` holds the `len` UTF-16 units it says it can take.
+        let read = unsafe {
+            GetUserPreferredUILanguages(
+                MUI_LANGUAGE_NAME,
+                &mut count,
+                buffer.as_mut_ptr(),
+                &mut len,
+            )
+        };
+        if read == 0 {
+            return String::new();
+        }
+        String::from_utf16_lossy(&buffer)
+    })
 }
 
 /// The first of `preferred` (language tags, NUL-separated) that is English or
@@ -292,6 +303,23 @@ fn decimal_in(lang: Option<usize>, number: String) -> String {
     }
 }
 
+fn blob_slice(blob: &'static str, (off, len): (u32, u16)) -> &'static str {
+    let start = off as usize;
+    &blob[start..start + len as usize]
+}
+
+fn string_key_index(id: &str) -> Option<usize> {
+    STRING_KEYS
+        .binary_search_by(|&span| blob_slice(STRING_KEYS_BLOB, span).cmp(id))
+        .ok()
+}
+
+fn plural_key_index(one: &str) -> Option<usize> {
+    PLURAL_KEYS
+        .binary_search_by(|&span| blob_slice(PLURAL_KEYS_BLOB, span).cmp(one))
+        .ok()
+}
+
 /// `id` in the chosen language, or as it is, as for an error that may be one
 /// of `tr_noop!`'s.
 pub fn text(id: &str) -> &str {
@@ -300,8 +328,10 @@ pub fn text(id: &str) -> &str {
 
 fn text_in(lang: Option<usize>, id: &str) -> &str {
     lang.and_then(|lang| {
-        let at = STRINGS.binary_search_by(|(k, _)| k.cmp(&id)).ok()?;
-        Some(STRINGS[at].1[lang]).filter(|s| !s.is_empty())
+        let at = string_key_index(id)?;
+        let table = &LANG_TABLES[lang];
+        let span = table.offs[at];
+        (span.1 > 0).then(|| blob_slice(table.blob, span))
     })
     .unwrap_or(id)
 }
@@ -313,10 +343,11 @@ pub fn plural(one: &'static str, other: &'static str, n: u64) -> &'static str {
 
 fn plural_in(lang: Option<usize>, one: &'static str, other: &'static str, n: u64) -> &'static str {
     lang.and_then(|lang| {
-        let at = PLURALS.binary_search_by(|(k, _)| k.cmp(&one)).ok()?;
-        PLURALS[at].1[lang]
-            .get(plural_form(CODES[lang], n))
-            .copied()
+        let at = plural_key_index(one)?;
+        let table = &PLURAL_TABLES[lang];
+        let (first, count) = table.index[at];
+        let form = plural_form(CODES[lang], n);
+        (form < count as usize).then(|| blob_slice(table.blob, table.forms[first as usize + form]))
     })
     .unwrap_or(if n == 1 { one } else { other })
 }
@@ -729,7 +760,7 @@ mod tests {
         for text in &rust {
             for ((_, id, _), rest) in calls(text, &["tr!(", "tr_noop!("]) {
                 let id = id.as_str();
-                let bundled = STRINGS.binary_search_by(|(k, _)| k.cmp(&id)).is_ok();
+                let bundled = string_key_index(id).is_some();
                 assert!(bundled, "{id:?} is not bundled");
                 // None where the template is filled later.
                 let given = arguments(rest);
@@ -737,7 +768,7 @@ mod tests {
             }
             for ((_, one, other), rest) in calls(text, &["trn!("]) {
                 let one = one.as_str();
-                let bundled = PLURALS.binary_search_by(|(k, _)| k.cmp(&one)).is_ok();
+                let bundled = plural_key_index(one).is_some();
                 assert!(bundled, "{one:?} is not bundled");
                 let other = other.unwrap_or_else(|| panic!("{one:?} has no plural"));
                 assert_eq!(arguments(rest), 1 + taken(&other), "{one:?}'s arguments");
@@ -880,19 +911,28 @@ mod tests {
 
     #[test]
     fn looks_up_each_language_and_falls_back_to_english() {
-        for &(id, ref strs) in &STRINGS {
+        for (at, &span) in STRING_KEYS.iter().enumerate() {
+            let id = blob_slice(STRING_KEYS_BLOB, span);
             assert_eq!(text_in(None, id), id);
-            for (lang, s) in strs.iter().enumerate() {
+            for (lang, table) in LANG_TABLES.iter().enumerate() {
+                let s = blob_slice(table.blob, table.offs[at]);
                 assert_eq!(text_in(Some(lang), id), if s.is_empty() { id } else { s });
             }
         }
-        for &(one, ref forms) in &PLURALS {
+        for (at, &span) in PLURAL_KEYS.iter().enumerate() {
+            let one = blob_slice(PLURAL_KEYS_BLOB, span);
             assert_eq!(plural_in(None, one, "other", 1), one);
             assert_eq!(plural_in(None, one, "other", 2), "other");
-            for (lang, forms) in forms.iter().enumerate() {
+            for (lang, table) in PLURAL_TABLES.iter().enumerate() {
                 let got = plural_in(Some(lang), one, "other", 5);
                 let form = plural_form(CODES[lang], 5);
-                assert_eq!(got, forms.get(form).copied().unwrap_or("other"));
+                let (first, count) = table.index[at];
+                let expected = if form < count as usize {
+                    blob_slice(table.blob, table.forms[first as usize + form])
+                } else {
+                    "other"
+                };
+                assert_eq!(got, expected);
             }
         }
         assert_eq!(

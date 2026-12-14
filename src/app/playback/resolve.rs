@@ -24,6 +24,13 @@ use crate::{
     streams::{self, ResolvedStream, premium},
 };
 
+/// Resuming past this skips caching the whole file so podcast resumes don't pull megabytes of already-heard audio.
+const CACHE_SKIP_START_SECS: f64 = 30.0;
+
+fn should_keep_stream(has_file: bool, start_at: f64) -> bool {
+    !has_file && start_at <= CACHE_SKIP_START_SECS
+}
+
 /// Canonical Automix cache key for a YouTube stream or kept copy with a known byte size.
 pub(in crate::app) fn automix_key(video_id: &str, stream: &ResolvedStream) -> Option<AutomixKey> {
     (api::is_video_id(video_id) && stream.itag > 0 && stream.size > 0).then(|| AutomixKey {
@@ -409,12 +416,13 @@ impl Resolver {
         if let Some(cookie) = cookie {
             match premium_player().await {
                 Ok(player) => {
+                    let any_format = self.premium.status() == PREMIUM_YES;
                     match premium::resolve(
                         video_id,
                         Some(&cookie),
                         &visitor,
                         &player,
-                        false,
+                        any_format,
                         None,
                         false,
                     )
@@ -736,8 +744,7 @@ impl App {
     ) -> StreamSpec {
         let file = stream.file.take();
         // Before the opening takes the mime, which the copy kept is filed with.
-        let keep = file
-            .is_none()
+        let keep = should_keep_stream(file.is_some(), start_at)
             .then(|| AudioCache::default().keep(video_id, &stream))
             .flatten();
         let opening = Opening {
@@ -991,5 +998,14 @@ mod tests {
             };
             require_send_static(fut);
         };
+    }
+
+    #[test]
+    fn skips_audio_cache_keep_on_late_resume() {
+        assert!(should_keep_stream(false, 0.0));
+        assert!(should_keep_stream(false, 30.0));
+        assert!(!should_keep_stream(false, 30.1));
+        assert!(!should_keep_stream(false, 1200.0));
+        assert!(!should_keep_stream(true, 0.0));
     }
 }

@@ -177,6 +177,7 @@ impl App {
         self.save_mini_position(at.x, at.y);
         let _ = mini.hide();
         self.ui().set_mini_open(false);
+        self.sync_tick_interval();
         slint::Timer::single_shot(Duration::ZERO, move || drop(mini));
     }
 
@@ -214,7 +215,7 @@ impl App {
         }
     }
 
-    /// Run every tick: setting a property to its value changes nothing.
+    /// Syncs all mini player properties on track, playback state, rating, art, or open changes.
     pub(in crate::app) fn sync_mini(&self) {
         let mini = self.mini.borrow();
         let Some(mini) = mini.as_ref() else {
@@ -231,14 +232,36 @@ impl App {
         mini.set_muted(ui.get_muted());
         mini.set_rating(self.playing_rating().index());
         mini.set_can_rate(ui.get_can_rate());
-        mini.set_loading(ui.get_np_loading());
+        mini.set_loading(if self.is_casting() {
+            ui.get_np_loading()
+        } else {
+            self.np_loading.get()
+        });
         mini.set_podcast(ui.get_np_podcast());
-        let duration = ui.get_np_duration();
+        let duration = self.state.borrow().playback.duration;
         mini.set_progress(if duration > 0.0 {
-            ui.get_np_position() / duration
+            (self.position() / duration) as f32
         } else {
             0.0
         });
+    }
+
+    /// Updates only the mini player's progress bar on playback ticks.
+    pub(in crate::app) fn sync_mini_progress(&self, position: f64, duration: f64) {
+        if let Some(mini) = self.mini.borrow().as_ref() {
+            mini.set_progress(if duration > 0.0 {
+                (position / duration) as f32
+            } else {
+                0.0
+            });
+        }
+    }
+
+    /// Updates only the mini player's loading spinner when buffering state flips.
+    pub(in crate::app) fn sync_mini_loading(&self, loading: bool) {
+        if let Some(mini) = self.mini.borrow().as_ref() {
+            mini.set_loading(loading);
+        }
     }
 
     // updates only MiniPlayer's volume fields to avoid copying every property mid-drag

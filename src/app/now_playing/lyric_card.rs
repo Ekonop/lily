@@ -15,14 +15,17 @@ use std::{
     time::{Duration, Instant},
 };
 
-use image::{ExtendedColorType, ImageEncoder, codecs::png::PngEncoder};
+use image::{
+    ExtendedColorType, ImageEncoder,
+    codecs::png::{CompressionType, FilterType, PngEncoder},
+};
 use slint::{
     Color, ComponentHandle, Image, Model, ModelRc, PhysicalSize, Rgba8Pixel, SharedPixelBuffer,
     SharedString, Timer, TimerMode, VecModel, platform::WindowEvent,
 };
 
 use super::super::{App, window};
-use super::lyric_video::{self, VideoError};
+use super::lyric_video::{self, VideoError, VideoFrame};
 use crate::{
     LyricCardWindow, LyricShare, LyricWord, Theme,
     api::Lyrics,
@@ -64,8 +67,11 @@ struct VideoExport {
     clip_start: f64,
     next_frame: u32,
     total_frames: u32,
-    pending: Option<Picture>,
-    sender: Option<SyncSender<Picture>>,
+    /// Sorted, merged word timing intervals `(start, end)` so static gaps skip snapshots.
+    word_spans: Vec<(f32, f32)>,
+    last_t: f32,
+    pending: Option<VideoFrame>,
+    sender: Option<SyncSender<VideoFrame>>,
     cancel: Arc<AtomicBool>,
 }
 
@@ -497,6 +503,7 @@ impl App {
         card.set_layer(2);
 
         let total_frames = lyric_video::frame_count(clip.start, clip.end);
+        let word_spans = collect_word_spans(&share.get_picked_words());
         let export = lyric_video::start(path, still, total_frames);
         let cancel = Arc::clone(&export.cancel);
         let done = export.done;
@@ -508,6 +515,8 @@ impl App {
             clip_start: clip.start,
             next_frame: 0,
             total_frames,
+            word_spans,
+            last_t: clip.start as f32,
             pending: None,
             sender: Some(export.frames),
             cancel: Arc::clone(&cancel),
@@ -555,8 +564,8 @@ impl App {
         });
     }
 
-    /// Renders one `Lines` frame per tick on the UI thread, as snapshots must,
-    /// ticking slower while the encoder is behind.
+    /// Renders up to one changed `Lines` frame per tick on the UI thread (skipping
+    /// snapshots across static gaps), ticking slower while the encoder is behind.
     fn step_lyric_video(&self) {
         let timer = &self.lyric_share.export_timer;
         let mut guard = self.lyric_share.export.borrow_mut();
@@ -569,33 +578,65 @@ impl App {
             *guard = None;
             return;
         }
-        // A frame held back while the encoder channel was full goes first.
-        let frame = match export.pending.take() {
-            Some(frame) => frame,
-            None if export.next_frame >= export.total_frames => {
+        // A frame held back while the encoder channel was full goes first;
+        // once sent, fall through to produce the next frame in the same tick.
+        if let Some(pending) = export.pending.take() {
+            let Some(sender) = export.sender.as_ref() else {
+                export.card = None;
+                timer.stop();
+                return;
+            };
+            match sender.try_send(pending) {
+                Ok(()) => {}
+                Err(TrySendError::Full(frame)) => {
+                    export.pending = Some(frame);
+                    if timer.interval() != EXPORT_WAIT {
+                        timer.set_interval(EXPORT_WAIT);
+                    }
+                    return;
+                }
+                Err(TrySendError::Disconnected(_)) => {
+                    export.sender = None;
+                    export.card = None;
+                    timer.stop();
+                    return;
+                }
+            }
+        }
+        loop {
+            if export.next_frame >= export.total_frames {
                 // Closing the sender tells the encoder thread to finalise and rename.
                 export.sender = None;
                 export.card = None;
                 timer.stop();
                 return;
             }
-            None => {
+            let t = (export.clip_start + f64::from(export.next_frame) / f64::from(lyric_video::FPS))
+                as f32;
+            let is_repeat =
+                export.next_frame > 0 && !frame_changes(&export.word_spans, export.last_t, t);
+            let frame = if is_repeat {
+                export.last_t = t;
+                export.next_frame += 1;
+                if export.next_frame >= export.total_frames {
+                    export.card = None;
+                }
+                VideoFrame::Repeat
+            } else {
                 let Some(card) = export.card.as_ref() else {
                     export.sender = None;
                     timer.stop();
                     return;
                 };
-                let t =
-                    export.clip_start + f64::from(export.next_frame) / f64::from(lyric_video::FPS);
-                card.set_time(t as f32);
-                let snapshot = card.window().take_snapshot();
-                match snapshot {
+                card.set_time(t);
+                match card.window().take_snapshot() {
                     Ok(frame) => {
+                        export.last_t = t;
                         export.next_frame += 1;
                         if export.next_frame >= export.total_frames {
                             export.card = None;
                         }
-                        frame
+                        VideoFrame::Lines(frame)
                     }
                     Err(e) => {
                         log::warn!(
@@ -608,27 +649,35 @@ impl App {
                         return;
                     }
                 }
-            }
-        };
-        let Some(sender) = export.sender.as_ref() else {
-            export.card = None;
-            timer.stop();
-            return;
-        };
-        let step = match sender.try_send(frame) {
-            Ok(()) => EXPORT_STEP,
-            Err(TrySendError::Full(frame)) => {
-                export.pending = Some(frame);
-                EXPORT_WAIT
-            }
-            Err(TrySendError::Disconnected(_)) => {
-                export.sender = None;
+            };
+            let Some(sender) = export.sender.as_ref() else {
                 export.card = None;
-                return timer.stop();
+                timer.stop();
+                return;
+            };
+            match sender.try_send(frame) {
+                Ok(()) => {
+                    if timer.interval() != EXPORT_STEP {
+                        timer.set_interval(EXPORT_STEP);
+                    }
+                    if !is_repeat {
+                        return;
+                    }
+                }
+                Err(TrySendError::Full(frame)) => {
+                    export.pending = Some(frame);
+                    if timer.interval() != EXPORT_WAIT {
+                        timer.set_interval(EXPORT_WAIT);
+                    }
+                    return;
+                }
+                Err(TrySendError::Disconnected(_)) => {
+                    export.sender = None;
+                    export.card = None;
+                    timer.stop();
+                    return;
+                }
             }
-        };
-        if timer.interval() != step {
-            timer.set_interval(step);
         }
     }
 
@@ -720,7 +769,8 @@ impl App {
         let share = ui.global::<LyricShare>();
         let generation = self.lyric_share.look_generation.get().wrapping_add(1);
         self.lyric_share.look_generation.set(generation);
-        let rgba = artwork.to_rgba8();
+        // Artwork is stored premultiplied, so this shares the buffer, as the cache's own looks do.
+        let rgba = artwork.to_rgba8_premultiplied();
 
         if let Some(accent) = cached_accent
             && cached_backdrop.size().width > 0
@@ -789,6 +839,40 @@ fn shape_size(shape: i32) -> PhysicalSize {
     if shape == 1 { STORY_SIZE } else { CARD_SIZE }
 }
 
+/// Flattens, sorts, and merges word timing spans `(start, end)` from the picked lines.
+fn collect_word_spans(words: &ModelRc<ModelRc<LyricWord>>) -> Vec<(f32, f32)> {
+    let mut spans = Vec::new();
+    for line in words.iter() {
+        for word in line.iter() {
+            spans.push((word.start, word.end.max(word.start)));
+        }
+    }
+    merge_word_spans(spans)
+}
+
+fn merge_word_spans(mut spans: Vec<(f32, f32)>) -> Vec<(f32, f32)> {
+    spans.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
+    let mut merged: Vec<(f32, f32)> = Vec::with_capacity(spans.len());
+    for (start, end) in spans {
+        if let Some(last) = merged.last_mut()
+            && start <= last.1
+        {
+            if end > last.1 {
+                last.1 = end;
+            }
+        } else {
+            merged.push((start, end));
+        }
+    }
+    merged
+}
+
+/// True when any merged word interval overlaps `(prev_t, t]` (or crosses a zero-length word at `t`).
+fn frame_changes(spans: &[(f32, f32)], prev_t: f32, t: f32) -> bool {
+    let idx = spans.partition_point(|&(_, end)| end <= prev_t);
+    spans.get(idx).is_some_and(|&(start, _)| start <= t)
+}
+
 fn picked_count(lyrics: &Lyrics, run: RangeInclusive<usize>) -> usize {
     lyrics
         .pickable()
@@ -824,11 +908,22 @@ fn png(picture: &Picture, out: impl Write) -> io::Result<()> {
         .map_err(io::Error::other)
 }
 
+fn png_fast(picture: &Picture, out: impl Write) -> io::Result<()> {
+    PngEncoder::new_with_quality(out, CompressionType::Fast, FilterType::Sub)
+        .write_image(
+            picture.as_bytes(),
+            picture.width(),
+            picture.height(),
+            ExtendedColorType::Rgba8,
+        )
+        .map_err(io::Error::other)
+}
+
 /// As a bitmap, which every app takes, and as the PNG browsers and chat
 /// apps prefer.
 fn copy(picture: &Picture) -> Result<(), String> {
     let mut encoded = Vec::new();
-    png(picture, &mut encoded).map_err(|e| e.to_string())?;
+    png_fast(picture, &mut encoded).map_err(|e| e.to_string())?;
     let bitmap = dib(picture);
     let _open = clipboard_win::Clipboard::new_attempts(10).map_err(|e| e.to_string())?;
     clipboard_win::raw::set(clipboard_win::formats::CF_DIB, &bitmap).map_err(|e| e.to_string())?;
@@ -855,9 +950,21 @@ fn dib(picture: &Picture) -> Vec<u8> {
     for field in [0, width * height * 4, 0, 0, 0, 0] {
         dib.extend_from_slice(&field.to_le_bytes());
     }
-    for row in pixels.chunks_exact(width as usize).rev() {
-        for pixel in row {
-            dib.extend_from_slice(&[pixel.b, pixel.g, pixel.r, pixel.a]);
+    let body_offset = dib.len();
+    dib.resize(body_offset + pixels.len() * 4, 0);
+    let row_bytes = width as usize * 4;
+    if row_bytes > 0 {
+        for (src_row, dst_row) in pixels
+            .chunks_exact(width as usize)
+            .rev()
+            .zip(dib[body_offset..].chunks_exact_mut(row_bytes))
+        {
+            for (pixel, out) in src_row.iter().zip(dst_row.as_chunks_mut::<4>().0) {
+                out[0] = pixel.b;
+                out[1] = pixel.g;
+                out[2] = pixel.r;
+                out[3] = pixel.a;
+            }
         }
     }
     dib
@@ -934,6 +1041,21 @@ mod tests {
         assert_eq!(dib[..4], 40u32.to_le_bytes());
         assert_eq!(dib[8..12], 2u32.to_le_bytes(), "positive height, bottom up");
         assert_eq!(dib[40..], [6, 5, 4, 255, 3, 2, 1, 255]);
+    }
+
+    #[test]
+    fn static_frame_skip_detects_active_word_and_zero_length_transitions() {
+        let spans = merge_word_spans(vec![(2.0, 2.5), (2.5, 3.0), (5.0, 5.0), (1.0, 1.4)]);
+        assert_eq!(spans, vec![(1.0, 1.4), (2.0, 3.0), (5.0, 5.0)]);
+        assert!(!frame_changes(&spans, 0.0, 0.5));
+        assert!(frame_changes(&spans, 0.97, 1.0));
+        assert!(frame_changes(&spans, 1.38, 1.42));
+        assert!(!frame_changes(&spans, 1.42, 1.46));
+        assert!(!frame_changes(&spans, 1.5, 1.97));
+        assert!(frame_changes(&spans, 1.97, 2.01));
+        assert!(frame_changes(&spans, 4.97, 5.0));
+        assert!(!frame_changes(&spans, 5.0, 5.03));
+        assert!(!frame_changes(&[], 0.0, 1.0));
     }
 
     /// `cargo test --locked draws_a_card -- --ignored --test-threads=1`

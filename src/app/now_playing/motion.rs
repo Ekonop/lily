@@ -12,7 +12,7 @@ use std::{
 use slint::{ComponentHandle, Image, Rgba8Pixel, SharedPixelBuffer};
 
 use super::super::App;
-use crate::{Api as ApiGlobal, motion::video, settings};
+use crate::{Api as ApiGlobal, LyricShare, ReplayStory, motion::video, settings};
 
 /// While waiting on the decoder for a frame.
 const FRAME_TICK: Duration = Duration::from_millis(8);
@@ -271,17 +271,25 @@ impl App {
             clip.drop_decoder();
             return None;
         }
-        // Uncloaking sends no event, so check back now and then instead of decoding unseen.
+        // Uncloaking or uncovering sends no event, so poll slowly instead of decoding unseen.
         if clip.shown {
-            let cloaked = match clip.cloaked {
-                Some((at, cloaked)) if now.duration_since(at) < CLOAKED_POLL => cloaked,
+            let covered = ui.get_settings_open()
+                || ui.global::<LyricShare>().get_open()
+                || ui.global::<ReplayStory>().get_open();
+            if covered {
+                clip.drop_decoder();
+                return playing.then_some(CLOAKED_POLL);
+            }
+            let hidden = match clip.cloaked {
+                Some((at, hidden)) if now.duration_since(at) < CLOAKED_POLL => hidden,
                 _ => {
-                    let cloaked = super::super::window::is_cloaked(&ui);
-                    clip.cloaked = Some((now, cloaked));
-                    cloaked
+                    let hidden = super::super::window::is_cloaked(&ui)
+                        || (!self.in_front() && crate::app::window::is_occluded(&ui));
+                    clip.cloaked = Some((now, hidden));
+                    hidden
                 }
             };
-            if cloaked {
+            if hidden {
                 clip.drop_decoder();
                 return playing.then_some(CLOAKED_POLL);
             }
@@ -337,7 +345,7 @@ impl App {
             }
             clip.shown = true;
             let pixels = frame.pixels;
-            ui.set_np_motion(Image::from_rgba8(pixels.clone()));
+            ui.set_np_motion(Image::from_rgba8_premultiplied(pixels.clone()));
             let prev = clip.held[0].replace(pixels);
             if let Some(done) = std::mem::replace(&mut clip.held[1], prev) {
                 stream.recycle(done);

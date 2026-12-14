@@ -39,22 +39,27 @@ fn cap_history(stack: &mut Vec<HistoryEntry>) {
 /// Song IDs heard this run, evicting the oldest past `PLAYED_LIMIT`.
 #[derive(Default)]
 pub(super) struct Played {
-    ids: VecDeque<String>,
+    ids: VecDeque<Arc<str>>,
+    set: HashSet<Arc<str>>,
 }
 
 impl Played {
     pub(super) fn record(&mut self, id: &str) {
-        if self.contains(id) {
+        if self.set.contains(id) {
             return;
         }
-        if self.ids.len() >= PLAYED_LIMIT {
-            self.ids.pop_front();
+        if self.ids.len() >= PLAYED_LIMIT
+            && let Some(evicted) = self.ids.pop_front()
+        {
+            self.set.remove(evicted.as_ref());
         }
-        self.ids.push_back(id.to_owned());
+        let owned: Arc<str> = Arc::from(id);
+        self.set.insert(Arc::clone(&owned));
+        self.ids.push_back(owned);
     }
 
     pub(super) fn contains(&self, id: &str) -> bool {
-        self.ids.iter().any(|s| s == id)
+        self.set.contains(id)
     }
 }
 

@@ -494,6 +494,9 @@ fn letter_for(text: &str) -> char {
     let Some(first) = text.trim_start().chars().next() else {
         return '#';
     };
+    if first.is_ascii_alphabetic() {
+        return first.to_ascii_uppercase();
+    }
     if !first.is_alphabetic() {
         return '#';
     }
@@ -513,18 +516,27 @@ fn letter_for(text: &str) -> char {
 
 /// Sorts dated episodes ascending while keeping undated episodes in their original slots.
 fn sort_episodes_oldest_first(tracks: &mut [Track]) {
-    let mut dated: Vec<(usize, i64, Track)> = Vec::new();
-    for (i, track) in tracks.iter().enumerate() {
-        if let Some(published) = track.episode.as_deref().and_then(|e| e.published) {
-            dated.push((i, published, track.clone()));
-        }
-    }
+    let mut dated: Vec<(usize, i64)> = tracks
+        .iter()
+        .enumerate()
+        .filter_map(|(i, track)| {
+            track
+                .episode
+                .as_deref()
+                .and_then(|e| e.published)
+                .map(|published| (i, published))
+        })
+        .collect();
     if dated.len() < 2 {
         return;
     }
-    let slots: Vec<usize> = dated.iter().map(|(i, ..)| *i).collect();
-    dated.sort_by_key(|&(orig, published, _)| (published, orig));
-    for (slot, (_, _, track)) in slots.into_iter().zip(dated) {
+    let slots: Vec<usize> = dated.iter().map(|&(i, _)| i).collect();
+    dated.sort_by_key(|&(orig, published)| (published, orig));
+    let moved: Vec<Track> = dated
+        .into_iter()
+        .map(|(orig, _)| std::mem::take(&mut tracks[orig]))
+        .collect();
+    for (slot, track) in slots.into_iter().zip(moved) {
         tracks[slot] = track;
     }
 }
@@ -744,7 +756,9 @@ fn section_display_order(
 }
 
 /// Builds signed-in Library's top `NavChips` items and the row index each jump chip targets.
-fn build_nav_chips(rows: impl Iterator<Item = (usize, RowItem)>) -> (Vec<CardItem>, Vec<usize>) {
+fn build_nav_chips<R: std::borrow::Borrow<RowItem>>(
+    rows: impl Iterator<Item = (usize, R)>,
+) -> (Vec<CardItem>, Vec<usize>) {
     let mut chips = Vec::new();
     let mut scroll_rows = Vec::new();
     chips.push(CardItem {
@@ -756,10 +770,11 @@ fn build_nav_chips(rows: impl Iterator<Item = (usize, RowItem)>) -> (Vec<CardIte
     });
     scroll_rows.push(0);
     for (row_index, row) in rows {
+        let row = row.borrow();
         if row.kind == RowKind::Title && !row.title.is_empty() {
             chips.push(CardItem {
                 kind: s("jump"),
-                title: row.title,
+                title: row.title.clone(),
                 ..Default::default()
             });
             scroll_rows.push(row_index);
@@ -883,14 +898,14 @@ fn compute_letter_index(route: &Route, page: &Page, state: &State) -> Vec<char> 
                 LibrarySort::Title => tracks.iter().map(|t| letter_for(&t.title)).collect(),
                 LibrarySort::Artist => tracks
                     .iter()
-                    .map(|t| letter_for(&t.artist_names()))
+                    .map(|t| letter_for(t.artists.first().map_or("", |a| a.name.as_str())))
                     .collect(),
                 _ => Vec::new(),
             }
         }
         (Route::LocalFiles, Section::Tracks { tracks, .. }) => tracks
             .iter()
-            .map(|t| letter_for(&t.artist_names()))
+            .map(|t| letter_for(t.artists.first().map_or("", |a| a.name.as_str())))
             .collect(),
         _ => Vec::new(),
     };
@@ -1064,14 +1079,26 @@ fn transform_page(state: &State, mut page: Rc<Page>) -> Transformed {
 
     // Recent plays mix in at display time so cached Home stays YouTube's copy.
     if *route == Route::Home && state.signed_in {
-        let recent = state.history.heard().filter(|t| {
-            !t.is_local() && !(hides_podcasts && t.is_episode()) && !(hides_explicit && t.explicit)
+        let mut recent = state
+            .history
+            .heard()
+            .filter(|t| {
+                !t.is_local()
+                    && !(hides_podcasts && t.is_episode())
+                    && !(hides_explicit && t.explicit)
+            })
+            .peekable();
+        let hidden = state.settings.hidden_from_listen_again.ids();
+        let has_empty_listen_again = page.sections.iter().any(|s| {
+            matches!(
+                s,
+                Section::Cards { title, cards, .. }
+                    if title == api::LISTEN_AGAIN && cards.is_empty()
+            )
         });
-        api::add_recent(
-            &mut Rc::make_mut(&mut page).sections,
-            recent,
-            state.settings.hidden_from_listen_again.ids(),
-        );
+        if recent.peek().is_some() || !hidden.is_empty() || has_empty_listen_again {
+            api::add_recent(&mut Rc::make_mut(&mut page).sections, recent, hidden);
+        }
     }
 
     if hides_podcasts
@@ -1079,6 +1106,12 @@ fn transform_page(state: &State, mut page: Rc<Page>) -> Transformed {
             route,
             Route::Home | Route::HomeMood(_) | Route::Library | Route::Search(..)
         )
+        && page.sections.iter().any(|s| match s {
+            Section::Cards { cards, .. } => cards.is_empty() || cards.iter().any(Card::is_podcast),
+            Section::Tracks { tracks, .. } => {
+                tracks.is_empty() || tracks.iter().any(Track::is_episode)
+            }
+        })
     {
         let page_mut = Rc::make_mut(&mut page);
         for section in &mut page_mut.sections {
@@ -1091,10 +1124,19 @@ fn transform_page(state: &State, mut page: Rc<Page>) -> Transformed {
     }
 
     if hides_explicit_on(route, &page, &state.settings) {
-        hide_explicit(
-            &mut Rc::make_mut(&mut page).sections,
-            *route == Route::Explore,
-        );
+        let keep_emptied = *route == Route::Explore;
+        let needs_hide = page.sections.iter().any(|s| {
+            (!keep_emptied && s.is_empty())
+                || match s {
+                    Section::Tracks { tracks, .. } => tracks.iter().any(|t| t.explicit),
+                    Section::Cards { cards, .. } => cards
+                        .iter()
+                        .any(|c| c.track.as_deref().is_some_and(|t| t.explicit)),
+                }
+        });
+        if needs_hide {
+            hide_explicit(&mut Rc::make_mut(&mut page).sections, keep_emptied);
+        }
     }
 
     let mut can_sort_oldest = false;
@@ -1104,13 +1146,19 @@ fn transform_page(state: &State, mut page: Rc<Page>) -> Transformed {
         let oldest_first = state.settings.oldest_first_shows.contains(id);
         let do_sort = oldest_first && page.more.is_none() && can_sort_oldest;
         let do_hide = state.settings.hides_listened;
-        if do_sort || do_hide {
+        let has_listened = do_hide
+            && matches!(
+                page.sections.first(),
+                Some(Section::Tracks { tracks, .. })
+                    if tracks.iter().any(|t| state.episodes.is_listened(&t.id))
+            );
+        if do_sort || has_listened {
             let page_mut = Rc::make_mut(&mut page);
             if let Some(Section::Tracks { tracks, .. }) = page_mut.sections.first_mut() {
                 if do_sort {
                     sort_episodes_oldest_first(tracks);
                 }
-                if do_hide {
+                if has_listened {
                     let had = !tracks.is_empty();
                     tracks.retain(|t| !state.episodes.is_listened(&t.id));
                     podcast_all_listened = had && tracks.is_empty() && page_mut.more.is_none();
@@ -1124,6 +1172,10 @@ fn transform_page(state: &State, mut page: Rc<Page>) -> Transformed {
 
     if page.more.is_none()
         && let Some(order) = list_order(route, &state.settings)
+        && matches!(
+            page.sections.first(),
+            Some(Section::Tracks { tracks, .. }) if tracks.len() > 1
+        )
         && let Some(Section::Tracks { tracks, .. }) = Rc::make_mut(&mut page).sections.first_mut()
     {
         sort_list(tracks, order);
@@ -1131,11 +1183,8 @@ fn transform_page(state: &State, mut page: Rc<Page>) -> Transformed {
 
     let mut podcasts_new_episodes = None;
     if *route == Route::LibraryPodcasts {
-        let page_mut = Rc::make_mut(&mut page);
         let continue_title = tr!("Continue listening");
-        page_mut
-            .sections
-            .retain(|s| !matches!(s, Section::Tracks { title, .. } if title == continue_title));
+        let new_ep_title = tr!("New episodes");
         let mut continue_ids = HashSet::new();
         let continue_tracks: Vec<Track> = state
             .history
@@ -1150,42 +1199,64 @@ fn transform_page(state: &State, mut page: Rc<Page>) -> Transformed {
             .take(10)
             .cloned()
             .collect();
-        let new_ep_title = tr!("New episodes");
-        let is_whole = page_mut.more.is_none();
-        for section in &mut page_mut.sections {
-            match section {
-                Section::Tracks { title, tracks, .. } if title == new_ep_title => {
-                    tracks.retain(|t| {
-                        !continue_ids.contains(&t.id) && !state.episodes.is_listened(&t.id)
-                    });
-                    tracks.truncate(10);
+        let is_whole = page.more.is_none();
+        let podcast_sort = state.settings.library_sort(LibraryList::Podcasts);
+        let needs_mut = !continue_tracks.is_empty()
+            || page.sections.iter().any(|s| match s {
+                Section::Tracks { title, tracks, .. } => {
+                    tracks.is_empty()
+                        || title == continue_title
+                        || (title == new_ep_title
+                            && (tracks.len() > 10
+                                || tracks.iter().any(|t| {
+                                    continue_ids.contains(&t.id)
+                                        || state.episodes.is_listened(&t.id)
+                                })))
                 }
                 Section::Cards { cards, .. } => {
-                    cards.retain(|c| !matches!(c.id.as_str(), "RDPN" | "SE"));
-                    if is_whole {
-                        sort_cards(
-                            cards,
-                            LibraryList::Podcasts,
-                            state.settings.library_sort(LibraryList::Podcasts),
-                        );
-                    }
+                    cards.is_empty()
+                        || cards.iter().any(|c| matches!(c.id.as_str(), "RDPN" | "SE"))
+                        || (is_whole
+                            && cards.len() > 1
+                            && matches!(podcast_sort, LibrarySort::Title | LibrarySort::Year))
                 }
-                _ => {}
+            });
+        if needs_mut {
+            let page_mut = Rc::make_mut(&mut page);
+            page_mut
+                .sections
+                .retain(|s| !matches!(s, Section::Tracks { title, .. } if title == continue_title));
+            for section in &mut page_mut.sections {
+                match section {
+                    Section::Tracks { title, tracks, .. } if title == new_ep_title => {
+                        tracks.retain(|t| {
+                            !continue_ids.contains(&t.id) && !state.episodes.is_listened(&t.id)
+                        });
+                        tracks.truncate(10);
+                    }
+                    Section::Cards { cards, .. } => {
+                        cards.retain(|c| !matches!(c.id.as_str(), "RDPN" | "SE"));
+                        if is_whole {
+                            sort_cards(cards, LibraryList::Podcasts, podcast_sort);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            page_mut.sections.retain(|s| !s.is_empty());
+            if !continue_tracks.is_empty() {
+                page_mut.sections.insert(
+                    0,
+                    Section::Tracks {
+                        title: continue_title.to_owned(),
+                        tracks: continue_tracks,
+                        mode: QueueMode::Section,
+                        numbered: false,
+                    },
+                );
             }
         }
-        page_mut.sections.retain(|s| !s.is_empty());
-        if !continue_tracks.is_empty() {
-            page_mut.sections.insert(
-                0,
-                Section::Tracks {
-                    title: continue_title.to_owned(),
-                    tracks: continue_tracks,
-                    mode: QueueMode::Section,
-                    numbered: false,
-                },
-            );
-        }
-        podcasts_new_episodes = page_mut
+        podcasts_new_episodes = page
             .sections
             .iter()
             .position(|s| matches!(s, Section::Tracks { title, .. } if title == new_ep_title));
@@ -1208,52 +1279,86 @@ fn transform_page(state: &State, mut page: Rc<Page>) -> Transformed {
             .filter(|c| c.kind == CardKind::Playlist)
             .map(|c| c.id.as_str())
             .collect();
-        let mut sort_albums_by_artist = false;
-        let Page { sections, more, .. } = Rc::make_mut(&mut page);
-        let more_ref = more.as_ref();
-        for section in sections.iter_mut() {
+        let playlists_title = tr!("Playlists");
+        let more_ref = page.more.as_ref();
+        let needs_mut = page.sections.iter().any(|section| {
+            let removable_empty = section.is_empty()
+                && !(*route == Route::Library
+                    && matches!(section, Section::Cards { title, .. } if title == playlists_title));
+            if removable_empty {
+                return true;
+            }
             let Some(list) = section_library_list(route, section) else {
-                continue;
+                return false;
             };
             let sort = state.settings.library_sort(list);
             let complete = more_complete(more_ref, list.card_kind());
             match section {
                 Section::Cards { cards, .. } => {
-                    if list == LibraryList::Playlists {
-                        cards.retain(|c| {
-                            !filed.contains(c.id.as_str())
-                                && !(*route == Route::Library && c.id == "LM")
+                    let drops_card = list == LibraryList::Playlists
+                        && cards.iter().any(|c| {
+                            filed.contains(c.id.as_str())
+                                || (*route == Route::Library && c.id == "LM")
                         });
-                    }
-                    if complete {
-                        if list == LibraryList::Albums && sort == LibrarySort::Artist {
-                            sort_albums_by_artist = true;
-                        } else {
-                            sort_cards(cards, list, sort);
+                    let sorts = complete
+                        && ((cards.len() > 1
+                            && matches!(sort, LibrarySort::Title | LibrarySort::Year))
+                            || (list == LibraryList::Albums && sort == LibrarySort::Artist));
+                    drops_card || sorts
+                }
+                Section::Tracks { tracks, .. } => {
+                    complete
+                        && tracks.len() > 1
+                        && !matches!(sort, LibrarySort::Added | LibrarySort::Year)
+                }
+            }
+        });
+        if needs_mut {
+            let mut sort_albums_by_artist = false;
+            let Page { sections, more, .. } = Rc::make_mut(&mut page);
+            let more_ref = more.as_ref();
+            for section in sections.iter_mut() {
+                let Some(list) = section_library_list(route, section) else {
+                    continue;
+                };
+                let sort = state.settings.library_sort(list);
+                let complete = more_complete(more_ref, list.card_kind());
+                match section {
+                    Section::Cards { cards, .. } => {
+                        if list == LibraryList::Playlists {
+                            cards.retain(|c| {
+                                !filed.contains(c.id.as_str())
+                                    && !(*route == Route::Library && c.id == "LM")
+                            });
+                        }
+                        if complete {
+                            if list == LibraryList::Albums && sort == LibrarySort::Artist {
+                                sort_albums_by_artist = true;
+                            } else {
+                                sort_cards(cards, list, sort);
+                            }
                         }
                     }
+                    Section::Tracks { tracks, .. } if complete => {
+                        sort_tracks(tracks, sort);
+                    }
+                    _ => {}
                 }
-                Section::Tracks { tracks, .. } if complete => {
-                    sort_tracks(tracks, sort);
-                }
-                _ => {}
             }
+            if sort_albums_by_artist {
+                api::sort_by_artist(sections);
+            }
+            // Keep Playlists title row on signed-in Library so its action bar stays reachable.
+            sections.retain(|s| {
+                !s.is_empty()
+                    || (*route == Route::Library
+                        && matches!(s, Section::Cards { title, .. } if title == playlists_title))
+            });
         }
-        if sort_albums_by_artist {
-            api::sort_by_artist(sections);
-        }
-        // Keep Playlists title row on signed-in Library so its action bar stays reachable.
-        let playlists_title = tr!("Playlists");
-        sections.retain(|s| {
-            !s.is_empty()
-                || (*route == Route::Library
-                    && matches!(s, Section::Cards { title, .. } if title == playlists_title))
-        });
     }
 
     let mut explore_empty_note = None;
     if *route == Route::Explore {
-        let page_mut = Rc::make_mut(&mut page);
         let filter_artists =
             state.signed_in && state.settings.new_releases == NewReleases::YourArtists;
         let albums_title = tr!("New albums & singles");
@@ -1264,60 +1369,78 @@ fn transform_page(state: &State, mut page: Rc<Page>) -> Transformed {
             } else {
                 tr!("No new releases from your artists yet.")
             });
-            let has_lib = state
-                .library_artists_rev
-                .is_none_or(|(acc, _)| acc == state.account);
-            let has_liked = state
-                .liked_artists_rev
-                .is_none_or(|(acc, _)| acc == state.account);
-            let known_name = |name: &str| {
-                (has_lib && matches_artist_credit(name, &state.library_artists_names))
-                    || (has_liked && matches_artist_credit(name, &state.liked_artist_names))
-            };
-            let known_id = |id: &str| {
-                (has_lib && state.library_artists_ids.contains(id))
-                    || (has_liked && state.liked_artist_ids.contains(id))
-            };
-            let radar_cards = explore_radar_cards(state.account);
-            for section in &mut page_mut.sections {
-                match section {
-                    Section::Cards { title, cards, .. } if title == albums_title => {
-                        let mut seen = HashSet::new();
-                        let mut merged = Vec::new();
-                        for card in &radar_cards {
-                            if seen.insert(card.id.clone()) {
-                                merged.push(card.clone());
+            let has_release_section = page.sections.iter().any(|s| match s {
+                Section::Cards { title, .. } => title == albums_title,
+                Section::Tracks { title, .. } => title == videos_title,
+            });
+            if has_release_section {
+                let page_mut = Rc::make_mut(&mut page);
+                let has_lib = state
+                    .library_artists_rev
+                    .is_none_or(|(acc, _)| acc == state.account);
+                let has_liked = state
+                    .liked_artists_rev
+                    .is_none_or(|(acc, _)| acc == state.account);
+                let known_name = |name: &str| {
+                    (has_lib && matches_artist_credit(name, &state.library_artists_names))
+                        || (has_liked && matches_artist_credit(name, &state.liked_artist_names))
+                };
+                let known_id = |id: &str| {
+                    (has_lib && state.library_artists_ids.contains(id))
+                        || (has_liked && state.liked_artist_ids.contains(id))
+                };
+                let radar_cards = explore_radar_cards(state.account);
+                for section in &mut page_mut.sections {
+                    match section {
+                        Section::Cards { title, cards, .. } if title == albums_title => {
+                            let mut seen = HashSet::new();
+                            let mut merged = Vec::new();
+                            for card in &radar_cards {
+                                if seen.insert(card.id.clone()) {
+                                    merged.push(card.clone());
+                                }
                             }
-                        }
-                        for card in cards.drain(..) {
-                            if known_name(api::album_artist(&card.subtitle))
-                                && seen.insert(card.id.clone())
-                            {
-                                merged.push(card);
+                            for card in cards.drain(..) {
+                                if known_name(api::album_artist(&card.subtitle))
+                                    && seen.insert(card.id.clone())
+                                {
+                                    merged.push(card);
+                                }
                             }
+                            *cards = merged;
                         }
-                        *cards = merged;
+                        Section::Tracks { title, tracks, .. } if title == videos_title => {
+                            tracks.retain(|t| {
+                                t.artists.iter().any(|a| {
+                                    a.id.as_deref().is_some_and(known_id) || known_name(&a.name)
+                                })
+                            });
+                            tracks.truncate(EXPLORE_VIDEOS);
+                        }
+                        _ => {}
                     }
-                    Section::Tracks { title, tracks, .. } if title == videos_title => {
-                        tracks.retain(|t| {
-                            t.artists.iter().any(|a| {
-                                a.id.as_deref().is_some_and(known_id) || known_name(&a.name)
-                            })
-                        });
-                        tracks.truncate(EXPLORE_VIDEOS);
-                    }
-                    _ => {}
                 }
             }
         } else {
-            for section in &mut page_mut.sections {
-                if let Section::Tracks { title, tracks, .. } = section
-                    && title == videos_title
-                {
-                    tracks.truncate(EXPLORE_VIDEOS);
+            let needs_mut = page.sections.iter().any(|s| {
+                s.is_empty()
+                    || matches!(
+                        s,
+                        Section::Tracks { title, tracks, .. }
+                            if title == videos_title && tracks.len() > EXPLORE_VIDEOS
+                    )
+            });
+            if needs_mut {
+                let page_mut = Rc::make_mut(&mut page);
+                for section in &mut page_mut.sections {
+                    if let Section::Tracks { title, tracks, .. } = section
+                        && title == videos_title
+                    {
+                        tracks.truncate(EXPLORE_VIDEOS);
+                    }
                 }
+                page_mut.sections.retain(|s| !s.is_empty());
             }
-            page_mut.sections.retain(|s| !s.is_empty());
         }
     }
 
@@ -1971,8 +2094,7 @@ impl App {
             }
 
             let scroll_rows = if has_nav_chips {
-                let (chips, scroll_rows) =
-                    build_nav_chips(built.rows.iter().cloned().enumerate().skip(1));
+                let (chips, scroll_rows) = build_nav_chips(built.rows.iter().enumerate().skip(1));
                 built.rows[0].cards = ModelRc::new(VecModel::from(chips));
                 scroll_rows
             } else {
@@ -3214,7 +3336,9 @@ impl App {
                         state.page_stamp_seq = next_version;
                     }
                     drop(state);
-                    app.keep_on_disk(&route);
+                    if updated && page.more.is_none() {
+                        app.keep_on_disk(&route);
+                    }
                 }
                 if current {
                     app.extend_page(page, route, generation, whole);
@@ -3256,20 +3380,36 @@ impl App {
         generation: u64,
         whole: bool,
     ) {
-        // Once a Library, Podcast or own-playlist page finishes loading, redrawing in place
-        // applies whole-list sorting, oldest-first ordering, `can_dedup` and the letter HUD.
-        let redraw_when_whole = raw_page.more.is_none()
-            && matches!(
-                route,
+        // Once a Library page or a locally-sorted Podcast/Playlist finishes loading,
+        // redrawing in place applies whole-list sorting, oldest-first ordering and the letter HUD.
+        // Unsorted playlists append the final batch in place and update header/edit flags without
+        // rebuilding rows or wiping decoded thumbnails.
+        let redraw_when_whole = raw_page.more.is_none() && {
+            let state = self.state.borrow();
+            let shown_tracks = match state.page.sections.first() {
+                Some(Section::Tracks { tracks, .. }) => tracks.len(),
+                _ => 0,
+            };
+            match route {
                 Route::Library
-                    | Route::LibraryPlaylists
-                    | Route::LibraryAlbums
-                    | Route::LibraryArtists
-                    | Route::LibrarySongs
-                    | Route::LibraryPodcasts
-                    | Route::Podcast(_)
-                    | Route::Playlist(_)
-            );
+                | Route::LibraryPlaylists
+                | Route::LibraryAlbums
+                | Route::LibraryArtists
+                | Route::LibrarySongs
+                | Route::LibraryPodcasts => true,
+                Route::Podcast(_) => {
+                    sorts_locally(&route, &raw_page, &state.settings)
+                        || state.settings.hides_listened
+                        || shown_tracks == 0
+                        || podcast_can_sort_oldest(&state.page)
+                            != podcast_can_sort_oldest(&raw_page)
+                }
+                Route::Playlist(_) => {
+                    sorts_locally(&route, &raw_page, &state.settings) || shown_tracks <= 1
+                }
+                _ => false,
+            }
+        };
         if redraw_when_whole {
             self.prepare_reshow();
             self.show_page(raw_page);

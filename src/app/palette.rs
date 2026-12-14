@@ -48,6 +48,7 @@ const FUZZY_FROM: usize = 3;
 struct Entry {
     item: PaletteItem,
     folded: String,
+    starts: Vec<usize>,
     /// Higher for a more recent pick, 0 for none.
     recent: u8,
 }
@@ -71,8 +72,11 @@ impl Palette {
                     .take(RECENT)
                     .position(|key| is_key(key, &item.action, &item.id))
                     .map_or(0, |at| (RECENT - at) as u8);
+                let folded = folded_plain(&item.title);
+                let starts = word_starts(&folded).collect();
                 Entry {
-                    folded: folded_plain(&item.title),
+                    folded,
+                    starts,
                     item,
                     recent,
                 }
@@ -88,12 +92,13 @@ impl Palette {
 
     fn rank(&mut self, text: &str) {
         fold_into(text.trim(), &mut self.query);
+        let fuzzy = self.query.chars().nth(FUZZY_FROM - 1).is_some();
         self.ranked.clear();
         for (index, entry) in self.entries.iter().enumerate() {
             let tier = if self.query.is_empty() {
                 1
             } else {
-                tier(&entry.folded, &self.query)
+                tier_with_starts(&entry.folded, &entry.starts, &self.query, fuzzy)
             };
             if tier > 0 {
                 self.ranked.push((tier, entry.recent, index as u32));
@@ -115,22 +120,38 @@ impl Palette {
     }
 }
 
-/// How well folded `text` matches `query`: 4 prefix, 3 word start or initials,
-/// 2 substring, 1 a word start but for one typo, 0 no match.
-fn tier(text: &str, query: &str) -> u8 {
+/// How well folded `text` matches `query` using precomputed word-start offsets:
+/// 4 prefix, 3 word start or initials, 2 substring, 1 a word start but for one typo, 0 no match.
+fn tier_with_starts(text: &str, starts: &[usize], query: &str, fuzzy: bool) -> u8 {
     if text.starts_with(query) {
         4
-    } else if word_starts(text).any(|at| text[at..].starts_with(query)) || initials(text, query) {
+    } else if starts.iter().any(|&at| text[at..].starts_with(query))
+        || initials(text, starts, query)
+    {
         3
     } else if text.contains(query) {
         2
-    } else if query.chars().nth(FUZZY_FROM - 1).is_some()
-        && word_starts(text).any(|at| one_off(&text[at..], query))
-    {
+    } else if fuzzy && starts.iter().any(|&at| one_off(&text[at..], query)) {
         1
     } else {
         0
     }
+}
+
+/// How well folded `text` matches `query`: 4 prefix, 3 word start or initials,
+/// 2 substring, 1 a word start but for one typo, 0 no match.
+#[cfg(test)]
+fn tier(text: &str, query: &str) -> u8 {
+    if text.starts_with(query) {
+        return 4;
+    }
+    let starts: Vec<usize> = word_starts(text).collect();
+    tier_with_starts(
+        text,
+        &starts,
+        query,
+        query.chars().nth(FUZZY_FROM - 1).is_some(),
+    )
 }
 
 /// Byte offsets where a run of letters or digits starts.
@@ -146,8 +167,8 @@ fn word_starts(text: &str) -> impl Iterator<Item = usize> + '_ {
 
 /// Whether `query` spells the first letters of the words in order, as "cfu"
 /// does "Check for updates".
-fn initials(text: &str, query: &str) -> bool {
-    let mut firsts = word_starts(text).map(|at| text[at..].chars().next());
+fn initials(text: &str, starts: &[usize], query: &str) -> bool {
+    let mut firsts = starts.iter().map(|&at| text[at..].chars().next());
     query.chars().all(|c| firsts.next() == Some(Some(c)))
 }
 

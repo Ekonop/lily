@@ -51,6 +51,8 @@ const MAX_DNS_NAME_LEN: usize = 255;
 
 /// Queries go out at 0 s, 1 s, 2 s, 4 s, then every 8 s.
 const QUERY_CADENCE_SECS: [u64; 4] = [1, 1, 2, 8];
+/// Minimum interval between expiry sweeps inside `DiscoveryCache::apply_at`.
+const PRUNE_INTERVAL: Duration = Duration::from_secs(5);
 /// Matches the steady query cadence so a silent name is asked about at most that often.
 const FOLLOWUP_COOLDOWN: Duration = Duration::from_secs(8);
 /// Stays under a typical MTU, well inside RFC 6762's 9000-byte cap.
@@ -630,6 +632,40 @@ fn read_name(packet: &[u8], start: usize) -> Option<(String, usize)> {
     }
 }
 
+/// Advances past a wire DNS name without allocating a `String`.
+fn skip_name(packet: &[u8], start: usize) -> Option<usize> {
+    let mut pos = start;
+    let mut bytes = 0usize;
+    loop {
+        let len = *packet.get(pos)?;
+        if len == 0 {
+            return Some(pos + 1);
+        }
+        match len & 0xc0 {
+            0xc0 => {
+                let lo = *packet.get(pos + 1)?;
+                let target = (usize::from(len & 0x3f) << 8) | usize::from(lo);
+                if target >= packet.len() {
+                    return None;
+                }
+                return Some(pos + 2);
+            }
+            0x00 => {
+                let label_len = usize::from(len);
+                bytes = bytes.checked_add(label_len + 1)?;
+                if bytes > MAX_DNS_NAME_LEN + 1 {
+                    return None;
+                }
+                pos = pos.checked_add(1 + label_len)?;
+                if pos > packet.len() {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+    }
+}
+
 fn parse_packet(packet: &[u8]) -> Vec<DnsRecord> {
     if packet.len() < 12 {
         return Vec::new();
@@ -645,7 +681,7 @@ fn parse_packet(packet: &[u8]) -> Vec<DnsRecord> {
         + usize::from(u16::from_be_bytes([packet[10], packet[11]]));
     let mut pos = 12usize;
     for _ in 0..qdcount {
-        let Some((_, next)) = read_name(packet, pos) else {
+        let Some(next) = skip_name(packet, pos) else {
             return Vec::new();
         };
         let Some(after) = next.checked_add(4) else {
@@ -659,7 +695,8 @@ fn parse_packet(packet: &[u8]) -> Vec<DnsRecord> {
 
     let mut records = Vec::new();
     for _ in 0..total_rr {
-        let Some((name, next)) = read_name(packet, pos) else {
+        let name_start = pos;
+        let Some(next) = skip_name(packet, pos) else {
             break;
         };
         let Some(rdata_start) = next.checked_add(10) else {
@@ -685,20 +722,31 @@ fn parse_packet(packet: &[u8]) -> Vec<DnsRecord> {
             break;
         }
         pos = rdata_end;
-        if rclass != CLASS_IN {
+        if rclass != CLASS_IN
+            || !matches!(rtype, TYPE_PTR | TYPE_SRV | TYPE_TXT | TYPE_A | TYPE_AAAA)
+        {
             continue;
         }
+        let Some((name, _)) = read_name(packet, name_start) else {
+            break;
+        };
         let parsed = match rtype {
-            TYPE_PTR => read_name(packet, rdata_start)
-                .filter(|&(_, next)| next <= rdata_end)
-                .map(|(target, _)| RecordData::Ptr(target)),
-            TYPE_SRV if rdlen >= 6 => {
+            TYPE_PTR
+                if name
+                    .trim_end_matches('.')
+                    .eq_ignore_ascii_case(SERVICE_TYPE) =>
+            {
+                read_name(packet, rdata_start)
+                    .filter(|&(_, next)| next <= rdata_end)
+                    .map(|(target, _)| RecordData::Ptr(target))
+            }
+            TYPE_SRV if rdlen >= 6 && is_cast_service(&name) => {
                 let port = u16::from_be_bytes([packet[rdata_start + 4], packet[rdata_start + 5]]);
                 read_name(packet, rdata_start + 6)
                     .filter(|&(_, next)| next <= rdata_end)
                     .map(|(target, _)| RecordData::Srv { port, target })
             }
-            TYPE_TXT => Some(parse_txt(&packet[rdata_start..rdata_end])),
+            TYPE_TXT if is_cast_service(&name) => Some(parse_txt(&packet[rdata_start..rdata_end])),
             TYPE_A if rdlen == 4 => Some(RecordData::Addr(IpAddr::V4(Ipv4Addr::new(
                 packet[rdata_start],
                 packet[rdata_start + 1],
@@ -819,6 +867,7 @@ struct DiscoveryCache {
     services: HashMap<String, ServiceEntry>,
     hosts: HashMap<String, HostAddrs>,
     next_order: u64,
+    last_prune: Option<Instant>,
 }
 
 impl DiscoveryCache {
@@ -881,6 +930,7 @@ impl DiscoveryCache {
     }
 
     fn prune_expired(&mut self, now: Instant) -> bool {
+        self.last_prune = Some(now);
         let before = self.services.len();
         self.services.retain(|_, svc| now < svc.expires);
         let mut changed = self.services.len() != before;
@@ -981,7 +1031,12 @@ impl DiscoveryCache {
         if prune_hosts {
             self.prune_unreferenced_hosts();
         }
-        changed |= self.prune_expired(now);
+        if self
+            .last_prune
+            .is_none_or(|last| now.saturating_duration_since(last) >= PRUNE_INTERVAL)
+        {
+            changed |= self.prune_expired(now);
+        }
         for rec in records {
             if let RecordData::Addr(ip) = &rec.data {
                 let key = rec.name.trim_end_matches('.').to_ascii_lowercase();
@@ -1173,6 +1228,37 @@ mod tests {
 
         let records = parse_packet(&pkt);
         assert_eq!(records.len(), 4);
+
+        // Unrelated PTR/SRV/TXT records are skipped without allocating RecordData.
+        let mut noisy = dns_response_header(3, 0);
+        push_labels(&mut noisy, "_airplay._tcp.local");
+        let mut airplay_target = Vec::new();
+        push_labels(&mut airplay_target, "AppleTV._airplay._tcp.local");
+        push_rr_header(
+            &mut noisy,
+            TYPE_PTR,
+            CLASS_IN,
+            120,
+            airplay_target.len() as u16,
+        );
+        noisy.extend_from_slice(&airplay_target);
+        push_labels(&mut noisy, "AppleTV._airplay._tcp.local");
+        let mut srv_host = Vec::new();
+        push_labels(&mut srv_host, "appletv.local");
+        push_rr_header(
+            &mut noisy,
+            TYPE_SRV,
+            CLASS_IN,
+            120,
+            (6 + srv_host.len()) as u16,
+        );
+        noisy.extend_from_slice(&[0, 0, 0, 0, 0x1b, 0x58]);
+        noisy.extend_from_slice(&srv_host);
+        push_labels(&mut noisy, "AppleTV._airplay._tcp.local");
+        push_rr_header(&mut noisy, TYPE_TXT, CLASS_IN, 120, 7);
+        noisy.push(6);
+        noisy.extend_from_slice(b"fn=TV1");
+        assert!(parse_packet(&noisy).is_empty());
         let mut cache = DiscoveryCache::default();
         let (followups, changed) = cache.apply(&records);
         assert!(followups.is_empty());

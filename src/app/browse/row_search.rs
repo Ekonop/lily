@@ -145,15 +145,44 @@ impl App {
     }
 }
 
+/// Contiguous folded keys for the last completed `inputs` snapshot so consecutive
+/// keystrokes on the same page scan flat slices with zero HashMap lookups or rebuilds.
+#[derive(Default)]
+struct FlatSearchCache {
+    valid: bool,
+    section_lens: Vec<usize>,
+    raw: Vec<String>,
+    keys: Vec<String>,
+}
+
+impl FlatSearchCache {
+    fn matches_inputs<S: AsRef<[String]>>(&self, inputs: &[S]) -> bool {
+        if !self.valid || self.section_lens.len() != inputs.len() {
+            return false;
+        }
+        let mut offset = 0;
+        for (section, &len) in inputs.iter().zip(&self.section_lens) {
+            let slice = section.as_ref();
+            if slice.len() != len || self.raw[offset..offset + len] != *slice {
+                return false;
+            }
+            offset += len;
+        }
+        true
+    }
+}
+
 /// Folded keys by row text, so a new batch only folds its new rows.
 #[derive(Default)]
 pub struct RowSearchCache {
     keys: HashMap<String, String>,
+    flat: FlatSearchCache,
 }
 
 impl RowSearchCache {
     pub fn clear(&mut self) {
         self.keys = HashMap::new();
+        self.flat = FlatSearchCache::default();
     }
 }
 
@@ -168,30 +197,72 @@ pub fn filter_sections<S: AsRef<[String]>>(
     if generation.load(Ordering::Acquire) != expected_gen {
         return None;
     }
+
+    // Fast path: when inputs match the cached snapshot, scan flat folded keys
+    // without allocating, hashing, or rebuilding `cache.keys`.
+    if cache.flat.matches_inputs(inputs) {
+        let mut out = Vec::with_capacity(cache.flat.section_lens.len());
+        let mut offset = 0usize;
+        let mut checked = 0usize;
+        for &len in &cache.flat.section_lens {
+            let mut matched = Vec::new();
+            for (index, key) in cache.flat.keys[offset..offset + len].iter().enumerate() {
+                if checked > 0
+                    && checked.is_multiple_of(CANCEL_STRIDE)
+                    && generation.load(Ordering::Acquire) != expected_gen
+                {
+                    return None;
+                }
+                checked += 1;
+                if query.matches(key) {
+                    matched.push(index);
+                }
+            }
+            offset += len;
+            out.push(matched);
+        }
+        if generation.load(Ordering::Acquire) != expected_gen {
+            return None;
+        }
+        return Some(out);
+    }
+
     let total_rows: usize = inputs.iter().map(|s| s.as_ref().len()).sum();
     let mut kept = HashMap::with_capacity(total_rows);
+    let mut flat_raw = Vec::with_capacity(total_rows);
+    let mut flat_keys = Vec::with_capacity(total_rows);
+    let mut section_lens = Vec::with_capacity(inputs.len());
     let mut out = Vec::with_capacity(inputs.len());
     let mut checked = 0usize;
     for section in inputs {
+        let slice = section.as_ref();
+        section_lens.push(slice.len());
         let mut matched = Vec::new();
-        for (index, text) in section.as_ref().iter().enumerate() {
+        for (index, text) in slice.iter().enumerate() {
             if checked > 0
                 && checked.is_multiple_of(CANCEL_STRIDE)
                 && generation.load(Ordering::Acquire) != expected_gen
             {
                 cache.keys.extend(kept);
+                cache.flat.valid = false;
                 return None;
             }
             checked += 1;
             let hit = if let Some(key) = kept.get(text.as_str()) {
+                flat_raw.push(text.clone());
+                flat_keys.push(key.clone());
                 query.matches(key)
             } else if let Some((owned, key)) = cache.keys.remove_entry(text.as_str()) {
                 let hit = query.matches(&key);
+                flat_raw.push(text.clone());
+                flat_keys.push(key.clone());
                 kept.insert(owned, key);
                 hit
             } else {
                 let key = RowQuery::key(text);
                 let hit = query.matches(&key);
+                flat_raw.push(text.clone());
+                flat_keys.push(key.clone());
                 kept.insert(text.to_owned(), key);
                 hit
             };
@@ -203,9 +274,16 @@ pub fn filter_sections<S: AsRef<[String]>>(
     }
     if generation.load(Ordering::Acquire) != expected_gen {
         cache.keys.extend(kept);
+        cache.flat.valid = false;
         return None;
     }
     cache.keys = kept;
+    cache.flat = FlatSearchCache {
+        valid: true,
+        section_lens,
+        raw: flat_raw,
+        keys: flat_keys,
+    };
     Some(out)
 }
 

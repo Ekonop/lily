@@ -17,7 +17,7 @@ use windows_sys::Win32::{
 
 /// Discord answers within milliseconds when it is answering at all.
 const REPLY_TIMEOUT: Duration = Duration::from_secs(5);
-const POLL: Duration = Duration::from_millis(10);
+const POLL_BACKOFF_MS: [u64; 5] = [1, 2, 5, 15, 40];
 /// Discord's own replies are a few kilobytes at most.
 const MAX_FRAME: usize = 64 * 1024;
 const HEADER_LEN: usize = 8;
@@ -207,14 +207,20 @@ impl Ipc {
 
     /// Fills `buf` once that much has arrived, never blocking past `deadline`.
     fn read_by(&mut self, buf: &mut [u8], deadline: Instant) -> io::Result<()> {
+        let mut step = 0usize;
         while self.available()? < buf.len() {
-            if Instant::now() >= deadline {
+            let Some(remaining) = deadline
+                .checked_duration_since(Instant::now())
+                .filter(|d| !d.is_zero())
+            else {
                 return Err(io::Error::new(
                     io::ErrorKind::TimedOut,
                     "Discord stopped answering",
                 ));
-            }
-            thread::sleep(POLL);
+            };
+            let wait = Duration::from_millis(POLL_BACKOFF_MS[step]).min(remaining);
+            step = (step + 1).min(POLL_BACKOFF_MS.len() - 1);
+            thread::sleep(wait);
         }
         self.pipe.read_exact(buf)
     }

@@ -140,6 +140,7 @@ export component Slider {
         drop-shadow-blur: 4px;
         drop-shadow-color: #00000080;
         opacity: root.hot ? 1 : 0;
+        visible: self.opacity > 0;
         animate opacity { duration: Theme.fast; }
     }
 

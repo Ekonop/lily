@@ -1270,11 +1270,11 @@ impl App {
         }
     }
 
-    /// On exit, on the UI thread, after any save still running.
+    /// On exit, on the UI thread, after any save still running; folds the WAL in for older builds.
     pub(in crate::app) fn save_replay_now(&self) {
         self.replay_timer.stop();
         self.flush_unsaved_replay();
-        if let Err(e) = Replay::save() {
+        if let Err(e) = Replay::save_and_fold() {
             log::warn!("could not save Replay: {e}");
         }
     }
