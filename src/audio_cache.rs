@@ -3,12 +3,13 @@
 //! network; those played longest ago go first past the size Settings sets.
 
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, MutexGuard, OnceLock, PoisonError,
         atomic::{AtomicU64, Ordering},
     },
+    time::{Duration, SystemTime},
 };
 
 use serde::{Deserialize, Serialize};
@@ -68,24 +69,38 @@ static FAILED: Mutex<Failed> = Mutex::new(Failed {
 });
 /// Past this many the oldest refusal goes, costing one more failed try of it.
 const FAILED_LIMIT: usize = 16;
+/// Skip NTFS mtime updates on cache hits already touched within this window.
+const TOUCH_STALE: Duration = Duration::from_secs(60 * 60);
 
 fn failed() -> MutexGuard<'static, Failed> {
     FAILED.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+#[derive(Clone, Copy)]
+struct CachedMeta {
+    size: u64,
+    modified: SystemTime,
+    quality: Quality,
+    premium_path: bool,
+    itag: u32,
+}
+
 enum CacheIndex {
     /// Buffers `keep()`/`remove()` updates until startup `sweep()` finishes scanning disk.
     Pending {
-        added: HashSet<String>,
+        added: HashMap<String, CachedMeta>,
         removed: HashSet<String>,
     },
-    Ready(HashSet<String>),
+    Ready {
+        entries: HashMap<String, CachedMeta>,
+        total_bytes: u64,
+    },
 }
 
 impl CacheIndex {
     fn pending() -> Self {
         Self::Pending {
-            added: HashSet::new(),
+            added: HashMap::new(),
             removed: HashSet::new(),
         }
     }
@@ -93,18 +108,24 @@ impl CacheIndex {
     fn may_hold(&self, id: &str) -> bool {
         match self {
             Self::Pending { removed, .. } => !removed.contains(id),
-            Self::Ready(ids) => ids.contains(id),
+            Self::Ready { entries, .. } => entries.contains_key(id),
         }
     }
 
-    fn insert(&mut self, id: String) {
+    fn insert(&mut self, id: String, meta: CachedMeta) {
         match self {
             Self::Pending { added, removed } => {
                 removed.remove(&id);
-                added.insert(id);
+                added.insert(id, meta);
             }
-            Self::Ready(ids) => {
-                ids.insert(id);
+            Self::Ready {
+                entries,
+                total_bytes,
+            } => {
+                if let Some(old) = entries.insert(id, meta) {
+                    *total_bytes = total_bytes.saturating_sub(old.size);
+                }
+                *total_bytes = total_bytes.saturating_add(meta.size);
             }
         }
     }
@@ -115,20 +136,54 @@ impl CacheIndex {
                 added.remove(id);
                 removed.insert(id.to_owned());
             }
-            Self::Ready(ids) => {
-                ids.remove(id);
+            Self::Ready {
+                entries,
+                total_bytes,
+            } => {
+                if let Some(old) = entries.remove(id) {
+                    *total_bytes = total_bytes.saturating_sub(old.size);
+                }
             }
         }
     }
 
-    fn finish_sweep(&mut self, mut present: HashSet<String>) {
+    fn touch(&mut self, id: &str, now: SystemTime) {
+        match self {
+            Self::Pending { added, .. } => {
+                if let Some(meta) = added.get_mut(id) {
+                    meta.modified = now;
+                }
+            }
+            Self::Ready { entries, .. } => {
+                if let Some(meta) = entries.get_mut(id) {
+                    meta.modified = now;
+                }
+            }
+        }
+    }
+
+    fn finish_sweep(&mut self, mut present: HashMap<String, CachedMeta>) {
         match self {
             Self::Pending { added, removed } => {
-                present.retain(|id| !removed.contains(id));
+                present.retain(|id, _| !removed.contains(id));
                 present.extend(added.drain());
-                *self = Self::Ready(present);
+                let total_bytes = present.values().map(|m| m.size).sum();
+                *self = Self::Ready {
+                    entries: present,
+                    total_bytes,
+                };
             }
-            Self::Ready(ids) => ids.extend(present),
+            Self::Ready {
+                entries,
+                total_bytes,
+            } => {
+                for (id, meta) in present {
+                    if let Some(old) = entries.insert(id, meta) {
+                        *total_bytes = total_bytes.saturating_sub(old.size);
+                    }
+                    *total_bytes = total_bytes.saturating_add(meta.size);
+                }
+            }
         }
     }
 }
@@ -183,7 +238,7 @@ impl AudioCache {
 
     /// `id`'s sidecar and file, should the file be as long as it says and not
     /// have failed to play. One gone or cut short is deleted unless in use.
-    fn whole(&self, id: &str) -> Option<(Entry, PathBuf)> {
+    fn whole(&self, id: &str) -> Option<(Entry, PathBuf, Option<SystemTime>)> {
         let (audio, sidecar) = self.paths(id)?;
         if failed().copies.iter().any(|(p, _)| *p == audio) {
             return None;
@@ -194,7 +249,9 @@ impl AudioCache {
         }
         let size = entry.stream.size;
         match std::fs::metadata(&audio) {
-            Ok(meta) if size > 0 && meta.len() == size => Some((entry, audio)),
+            Ok(meta) if size > 0 && meta.len() == size => {
+                Some((entry, audio, meta.modified().ok()))
+            }
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => None,
             // One in use may be a new copy whose sidecar is still to come.
             _ if audio::in_use(&audio) => None,
@@ -224,10 +281,10 @@ impl AudioCache {
     /// Fast non-blocking list of complete cached video IDs once startup `sweep()` finishes.
     pub fn ready_complete_ids(&self) -> Option<HashSet<String>> {
         let index = self.index.as_ref()?;
-        let mut ids = {
+        let mut ids: HashSet<String> = {
             let guard = index.lock().unwrap_or_else(PoisonError::into_inner);
             match &*guard {
-                CacheIndex::Ready(ids) => ids.clone(),
+                CacheIndex::Ready { entries, .. } => entries.keys().cloned().collect(),
                 CacheIndex::Pending { .. } => return None,
             }
         };
@@ -248,7 +305,7 @@ impl AudioCache {
         };
         let ready = matches!(
             &*index.lock().unwrap_or_else(PoisonError::into_inner),
-            CacheIndex::Ready(ids) if ids.contains(id)
+            CacheIndex::Ready { entries, .. } if entries.contains_key(id)
         );
         ready && !failed().copies.iter().any(|(p, _)| *p == audio)
     }
@@ -280,6 +337,17 @@ impl AudioCache {
     /// through the Premium path should that be wanted. Blocking.
     pub fn find(&self, id: &str, quality: Quality, premium_path: bool) -> Option<ResolvedStream> {
         let wanted = effective_quality(quality, premium_path);
+        if let Some(index) = &self.index {
+            let guard = index.lock().unwrap_or_else(PoisonError::into_inner);
+            if let CacheIndex::Ready { entries, .. } = &*guard {
+                let meta = entries.get(id)?;
+                if effective_quality(meta.quality, meta.premium_path) < wanted
+                    || (premium_path && !meta.premium_path)
+                {
+                    return None;
+                }
+            }
+        }
         self.find_if(id, |entry| {
             effective_quality(entry.quality, entry.premium_path) >= wanted
                 && (!premium_path || entry.premium_path)
@@ -288,15 +356,35 @@ impl AudioCache {
 
     /// `id`'s kept stream at any quality or path, for playing offline. Blocking.
     pub fn find_any(&self, id: &str) -> Option<ResolvedStream> {
+        if let Some(index) = &self.index {
+            let guard = index.lock().unwrap_or_else(PoisonError::into_inner);
+            if let CacheIndex::Ready { entries, .. } = &*guard
+                && !entries.contains_key(id)
+            {
+                return None;
+            }
+        }
         self.find_if(id, |_| true)
     }
 
     fn find_if(&self, id: &str, accept: impl FnOnce(&Entry) -> bool) -> Option<ResolvedStream> {
-        let (entry, audio) = self.whole(id)?;
+        let (entry, audio, modified) = self.whole(id)?;
         if !accept(&entry) {
             return None;
         }
-        settings::touch(&audio);
+        let now = SystemTime::now();
+        let fresh = modified
+            .and_then(|m| now.duration_since(m).ok())
+            .is_some_and(|age| age < TOUCH_STALE);
+        if !fresh {
+            settings::touch(&audio);
+            if let Some(index) = &self.index {
+                index
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .touch(id, now);
+            }
+        }
         let mut stream = entry.stream;
         // Legacy web/Premium sidecars kept `-7 LKFS` loudness even on free itags.
         if entry.premium_path && stream.levelled.is_none() {
@@ -312,7 +400,16 @@ impl AudioCache {
     /// `id`'s kept file, should it be `stream`'s very encode, for Downloads to
     /// move rather than fetch again. Blocking.
     pub fn holding(&self, id: &str, stream: &ResolvedStream) -> Option<PathBuf> {
-        let (entry, audio) = self.whole(id)?;
+        if let Some(index) = &self.index {
+            let guard = index.lock().unwrap_or_else(PoisonError::into_inner);
+            if let CacheIndex::Ready { entries, .. } = &*guard {
+                let meta = entries.get(id)?;
+                if (meta.itag, meta.size) != (stream.itag, stream.size) {
+                    return None;
+                }
+            }
+        }
+        let (entry, audio, _) = self.whole(id)?;
         ((entry.stream.itag, entry.stream.size) == (stream.itag, stream.size)).then_some(audio)
     }
 
@@ -354,7 +451,7 @@ impl AudioCache {
         let (audio, since, cache) = (path.clone(), failed().count, self.clone());
         let kept = move |write: audio::WriteOut| {
             // A better copy kept stays, and a song downloaded needs none.
-            let better = (cache.whole(&entry.id)).is_some_and(|(held, _)| {
+            let better = (cache.whole(&entry.id)).is_some_and(|(held, _, _)| {
                 (
                     effective_quality(held.quality, held.premium_path),
                     held.premium_path,
@@ -374,10 +471,16 @@ impl AudioCache {
             } else {
                 (failed().copies).retain(|(p, failure)| *p != audio || *failure >= since);
                 if let Some(index) = &cache.index {
-                    index
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .insert(entry.id.clone());
+                    index.lock().unwrap_or_else(PoisonError::into_inner).insert(
+                        entry.id.clone(),
+                        CachedMeta {
+                            size: entry.stream.size,
+                            modified: SystemTime::now(),
+                            quality: entry.quality,
+                            premium_path: entry.premium_path,
+                            itag: entry.stream.itag,
+                        },
+                    );
                 }
             }
             cache.prune();
@@ -392,11 +495,62 @@ impl AudioCache {
     /// Deletes the songs played longest ago until the rest fit the budget,
     /// never one playing or queued. Blocking.
     pub fn prune(&self) {
+        let target = budget();
+        if let Some(index) = &self.index {
+            let guard = index.lock().unwrap_or_else(PoisonError::into_inner);
+            if let CacheIndex::Ready { total_bytes, .. } = &*guard
+                && *total_bytes <= target
+            {
+                return;
+            }
+        }
         let _tidying = tidying();
-        self.prune_to(budget());
+        self.prune_to(target);
     }
 
     fn prune_to(&self, budget: u64) {
+        if let Some(index) = &self.index {
+            let plan: Option<Vec<(SystemTime, u64, String)>> = {
+                let guard = index.lock().unwrap_or_else(PoisonError::into_inner);
+                match &*guard {
+                    CacheIndex::Ready {
+                        entries,
+                        total_bytes,
+                    } => {
+                        if *total_bytes <= budget {
+                            return;
+                        }
+                        let mut items: Vec<(SystemTime, u64, String)> = entries
+                            .iter()
+                            .map(|(id, meta)| (meta.modified, meta.size, id.clone()))
+                            .collect();
+                        items.sort_unstable_by_key(|(modified, ..)| *modified);
+                        Some(items)
+                    }
+                    CacheIndex::Pending { .. } => None,
+                }
+            };
+            if let Some(items) = plan {
+                let mut total: u64 = items.iter().map(|(_, size, _)| *size).sum();
+                for (_, size, id) in items {
+                    if total <= budget {
+                        break;
+                    }
+                    if let Some((audio, sidecar)) = self.paths(&id)
+                        && !audio::in_use(&audio)
+                        && self.remove_paths(&id, &audio, &sidecar)
+                    {
+                        total = total.saturating_sub(size);
+                    }
+                }
+                return;
+            }
+        }
+        self.prune_folder(budget);
+    }
+
+    /// `prune_to` by walking the folder, for before the index is ready.
+    fn prune_folder(&self, budget: u64) {
         let remove = |song: &Path| {
             let id = song.file_stem().and_then(|id| id.to_str());
             !audio::in_use(song) && id.is_some_and(|id| self.remove(id))
@@ -408,7 +562,8 @@ impl AudioCache {
     /// Blocking.
     pub fn clear(&self) {
         let _tidying = tidying();
-        self.prune_to(0);
+        // The folder, not the index, so nothing the index missed survives.
+        self.prune_folder(0);
     }
 
     /// Run at startup: deletes what a crash left, temporary files and songs or
@@ -422,34 +577,81 @@ impl AudioCache {
                     index
                         .lock()
                         .unwrap_or_else(PoisonError::into_inner)
-                        .finish_sweep(HashSet::new());
+                        .finish_sweep(HashMap::new());
                 }
                 return;
             }
             Err(_) => return,
         };
-        let mut present = HashSet::new();
-        for path in entries.filter_map(|e| Some(e.ok()?.path())) {
-            let ext = path.extension().and_then(|x| x.to_str());
-            let left = match ext {
-                Some("json") => !path.with_extension("audio").exists(),
-                Some("tmp") => true,
-                Some("audio") => !path.with_extension("json").exists(),
-                _ => false,
-            };
-            // A song started since launch writes its temporary files under
-            // its song's name, then its sidecar after the rename.
+        let mut audio_files: HashMap<String, (PathBuf, u64, SystemTime)> = HashMap::new();
+        let mut json_files: HashMap<String, (String, PathBuf)> = HashMap::new();
+        let mut tmp_files: Vec<PathBuf> = Vec::new();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            match path.extension().and_then(|x| x.to_str()) {
+                Some("tmp") => tmp_files.push(path),
+                Some("audio") => {
+                    if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+                        let meta = entry.metadata().ok();
+                        let len = meta.as_ref().map_or(0, |m| m.len());
+                        let modified = meta
+                            .and_then(|m| m.modified().ok())
+                            .unwrap_or(SystemTime::UNIX_EPOCH);
+                        audio_files.insert(stem.to_ascii_lowercase(), (path, len, modified));
+                    }
+                }
+                Some("json") => {
+                    if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+                        json_files.insert(stem.to_ascii_lowercase(), (stem.to_owned(), path));
+                    }
+                }
+                _ => {}
+            }
+        }
+        // A song started since launch writes its temporary files under
+        // its song's name, then its sidecar after the rename.
+        for path in tmp_files {
             let song = path
                 .file_prefix()
                 .map(|id| self.dir.join(id).with_extension("audio"));
-            if left && !song.is_some_and(|song| audio::in_use(&song)) {
+            if !song.is_some_and(|song| audio::in_use(&song)) {
                 let _ = std::fs::remove_file(&path);
-            } else if !left
-                && ext == Some("json")
-                && let Some(id) = path.file_stem().and_then(|s| s.to_str())
-                && self.whole(id).is_some()
-            {
-                present.insert(id.to_owned());
+            }
+        }
+        for (key, (audio_path, _, _)) in &audio_files {
+            if !json_files.contains_key(key) && !audio::in_use(audio_path) {
+                let _ = std::fs::remove_file(audio_path);
+            }
+        }
+        let mut present: HashMap<String, CachedMeta> = HashMap::new();
+        for (key, (id, sidecar_path)) in json_files {
+            let Some((audio_path, audio_len, modified)) = audio_files.get(&key) else {
+                let song = sidecar_path
+                    .file_prefix()
+                    .map(|prefix| self.dir.join(prefix).with_extension("audio"));
+                if !song.is_some_and(|song| audio::in_use(&song)) {
+                    let _ = std::fs::remove_file(&sidecar_path);
+                }
+                continue;
+            };
+            // A song is either indexed or deleted, so the index's budget and size stay true.
+            let whole = api::is_video_id(&id)
+                .then(|| settings::read_json::<Entry>(&sidecar_path))
+                .flatten()
+                .filter(|e| e.id == id && e.stream.size > 0 && *audio_len == e.stream.size);
+            if let Some(entry) = whole {
+                present.insert(
+                    id,
+                    CachedMeta {
+                        size: *audio_len,
+                        modified: *modified,
+                        quality: entry.quality,
+                        premium_path: entry.premium_path,
+                        itag: entry.stream.itag,
+                    },
+                );
+            } else if !audio::in_use(audio_path) {
+                let _ = self.remove_paths(&id, audio_path, &sidecar_path);
             }
         }
         if let Some(index) = &self.index {
@@ -460,9 +662,15 @@ impl AudioCache {
         }
     }
 
-    /// The bytes its songs take. Blocking.
+    /// The bytes its songs take. O(1) once `sweep()` finishes seeding the index.
     pub fn size(&self) -> u64 {
         let _tidying = tidying();
+        if let Some(index) = &self.index {
+            let guard = index.lock().unwrap_or_else(PoisonError::into_inner);
+            if let CacheIndex::Ready { total_bytes, .. } = &*guard {
+                return *total_bytes;
+            }
+        }
         settings::size(&self.dir, is_song)
     }
 
@@ -813,6 +1021,15 @@ mod tests {
         let expected = HashSet::from([ID.to_owned(), "fffffffffff".to_owned()]);
         assert_eq!(indexed.ready_complete_ids(), Some(expected.clone()));
         assert_eq!(indexed.complete_ids(), expected);
+        assert!(
+            !indexed.dir.join("ccccccccccc.audio").exists(),
+            "unreadable sidecar's song goes"
+        );
+        assert_eq!(
+            indexed.size(),
+            settings::size(&indexed.dir, is_song),
+            "the index counts every song left"
+        );
 
         indexed.clear();
         assert!(indexed.complete_ids().is_empty());
@@ -821,27 +1038,51 @@ mod tests {
 
     #[test]
     fn pending_index_keeps_concurrent_adds_and_removals_across_sweep() {
+        let meta = |size| CachedMeta {
+            size,
+            modified: SystemTime::UNIX_EPOCH,
+            quality: Quality::High,
+            premium_path: false,
+            itag: 251,
+        };
         let mut idx = CacheIndex::pending();
-        idx.insert("added111111".into());
+        idx.insert("added111111".into(), meta(10));
         idx.remove("deleted1111");
         assert!(idx.may_hold("added111111"));
         assert!(!idx.may_hold("deleted1111"));
         assert!(idx.may_hold("unknown1111"), "still pending");
 
         // Sweep saw deleted1111 and kept1111111 on disk, missed added111111.
-        let present = HashSet::from(["deleted1111".into(), "kept1111111".into()]);
+        let present = HashMap::from([
+            ("deleted1111".into(), meta(20)),
+            ("kept1111111".into(), meta(30)),
+        ]);
         idx.finish_sweep(present);
         assert!(idx.may_hold("added111111"));
         assert!(idx.may_hold("kept1111111"));
         assert!(!idx.may_hold("deleted1111"));
         assert!(!idx.may_hold("unknown1111"));
+        assert!(matches!(
+            idx,
+            CacheIndex::Ready {
+                total_bytes: 40,
+                ..
+            }
+        ));
 
         // Re-adding after remove before sweep also wins over stale removal.
         let mut idx2 = CacheIndex::pending();
         idx2.remove("readded1111");
-        idx2.insert("readded1111".into());
-        idx2.finish_sweep(HashSet::new());
+        idx2.insert("readded1111".into(), meta(15));
+        idx2.finish_sweep(HashMap::new());
         assert!(idx2.may_hold("readded1111"));
+        assert!(matches!(
+            idx2,
+            CacheIndex::Ready {
+                total_bytes: 15,
+                ..
+            }
+        ));
     }
 
     #[test]

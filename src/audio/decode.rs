@@ -112,7 +112,7 @@ impl Decoder {
                 .unwrap_or(0);
             let codec = Codec::Opus {
                 decoder,
-                buf: vec![0.0; opus::MAX_FRAME * channels],
+                buf: Vec::new(),
                 pre_skip,
             };
             (codec, OPUS_RATE, None)
@@ -206,21 +206,26 @@ impl Decoder {
             match &mut self.codec {
                 Codec::Symphonia { decoder, buf, keep } => match decoder.decode(&packet) {
                     Ok(decoded) => {
+                        let frames = decoded.frames();
                         let channels = decoded.spec().channels().count().max(1);
-                        decoded.copy_to_vec_interleaved::<f32>(buf);
-                        let frames = buf.len() / channels;
                         // A packet that decodes to other than its stated length stays whole.
                         let (from, to) = keep
                             .filter(|_| frames as u64 == packet.dur.get())
                             .map_or((0, frames), |(start, end)| {
                                 kept(packet.pts.get(), frames, start, end)
                             });
-                        push_channels(
-                            out,
-                            &buf[from * channels..to * channels],
-                            channels,
-                            self.channels,
-                        );
+                        if from < to {
+                            if channels == self.channels {
+                                let old_len = out.len();
+                                out.resize(old_len + (to - from) * channels, 0.0);
+                                decoded
+                                    .slice(from..to)
+                                    .copy_to_slice_interleaved::<f32, _>(&mut out[old_len..]);
+                            } else {
+                                decoded.slice(from..to).copy_to_vec_interleaved::<f32>(buf);
+                                push_channels(out, buf, channels, self.channels);
+                            }
+                        }
                     }
                     Err(SymphoniaError::DecodeError(e)) => {
                         log::debug!("skipped undecodable packet: {e}");
@@ -232,22 +237,35 @@ impl Decoder {
                     decoder,
                     buf,
                     pre_skip,
-                } => match decoder.decode(&packet.data, buf) {
-                    Ok(frames) => {
-                        let skip = (*pre_skip).min(frames);
-                        *pre_skip -= skip;
-                        // End padding (Ogg's, or WebM's via the patched demuxer), in
-                        // 48 kHz frames like every Opus length.
-                        let end = frames
-                            .saturating_sub(packet.trim_end.get() as usize)
-                            .max(skip);
-                        out.extend_from_slice(&buf[skip * self.channels..end * self.channels]);
+                } => {
+                    // End padding (Ogg's, or WebM's via the patched demuxer), in
+                    // 48 kHz frames like every Opus length.
+                    let trim_end = packet.trim_end.get() as usize;
+                    if *pre_skip == 0 {
+                        if let Err(e) = decoder.decode_into(&packet.data, out, trim_end) {
+                            log::debug!("skipped undecodable Opus packet: {e}");
+                            continue;
+                        }
+                    } else {
+                        if buf.is_empty() {
+                            buf.resize(opus::MAX_FRAME * self.channels, 0.0);
+                        }
+                        match decoder.decode(&packet.data, buf) {
+                            Ok(frames) => {
+                                let skip = (*pre_skip).min(frames);
+                                *pre_skip -= skip;
+                                let end = frames.saturating_sub(trim_end).max(skip);
+                                out.extend_from_slice(
+                                    &buf[skip * self.channels..end * self.channels],
+                                );
+                            }
+                            Err(e) => {
+                                log::debug!("skipped undecodable Opus packet: {e}");
+                                continue;
+                            }
+                        }
                     }
-                    Err(e) => {
-                        log::debug!("skipped undecodable Opus packet: {e}");
-                        continue;
-                    }
-                },
+                }
             }
             return Ok(Decoded::Samples);
         }
@@ -531,10 +549,23 @@ fn push_channels(out: &mut Vec<f32>, samples: &[f32], from: usize, to: usize) {
         out.extend_from_slice(samples);
         return;
     }
-    for frame in samples.chunks_exact(from.max(1)) {
-        match to {
-            1 => out.push(frame.iter().sum::<f32>() / from as f32),
-            _ => {
+    let from = from.max(1);
+    let frames = samples.len() / from;
+    out.reserve(frames * if to == 1 { 1 } else { 2 });
+    match to {
+        1 => {
+            let inv = 1.0 / from as f32;
+            for frame in samples.chunks_exact(from) {
+                out.push(frame.iter().sum::<f32>() * inv);
+            }
+        }
+        2 if from == 1 => {
+            for &s in samples {
+                out.extend_from_slice(&[s, s]);
+            }
+        }
+        _ => {
+            for frame in samples.chunks_exact(from) {
                 let left = frame[0];
                 let right = *frame.get(1).unwrap_or(&left);
                 out.extend_from_slice(&[left, right]);

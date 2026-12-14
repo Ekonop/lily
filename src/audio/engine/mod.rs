@@ -44,6 +44,8 @@ use super::{
 const BUFFER_AHEAD_SECS: f64 = 2.0;
 /// Steady playback sleeps until the queue drains to this, then tops it up in one go.
 const REFILL_SECS: f64 = 1.5;
+/// Decoded frames batched into `scratch` per `shared.output` push during steady playback.
+const DECODE_BATCH_FRAMES: usize = 8_192;
 const IDLE_POLL: Duration = Duration::from_millis(20);
 /// Drop a prepared silent stream if nothing loads in time.
 const PREPARE_IDLE: Duration = Duration::from_secs(8);
@@ -114,8 +116,12 @@ struct Track {
     spilled: bool,
     // Leading silent frames left to drop from a freshly reopened decoder.
     skip_frames: usize,
+    /// Residual decoded packet kept from `open_next` when leading silence was trimmed without reopening.
+    lead: Vec<f32>,
+    /// True when `open_next` already reached EOF immediately after `lead`.
+    lead_eof: bool,
     /// Active Automix incoming stretch deck, drained verbatim once handed back.
-    deck: Option<IncomingDeck>,
+    deck: Option<Box<IncomingDeck>>,
     /// Cache key for looking up and saving Automix analyses.
     cache_key: Option<AutomixKey>,
     /// Frames decoded from song frame 0 (for `TailAnalysis::end`), cleared on seek.
@@ -153,6 +159,8 @@ impl Track {
         self.all_silent = false;
         self.trimmed = false;
         self.skip_frames = 0;
+        self.lead = Vec::new();
+        self.lead_eof = false;
         self.deck = None;
         self.decoded_frames = None;
     }
@@ -173,9 +181,22 @@ impl Track {
         }
     }
 
-    // Pulls raw unstretched samples from `decoder`, skipping any trimmed leading frames.
+    // Pulls raw unstretched samples from `decoder`, draining any `lead` packet or skipping trimmed leading frames.
     fn pull_raw(&mut self, out: &mut Vec<f32>) -> Result<Decoded, String> {
         let channels = self.decoder.channels.max(1);
+        if !self.lead.is_empty() || self.lead_eof {
+            let before = out.len();
+            out.extend_from_slice(&self.lead);
+            self.lead = Vec::new();
+            if let Some(n) = &mut self.decoded_frames {
+                *n += ((out.len() - before) / channels) as u64;
+            }
+            return if std::mem::take(&mut self.lead_eof) {
+                Ok(Decoded::EndOfStream)
+            } else {
+                Ok(Decoded::Samples)
+            };
+        }
         loop {
             let before = out.len();
             let decoded = self.decoder.decode_next(out)?;
@@ -206,6 +227,7 @@ impl Track {
         if self.resampler.is_none() {
             return self.pull_raw(out);
         }
+        let before = out.len();
         loop {
             raw_buf.clear();
             let decoded = self.pull_raw(raw_buf)?;
@@ -217,7 +239,7 @@ impl Track {
                 resampler.flush(out);
                 return Ok(Decoded::EndOfStream);
             }
-            if !out.is_empty() {
+            if out.len() > before {
                 return Ok(Decoded::Samples);
             }
         }
@@ -358,7 +380,8 @@ impl Engine {
     pub(super) fn run(mut self) {
         let mut settled = false;
         loop {
-            let command = if self.wants_samples() {
+            let mut budget = self.decode_budget();
+            let command = if budget > 0 {
                 match self.rx.try_recv() {
                     Ok(command) => Some(command),
                     Err(mpsc::TryRecvError::Empty) => None,
@@ -428,6 +451,7 @@ impl Engine {
                     self.pause_when_due();
                     self.close_idle_stream_if_due();
                     self.expire_beat_model();
+                    let had_hold = self.hold() > 0;
                     self.poll_next();
                     self.poll_beats();
                     self.check_advanced();
@@ -441,8 +465,17 @@ impl Engine {
                         drop(output);
                         drop(retired);
                     }
-                    if self.wants_samples() {
-                        self.decode_some();
+                    if budget == 0
+                        || had_hold
+                        || !self.held.is_empty()
+                        || self.hold() > 0
+                        || self.ab_loop.is_some()
+                        || self.previous.is_some()
+                    {
+                        budget = self.decode_budget();
+                    }
+                    if budget > 0 {
+                        self.decode_some_with_budget(budget);
                     } else {
                         self.check_finished();
                         settled = true;
@@ -450,10 +483,6 @@ impl Engine {
                 }
             }
         }
-    }
-
-    fn next_opening(&self) -> bool {
-        self.next.as_ref().is_some_and(|n| n.ready.is_none())
     }
 
     fn beats_pending(&self) -> bool {
@@ -485,14 +514,12 @@ impl Engine {
             && self.beat_model_unload_at.is_none()
             && !retry_pending
             && !retiring
-            && !self.next_opening()
-            && !self.beats_pending()
             && (stopped || self.shared.paused.load(Ordering::Relaxed))
     }
 
     fn poll_wait(&self) -> Duration {
         let retiring = self.retiring && self.stream.is_some();
-        if self.next_opening() || self.beats_pending() || self.pause_at.is_some() || retiring {
+        if self.pause_at.is_some() || retiring {
             return IDLE_POLL;
         }
         let now = Instant::now();
@@ -525,17 +552,20 @@ impl Engine {
         self.playing_wait()
     }
 
-    /// While a track just plays on, sleeps until the queue nears `REFILL_SECS`
-    /// rather than waking every 20 ms; anything due sooner keeps the short poll.
+    /// While a track just plays on (or awaits a planned Automix switch before the blend starts),
+    /// sleeps until the queue nears refill or the switch point rather than waking every 20 ms.
     fn playing_wait(&self) -> Duration {
-        let steady = self.track.as_ref().is_some_and(|t| !t.finished)
+        let active_track = self.track.as_ref().is_some_and(|t| !t.finished)
+            && self.skip.is_none()
+            && !self.shared.device_lost.load(Ordering::Relaxed);
+        let fade_active = self.fade.as_ref().is_some_and(Fade::is_active);
+        let pre_blend_automix = active_track && self.planned_automix.is_some() && !fade_active;
+        let steady = active_track
             && self.previous.is_none()
             && self.fade.is_none()
             && self.planned_automix.is_none()
-            && self.skip.is_none()
-            && self.blend == 0
-            && !self.shared.device_lost.load(Ordering::Relaxed);
-        if !steady {
+            && self.blend == 0;
+        if !steady && !pre_blend_automix {
             return IDLE_POLL;
         }
         let output = self
@@ -544,7 +574,7 @@ impl Engine {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         let per_sec = f64::from(output.rate) * output.channels as f64;
-        if per_sec == 0.0 || output.switch_at.is_some() {
+        if per_sec == 0.0 || output.advanced || (steady && output.switch_at.is_some()) {
             return IDLE_POLL;
         }
         let ahead = output.samples.len() as f64 / per_sec;
@@ -552,9 +582,18 @@ impl Engine {
         let jump = output.loop_back.map_or(f64::MAX, |(at, _)| {
             at.saturating_sub(output.frames_played) as f64 / f64::from(output.rate)
         });
+        let until_switch = output.switch_at.map_or(f64::MAX, |at| {
+            at.saturating_sub(output.frames_played) as f64 / f64::from(output.rate)
+        });
+        let floor = if pre_blend_automix && self.held.is_empty() {
+            gapless::LOW_WATER_SECS
+        } else {
+            REFILL_SECS
+        };
         Duration::from_secs_f64(
-            (ahead - REFILL_SECS)
+            (ahead - floor)
                 .min(jump)
+                .min(until_switch)
                 .clamp(0.0, BUFFER_AHEAD_SECS),
         )
         .max(IDLE_POLL)
@@ -788,28 +827,28 @@ impl Engine {
         }
     }
 
-    fn wants_samples(&self) -> bool {
+    fn decode_budget(&self) -> usize {
         let Some(track) = &self.track else {
-            return false;
+            return 0;
         };
         if track.finished {
-            return false;
+            return 0;
         }
         let output = self
             .shared
             .output
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let rate = track.output_rate().max(1) as usize;
+        let rate = track.output_rate().max(1);
         let channels = track.decoder.channels.max(1);
-        let ahead = output.samples.len() as f64 / (rate * channels) as f64;
+        let ahead = output.samples.len() as f64 / (rate as usize * channels) as f64;
         // While a jump is unheard, decoding past the loop's end would only be cut again.
         if let Some((_, end)) = self.ab_loop
             && output.loop_back.is_some()
         {
             let queued = (output.samples.len() + self.held.len()) / channels;
             if output.position_at(output.frames_played + queued as u64) >= end {
-                return false;
+                return 0;
             }
         }
         // Leave incoming untouched while pre-blend outgoing audio keeps output topped up,
@@ -822,9 +861,22 @@ impl Engine {
             })
             && ahead >= gapless::LOW_WATER_SECS
         {
-            return false;
+            return 0;
         }
-        ahead < BUFFER_AHEAD_SECS || self.held.len() < self.hold()
+        let hold = self.hold();
+        if ahead < BUFFER_AHEAD_SECS || self.held.len() < hold {
+            let target_out = gapless::samples_in(BUFFER_AHEAD_SECS, rate, 1);
+            let need_out = target_out.saturating_sub(output.samples.len() / channels);
+            let need_hold = hold.saturating_sub(self.held.len()) / channels;
+            need_out.max(need_hold).max(1)
+        } else {
+            0
+        }
+    }
+
+    #[cfg(test)]
+    fn wants_samples(&self) -> bool {
+        self.decode_budget() > 0
     }
 
     fn load(&mut self, opening: Opening, download: Arc<Download>, cache_key: Option<AutomixKey>) {
@@ -950,6 +1002,8 @@ impl Engine {
             trimmed: false,
             spilled: false,
             skip_frames: 0,
+            lead: Vec::new(),
+            lead_eof: false,
             deck: None,
             cache_key,
             decoded_frames: trim_lead.then_some(0),
@@ -1166,7 +1220,13 @@ impl Engine {
         }
     }
 
+    #[cfg(test)]
     fn decode_some(&mut self) {
+        let budget = self.decode_budget().max(1);
+        self.decode_some_with_budget(budget);
+    }
+
+    fn decode_some_with_budget(&mut self, budget: usize) {
         let Some(track) = &mut self.track else {
             return;
         };
@@ -1174,19 +1234,46 @@ impl Engine {
         let mut raw_scratch = std::mem::take(&mut self.raw_scratch);
         let mut resample_scratch = std::mem::take(&mut self.resample_scratch);
         scratch.clear();
-        let channels = track.decoder.channels;
+        let channels = track.decoder.channels.max(1);
         // Cap deck reads to the blend end so the incoming deck hands back right on the boundary.
-        let max_frames = track
+        let fade_cap = track
             .deck
             .as_ref()
             .and_then(|_| self.fade.as_ref().map(Fade::remaining_frames))
             .filter(|&rem| rem > 0);
-        match track.next_samples(
-            &mut scratch,
-            max_frames,
-            &mut raw_scratch,
-            &mut resample_scratch,
-        ) {
+        let pre_blend_replan =
+            self.previous.is_some() && self.planned_automix.as_ref().is_some_and(|p| p.can_replan);
+        let can_batch = track.lead_trim.is_none()
+            && track.deck.is_none()
+            && self.fade.is_none()
+            && self.skip.is_none()
+            && self.ab_loop.is_none()
+            && !pre_blend_replan;
+        let batch_limit = budget.min(DECODE_BATCH_FRAMES);
+        let decoded = loop {
+            let before = scratch.len();
+            let call_max = fade_cap.map(|cap| cap.saturating_sub(before / channels));
+            if call_max == Some(0) {
+                break Ok(Decoded::Samples);
+            }
+            match track.next_samples(
+                &mut scratch,
+                call_max,
+                &mut raw_scratch,
+                &mut resample_scratch,
+            ) {
+                Ok(Decoded::Samples) => {
+                    if !can_batch
+                        || scratch.len() == before
+                        || scratch.len() / channels >= batch_limit
+                    {
+                        break Ok(Decoded::Samples);
+                    }
+                }
+                other => break other,
+            }
+        };
+        match decoded {
             Ok(decoded) => {
                 let mut ended = matches!(decoded, Decoded::EndOfStream);
                 let mut rewound = false;
@@ -1253,8 +1340,12 @@ impl Engine {
                 }
                 if rewound {
                     self.scratch = scratch;
-                    self.raw_scratch = raw_scratch;
-                    self.resample_scratch = resample_scratch;
+                    if track.resampler.is_some() {
+                        self.raw_scratch = raw_scratch;
+                    }
+                    if track.deck.is_some() {
+                        self.resample_scratch = resample_scratch;
+                    }
                     return;
                 }
                 let trim = if ended {
@@ -1281,7 +1372,7 @@ impl Engine {
                 } else if ended {
                     self.spill();
                 }
-                let cap = MAX_FRAME * channels.max(1);
+                let cap = MAX_FRAME * channels;
                 if ended {
                     scratch.clear();
                     scratch.shrink_to(cap);
@@ -1317,10 +1408,14 @@ impl Engine {
                 }
             }
         }
-        if self.track.is_some() {
+        if let Some(track) = &self.track {
             self.scratch = scratch;
-            self.raw_scratch = raw_scratch;
-            self.resample_scratch = resample_scratch;
+            if track.resampler.is_some() {
+                self.raw_scratch = raw_scratch;
+            }
+            if track.deck.is_some() {
+                self.resample_scratch = resample_scratch;
+            }
         }
     }
 

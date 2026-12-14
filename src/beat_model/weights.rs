@@ -1,6 +1,7 @@
 //! Beat This! (`final0` int8) weights, used in place from the mapped `lily-beat-v1.bin`.
 
 use std::{
+    ffi::c_void,
     fs::{File, OpenOptions},
     io,
     marker::PhantomData,
@@ -8,16 +9,22 @@ use std::{
     os::windows::{fs::OpenOptionsExt, io::AsRawHandle},
     path::Path,
     ptr,
-    sync::Arc,
+    sync::{Arc, OnceLock},
 };
 
-use windows_sys::Win32::{
-    Foundation::CloseHandle,
-    Storage::FileSystem::FILE_SHARE_READ,
-    System::Memory::{
-        CreateFileMappingW, FILE_MAP_READ, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile,
-        PAGE_READONLY, UnmapViewOfFile,
+use windows_sys::{
+    Win32::{
+        Foundation::{CloseHandle, HANDLE},
+        Storage::FileSystem::FILE_SHARE_READ,
+        System::{
+            Memory::{
+                CreateFileMappingW, FILE_MAP_READ, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile,
+                PAGE_READONLY, UnmapViewOfFile,
+            },
+            Threading::GetCurrentProcess,
+        },
     },
+    core::w,
 };
 
 use super::{BANDS, DOWNLOAD_BYTES, WINDOW_FRAMES};
@@ -86,6 +93,7 @@ impl ReadOnlyMapping {
         if let Some(err) = map_err {
             return Err(format!("couldn't map weights view: {err}"));
         }
+        prefetch_view(view.Value, len);
         Ok(Self {
             view,
             len,
@@ -103,6 +111,42 @@ impl Drop for ReadOnlyMapping {
     fn drop(&mut self) {
         // SAFETY: `self.view` came from `MapViewOfFile` and is unmapped once here.
         unsafe { UnmapViewOfFile(self.view) };
+    }
+}
+
+#[repr(C)]
+struct Win32MemoryRangeEntry {
+    virtual_address: *mut c_void,
+    number_of_bytes: usize,
+}
+
+type PrefetchVirtualMemoryFn =
+    unsafe extern "system" fn(HANDLE, usize, *const Win32MemoryRangeEntry, u32) -> i32;
+
+// Best-effort sequential page-in hint so cold weight loads issue large sequential reads
+// instead of thousands of 4 KB demand faults.
+fn prefetch_view(addr: *mut c_void, len: usize) {
+    static PREFETCH: OnceLock<Option<PrefetchVirtualMemoryFn>> = OnceLock::new();
+    let Some(prefetch) = *PREFETCH.get_or_init(|| {
+        // SAFETY: `kernel32.dll` is a NUL-terminated System32 library name, and
+        // `PrefetchVirtualMemoryFn` matches Win32 `PrefetchVirtualMemory`.
+        unsafe {
+            crate::platform::system_function::<PrefetchVirtualMemoryFn>(
+                w!("kernel32.dll"),
+                c"PrefetchVirtualMemory",
+            )
+        }
+    }) else {
+        return;
+    };
+    let entry = Win32MemoryRangeEntry {
+        virtual_address: addr,
+        number_of_bytes: len,
+    };
+    // SAFETY: `GetCurrentProcess` returns a valid pseudo-handle and `entry` describes a
+    // live mapped view `[addr, addr + len)` for the duration of the call.
+    unsafe {
+        let _ = prefetch(GetCurrentProcess(), 1, ptr::from_ref(&entry), 0);
     }
 }
 

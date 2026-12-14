@@ -111,36 +111,168 @@ impl Stereo {
             self.pole = 1.0 - (-2.0 * PI * CUT_HZ / rate as f32).exp();
             self.rate = rate;
         }
-        let step = 1.0 / (RAMP_SECS * rate as f32);
-        for frame in samples.as_chunks_mut::<2>().0 {
-            let panning = self.now[2] != target[2];
-            for (now, target) in self.now.iter_mut().zip(target) {
-                *now = if *now < target {
-                    (*now + step).min(target)
+        let mut frames = samples.as_chunks_mut::<2>().0;
+        if self.now != target {
+            const SUB_BLOCK: usize = 16;
+            let step = 1.0 / (RAMP_SECS * rate as f32);
+            while !frames.is_empty() && self.now != target {
+                let panning = self.now[2] != target[2];
+                let sub = if panning {
+                    let gap = (target[2] - self.now[2]).abs();
+                    let steps_left = (gap / step).ceil() as usize;
+                    frames.len().min(SUB_BLOCK).min(steps_left.max(1))
                 } else {
-                    (*now - step).max(target)
+                    frames.len().min(SUB_BLOCK)
                 };
+                let (block, rest) = frames.split_at_mut(sub);
+                frames = rest;
+                let g0 = self.gains;
+                let (g1, dg) = if panning {
+                    let gap = target[2] - self.now[2];
+                    let delta = step * sub as f32;
+                    let b_end = if gap.abs() <= delta {
+                        target[2]
+                    } else {
+                        self.now[2] + delta.copysign(gap)
+                    };
+                    self.now[2] = b_end;
+                    let g1 = sides(b_end);
+                    self.gains = g1;
+                    let inv = 1.0 / sub as f32;
+                    (g1, [(g1[0] - g0[0]) * inv, (g1[1] - g0[1]) * inv])
+                } else {
+                    (g0, [0.0, 0.0])
+                };
+                let pole = self.pole;
+                let [mut feed, mut mono] = [self.now[0], self.now[1]];
+                let [mut low_l, mut low_r] = self.lows;
+                let run_lpf = feed != 0.0 || target[0] != 0.0;
+                for (i, frame) in block.iter_mut().enumerate() {
+                    feed = if feed < target[0] {
+                        (feed + step).min(target[0])
+                    } else {
+                        (feed - step).max(target[0])
+                    };
+                    mono = if mono < target[1] {
+                        (mono + step).min(target[1])
+                    } else {
+                        (mono - step).max(target[1])
+                    };
+                    let [gl, gr] = if !panning {
+                        g0
+                    } else if i + 1 == sub {
+                        g1
+                    } else {
+                        let k = (i + 1) as f32;
+                        [g0[0] + dg[0] * k, g0[1] + dg[1] * k]
+                    };
+                    let [mut l, mut r] = *frame;
+                    if run_lpf {
+                        low_l += pole * (l - low_l);
+                        low_r += pole * (r - low_r);
+                        let shift = feed * (low_r - low_l);
+                        (l, r) = (l + shift, r - shift);
+                    }
+                    let shift = mono * 0.5 * (r - l);
+                    let (l, r) = (l + shift, r - shift);
+                    *frame = [l * gl, r * gr];
+                }
+                self.now[0] = feed;
+                self.now[1] = mono;
+                self.lows = if run_lpf { [low_l, low_r] } else { [0.0; 2] };
             }
-            let [feed, mono, balance] = self.now;
-            if panning {
-                self.gains = sides(balance);
-            }
-            let [l, r] = *frame;
-            for (low, x) in self.lows.iter_mut().zip([l, r]) {
-                *low += self.pole * (x - *low);
-            }
-            // Both sides' lows move the same way, so a centred sound is kept.
-            let shift = feed * (self.lows[1] - self.lows[0]);
-            let (l, r) = (l + shift, r - shift);
-            let shift = mono * 0.5 * (r - l);
-            let (l, r) = (l + shift, r - shift);
-            *frame = [l * self.gains[0], r * self.gains[1]];
+        }
+        if !frames.is_empty() {
+            self.process_steady(frames);
         }
         for z in &mut self.lows {
             if z.abs() < DENORMAL || !z.is_finite() {
                 *z = 0.0;
             }
         }
+    }
+
+    fn process_steady(&mut self, frames: &mut [[f32; 2]]) {
+        let [feed, mono, _] = self.now;
+        let [gl, gr] = self.gains;
+        let neutral_gains = gl == 1.0 && gr == 1.0;
+        if feed == 0.0 {
+            self.lows = [0.0; 2];
+            if mono == 0.0 {
+                if !neutral_gains {
+                    for frame in frames {
+                        frame[0] *= gl;
+                        frame[1] *= gr;
+                    }
+                }
+            } else if mono == 1.0 {
+                if neutral_gains {
+                    for frame in frames {
+                        let m = (frame[0] + frame[1]) * 0.5;
+                        *frame = [m, m];
+                    }
+                } else {
+                    let (hl, hr) = (0.5 * gl, 0.5 * gr);
+                    for frame in frames {
+                        let sum = frame[0] + frame[1];
+                        *frame = [sum * hl, sum * hr];
+                    }
+                }
+            } else {
+                let m_half = mono * 0.5;
+                for frame in frames {
+                    let [l, r] = *frame;
+                    let shift = m_half * (r - l);
+                    *frame = [(l + shift) * gl, (r - shift) * gr];
+                }
+            }
+            return;
+        }
+        let pole = self.pole;
+        let [mut low_l, mut low_r] = self.lows;
+        if mono == 0.0 {
+            if neutral_gains {
+                for frame in frames {
+                    let [l, r] = *frame;
+                    low_l += pole * (l - low_l);
+                    low_r += pole * (r - low_r);
+                    let shift = feed * (low_r - low_l);
+                    *frame = [l + shift, r - shift];
+                }
+            } else {
+                for frame in frames {
+                    let [l, r] = *frame;
+                    low_l += pole * (l - low_l);
+                    low_r += pole * (r - low_r);
+                    let shift = feed * (low_r - low_l);
+                    *frame = [(l + shift) * gl, (r - shift) * gr];
+                }
+            }
+        } else {
+            let m_half = mono * 0.5;
+            if neutral_gains {
+                for frame in frames {
+                    let [l, r] = *frame;
+                    low_l += pole * (l - low_l);
+                    low_r += pole * (r - low_r);
+                    let shift = feed * (low_r - low_l);
+                    let (l, r) = (l + shift, r - shift);
+                    let shift = m_half * (r - l);
+                    *frame = [l + shift, r - shift];
+                }
+            } else {
+                for frame in frames {
+                    let [l, r] = *frame;
+                    low_l += pole * (l - low_l);
+                    low_r += pole * (r - low_r);
+                    let shift = feed * (low_r - low_l);
+                    let (l, r) = (l + shift, r - shift);
+                    let shift = m_half * (r - l);
+                    *frame = [(l + shift) * gl, (r - shift) * gr];
+                }
+            }
+        }
+        self.lows = [low_l, low_r];
     }
 }
 

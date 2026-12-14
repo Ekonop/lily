@@ -219,6 +219,7 @@ struct SharedPlan {
 // Cap the tone FFT at 16,384 samples by decimating inputs over 48 kHz.
 const FFT_LEN: usize = 1 << 14;
 const MAX_ANALYSIS_RATE: f64 = 48_000.0;
+const SILENCE_SQ: f32 = SILENCE * SILENCE;
 
 static PLAN: OnceLock<SharedPlan> = OnceLock::new();
 
@@ -242,7 +243,7 @@ pub(super) struct ToneMeter {
     windowed: Vec<f32>,
     real: Vec<f32>,
     imag: Vec<f32>,
-    mags: Vec<f32>,
+    mag2: Vec<f32>,
     frame_bins: [f32; Self::BINS],
     total: [f32; Self::BINS],
     filled: usize,
@@ -289,7 +290,7 @@ impl ToneMeter {
             windowed: vec![0.0; length],
             real: vec![0.0; half],
             imag: vec![0.0; half],
-            mags: vec![0.0; high + 2],
+            mag2: vec![0.0; high + 2],
             frame_bins: [0.0; Self::BINS],
             total: [0.0; Self::BINS],
             filled: 0,
@@ -441,31 +442,32 @@ impl ToneMeter {
         self.fft
             .forward(&self.windowed, &mut self.real, &mut self.imag);
 
-        let mut top = 0.0f32;
+        let mut top2 = 0.0f32;
         for k in (self.low - 1)..=(self.high + 1) {
             let (r, i) = (self.real[k], self.imag[k]);
-            let m = (r * r + i * i).sqrt();
-            if !m.is_finite() {
+            let m2 = r * r + i * i;
+            if !m2.is_finite() {
                 return;
             }
-            self.mags[k] = m;
-            if k >= self.low && k <= self.high && m > top {
-                top = m;
+            self.mag2[k] = m2;
+            if k >= self.low && k <= self.high && m2 > top2 {
+                top2 = m2;
             }
         }
-        if top <= SILENCE {
+        if top2 <= SILENCE_SQ {
             return;
         }
-        let quiet = top / 100.0;
+        let quiet2 = top2 * 1e-4;
         for k in self.low..=self.high {
-            let m = self.mags[k];
-            if m <= quiet || m <= self.mags[k - 1] || m < self.mags[k + 1] {
+            let m2 = self.mag2[k];
+            if m2 <= quiet2 || m2 <= self.mag2[k - 1] || m2 < self.mag2[k + 1] {
                 continue;
             }
+            let m = m2.sqrt();
             let q = vertex(
-                f64::from((self.mags[k - 1] + 1e-12).ln()),
+                f64::from((self.mag2[k - 1].sqrt() + 1e-12).ln()),
                 f64::from(m.ln()),
-                f64::from((self.mags[k + 1] + 1e-12).ln()),
+                f64::from((self.mag2[k + 1].sqrt() + 1e-12).ln()),
             ) as f32;
             let bin = ((1_200.0 * (k as f32 + q).log2() + self.offset).round() as i32)
                 .rem_euclid(Self::BINS as i32) as usize;
@@ -476,7 +478,7 @@ impl ToneMeter {
             self.frame_bins.fill(0.0);
             return;
         }
-        let scale = top / sum;
+        let scale = top2.sqrt() / sum;
         for (tot, bin) in self.total.iter_mut().zip(&mut self.frame_bins) {
             *tot += *bin * scale;
             *bin = 0.0;

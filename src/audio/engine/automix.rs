@@ -337,11 +337,17 @@ impl Filter4 {
         [s2[0] as f32, s2[1] as f32]
     }
 
-    /// Cascaded Butterworth low-shelf yielding exact `|H| = (w^4 + bass * w0^4) / (w^4 + w0^4)`.
     #[inline(always)]
-    fn shelf(&mut self, x: [f32; 2], bass: f64) -> [f32; 2] {
-        let gain = bass.max(0.0).sqrt();
-        let band_gain = gain.sqrt() * BUTTERWORTH_K;
+    fn shelf_gains(bass: f64) -> (f64, f64) {
+        if bass <= 0.0 {
+            return (0.0, 0.0);
+        }
+        let gain = bass.sqrt();
+        (gain, gain.sqrt() * BUTTERWORTH_K)
+    }
+
+    #[inline(always)]
+    fn shelf_with(&mut self, x: [f32; 2], gain: f64, band_gain: f64) -> [f32; 2] {
         let s1 = self.stage.step_shelf(
             [f64::from(x[0]), f64::from(x[1])],
             gain,
@@ -353,6 +359,13 @@ impl Filter4 {
             .stage
             .step_shelf(s1, gain, band_gain, &mut self.z0b, &mut self.z1b);
         [s2[0] as f32, s2[1] as f32]
+    }
+
+    /// Cascaded Butterworth low-shelf yielding exact `|H| = (w^4 + bass * w0^4) / (w^4 + w0^4)`.
+    #[inline(always)]
+    fn shelf(&mut self, x: [f32; 2], bass: f64) -> [f32; 2] {
+        let (gain, band_gain) = Self::shelf_gains(bass);
+        self.shelf_with(x, gain, band_gain)
     }
 }
 
@@ -532,30 +545,45 @@ impl Analysis {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn from_level(
+    fn from_power(
         frames: usize,
         hop: usize,
         second_hops: usize,
-        level: &[f32],
+        power: &[f32],
         beats: Option<Beats>,
         bass: bool,
         voice: Option<Voice>,
         tone: Option<Tone>,
     ) -> Self {
-        let loud = loud(level);
+        let loud = if power.is_empty() {
+            0.0
+        } else {
+            10.0 * loud(power).log10()
+        };
         let intro_hops = (SHORT_INTRO_SECS * second_hops as f64) as usize;
-        let quiet = level[..level.len().min(intro_hops)]
+        let intro_max = power[..power.len().min(intro_hops)]
             .iter()
             .copied()
-            .fold(f32::MIN, f32::max)
-            - QUIET_DB;
-        let outro = fade_out(level, loud, hop, second_hops);
-        let build = level
+            .reduce(f32::max);
+        let (quiet, quiet_gate) = match intro_max {
+            Some(p) => {
+                let db = 10.0 * p.log10() - QUIET_DB;
+                // Slightly below the exact linear boundary so log10 only runs at the crossing.
+                (db, 10f32.powf((db - 0.001) / 10.0))
+            }
+            None => (f32::MIN, f32::MIN),
+        };
+        let outro = fade_out(power, loud, hop, second_hops);
+        let build = power
             .iter()
-            .position(|&l| l >= quiet)
+            .position(|&p| p >= quiet_gate && 10.0 * p.log10() >= quiet)
             .map_or(frames as f64, |i| (i * hop) as f64);
-        let last = level.len().saturating_sub(second_hops);
-        let ends_loud = level[last..].iter().any(|&l| l >= loud - HARD_DB);
+        let last = power.len().saturating_sub(second_hops);
+        let ends_loud = power[last..]
+            .iter()
+            .copied()
+            .reduce(f32::max)
+            .is_some_and(|p| 10.0 * p.log10() >= loud - HARD_DB);
         Self {
             frames,
             beats,
@@ -879,12 +907,12 @@ impl Meter {
         let frames = frames.min(self.frames);
         let hops = frames / self.hop;
         let second_hops = ((f64::from(HOPS_PER_SEC)) / self.speed).round().max(1.0) as usize;
-        let level = smooth(&self.all, hops);
-        Analysis::from_level(
+        let power = smooth_power(&self.all, hops);
+        Analysis::from_power(
             frames,
             self.hop,
             second_hops,
-            &level,
+            &power,
             self.beats(hops, seed),
             self.low[hops] > BASS_SHARE * self.all[hops],
             voice,
@@ -1325,19 +1353,20 @@ fn onsets_and_hits(
     (onsets, hits)
 }
 
-fn smooth(sums: &[f64], hops: usize) -> Vec<f32> {
+/// Moving-average linear power clamped to `FLOOR`, deferring `log10` to the ~30 summary points.
+fn smooth_power(sums: &[f64], hops: usize) -> Vec<f32> {
     if hops == 0 {
         return Vec::new();
     }
     let half = SMOOTH_HOPS / 2;
     if hops <= SMOOTH_HOPS {
         return (0..hops)
-            .map(|i| 10.0 * bels(mean(sums, i.saturating_sub(half), (i + half).min(hops))))
+            .map(|i| (mean(sums, i.saturating_sub(half), (i + half).min(hops)) as f32).max(FLOOR))
             .collect();
     }
     let mut out = vec![0.0f32; hops];
     for (i, slot) in out[..half].iter_mut().enumerate() {
-        *slot = 10.0 * bels(mean(sums, 0, i + half));
+        *slot = (mean(sums, 0, i + half) as f32).max(FLOOR);
     }
     let interior = hops - SMOOTH_HOPS;
     let inv_width = 1.0 / SMOOTH_HOPS as f64;
@@ -1346,22 +1375,25 @@ fn smooth(sums: &[f64], hops: usize) -> Vec<f32> {
         .zip(&sums[SMOOTH_HOPS..SMOOTH_HOPS + interior])
         .zip(&sums[..interior])
     {
-        *slot = 10.0 * bels((hi - lo) * inv_width);
+        *slot = (((hi - lo) * inv_width) as f32).max(FLOOR);
     }
     let tail_start = hops - half;
     for (j, slot) in out[tail_start..].iter_mut().enumerate() {
-        *slot = 10.0 * bels(mean(sums, tail_start - half + j, hops));
+        *slot = (mean(sums, tail_start - half + j, hops) as f32).max(FLOOR);
     }
     out
 }
 
-fn fade_out(level: &[f32], loud: f32, hop: usize, second: usize) -> f64 {
-    if level.last().is_none_or(|&end| end > loud - FADED_DB) {
+fn fade_out(power: &[f32], loud: f32, hop: usize, second: usize) -> f64 {
+    if power
+        .last()
+        .is_none_or(|&end| 10.0 * end.log10() > loud - FADED_DB)
+    {
         return 0.0;
     }
-    let peaks: Vec<f32> = level
+    let peaks: Vec<f32> = power
         .rchunks_exact(second)
-        .map(|s| s.iter().copied().fold(f32::MIN, f32::max))
+        .map(|s| 10.0 * s.iter().copied().fold(FLOOR, f32::max).log10())
         .collect();
     let Some(last) = peaks.len().checked_sub(HELD_SECS) else {
         return 0.0;
@@ -1399,6 +1431,74 @@ fn downbeat(hits: &[f32], (period, first): (f64, f64)) -> Option<f64> {
     (sorted[0] > BAR_CLARITY * sorted[1]).then_some(first + p as f64 * period)
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn autocorr_lag4_avx2(d: &[f32], lag: usize) -> [f64; 4] {
+    use std::arch::x86_64::*;
+    let n = d.len();
+    debug_assert!(lag + 3 < n);
+    let len = n - (lag + 3);
+    let ptr = d.as_ptr();
+    let mut acc0 = _mm256_setzero_ps();
+    let mut acc1 = _mm256_setzero_ps();
+    let mut acc2 = _mm256_setzero_ps();
+    let mut acc3 = _mm256_setzero_ps();
+    let mut i = 0;
+    while i + 8 <= len {
+        // SAFETY: `i + lag + 3 + 8 <= len + lag + 3 == n`, so all five 8-float unaligned loads are in bounds of `d`.
+        unsafe {
+            let a = _mm256_loadu_ps(ptr.add(i));
+            acc0 = _mm256_fmadd_ps(a, _mm256_loadu_ps(ptr.add(i + lag)), acc0);
+            acc1 = _mm256_fmadd_ps(a, _mm256_loadu_ps(ptr.add(i + lag + 1)), acc1);
+            acc2 = _mm256_fmadd_ps(a, _mm256_loadu_ps(ptr.add(i + lag + 2)), acc2);
+            acc3 = _mm256_fmadd_ps(a, _mm256_loadu_ps(ptr.add(i + lag + 3)), acc3);
+        }
+        i += 8;
+    }
+    // SAFETY: `avx2` target feature is enabled on this function.
+    let mut s0 = f64::from(unsafe { super::hsum_f32x8_avx2(acc0) });
+    // SAFETY: `avx2` target feature is enabled on this function.
+    let mut s1 = f64::from(unsafe { super::hsum_f32x8_avx2(acc1) });
+    // SAFETY: `avx2` target feature is enabled on this function.
+    let mut s2 = f64::from(unsafe { super::hsum_f32x8_avx2(acc2) });
+    // SAFETY: `avx2` target feature is enabled on this function.
+    let mut s3 = f64::from(unsafe { super::hsum_f32x8_avx2(acc3) });
+    for k in i..len {
+        let a = f64::from(d[k]);
+        s0 += a * f64::from(d[k + lag]);
+        s1 += a * f64::from(d[k + lag + 1]);
+        s2 += a * f64::from(d[k + lag + 2]);
+        s3 += a * f64::from(d[k + lag + 3]);
+    }
+    for k in len..n - lag {
+        s0 += f64::from(d[k]) * f64::from(d[k + lag]);
+    }
+    for k in len..n - (lag + 1) {
+        s1 += f64::from(d[k]) * f64::from(d[k + lag + 1]);
+    }
+    for k in len..n - (lag + 2) {
+        s2 += f64::from(d[k]) * f64::from(d[k + lag + 2]);
+    }
+    [s0, s1, s2, s3]
+}
+
+fn autocorr_lag_scalar(d: &[f32], lag: usize) -> f64 {
+    let n = d.len();
+    let (mut s0, mut s1, mut s2, mut s3) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+    let (a_chunks, a_rem) = d[..n - lag].as_chunks::<4>();
+    let (b_chunks, b_rem) = d[lag..].as_chunks::<4>();
+    for (ac, bc) in a_chunks.iter().zip(b_chunks) {
+        s0 += f64::from(ac[0]) * f64::from(bc[0]);
+        s1 += f64::from(ac[1]) * f64::from(bc[1]);
+        s2 += f64::from(ac[2]) * f64::from(bc[2]);
+        s3 += f64::from(ac[3]) * f64::from(bc[3]);
+    }
+    for (&x, &y) in a_rem.iter().zip(b_rem) {
+        s0 += f64::from(x) * f64::from(y);
+    }
+    (s0 + s1) + (s2 + s3)
+}
+
 fn beats(onsets: &[f32], hits: &[f32], hops_per_sec: f64, speed: f64) -> Option<(f64, f64)> {
     let n = onsets.len();
     let per_lag = 60.0 * hops_per_sec / speed;
@@ -1409,25 +1509,50 @@ fn beats(onsets: &[f32], hits: &[f32], hops_per_sec: f64, speed: f64) -> Option<
     }
     let blurred = spread(onsets);
     let average = total(&blurred) / n as f64;
-    let d: Vec<f64> = blurred.iter().map(|&o| f64::from(o) - average).collect();
-    let power: f64 = d.iter().map(|x| x * x).sum();
+    let d: Vec<f32> = blurred
+        .iter()
+        .map(|&o| (f64::from(o) - average) as f32)
+        .collect();
+    let power: f64 = d
+        .iter()
+        .map(|&x| {
+            let v = f64::from(x);
+            v * v
+        })
+        .sum();
     if power <= 0.0 {
         return None;
     }
-    let corr = |lag: usize| {
-        let sum: f64 = d[..n - lag].iter().zip(&d[lag..]).map(|(a, b)| a * b).sum();
-        sum / power * n as f64 / (n - lag) as f64
-    };
+    let inv_power = n as f64 / power;
     let prior = |lag: usize| {
         let octaves = (per_lag / lag as f64 / LIKELY_BPM).log2();
         (-0.5 * octaves * octaves).exp()
     };
-    let (lag, pulse, _) = (min_lag..=max_lag)
-        .map(|lag| {
-            let c = corr(lag);
-            (lag, c, c * prior(lag))
-        })
-        .max_by(|a, b| a.2.total_cmp(&b.2))?;
+    let mut best_lag: Option<(usize, f64, f64)> = None;
+    let mut consider = |lag: usize, sum: f64| {
+        let c = sum * inv_power / (n - lag) as f64;
+        let score = c * prior(lag);
+        if best_lag.is_none_or(|(_, _, bs)| score.total_cmp(&bs) != std::cmp::Ordering::Less) {
+            best_lag = Some((lag, c, score));
+        }
+    };
+    let mut lag = min_lag;
+    #[cfg(target_arch = "x86_64")]
+    if super::has_avx2_fma() {
+        while lag + 3 <= max_lag {
+            // SAFETY: `has_avx2_fma()` verified AVX2+FMA support and `lag + 3 <= max_lag < n`.
+            let sums = unsafe { autocorr_lag4_avx2(&d, lag) };
+            for (j, sum) in sums.into_iter().enumerate() {
+                consider(lag + j, sum);
+            }
+            lag += 4;
+        }
+    }
+    while lag <= max_lag {
+        consider(lag, autocorr_lag_scalar(&d, lag));
+        lag += 1;
+    }
+    let (lag, pulse, _) = best_lag?;
     if pulse < MIN_PULSE {
         return None;
     }
@@ -2598,10 +2723,18 @@ impl Mixer {
             Style::Blend {
                 trade: Some((at, len)),
             } => Styled::Trade(Trade {
+                frames,
                 at,
                 len,
                 incoming_bass: Filter4::new(f64::from(BASS_HZ), rate_f64),
                 outgoing_filter: Filter4::new(f64::from(BASS_HZ), rate_f64),
+                in_shelf: (0.0, 0.0),
+                out_shelf: (0.0, 0.0),
+                r0: 0.0,
+                f0: 1.0,
+                dr: 0.0,
+                df: 0.0,
+                exact_fade: false,
             }),
             Style::Sweep { skew } => {
                 let sweep_open_hz = open_hz(rate);
@@ -2671,10 +2804,18 @@ impl Mixer {
 }
 
 struct Trade {
+    frames: usize,
     at: usize,
     len: usize,
     incoming_bass: Filter4,
     outgoing_filter: Filter4,
+    in_shelf: (f64, f64),
+    out_shelf: (f64, f64),
+    r0: f32,
+    f0: f32,
+    dr: f32,
+    df: f32,
+    exact_fade: bool,
 }
 
 impl Trade {
@@ -2690,29 +2831,52 @@ impl Trade {
     ) {
         let len = self.len.max(1);
         let inv_len = 1.0 / len as f32;
+        let inv_retune = 1.0 / RETUNE_FRAMES as f32;
         let end = self.at + len;
         for ((new_f, old_f), frame) in new
             .chunks_exact_mut(channels)
             .zip(old.chunks_exact(channels))
             .zip(first..)
         {
-            let (rise, fall) = equal_power(frame as f32 * step);
+            if frame.is_multiple_of(RETUNE_FRAMES) {
+                let (r0, f0) = equal_power(frame as f32 * step);
+                self.r0 = r0;
+                self.f0 = f0;
+                if frame + RETUNE_FRAMES <= self.frames {
+                    let (r1, f1) = equal_power((frame + RETUNE_FRAMES) as f32 * step);
+                    self.dr = (r1 - r0) * inv_retune;
+                    self.df = (f1 - f0) * inv_retune;
+                    self.exact_fade = false;
+                } else {
+                    self.exact_fade = true;
+                }
+                if frame < self.at {
+                    self.in_shelf = (0.0, 0.0);
+                    self.out_shelf = Filter4::shelf_gains(f64::from(lift(f0)));
+                } else if frame < end {
+                    // Linear swap so in-phase kicks still sum to one right through the trade.
+                    let s = ease((frame - self.at) as f32 * inv_len);
+                    self.in_shelf = Filter4::shelf_gains(f64::from(s * lift(r0)));
+                    self.out_shelf = Filter4::shelf_gains(f64::from((1.0 - s) * lift(f0)));
+                } else {
+                    self.in_shelf = Filter4::shelf_gains(f64::from(lift(r0)));
+                    self.out_shelf = (0.0, 0.0);
+                }
+            }
+            let (rise, fall) = if self.exact_fade {
+                equal_power(frame as f32 * step)
+            } else {
+                let sub = (frame & (RETUNE_FRAMES - 1)) as f32;
+                (self.r0 + self.dr * sub, self.f0 + self.df * sub)
+            };
             let mut new_p = read_pair(new_f);
             let mut old_p = read_pair(old_f);
-            if frame < self.at {
-                new_p = self.incoming_bass.shelf(new_p, 0.0);
-                old_p = self.outgoing_filter.shelf(old_p, f64::from(lift(fall)));
-            } else if frame < end {
-                // Linear swap so in-phase kicks still sum to one right through the trade.
-                let s = ease((frame - self.at) as f32 * inv_len);
-                new_p = self.incoming_bass.shelf(new_p, f64::from(s * lift(rise)));
-                old_p = self
-                    .outgoing_filter
-                    .shelf(old_p, f64::from((1.0 - s) * lift(fall)));
-            } else {
-                new_p = self.incoming_bass.shelf(new_p, f64::from(lift(rise)));
-                old_p = self.outgoing_filter.shelf(old_p, 0.0);
-            }
+            new_p = self
+                .incoming_bass
+                .shelf_with(new_p, self.in_shelf.0, self.in_shelf.1);
+            old_p = self
+                .outgoing_filter
+                .shelf_with(old_p, self.out_shelf.0, self.out_shelf.1);
             let out_gain = fall * old_gain;
             write_pair(
                 new_f,

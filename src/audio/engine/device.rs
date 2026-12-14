@@ -360,7 +360,7 @@ impl Engine {
     /// only with nothing left to decode: a decode can block on a slow
     /// download, and the resume that restarts the device would wait behind it.
     pub(super) fn pause_when_due(&mut self) {
-        if self.pause_at.is_none_or(|at| Instant::now() < at) || self.wants_samples() {
+        if self.pause_at.is_none_or(|at| Instant::now() < at) || self.decode_budget() > 0 {
             return;
         }
         self.pause_at = None;

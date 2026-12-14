@@ -1,9 +1,15 @@
 //! Mel spectrogram matching torchaudio for the Beat This! model: 22,050 Hz mono,
 //! 1,024-sample periodic Hann STFT hop 441, 128 Slaney mel bands, ln(1 + 1000x).
 
-use std::sync::LazyLock;
+#[cfg(target_arch = "x86_64")]
+use std::arch::x86_64::*;
+use std::sync::{LazyLock, OnceLock};
 
-use super::{fft::RealFft, periodic_hann, resample::Kernel};
+use super::{
+    fft::RealFft,
+    has_avx2_fma, periodic_hann,
+    resample::{Kernel, PhaseCursor},
+};
 
 const RATE: f64 = 22_050.0;
 const LENGTH: usize = 1_024;
@@ -26,6 +32,7 @@ pub struct BeatMel {
     real: [f32; HALF],
     imag: [f32; HALF],
     magnitudes: [f32; HALF + 1],
+    use_avx2: bool,
 }
 
 impl BeatMel {
@@ -57,6 +64,7 @@ impl BeatMel {
             real: [0.0; HALF],
             imag: [0.0; HALF],
             magnitudes: [0.0; HALF + 1],
+            use_avx2: has_avx2_fma(),
         })
     }
 
@@ -132,11 +140,27 @@ impl BeatMel {
         input
     }
 
-    // Consumes the spectrogram into a 1,500-frame window, reusing `self.mel` when starting at 0.
+    /// Consumes the spectrogram into a 1,500-frame window, reusing `self.mel` when `first >= 0`.
     pub fn into_window(mut self, first: isize) -> Vec<f32> {
+        let bands = Self::BANDS;
+        let target = Self::WINDOW_FRAMES * bands;
         if first == 0 {
-            self.mel.resize(Self::WINDOW_FRAMES * Self::BANDS, 0.0);
-            self.mel.shrink_to_fit();
+            self.mel.resize(target, 0.0);
+            return self.mel;
+        }
+        if first > 0 {
+            let frames = self.frames();
+            let from = first as usize;
+            let to = from.saturating_add(Self::WINDOW_FRAMES).min(frames);
+            if from < to {
+                let start = from * bands;
+                let end = to * bands;
+                self.mel.copy_within(start..end, 0);
+                self.mel.truncate(end - start);
+            } else {
+                self.mel.clear();
+            }
+            self.mel.resize(target, 0.0);
             return self.mel;
         }
         self.window(first)
@@ -164,6 +188,17 @@ impl BeatMel {
         if first >= self.base as isize && (first as usize) + LENGTH <= self.count {
             let start = first as usize - self.base;
             let slice = &self.samples[start..start + LENGTH];
+            #[cfg(target_arch = "x86_64")]
+            if self.use_avx2 {
+                // SAFETY: `self.use_avx2` checked `has_avx2_fma()`, and all three slices
+                // hold `LENGTH` (1,024, multiple of 8) floats.
+                unsafe { window_mul_avx2(slice, window, &mut self.frame) };
+            } else {
+                for ((dst, &s), &w) in self.frame.iter_mut().zip(slice).zip(window) {
+                    *dst = s * w;
+                }
+            }
+            #[cfg(not(target_arch = "x86_64"))]
             for ((dst, &s), &w) in self.frame.iter_mut().zip(slice).zip(window) {
                 *dst = s * w;
             }
@@ -177,18 +212,38 @@ impl BeatMel {
 
         self.fft
             .forward(&self.frame, &mut self.real, &mut self.imag);
-        self.magnitudes[0] = self.real[0].abs();
-        self.magnitudes[HALF] = self.imag[0].abs();
-        for ((dst, &r), &i) in self.magnitudes[1..HALF]
-            .iter_mut()
-            .zip(&self.real[1..HALF])
-            .zip(&self.imag[1..HALF])
+        #[cfg(target_arch = "x86_64")]
+        if self.use_avx2 {
+            // SAFETY: `self.use_avx2` checked `has_avx2_fma()`, `real`/`imag` hold `HALF`
+            // (512, multiple of 8) floats, and `magnitudes` holds `HALF + 1` floats.
+            unsafe { magnitudes_avx2(&self.real, &self.imag, &mut self.magnitudes) };
+        } else {
+            self.magnitudes[0] = self.real[0].abs();
+            self.magnitudes[HALF] = self.imag[0].abs();
+            for ((dst, &r), &i) in self.magnitudes[1..HALF]
+                .iter_mut()
+                .zip(&self.real[1..HALF])
+                .zip(&self.imag[1..HALF])
+            {
+                *dst = (r * r + i * i).sqrt();
+            }
+        }
+        #[cfg(not(target_arch = "x86_64"))]
         {
-            *dst = (r * r + i * i).sqrt();
+            self.magnitudes[0] = self.real[0].abs();
+            self.magnitudes[HALF] = self.imag[0].abs();
+            for ((dst, &r), &i) in self.magnitudes[1..HALF]
+                .iter_mut()
+                .zip(&self.real[1..HALF])
+                .zip(&self.imag[1..HALF])
+            {
+                *dst = (r * r + i * i).sqrt();
+            }
         }
 
         let filters = &*FILTERS;
-        for band in 0..Self::BANDS {
+        let mut bands = [0.0f32; Self::BANDS];
+        for (band, dst) in bands.iter_mut().enumerate() {
             let bin = filters.bins[band];
             let count = filters.counts[band];
             let offset = filters.offsets[band];
@@ -199,7 +254,100 @@ impl BeatMel {
             {
                 sum += mag * weight;
             }
-            self.mel.push((sum * 1_000.0).ln_1p());
+            *dst = sum;
+        }
+        #[cfg(target_arch = "x86_64")]
+        if self.use_avx2 {
+            // SAFETY: `self.use_avx2` checked `has_avx2_fma()`, and `BANDS` (128) is a multiple of 8.
+            unsafe { ln_1p_slice_avx2(&mut bands) };
+        } else {
+            for v in &mut bands {
+                *v = v.ln_1p();
+            }
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        for v in &mut bands {
+            *v = v.ln_1p();
+        }
+        self.mel.extend_from_slice(&bands);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn window_mul_avx2(src: &[f32], win: &[f32; LENGTH], dst: &mut [f32; LENGTH]) {
+    debug_assert_eq!(src.len(), LENGTH);
+    // SAFETY: caller verified AVX2, and all three slices have length `LENGTH` (multiple of 8).
+    unsafe {
+        let sp = src.as_ptr();
+        let wp = win.as_ptr();
+        let dp = dst.as_mut_ptr();
+        let mut i = 0;
+        while i < LENGTH {
+            let v = _mm256_mul_ps(_mm256_loadu_ps(sp.add(i)), _mm256_loadu_ps(wp.add(i)));
+            _mm256_storeu_ps(dp.add(i), v);
+            i += 8;
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma")]
+unsafe fn magnitudes_avx2(real: &[f32; HALF], imag: &[f32; HALF], mags: &mut [f32; HALF + 1]) {
+    // SAFETY: caller verified AVX2+FMA, `HALF` (512) is a multiple of 8, and `mags` has `HALF + 1`.
+    unsafe {
+        let rp = real.as_ptr();
+        let ip = imag.as_ptr();
+        let mp = mags.as_mut_ptr();
+        let mut i = 0;
+        while i < HALF {
+            let r = _mm256_loadu_ps(rp.add(i));
+            let im = _mm256_loadu_ps(ip.add(i));
+            let sq = _mm256_fmadd_ps(r, r, _mm256_mul_ps(im, im));
+            _mm256_storeu_ps(mp.add(i), _mm256_sqrt_ps(sq));
+            i += 8;
+        }
+    }
+    mags[0] = real[0].abs();
+    mags[HALF] = imag[0].abs();
+}
+
+/// Vectorised `ln(1 + x)` for non-negative `x` accurate to ~1 ULP (<1e-6).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma")]
+unsafe fn ln_1p_slice_avx2(values: &mut [f32; BeatMel::BANDS]) {
+    // SAFETY: caller verified AVX2+FMA, and `BeatMel::BANDS` (128) is a multiple of 8.
+    unsafe {
+        let one = _mm256_set1_ps(1.0);
+        let ln2 = _mm256_set1_ps(std::f32::consts::LN_2);
+        let c9 = _mm256_set1_ps(1.0 / 9.0);
+        let c7 = _mm256_set1_ps(1.0 / 7.0);
+        let c5 = _mm256_set1_ps(1.0 / 5.0);
+        let c3 = _mm256_set1_ps(1.0 / 3.0);
+        let round_bias = _mm256_set1_epi32(0x004a_fb0d);
+        let exp_bias = _mm256_set1_epi32(127);
+        let mant_mask = _mm256_set1_epi32(0x007f_ffff);
+        let mant_base = _mm256_set1_epi32(0x3f35_04f3);
+
+        let p = values.as_mut_ptr();
+        let mut i = 0;
+        while i < BeatMel::BANDS {
+            let y = _mm256_add_ps(_mm256_loadu_ps(p.add(i)), one);
+            let bits = _mm256_castps_si256(y);
+            let adjusted = _mm256_add_epi32(bits, round_bias);
+            let e = _mm256_sub_epi32(_mm256_srli_epi32::<23>(adjusted), exp_bias);
+            let m_bits = _mm256_add_epi32(_mm256_and_si256(adjusted, mant_mask), mant_base);
+            let m = _mm256_castsi256_ps(m_bits);
+            let z = _mm256_div_ps(_mm256_sub_ps(m, one), _mm256_add_ps(m, one));
+            let z2 = _mm256_mul_ps(z, z);
+            let mut poly = _mm256_fmadd_ps(c9, z2, c7);
+            poly = _mm256_fmadd_ps(poly, z2, c5);
+            poly = _mm256_fmadd_ps(poly, z2, c3);
+            poly = _mm256_fmadd_ps(poly, z2, one);
+            let ln_m = _mm256_mul_ps(_mm256_add_ps(z, z), poly);
+            let out = _mm256_fmadd_ps(_mm256_cvtepi32_ps(e), ln2, ln_m);
+            _mm256_storeu_ps(p.add(i), out);
+            i += 8;
         }
     }
 }
@@ -266,7 +414,7 @@ static FILTERS: LazyLock<FilterBank> = LazyLock::new(|| {
                 if first_bin.is_none() {
                     first_bin = Some(bin);
                 }
-                weights.push(w as f32);
+                weights.push((w * 1_000.0) as f32);
             }
         }
         bins[band] = first_bin.unwrap_or(0);
@@ -281,13 +429,25 @@ static FILTERS: LazyLock<FilterBank> = LazyLock::new(|| {
     }
 });
 
+enum ResamplerMode {
+    /// Cached exact-phase polyphase table for common 48 kHz / 44.1 kHz -> 22.05 kHz inputs.
+    Exact {
+        kernel: &'static Kernel,
+        cursor: PhaseCursor,
+    },
+    /// Generic linear-phase-interpolated fallback for uncommon input rates.
+    Generic {
+        ratio: f64,
+        kernel: Kernel,
+        out_index: u64,
+    },
+}
+
 /// Zero-delay mono polyphase Kaiser-windowed sinc resampler.
 pub(super) struct Resampler {
-    ratio: f64,
-    kernel: Kernel,
+    mode: ResamplerMode,
     buf: Vec<f32>,
     base: usize,
-    out_index: u64,
     ended: bool,
     chunk: Vec<f32>,
 }
@@ -295,22 +455,63 @@ pub(super) struct Resampler {
 const RESAMPLE_PHASES: usize = 128;
 const RESAMPLE_CHUNK: usize = 4_096;
 
+static KERNEL_48K: OnceLock<Kernel> = OnceLock::new();
+static KERNEL_44K1: OnceLock<Kernel> = OnceLock::new();
+
 impl Resampler {
     pub(super) fn new(from: f64, to: f64) -> Option<Self> {
         if !from.is_finite() || !to.is_finite() || from <= 0.0 || to <= 0.0 {
             return None;
         }
-        let ratio = from / to;
-        let cutoff = 0.95 * (to / from).min(1.0);
-        let half_width = (16.0 * ratio.max(1.0)).ceil() as usize;
-        let kernel = Kernel::new(RESAMPLE_PHASES, 7.0, half_width, cutoff);
-        let taps = kernel.taps;
+        let (mode, taps) = if (to - RATE).abs() < 1e-9 && (from - 48_000.0).abs() < 1e-9 {
+            let kernel = KERNEL_48K.get_or_init(|| {
+                let ratio = 48_000.0 / RATE;
+                let cutoff = 0.95 * (RATE / 48_000.0);
+                let half_width = (16.0 * ratio).ceil() as usize;
+                // 48,000 / 22,050 = 320 / 147 exact rational phases.
+                Kernel::new_exact(147, 7.0, half_width, cutoff)
+            });
+            let cursor = PhaseCursor {
+                pos_whole: 0,
+                phase: 0,
+                step_whole: 320 / 147,
+                step_phase: 320 % 147,
+                phases: 147,
+            };
+            (ResamplerMode::Exact { kernel, cursor }, kernel.taps)
+        } else if (to - RATE).abs() < 1e-9 && (from - 44_100.0).abs() < 1e-9 {
+            let kernel = KERNEL_44K1.get_or_init(|| {
+                let cutoff = 0.95 * (RATE / 44_100.0);
+                // 44,100 / 22,050 = 2 / 1: single symmetric phase (half_width = 16 * 2 = 32).
+                Kernel::new_exact(1, 7.0, 32, cutoff)
+            });
+            let cursor = PhaseCursor {
+                pos_whole: 0,
+                phase: 0,
+                step_whole: 2,
+                step_phase: 0,
+                phases: 1,
+            };
+            (ResamplerMode::Exact { kernel, cursor }, kernel.taps)
+        } else {
+            let ratio = from / to;
+            let cutoff = 0.95 * (to / from).min(1.0);
+            let half_width = (16.0 * ratio.max(1.0)).ceil() as usize;
+            let kernel = Kernel::new(RESAMPLE_PHASES, 7.0, half_width, cutoff);
+            let taps = kernel.taps;
+            (
+                ResamplerMode::Generic {
+                    ratio,
+                    kernel,
+                    out_index: 0,
+                },
+                taps,
+            )
+        };
         Some(Self {
-            ratio,
-            kernel,
+            mode,
             buf: Vec::with_capacity(SPENT + taps),
             base: 0,
-            out_index: 0,
             ended: false,
             chunk: Vec::with_capacity(RESAMPLE_CHUNK),
         })
@@ -321,34 +522,87 @@ impl Resampler {
             return;
         }
         self.buf.extend_from_slice(samples);
+        let base_isize = self.base as isize;
         let total = (self.base + self.buf.len()) as isize;
-        let half = self.kernel.half_width as isize;
-        let taps = self.kernel.taps as isize;
+        let keep_from = match &mut self.mode {
+            ResamplerMode::Exact { kernel, cursor } => {
+                let half = kernel.half_width as isize;
+                let taps = kernel.taps as isize;
 
-        loop {
-            let pos = self.out_index as f64 * self.ratio;
-            let whole = pos.floor() as isize;
-            let first = whole + 1 - half;
-            if first + taps > total {
-                break;
-            }
-            let sample = self
-                .kernel
-                .mono(pos - whole as f64, first, self.base, &self.buf);
-            self.chunk.push(sample);
-            self.out_index += 1;
-            if self.chunk.len() == RESAMPLE_CHUNK {
-                sink(&self.chunk);
-                self.chunk.clear();
-            }
-        }
-        if !self.chunk.is_empty() {
-            sink(&self.chunk);
-            self.chunk.clear();
-        }
+                // Leading boundary frames (only near the very start of the stream).
+                loop {
+                    let first = cursor.pos_whole as isize + 1 - half;
+                    if first >= base_isize || first + taps > total {
+                        break;
+                    }
+                    let sample = kernel.mono_exact(cursor.phase, first, self.base, &self.buf);
+                    self.chunk.push(sample);
+                    cursor.advance();
+                    if self.chunk.len() == RESAMPLE_CHUNK {
+                        sink(&self.chunk);
+                        self.chunk.clear();
+                    }
+                }
 
-        let next_pos = self.out_index as f64 * self.ratio;
-        let keep_from = (next_pos.floor() as isize + 1 - half).max(0) as usize;
+                // Steady-state interior: zero bounds checks, zero clamping, branchless AVX2.
+                loop {
+                    let first = cursor.pos_whole as isize + 1 - half;
+                    if first < base_isize || first + taps > total {
+                        break;
+                    }
+                    let room = RESAMPLE_CHUNK - self.chunk.len();
+                    kernel.emit_mono_exact_interior(
+                        &self.buf,
+                        self.base,
+                        cursor,
+                        room,
+                        &mut self.chunk,
+                    );
+                    if self.chunk.len() == RESAMPLE_CHUNK {
+                        sink(&self.chunk);
+                        self.chunk.clear();
+                    }
+                }
+                if !self.chunk.is_empty() {
+                    sink(&self.chunk);
+                    self.chunk.clear();
+                }
+
+                (cursor.pos_whole as isize + 1 - half).max(0) as usize
+            }
+            ResamplerMode::Generic {
+                ratio,
+                kernel,
+                out_index,
+            } => {
+                let half = kernel.half_width as isize;
+                let taps = kernel.taps as isize;
+
+                loop {
+                    let pos = *out_index as f64 * *ratio;
+                    let whole = pos.floor() as isize;
+                    let first = whole + 1 - half;
+                    if first + taps > total {
+                        break;
+                    }
+                    let sample = kernel.mono(pos - whole as f64, first, self.base, &self.buf);
+                    self.chunk.push(sample);
+                    *out_index += 1;
+                    if self.chunk.len() == RESAMPLE_CHUNK {
+                        sink(&self.chunk);
+                        self.chunk.clear();
+                    }
+                }
+                if !self.chunk.is_empty() {
+                    sink(&self.chunk);
+                    self.chunk.clear();
+                }
+
+                let next_pos = *out_index as f64 * *ratio;
+                (next_pos.floor() as isize + 1 - half).max(0) as usize
+            }
+        };
+
         let spent = keep_from.saturating_sub(self.base).min(self.buf.len());
         if spent >= SPENT {
             self.buf.drain(..spent);
@@ -362,19 +616,38 @@ impl Resampler {
         }
         self.ended = true;
         let total = self.base + self.buf.len();
-        let half = self.kernel.half_width as isize;
-        while (self.out_index as f64 * self.ratio) < total as f64 {
-            let pos = self.out_index as f64 * self.ratio;
-            let whole = pos.floor() as isize;
-            let first = whole + 1 - half;
-            let sample = self
-                .kernel
-                .mono(pos - whole as f64, first, self.base, &self.buf);
-            self.chunk.push(sample);
-            self.out_index += 1;
-            if self.chunk.len() == RESAMPLE_CHUNK {
-                sink(&self.chunk);
-                self.chunk.clear();
+        match &mut self.mode {
+            ResamplerMode::Exact { kernel, cursor } => {
+                let half = kernel.half_width as isize;
+                while cursor.pos_whole < total {
+                    let first = cursor.pos_whole as isize + 1 - half;
+                    let sample = kernel.mono_exact(cursor.phase, first, self.base, &self.buf);
+                    self.chunk.push(sample);
+                    cursor.advance();
+                    if self.chunk.len() == RESAMPLE_CHUNK {
+                        sink(&self.chunk);
+                        self.chunk.clear();
+                    }
+                }
+            }
+            ResamplerMode::Generic {
+                ratio,
+                kernel,
+                out_index,
+            } => {
+                let half = kernel.half_width as isize;
+                while (*out_index as f64 * *ratio) < total as f64 {
+                    let pos = *out_index as f64 * *ratio;
+                    let whole = pos.floor() as isize;
+                    let first = whole + 1 - half;
+                    let sample = kernel.mono(pos - whole as f64, first, self.base, &self.buf);
+                    self.chunk.push(sample);
+                    *out_index += 1;
+                    if self.chunk.len() == RESAMPLE_CHUNK {
+                        sink(&self.chunk);
+                        self.chunk.clear();
+                    }
+                }
             }
         }
         if !self.chunk.is_empty() {
@@ -451,8 +724,12 @@ mod tests {
 
         let expected_zero = found.window(0);
         let expected_neg = found.window(-3);
+        let expected_pos = found.window(5);
+        let expected_past = found.window(10_000);
         assert_eq!(mel(&samples, 22_050.0).into_window(0), expected_zero);
         assert_eq!(mel(&samples, 22_050.0).into_window(-3), expected_neg);
+        assert_eq!(mel(&samples, 22_050.0).into_window(5), expected_pos);
+        assert_eq!(mel(&samples, 22_050.0).into_window(10_000), expected_past);
     }
 
     #[test]

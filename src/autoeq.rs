@@ -5,14 +5,16 @@ use std::{
     fs::File,
     future::Future,
     io::{self, BufRead, BufReader, Read},
+    ops::Range,
     path::{Path, PathBuf},
     sync::{
         LazyLock, Mutex, PoisonError,
         atomic::{AtomicU64, Ordering},
     },
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 use url::Url;
 
@@ -21,7 +23,10 @@ use crate::{
     http::{ConditionalReply, conditional_get, github_client, github_file},
     lru::LruCache,
     motion::names::normalised,
-    settings::{data_dir, read_etag, time_left, touch, write_atomic, write_etag},
+    settings::{
+        data_dir, read_etag, read_json_within, save_json, time_left, touch, write_atomic,
+        write_etag,
+    },
 };
 
 const HOST: &str = "raw.githubusercontent.com";
@@ -44,24 +49,197 @@ const SETTLE: Duration = Duration::from_millis(150);
 pub const MAX_NAME: usize = 200;
 /// After a failed fetch, so searches offline don't each wait on the network.
 const RETRY_AFTER: Duration = Duration::from_secs(10 * 60);
-/// Cached headphone corrections kept in memory.
-const GAINS_CACHE_CAP: usize = 64;
+/// Cached headphone corrections kept in memory and persisted on disk.
+const GAINS_DISK_CAP: usize = 256;
+const GAINS_DISK_MAX: u64 = 128 << 10;
 /// The last failed fetch, and why.
 static FAILED: Mutex<Option<(Instant, String)>> = Mutex::new(None);
 /// Held through a fetch, so searches waiting share it.
 static FETCHING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+/// Packed in-memory AutoEq search index so keystroke searches scan RAM in <0.2 ms.
+struct AutoEqIndex {
+    blob: String,
+    entries: Vec<(Range<u32>, Range<u32>, Range<u32>)>,
+    stamp: Option<(SystemTime, u64)>,
+}
+
+static SEARCH_INDEX: Mutex<Option<AutoEqIndex>> = Mutex::new(None);
+/// Unix epoch seconds until which the on-disk AutoEq list is known fresh.
+static FRESH_UNTIL: AtomicU64 = AtomicU64::new(0);
+
+/// Drops the transient AutoEq search index when Settings closes or hides.
+pub fn trim_cache() {
+    *SEARCH_INDEX.lock().unwrap_or_else(PoisonError::into_inner) = None;
+}
+
+fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+impl AutoEqIndex {
+    fn from_lines<'a>(
+        lines: impl Iterator<Item = &'a str>,
+        stamp: Option<(SystemTime, u64)>,
+    ) -> Self {
+        let mut blob = String::new();
+        let mut entries = Vec::new();
+        for line in lines {
+            if let Some((name, model_path)) = parse_model_line(line) {
+                let norm = normalised(name);
+                let Ok(n0) = u32::try_from(blob.len()) else {
+                    break;
+                };
+                blob.push_str(name);
+                let Ok(n1) = u32::try_from(blob.len()) else {
+                    break;
+                };
+                blob.push_str(&norm);
+                let Ok(r1) = u32::try_from(blob.len()) else {
+                    break;
+                };
+                blob.push_str(model_path);
+                let Ok(p1) = u32::try_from(blob.len()) else {
+                    break;
+                };
+                entries.push((n0..n1, n1..r1, r1..p1));
+            }
+        }
+        blob.shrink_to_fit();
+        entries.shrink_to_fit();
+        Self {
+            blob,
+            entries,
+            stamp,
+        }
+    }
+
+    fn from_file(path: &Path) -> io::Result<Self> {
+        let file = File::open(path)?;
+        let meta = file.metadata()?;
+        let len = meta.len();
+        if len > LIST_LIMIT as u64 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "AutoEq's list is too large",
+            ));
+        }
+        let stamp = meta.modified().ok().map(|m| (m, len));
+        let mut reader = BufReader::new(file.take(LIST_LIMIT as u64 + 1));
+        let mut blob = String::with_capacity((len as usize).min(LIST_LIMIT));
+        let mut entries = Vec::with_capacity(6000);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            if reader.read_line(&mut line)? == 0 {
+                break;
+            }
+            if let Some((name, model_path)) = parse_model_line(&line) {
+                let norm = normalised(name);
+                let Ok(n0) = u32::try_from(blob.len()) else {
+                    break;
+                };
+                blob.push_str(name);
+                let Ok(n1) = u32::try_from(blob.len()) else {
+                    break;
+                };
+                blob.push_str(&norm);
+                let Ok(r1) = u32::try_from(blob.len()) else {
+                    break;
+                };
+                blob.push_str(model_path);
+                let Ok(p1) = u32::try_from(blob.len()) else {
+                    break;
+                };
+                entries.push((n0..n1, n1..r1, r1..p1));
+            }
+        }
+        if reader.get_ref().limit() == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "AutoEq's list is too large",
+            ));
+        }
+        blob.shrink_to_fit();
+        entries.shrink_to_fit();
+        Ok(Self {
+            blob,
+            entries,
+            stamp,
+        })
+    }
+
+    fn search(&self, query: &str) -> Vec<Model> {
+        let mut out = Vec::new();
+        for (name_r, norm_r, path_r) in &self.entries {
+            if self.blob[norm_r.start as usize..norm_r.end as usize].contains(query) {
+                out.push(Model {
+                    name: self.blob[name_r.start as usize..name_r.end as usize].to_owned(),
+                    path: self.blob[path_r.start as usize..path_r.end as usize].to_owned(),
+                });
+                if out.len() >= SHOWN {
+                    break;
+                }
+            }
+        }
+        out
+    }
+}
+
 type GainsResult = Result<Gains, String>;
 
 struct GainsState {
-    cache: LruCache<String, Gains>,
+    /// Each correction with the Unix second it was fetched.
+    cache: LruCache<String, (Gains, u64)>,
     inflight: HashMap<String, (u64, watch::Receiver<Option<GainsResult>>)>,
+    disk_path: Option<PathBuf>,
+    disk_loaded: bool,
+}
+
+/// One saved without a fetch time reads it as 0, so stale but still usable.
+#[derive(Serialize, Deserialize)]
+struct StoredGains(String, Gains, #[serde(default)] u64);
+
+/// Refetched as often as AutoEq's list; a time ahead of the clock says nothing, so is stale.
+fn gains_fresh(fetched: u64, now: u64) -> bool {
+    (fetched..fetched.saturating_add(FRESH_FOR.as_secs())).contains(&now)
+}
+
+fn gains_cache_path() -> PathBuf {
+    data_dir().join("autoeq-gains.json")
+}
+
+fn load_gains_disk(path: &Path) -> Vec<StoredGains> {
+    let Some(entries) = read_json_within::<Vec<StoredGains>>(path, GAINS_DISK_MAX) else {
+        return Vec::new();
+    };
+    entries
+        .into_iter()
+        .filter(|StoredGains(k, g, _)| {
+            !k.is_empty() && k.len() <= 512 && g.iter().all(|v| v.is_finite())
+        })
+        .collect()
+}
+
+fn save_gains_disk(path: &Path, entries: &[StoredGains]) {
+    if let Some(dir) = path.parent()
+        && !dir.as_os_str().is_empty()
+        && let Err(e) = std::fs::create_dir_all(dir)
+    {
+        log::warn!("could not save AutoEq gains cache: {e}");
+        return;
+    }
+    let _ = save_json(path, &entries, "AutoEq gains cache");
 }
 
 static GAINS_STATE: LazyLock<Mutex<GainsState>> = LazyLock::new(|| {
     Mutex::new(GainsState {
-        cache: LruCache::new(GAINS_CACHE_CAP),
+        cache: LruCache::new(GAINS_DISK_CAP),
         inflight: HashMap::new(),
+        disk_path: Some(gains_cache_path()),
+        disk_loaded: false,
     })
 });
 static NEXT_INFLIGHT_ID: AtomicU64 = AtomicU64::new(1);
@@ -106,14 +284,47 @@ pub async fn search(query: String) -> Result<Vec<Model>, String> {
         return Ok(Vec::new());
     }
     tokio::time::sleep(SETTLE).await;
+    if now_secs() < FRESH_UNTIL.load(Ordering::Relaxed) {
+        let guard = SEARCH_INDEX.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(index) = guard.as_ref() {
+            return Ok(index.search(&query));
+        }
+    }
     // Its own task, so the next key's abort leaves a fetch running.
     let refreshed = tokio::spawn(refresh()).await.map_err(|e| e.to_string())?;
     let search = move || match refreshed {
-        Ok(Some(list)) => Ok(found(&list, &query)),
-        Ok(None) => found_in_file(&path(), &query).map_err(|e| e.to_string()),
-        Err(e) => found_in_file(&path(), &query).map_err(|_| e),
+        Ok(Some(list)) => {
+            let path = path();
+            let stamp = std::fs::metadata(&path)
+                .ok()
+                .and_then(|m| m.modified().ok().map(|modified| (modified, m.len())));
+            let index = AutoEqIndex::from_lines(list.lines(), stamp);
+            let out = index.search(&query);
+            *SEARCH_INDEX.lock().unwrap_or_else(PoisonError::into_inner) = Some(index);
+            Ok(out)
+        }
+        Ok(None) => search_cached_file(&path(), &query).map_err(|e| e.to_string()),
+        Err(e) => search_cached_file(&path(), &query).map_err(|_| e),
     };
     (tokio::task::spawn_blocking(search).await).map_err(|e| e.to_string())?
+}
+
+fn search_cached_file(path: &Path, query: &str) -> io::Result<Vec<Model>> {
+    let meta = std::fs::metadata(path)?;
+    let stamp = meta.modified().ok().map(|m| (m, meta.len()));
+    {
+        let guard = SEARCH_INDEX.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(index) = guard.as_ref()
+            && stamp.is_some()
+            && index.stamp == stamp
+        {
+            return Ok(index.search(query));
+        }
+    }
+    let index = AutoEqIndex::from_file(path)?;
+    let out = index.search(query);
+    *SEARCH_INDEX.lock().unwrap_or_else(PoisonError::into_inner) = Some(index);
+    Ok(out)
 }
 
 /// A fresh list, once the copy kept is a week old or missing; a stale copy
@@ -130,6 +341,9 @@ async fn refresh() -> Result<Option<String>, String> {
     {
         return Err(e);
     }
+    if now_secs() < FRESH_UNTIL.load(Ordering::Relaxed) {
+        return Ok(None);
+    }
     let (left, has_file, etag) = tokio::task::spawn_blocking(|| {
         let path = path();
         let has_file = std::fs::metadata(&path).is_ok_and(|m| m.len() > 0);
@@ -139,7 +353,14 @@ async fn refresh() -> Result<Option<String>, String> {
     })
     .await
     .unwrap_or((Duration::ZERO, false, None));
-    if !left.is_zero() || (has_file && crate::platform::network::metered()) {
+    if !left.is_zero() {
+        FRESH_UNTIL.store(
+            now_secs().saturating_add(left.as_secs().max(1)),
+            Ordering::Relaxed,
+        );
+        return Ok(None);
+    }
+    if has_file && crate::platform::network::metered() {
         return Ok(None);
     }
     let reply = fetch_list_conditional(etag.as_deref())
@@ -151,9 +372,17 @@ async fn refresh() -> Result<Option<String>, String> {
     let saved = tokio::task::spawn_blocking(move || apply_list_reply(&path(), reply))
         .await
         .map_err(|e| e.to_string())?;
-    saved.inspect_err(|e| {
-        *FAILED.lock().unwrap_or_else(PoisonError::into_inner) = Some((Instant::now(), e.clone()));
-    })
+    saved
+        .inspect(|_| {
+            FRESH_UNTIL.store(
+                now_secs().saturating_add(FRESH_FOR.as_secs()),
+                Ordering::Relaxed,
+            );
+        })
+        .inspect_err(|e| {
+            *FAILED.lock().unwrap_or_else(PoisonError::into_inner) =
+                Some((Instant::now(), e.clone()));
+        })
 }
 
 async fn fetch_list_conditional(etag: Option<&str>) -> Result<ConditionalReply, String> {
@@ -212,10 +441,35 @@ where
     F: FnMut() -> Fut,
     Fut: Future<Output = GainsResult>,
 {
+    let load_path = {
+        let guard = state.lock().unwrap_or_else(PoisonError::into_inner);
+        if guard.disk_loaded {
+            None
+        } else {
+            guard.disk_path.clone()
+        }
+    };
+    if let Some(path) = load_path {
+        let entries = tokio::task::spawn_blocking(move || load_gains_disk(&path))
+            .await
+            .unwrap_or_default();
+        let mut guard = state.lock().unwrap_or_else(PoisonError::into_inner);
+        if !guard.disk_loaded {
+            for StoredGains(k, g, at) in entries {
+                if guard.cache.peek(&k).is_none() {
+                    guard.cache.set(k, (g, at));
+                }
+            }
+            guard.disk_loaded = true;
+        }
+    }
     loop {
         let wait_or_lead = {
             let mut guard = state.lock().unwrap_or_else(PoisonError::into_inner);
-            if let Some(&gains) = guard.cache.get(&key) {
+            let cached = guard.cache.get(&key).copied();
+            if let Some((gains, at)) = cached
+                && gains_fresh(at, now_secs())
+            {
                 return Ok(gains);
             }
             if let Some((_, rx)) = guard.inflight.get(&key) {
@@ -224,7 +478,7 @@ where
                 let id = NEXT_INFLIGHT_ID.fetch_add(1, Ordering::Relaxed);
                 let (tx, rx) = watch::channel(None);
                 guard.inflight.insert(key.clone(), (id, rx));
-                Ok((id, tx))
+                Ok((id, tx, cached.map(|(gains, _)| gains)))
             }
         };
         match wait_or_lead {
@@ -236,24 +490,40 @@ where
                     return result.clone();
                 }
             }
-            Ok((id, tx)) => {
+            Ok((id, tx, stale)) => {
                 let mut cleanup = InFlightGuard {
                     state,
                     key: Some(key.clone()),
                     id,
                 };
-                let result = fetch().await;
-                {
+                let fetched = fetch().await;
+                let persist = {
                     let mut guard = state.lock().unwrap_or_else(PoisonError::into_inner);
                     if guard.inflight.get(&key).is_some_and(|(cur, _)| *cur == id) {
                         guard.inflight.remove(&key);
                     }
-                    if let Ok(gains) = result {
-                        guard.cache.set(key.clone(), gains);
+                    if let Ok(gains) = fetched {
+                        guard.cache.set(key.clone(), (gains, now_secs()));
+                        guard.disk_path.as_ref().map(|p| {
+                            let snapshot: Vec<StoredGains> = guard
+                                .cache
+                                .iter()
+                                .map(|(k, &(g, at))| StoredGains(k.clone(), g, at))
+                                .collect();
+                            (p.clone(), snapshot)
+                        })
+                    } else {
+                        None
                     }
-                }
+                };
+                // A stale correction still serves when its refetch fails, as offline.
+                let result = fetched.or_else(|e| stale.ok_or(e));
                 cleanup.key = None;
                 let _ = tx.send(Some(result.clone()));
+                if let Some((path, snapshot)) = persist {
+                    let _ = tokio::task::spawn_blocking(move || save_gains_disk(&path, &snapshot))
+                        .await;
+                }
                 return result;
             }
         }
@@ -270,59 +540,6 @@ fn fixed_band_path(model: &Model) -> String {
 fn url(path: &str) -> Option<Url> {
     let url = Url::parse(&format!("https://{HOST}{path}")).ok()?;
     (url.host_str() == Some(HOST) && url.path() == path && url.query().is_none()).then_some(url)
-}
-
-fn found(list: &str, query: &str) -> Vec<Model> {
-    list.lines()
-        .filter_map(parse_model_line)
-        .filter(|(name, _)| normalised(name).contains(query))
-        .take(SHOWN)
-        .map(|(name, path)| Model {
-            name: name.to_owned(),
-            path: path.to_owned(),
-        })
-        .collect()
-}
-
-// Bounds reads at `LIST_LIMIT` so a corrupt or newline-free file can't blow up RAM.
-fn found_in_file(path: &Path, query: &str) -> io::Result<Vec<Model>> {
-    let file = File::open(path)?;
-    if file.metadata()?.len() > LIST_LIMIT as u64 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "AutoEq's list is too large",
-        ));
-    }
-    let mut reader = BufReader::new(file.take(LIST_LIMIT as u64 + 1));
-    let matches = found_in_reader(&mut reader, query)?;
-    if reader.get_ref().limit() == 0 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "AutoEq's list is too large",
-        ));
-    }
-    Ok(matches)
-}
-
-// Streams the list one line at a time so non-matching models never allocate.
-fn found_in_reader(mut reader: impl BufRead, query: &str) -> io::Result<Vec<Model>> {
-    let mut out = Vec::new();
-    let mut line = String::new();
-    while out.len() < SHOWN {
-        line.clear();
-        if reader.read_line(&mut line)? == 0 {
-            break;
-        }
-        if let Some((name, path)) = parse_model_line(&line)
-            && normalised(name).contains(query)
-        {
-            out.push(Model {
-                name: name.to_owned(),
-                path: path.to_owned(),
-            });
-        }
-    }
-    Ok(out)
 }
 
 // Case-insensitive check for `%2e`, `%2f`, or `%5c` without allocating a lowercased copy.
@@ -445,8 +662,10 @@ Filter 10: ON PK Fc 16000 Hz Gain -3.6 dB Q 1.41
 
     #[test]
     fn searches_whatever_the_case_accents_and_spaces() {
+        let index = AutoEqIndex::from_lines(LIST.lines(), None);
         let names = |query: &str| -> Vec<String> {
-            found(LIST, &normalised(query))
+            index
+                .search(&normalised(query))
                 .into_iter()
                 .map(|m| m.name)
                 .collect()
@@ -454,10 +673,18 @@ Filter 10: ON PK Fc 16000 Hz Gain -3.6 dB Q 1.41
         assert_eq!(names("hd650"), ["Sennheiser HD 650"]);
         assert_eq!(names("TODI"), ["Gaudio Tödi"]);
         assert!(names("nothing like it").is_empty());
+
+        // The copy on disk searches the same.
+        let dir = std::env::temp_dir().join(format!("lily-autoeq-s-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("autoeq.md");
+        std::fs::write(&path, LIST).unwrap();
         assert_eq!(
-            found_in_reader(LIST.as_bytes(), &normalised("hd650")).unwrap(),
-            found(LIST, &normalised("hd650"))
+            search_cached_file(&path, &normalised("hd650")).unwrap(),
+            index.search(&normalised("hd650"))
         );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -497,8 +724,6 @@ Filter 10: ON PK Fc 16000 Hz Gain -3.6 dB Q 1.41
 
     #[test]
     fn conditional_list_reply_handles_304_and_validates_200() {
-        use std::time::UNIX_EPOCH;
-
         let dir = std::env::temp_dir().join(format!("lily-autoeq-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -573,13 +798,15 @@ Filter 10: ON PK Fc 16000 Hz Gain -3.6 dB Q 1.41
     }
 
     #[tokio::test]
-    async fn gains_lru_caches_up_to_64_and_coalesces() {
+    async fn gains_lru_caches_up_to_its_cap_and_coalesces() {
         use std::sync::{Arc, atomic::AtomicUsize};
         use tokio::sync::Notify;
 
         let state = Arc::new(Mutex::new(GainsState {
-            cache: LruCache::new(GAINS_CACHE_CAP),
+            cache: LruCache::new(GAINS_DISK_CAP),
             inflight: HashMap::new(),
+            disk_path: None,
+            disk_loaded: true,
         }));
         let calls = Arc::new(AtomicUsize::new(0));
         let started = Arc::new(Notify::new());
@@ -641,8 +868,8 @@ Filter 10: ON PK Fc 16000 Hz Gain -3.6 dB Q 1.41
         assert_eq!(hit, Ok(g0));
         assert_eq!(calls.load(Ordering::SeqCst), 1);
 
-        // Fill remaining 63 slots (m1..m63), promote m0, then insert m64 to evict m1.
-        for i in 1..GAINS_CACHE_CAP {
+        // Fill the remaining slots, promote m0, then insert one more to evict m1.
+        for i in 1..GAINS_DISK_CAP {
             let g = [i as f32; 10];
             assert_eq!(
                 gains_with(&state, format!("m{i}"), || async move { Ok(g) }).await,
@@ -650,8 +877,9 @@ Filter 10: ON PK Fc 16000 Hz Gain -3.6 dB Q 1.41
             );
         }
         let _ = gains_with(&state, "m0".into(), || async { Err("should hit".into()) }).await;
+        let next = format!("m{GAINS_DISK_CAP}");
         assert_eq!(
-            gains_with(&state, "m64".into(), || async { Ok([64.0; 10]) }).await,
+            gains_with(&state, next, || async { Ok([64.0; 10]) }).await,
             Ok([64.0; 10])
         );
         // m0 stayed hot; m1 was the oldest and got evicted.
@@ -685,6 +913,44 @@ Filter 10: ON PK Fc 16000 Hz Gain -3.6 dB Q 1.41
         );
     }
 
+    #[tokio::test]
+    async fn a_stale_correction_is_refetched_yet_serves_when_that_fails() {
+        let now = now_secs();
+        let week = FRESH_FOR.as_secs();
+        assert!(gains_fresh(now - week + 1, now) && !gains_fresh(now - week, now));
+        assert!(!gains_fresh(0, now), "saved before fetch times");
+        assert!(!gains_fresh(now + 60, now), "ahead of the clock");
+
+        let state = Mutex::new(GainsState {
+            cache: LruCache::new(GAINS_DISK_CAP),
+            inflight: HashMap::new(),
+            disk_path: None,
+            disk_loaded: true,
+        });
+        {
+            let mut guard = state.lock().unwrap();
+            guard.cache.set("fresh".into(), ([1.0; 10], now));
+            guard.cache.set("old".into(), ([2.0; 10], 0));
+            guard.cache.set("stale".into(), ([3.0; 10], now - week));
+        }
+        let offline = || async { Err("offline".to_owned()) };
+        let newer = || async { Ok([9.0; 10]) };
+        assert_eq!(
+            gains_with(&state, "fresh".into(), newer).await,
+            Ok([1.0; 10])
+        );
+        assert_eq!(
+            gains_with(&state, "old".into(), offline).await,
+            Ok([2.0; 10])
+        );
+        assert_eq!(
+            gains_with(&state, "stale".into(), newer).await,
+            Ok([9.0; 10])
+        );
+        let refetched = state.lock().unwrap().cache.peek("stale").copied();
+        assert!(refetched.is_some_and(|(_, at)| gains_fresh(at, now_secs())));
+    }
+
     /// `cargo test --locked live_autoeq_still_reads -- --ignored`
     #[tokio::test]
     #[ignore = "fetches AutoEq's list and a correction from GitHub"]
@@ -701,7 +967,8 @@ Filter 10: ON PK Fc 16000 Hz Gain -3.6 dB Q 1.41
             .filter(|m| url(&fixed_band_path(m)).is_none())
             .collect();
         assert!(refused.is_empty(), "{refused:?}");
-        let model = found(&list, &normalised("Sennheiser HD 650")).remove(0);
+        let index = AutoEqIndex::from_lines(list.lines(), None);
+        let model = index.search(&normalised("Sennheiser HD 650")).remove(0);
         assert!(gains(&model).await.is_ok(), "{model:?}");
     }
 }

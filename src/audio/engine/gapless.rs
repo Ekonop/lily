@@ -4,9 +4,9 @@
 use std::{
     collections::VecDeque,
     sync::{
-        Arc, PoisonError,
+        Arc, PoisonError, Weak,
         atomic::{AtomicBool, Ordering},
-        mpsc::{self, Receiver},
+        mpsc::{self, Receiver, Sender},
     },
     thread,
 };
@@ -24,7 +24,7 @@ use super::{
     tone::{Tone, ToneMeter},
 };
 use crate::audio::{
-    AutomixKey, AutomixStore, FadeCurve, Opening, PlayerEvent, SILENCE_TRIM_SECS, Sung,
+    AutomixKey, AutomixStore, Command, FadeCurve, Opening, PlayerEvent, SILENCE_TRIM_SECS, Sung,
     TrackFormat, Transition,
     decode::{Decoded, Decoder},
     loudness_gain,
@@ -395,6 +395,12 @@ impl BeatAsk {
     }
 }
 
+fn wake_engine(wake: &Weak<Sender<Command>>) {
+    if let Some(tx) = wake.upgrade() {
+        let _ = tx.send(Command::Wake);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn spawn_beat_ask(
     tracker: Arc<dyn BeatTracking>,
@@ -406,6 +412,7 @@ fn spawn_beat_ask(
     sound_end: Option<u64>,
     saveable: bool,
     name: &str,
+    wake: Weak<Sender<Command>>,
 ) -> Result<BeatAsk, Box<Analysis>> {
     let (tx, rx) = mpsc::channel();
     let cancel = Arc::new(AtomicBool::new(false));
@@ -413,6 +420,7 @@ fn spawn_beat_ask(
     if let Err(e) = thread::Builder::new().name(name.into()).spawn(move || {
         let result = tracker.seed(&mel, &worker_cancel).map(BeatReply::Seed);
         let _ = tx.send(result);
+        wake_engine(&wake);
     }) {
         log::warn!("could not start {name}: {e}");
         return Err(Box::new(meter.analysis(frames, None, None, tone)));
@@ -522,10 +530,34 @@ fn feed_meters(
     }
 }
 
-// Streams held PCM blocks into Meter, ToneMeter, and BeatMel using contiguous slices.
+fn feed_mono_chunk_with_mel_skip(
+    mono: &[f32],
+    fed_frames: &mut usize,
+    mel_skip: usize,
+    meter: &mut Meter,
+    tone: &mut Option<ToneMeter>,
+    mel: &mut Option<BeatMel>,
+) {
+    meter.add_mono(mono);
+    if let Some(tm) = tone.as_mut() {
+        tm.add_mono(mono);
+    }
+    if let Some(bm) = mel.as_mut() {
+        let end = *fed_frames + mono.len();
+        if end > mel_skip {
+            let off = mel_skip.saturating_sub(*fed_frames);
+            bm.add_mono(&mono[off..]);
+        }
+    }
+    *fed_frames += mono.len();
+}
+
+// Streams held PCM blocks into Meter, ToneMeter, and BeatMel using contiguous slices,
+// skipping the first `mel_skip` frames for `BeatMel` so discarded lead audio is never STFT'd.
 fn feed_meters_held(
     held: &HeldPcm,
     channels: usize,
+    mel_skip: usize,
     mono: &mut Vec<f32>,
     meter: &mut Meter,
     tone: &mut Option<ToneMeter>,
@@ -542,6 +574,7 @@ fn feed_meters_held(
     let inv_ch = 1.0 / ch as f32;
     let mut carry_sum = 0.0f32;
     let mut carry_ch = 0usize;
+    let mut fed_frames = 0usize;
 
     for block in &held.blocks {
         let mut slice = block.active();
@@ -556,7 +589,14 @@ fn feed_meters_held(
                 carry_sum = 0.0;
                 carry_ch = 0;
                 if mono.len() == MONO_CHUNK_FRAMES {
-                    feed_mono_chunk(mono, meter, tone, mel);
+                    feed_mono_chunk_with_mel_skip(
+                        mono,
+                        &mut fed_frames,
+                        mel_skip,
+                        meter,
+                        tone,
+                        mel,
+                    );
                     mono.clear();
                 }
             }
@@ -571,7 +611,7 @@ fn feed_meters_held(
             downmix_mono(&slice[off * ch..(off + take) * ch], ch, &mut mono[start..]);
             off += take;
             if mono.len() == MONO_CHUNK_FRAMES {
-                feed_mono_chunk(mono, meter, tone, mel);
+                feed_mono_chunk_with_mel_skip(mono, &mut fed_frames, mel_skip, meter, tone, mel);
                 mono.clear();
             }
         }
@@ -582,7 +622,7 @@ fn feed_meters_held(
         }
     }
     if !mono.is_empty() {
-        feed_mono_chunk(mono, meter, tone, mel);
+        feed_mono_chunk_with_mel_skip(mono, &mut fed_frames, mel_skip, meter, tone, mel);
         mono.clear();
     }
 }
@@ -631,6 +671,7 @@ fn collect_intro(
 }
 
 // Streams up to 30 s through `scratch` into Meter, ToneMeter, and BeatMel with no PCM buffer.
+#[allow(clippy::too_many_arguments)]
 fn scan_intro(
     decoder: &mut Decoder,
     scratch: &mut Vec<f32>,
@@ -639,6 +680,7 @@ fn scan_intro(
     channels: usize,
     speed: f64,
     tracker: Option<Arc<dyn BeatTracking>>,
+    wake: Weak<Sender<Command>>,
 ) -> Result<(Option<Analysis>, Option<BeatAsk>, usize), String> {
     let want_model = speed == 1.0;
     let (meter, tone, mel, frames) = collect_intro(
@@ -664,6 +706,7 @@ fn scan_intro(
             None,
             true,
             "beat-intro",
+            wake,
         ) {
             Ok(ask) => return Ok((None, Some(ask), frames)),
             Err(analysis) => return Ok((Some(*analysis), None, frames)),
@@ -732,7 +775,11 @@ fn scan_intro_worker(
 }
 
 // Offloads intro re-scan and beat tracking onto a worker thread so the engine never blocks on I/O.
-fn refresh_next_intro_beats(next: &mut Next, tracker: &Arc<dyn BeatTracking>) -> bool {
+fn refresh_next_intro_beats(
+    next: &mut Next,
+    tracker: &Arc<dyn BeatTracking>,
+    wake: Weak<Sender<Command>>,
+) -> bool {
     if !next.is_automix || next.speed != 1.0 || next.intro_modelled || next.intro_ask.is_some() {
         return false;
     }
@@ -765,6 +812,7 @@ fn refresh_next_intro_beats(next: &mut Next, tracker: &Arc<dyn BeatTracking>) ->
                 &worker_cancel,
             );
             let _ = tx.send(res);
+            wake_engine(&wake);
         })
     {
         log::warn!("could not start beat-intro: {e}");
@@ -869,6 +917,9 @@ impl Next {
 pub(super) struct Opened {
     decoder: Decoder,
     skipped_frames: usize,
+    skip_frames: usize,
+    lead: Vec<f32>,
+    lead_eof: bool,
     skipped_secs: f64,
     all_silent: bool,
     intro: Option<Analysis>,
@@ -980,7 +1031,7 @@ pub(super) struct Fade {
     original: FadeOrigin,
     /// Sample offset into `original` already fed to the dry path or `outgoing_deck`.
     original_pos: usize,
-    outgoing_deck: Option<stretch::Reader>,
+    outgoing_deck: Option<Box<stretch::Reader>>,
     total_frames: usize,
     mixed_frames: usize,
     channels: usize,
@@ -991,6 +1042,10 @@ pub(super) struct Fade {
 }
 
 impl Fade {
+    pub(super) fn is_active(&self) -> bool {
+        self.mixed_frames > 0
+    }
+
     pub(super) fn remaining_frames(&self) -> usize {
         self.total_frames.saturating_sub(self.mixed_frames)
     }
@@ -1231,6 +1286,7 @@ fn open_next(
     tracker: Option<Arc<dyn BeatTracking>>,
     store: Option<Arc<dyn AutomixStore>>,
     cache_key: Option<AutomixKey>,
+    wake: Weak<Sender<Command>>,
 ) -> Result<Opened, String> {
     let mut decoder = Decoder::open(download.reader(), mime)?;
     decoder.set_speed(speed);
@@ -1247,6 +1303,9 @@ fn open_next(
         return Ok(Opened {
             decoder,
             skipped_frames: 0,
+            skip_frames: 0,
+            lead: Vec::new(),
+            lead_eof: false,
             skipped_secs: 0.0,
             all_silent: false,
             intro,
@@ -1265,12 +1324,10 @@ fn open_next(
         skipped_frames = skipped_frames.saturating_sub(1);
         skipped_secs = skipped_frames as f64 * speed / f64::from(rate);
     }
-    let mut need_reopen = !scratch.is_empty() || scan_eof || skipped_frames > 0;
     let (intro, intro_ask, intro_modelled, intro_complete) = if transition == Transition::Automix {
         if let Some((cached, modelled)) = cached_intro {
             (Some(cached), None, modelled, false)
         } else {
-            need_reopen = true;
             let (analysis, ask, frames) = scan_intro(
                 &mut decoder,
                 &mut scratch,
@@ -1279,6 +1336,7 @@ fn open_next(
                 channels,
                 speed,
                 tracker,
+                wake,
             )?;
             let modelling = speed == 1.0 && frames > 0;
             if let Some(ref a) = analysis
@@ -1298,20 +1356,30 @@ fn open_next(
     } else {
         (None, None, false, false)
     };
-    drop(scratch);
-    // Grab a fresh reader before dropping `decoder` so `state.readers` never dips to zero.
-    let decoder = if need_reopen {
+    // Only reopen when `scan_intro` consumed up to 30 s; otherwise keep the live decoder
+    // and drain the 1-packet `lead` residual first to avoid re-probing and re-decoding silence.
+    let (decoder, skip_frames, lead, lead_eof) = if need_intro {
+        drop(scratch);
+        // Grab a fresh reader before dropping `decoder` so `state.readers` never dips to zero.
         let fresh_reader = download.reader();
         drop(decoder);
         let mut fresh = Decoder::open(fresh_reader, mime)?;
         fresh.set_speed(speed);
-        fresh
+        (fresh, skipped_frames, Vec::new(), false)
     } else {
-        decoder
+        let lead = if scratch.is_empty() {
+            Vec::new()
+        } else {
+            scratch
+        };
+        (decoder, 0, lead, scan_eof)
     };
     Ok(Opened {
         decoder,
         skipped_frames,
+        skip_frames,
+        lead,
+        lead_eof,
         skipped_secs,
         all_silent,
         intro,
@@ -1361,6 +1429,7 @@ impl Engine {
         let skip_silence = self.skip_silence;
         let store = self.automix_store.clone();
         let key_for_worker = cache_key.clone();
+        let wake = self.shared.wake.clone();
         let spawned = thread::Builder::new()
             .name("next-track".into())
             .spawn(move || {
@@ -1374,7 +1443,9 @@ impl Engine {
                     tracker,
                     store,
                     key_for_worker,
+                    wake.clone(),
                 ));
+                wake_engine(&wake);
             });
         if let Err(e) = spawned {
             log::warn!("could not open the next track: {e}");
@@ -1488,7 +1559,7 @@ impl Engine {
                 if !next.tail_modelled && next.tail_ask.is_none() {
                     next.tail_analysis = None;
                 }
-                started = refresh_next_intro_beats(next, &tracker);
+                started = refresh_next_intro_beats(next, &tracker, self.shared.wake.clone());
             }
             if started {
                 self.note_beat_ask_started();
@@ -1519,7 +1590,8 @@ impl Engine {
                     let is_automix = next.is_automix;
                     next.ready = Some(opened);
                     if let Some(tracker) = &self.beat_tracker {
-                        started |= refresh_next_intro_beats(next, tracker);
+                        started |=
+                            refresh_next_intro_beats(next, tracker, self.shared.wake.clone());
                     }
                     if started {
                         self.note_beat_ask_started();
@@ -1787,6 +1859,9 @@ impl Engine {
                 Some(Opened {
                     decoder,
                     skipped_frames,
+                    skip_frames,
+                    lead,
+                    lead_eof,
                     skipped_secs,
                     all_silent,
                     ..
@@ -1797,7 +1872,7 @@ impl Engine {
             return;
         };
 
-        // Promote out of the 1 MiB upcoming cap now that the queued track is switching in.
+        // Promote out of the upcoming cap now that the queued track is switching in.
         download.promote_from_upcoming(self.shared.paused.load(Ordering::Relaxed));
 
         let resampler = if matched && next_native_rate != out_rate {
@@ -1821,7 +1896,9 @@ impl Engine {
             all_silent,
             trimmed: false,
             spilled: false,
-            skip_frames: skipped_frames,
+            skip_frames,
+            lead,
+            lead_eof,
             deck: None,
             cache_key: cache_key.clone(),
             decoded_frames: Some(skipped_frames as u64),
@@ -2030,27 +2107,38 @@ impl Engine {
                 let mut meter = Meter::new(out_rate, held_frames, speed);
                 let mut tone = ToneMeter::new(f64::from(out_rate));
                 let tracker = self.beat_tracker.clone().filter(|_| modelling);
+                let raw_first = (held_frames as f64 / f64::from(out_rate) * BeatMel::FRAMES_PER_SEC)
+                    as isize
+                    + 1
+                    - BeatMel::WINDOW_FRAMES as isize;
+                // Keep 2 mel frames (~40 ms) before the 30 s window so STFT and resampler warm up cleanly.
+                let mel_skip = if raw_first > 2 {
+                    ((raw_first - 2) as f64 * f64::from(out_rate) / BeatMel::FRAMES_PER_SEC).floor()
+                        as usize
+                } else {
+                    0
+                }
+                .min(held_frames);
+                let mel_frames = held_frames - mel_skip;
                 let mut mel = tracker.as_ref().and_then(|_| {
-                    BeatMel::new(
-                        f64::from(out_rate),
-                        held_frames as f64 / f64::from(out_rate),
-                    )
+                    BeatMel::new(f64::from(out_rate), mel_frames as f64 / f64::from(out_rate))
                 });
                 let mut mono = Vec::new();
                 feed_meters_held(
-                    &self.held, channels, &mut mono, &mut meter, &mut tone, &mut mel,
+                    &self.held, channels, mel_skip, &mut mono, &mut meter, &mut tone, &mut mel,
                 );
                 let tone = tone.and_then(|tm| tm.tone());
                 next.tail_start_in_held = 0;
                 next.tail_modelled = false;
                 let fallback = if let (Some(tracker), Some(mut mel)) = (tracker, mel) {
                     mel.finish();
-                    let first = (held_frames as f64 / f64::from(out_rate) * BeatMel::FRAMES_PER_SEC)
-                        as isize
+                    let local_first = (mel_frames as f64 / f64::from(out_rate)
+                        * BeatMel::FRAMES_PER_SEC) as isize
                         + 1
                         - BeatMel::WINDOW_FRAMES as isize;
-                    let start = first as f64 * f64::from(out_rate) / BeatMel::FRAMES_PER_SEC;
-                    let window = mel.into_window(first);
+                    let start = mel_skip as f64
+                        + local_first as f64 * f64::from(out_rate) / BeatMel::FRAMES_PER_SEC;
+                    let window = mel.into_window(local_first);
                     match spawn_beat_ask(
                         tracker,
                         window,
@@ -2061,6 +2149,7 @@ impl Engine {
                         next.tail_sound_end,
                         saveable,
                         "beat-tail",
+                        self.shared.wake.clone(),
                     ) {
                         Ok(ask) => {
                             next.tail_ask = Some(ask);
@@ -2359,6 +2448,9 @@ impl Engine {
                     // Drop the outgoing stretch deck early; keep `original` until switch is heard.
                     fade.outgoing_deck = None;
                 }
+            } else if self.previous.is_none() {
+                // Switch is already audible (or a skip fade): evict consumed outgoing blocks now.
+                fade.commit();
             }
         }
     }
@@ -2501,8 +2593,8 @@ struct ResolvedBlend {
     frames: usize,
     style: Style,
     start_in_held: usize,
-    outgoing_deck: Option<stretch::Reader>,
-    incoming_deck: Option<IncomingDeck>,
+    outgoing_deck: Option<Box<stretch::Reader>>,
+    incoming_deck: Option<Box<IncomingDeck>>,
     incoming_curve: Option<Stretch>,
 }
 
@@ -2552,8 +2644,8 @@ fn open_decks(
     decks: Option<&automix::Decks>,
     rate: u32,
 ) -> (
-    Option<stretch::Reader>,
-    Option<IncomingDeck>,
+    Option<Box<stretch::Reader>>,
+    Option<Box<IncomingDeck>>,
     Option<Stretch>,
 ) {
     let Some(decks) = decks else {
@@ -2565,7 +2657,11 @@ fn open_decks(
     let Some(into) = IncomingDeck::new(decks.incoming.clone(), rate) else {
         return (None, None, None);
     };
-    (Some(out), Some(into), Some(decks.incoming.clone()))
+    (
+        Some(Box::new(out)),
+        Some(Box::new(into)),
+        Some(decks.incoming.clone()),
+    )
 }
 
 #[cfg(test)]
@@ -2674,6 +2770,8 @@ mod tests {
                 trimmed: false,
                 spilled: false,
                 skip_frames: 0,
+                lead: Vec::new(),
+                lead_eof: false,
                 deck: None,
                 cache_key,
                 decoded_frames: Some(0),
@@ -4513,6 +4611,7 @@ mod tests {
                 None,
                 None,
                 None,
+                Weak::new(),
             )
             .expect("open_next should reopen without abandoning stream");
             // Wake the parked stream-download thread to prove abandoned did not latch.

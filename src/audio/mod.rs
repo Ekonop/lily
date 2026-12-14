@@ -542,8 +542,8 @@ impl Player {
         let _ = self.tx.send(Command::AutomixStore(store));
     }
 
-    /// Starts the spec's download, or takes the current one should it hold
-    /// all of the same stream, so a replay neither asks nor downloads again.
+    /// Starts the spec's download, or reuses the current one when whole (replay)
+    /// or the already-queued next download when starting that track directly.
     fn start(&self, mut spec: StreamSpec, upcoming: bool) -> (Arc<Download>, Opening) {
         let paused = self.is_paused();
         let download = match spec.input {
@@ -552,8 +552,19 @@ impl Player {
                     spec.opening.from_copy = true;
                     download
                 }
-                None if upcoming => Download::start_upcoming(source, refresh, keep, paused),
-                None => Download::start(source, refresh, keep, paused),
+                None => {
+                    if !upcoming && let Some(download) = self.queued_next(&source.url) {
+                        if download.whole(&source.url) {
+                            spec.opening.from_copy = true;
+                        }
+                        download.promote_from_upcoming(paused);
+                        download
+                    } else if upcoming {
+                        Download::start_upcoming(source, refresh, keep, paused)
+                    } else {
+                        Download::start(source, refresh, keep, paused)
+                    }
+                }
             },
             Input::File(path) => Download::open(path),
         };
@@ -563,6 +574,11 @@ impl Player {
     fn held(&self, url: &str) -> Option<Arc<Download>> {
         let current = self.shared.download.lock().unwrap();
         current.as_ref().filter(|d| d.whole(url)).cloned()
+    }
+
+    fn queued_next(&self, url: &str) -> Option<Arc<Download>> {
+        let next = self.shared.next_download.lock().unwrap();
+        next.as_ref().filter(|d| d.reusable(url)).cloned()
     }
 
     /// Whether the current download holds all of `url`, to play it again.

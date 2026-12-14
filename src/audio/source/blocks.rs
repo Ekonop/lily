@@ -9,6 +9,10 @@ const SMALL_RESERVE: usize = 256 * 1024;
 pub(super) struct State {
     /// The stream by `CHUNK`, each block held from its start.
     pub(super) blocks: Vec<Vec<u8>>,
+    /// Complete blocks spilled to the temporary spill file and freed from `blocks`.
+    pub(super) spilled: Vec<bool>,
+    /// Block currently being written to the spill file off-lock.
+    pub(super) spilling: Option<usize>,
     pub(super) total: u64,
     /// Where the reader last read, which the download serves first.
     pub(super) pos: u64,
@@ -26,8 +30,30 @@ pub(super) struct State {
 }
 
 impl State {
+    pub(super) fn block_size(&self, block: usize) -> usize {
+        match self.total {
+            0 => CHUNK as usize,
+            total => total.saturating_sub(block as u64 * CHUNK).min(CHUNK) as usize,
+        }
+    }
+
+    pub(super) fn is_spilled(&self, block: usize) -> bool {
+        self.spilled.get(block).copied().unwrap_or(false)
+    }
+
+    pub(super) fn mark_spilled(&mut self, block: usize) {
+        if self.spilled.len() <= block {
+            self.spilled.resize(block + 1, false);
+        }
+        self.spilled[block] = true;
+    }
+
     pub(super) fn held(&self, block: usize) -> usize {
-        self.blocks.get(block).map_or(0, Vec::len)
+        if self.is_spilled(block) || self.spilling == Some(block) {
+            self.block_size(block)
+        } else {
+            self.blocks.get(block).map_or(0, Vec::len)
+        }
     }
 
     /// The end of the bytes held unbroken from `pos`, or `pos` if its byte is missing.
@@ -60,13 +86,24 @@ impl State {
             .map(|b| b as u64 * CHUNK + self.held(b) as u64)
     }
 
-    /// Drops a window's blocks away from the read position, to be fetched again if read.
-    pub(super) fn evict(&mut self) {
+    /// Detaches a window's blocks away from the read position so callers can free them outside the lock.
+    pub(super) fn take_evicted(&mut self) -> Vec<Vec<u8>> {
+        let mut freed = Vec::new();
+        if !self.window {
+            return freed;
+        }
         for b in 0..self.blocks.len() {
-            if !self.kept(b) {
-                self.blocks[b] = Vec::new();
+            if !self.kept(b) && !self.blocks[b].is_empty() {
+                freed.push(std::mem::take(&mut self.blocks[b]));
             }
         }
+        freed
+    }
+
+    /// Drops a window's blocks away from the read position, to be fetched again if read.
+    #[cfg(test)]
+    pub(super) fn evict(&mut self) {
+        drop(self.take_evicted());
     }
 
     /// Whether block `b` is within the window around the read position.
@@ -79,13 +116,16 @@ impl State {
     pub(super) fn put(&mut self, mut at: u64, mut bytes: &[u8]) {
         while !bytes.is_empty() {
             let b = (at / CHUNK) as usize;
+            let size = self.block_size(b);
+            if self.is_spilled(b) || self.spilling == Some(b) {
+                let skip = bytes.len().min(CHUNK as usize - (at % CHUNK) as usize);
+                bytes = &bytes[skip..];
+                at += skip as u64;
+                continue;
+            }
             if self.blocks.len() <= b {
                 self.blocks.resize_with(b + 1, Vec::new);
             }
-            let size = match self.total {
-                0 => CHUNK,
-                total => total.saturating_sub(b as u64 * CHUNK).min(CHUNK),
-            } as usize;
             let block = &mut self.blocks[b];
             debug_assert_eq!(at, b as u64 * CHUNK + block.len() as u64);
             let n = bytes.len().min(CHUNK as usize - block.len());

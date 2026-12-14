@@ -376,42 +376,49 @@ impl Onsets {
         self.fft
             .forward(&self.left[..Self::SIZE], &mut self.real, &mut self.imag);
         let lo = self.lowest_bin;
-        for ((dst, &r), &i) in self.level[lo..Self::HALF]
-            .iter_mut()
-            .zip(&self.real[lo..Self::HALF])
-            .zip(&self.imag[lo..Self::HALF])
-        {
-            *dst = (r * r + i * i).sqrt();
-        }
-
-        if !input.mono {
+        // 200/N matches vDSP's 2x forward scale with 100/N.
+        let scale = 200.0 / Self::SIZE as f32;
+        let mut rise = 0.0f32;
+        let count_rise = t > self.first;
+        if input.mono {
+            let mono_scale = 2.0 * scale;
+            for ((&r, &i), prev) in self.real[lo..Self::HALF]
+                .iter()
+                .zip(&self.imag[lo..Self::HALF])
+                .zip(&mut self.previous[lo..Self::HALF])
+            {
+                let lvl = ((r * r + i * i).sqrt() * mono_scale).ln_1p();
+                if count_rise {
+                    rise += (lvl - *prev).max(0.0);
+                }
+                *prev = lvl;
+            }
+        } else {
+            for ((dst, &r), &i) in self.level[lo..Self::HALF]
+                .iter_mut()
+                .zip(&self.real[lo..Self::HALF])
+                .zip(&self.imag[lo..Self::HALF])
+            {
+                *dst = (r * r + i * i).sqrt();
+            }
             for (x, &w) in self.right[..Self::SIZE].iter_mut().zip(self.window) {
                 *x *= w;
             }
             self.fft
                 .forward(&self.right[..Self::SIZE], &mut self.real, &mut self.imag);
-        }
-
-        // 200/N matches vDSP's 2x forward scale with 100/N.
-        let scale = 200.0 / Self::SIZE as f32;
-        let mut rise = 0.0f32;
-        let count_rise = t > self.first;
-        for (((&left_mag, &r), &i), prev) in self.level[lo..Self::HALF]
-            .iter()
-            .zip(&self.real[lo..Self::HALF])
-            .zip(&self.imag[lo..Self::HALF])
-            .zip(&mut self.previous[lo..Self::HALF])
-        {
-            let right_mag = if input.mono {
-                left_mag
-            } else {
-                (r * r + i * i).sqrt()
-            };
-            let lvl = ((left_mag + right_mag) * scale).ln_1p();
-            if count_rise {
-                rise += (lvl - *prev).max(0.0);
+            for (((&left_mag, &r), &i), prev) in self.level[lo..Self::HALF]
+                .iter()
+                .zip(&self.real[lo..Self::HALF])
+                .zip(&self.imag[lo..Self::HALF])
+                .zip(&mut self.previous[lo..Self::HALF])
+            {
+                let right_mag = (r * r + i * i).sqrt();
+                let lvl = ((left_mag + right_mag) * scale).ln_1p();
+                if count_rise {
+                    rise += (lvl - *prev).max(0.0);
+                }
+                *prev = lvl;
             }
-            *prev = lvl;
         }
         self.flux[(t as usize) & (Self::RING - 1)] = rise;
     }
@@ -776,12 +783,26 @@ impl Vocoder {
         };
         std::mem::swap(&mut self.current, &mut self.last);
         if !self.phases_clear {
+            let mut prev_t = f32::NAN;
+            let mut prev_s = 0.0f32;
+            let mut prev_c = 1.0f32;
             for ((&t, s), c) in self.theta[1..VOCODER_HALF]
                 .iter()
                 .zip(&mut self.sine[1..VOCODER_HALF])
                 .zip(&mut self.cosine[1..VOCODER_HALF])
             {
-                (*s, *c) = t.sin_cos();
+                if t == 0.0 {
+                    *s = 0.0;
+                    *c = 1.0;
+                } else if t == prev_t {
+                    *s = prev_s;
+                    *c = prev_c;
+                } else {
+                    (prev_s, prev_c) = t.sin_cos();
+                    prev_t = t;
+                    *s = prev_s;
+                    *c = prev_c;
+                }
             }
         }
         synthesise_channel(

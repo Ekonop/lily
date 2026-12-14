@@ -165,8 +165,63 @@ impl Output {
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+struct DazFtzGuard(u32);
+
+#[cfg(target_arch = "x86_64")]
+impl DazFtzGuard {
+    /// Sets SSE DAZ (0x0040) and FTZ (0x8000) in MXCSR for the callback so
+    /// subnormals never stall IIR filters, restoring the prior state on drop.
+    #[inline]
+    fn enter() -> Self {
+        let mut prev: u32 = 0;
+        // SAFETY: SSE2 is guaranteed on x86_64 and storing thread-local MXCSR
+        // into a valid stack `u32` has no other memory effects.
+        unsafe {
+            std::arch::asm!(
+                "stmxcsr [{}]",
+                in(reg) &mut prev,
+                options(nostack, preserves_flags),
+            );
+        }
+        let next = prev | 0x8040;
+        if next != prev {
+            // SAFETY: Setting DAZ+FTZ in thread-local MXCSR is valid on x86_64
+            // and `Drop` restores the original bits on exit.
+            unsafe {
+                std::arch::asm!(
+                    "ldmxcsr [{}]",
+                    in(reg) &next,
+                    options(nostack, readonly, preserves_flags),
+                );
+            }
+        }
+        Self(prev)
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+impl Drop for DazFtzGuard {
+    #[inline]
+    fn drop(&mut self) {
+        if self.0 & 0x8040 != 0x8040 {
+            let prev = self.0;
+            // SAFETY: Restores the exact thread-local MXCSR saved in `enter`.
+            unsafe {
+                std::arch::asm!(
+                    "ldmxcsr [{}]",
+                    in(reg) &prev,
+                    options(nostack, readonly, preserves_flags),
+                );
+            }
+        }
+    }
+}
+
 /// Device callback: drains the queue, fading out into silence while paused.
 pub(super) fn fill(shared: &Shared, data: &mut [f32], device_rate: u32) {
+    #[cfg(target_arch = "x86_64")]
+    let _daz_ftz = DazFtzGuard::enter();
     let paused = shared.paused.load(Ordering::Relaxed);
     // Blocks rather than try_lock: other holders take microseconds, and a skipped
     // callback would be an audible gap. A poisoned lock still plays.
@@ -208,22 +263,48 @@ pub(super) fn fill(shared: &Shared, data: &mut [f32], device_rate: u32) {
     });
     let next = shared.correction(output.next_loudness) / shared.loudness();
     let (from, mut fade) = (output.gain, output.fade);
-    let step = (target - from) / frames.max(1) as f32;
-    let mut drained = output.samples.drain(..n);
-    for (frame, out) in data[..n].chunks_exact_mut(channels).enumerate() {
-        fade = if fade < fade_to {
-            (fade + fade_step).min(fade_to)
+    if n > 0 {
+        let (s1, s2) = output.samples.as_slices();
+        let a_len = n.min(s1.len());
+        let a = &s1[..a_len];
+        let b = &s2[..n - a_len];
+        if from == target && fade == fade_to && split == frames {
+            let g = target * fade * fade;
+            if g == 1.0 {
+                data[..a_len].copy_from_slice(a);
+                if !b.is_empty() {
+                    data[a_len..n].copy_from_slice(b);
+                }
+            } else {
+                for (out, &s) in data[..a_len].iter_mut().zip(a) {
+                    *out = s * g;
+                }
+                for (out, &s) in data[a_len..n].iter_mut().zip(b) {
+                    *out = s * g;
+                }
+            }
         } else {
-            (fade - fade_step).max(fade_to)
-        };
-        // Squared, as the volume is, so the fade sounds even.
-        let gain = (from + step * (frame + 1) as f32) * fade * fade;
-        let gain = if frame < split { gain } else { gain * next };
-        for (out, sample) in out.iter_mut().zip(&mut drained) {
-            *out = sample * gain;
+            data[..a_len].copy_from_slice(a);
+            if !b.is_empty() {
+                data[a_len..n].copy_from_slice(b);
+            }
+            let step = (target - from) / frames.max(1) as f32;
+            for (frame, out) in data[..n].chunks_exact_mut(channels).enumerate() {
+                fade = if fade < fade_to {
+                    (fade + fade_step).min(fade_to)
+                } else {
+                    (fade - fade_step).max(fade_to)
+                };
+                // Squared, as the volume is, so the fade sounds even.
+                let gain = (from + step * (frame + 1) as f32) * fade * fade;
+                let gain = if frame < split { gain } else { gain * next };
+                for sample in out {
+                    *sample *= gain;
+                }
+            }
         }
+        drop(output.samples.drain(..n));
     }
-    drop(drained);
     output.fade = fade;
     data[n..].fill(0.0);
     output.eq.process(&mut data[..n], device_rate, channels);

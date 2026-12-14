@@ -17,11 +17,16 @@ pub(super) struct Limiter {
     channels: usize,
     /// The last `window - 1` frames, interleaved, played out next.
     delay: Box<[f32]>,
+    /// Scratch buffer for bulk delay-line swaps on the idle fast path.
+    scratch_delay: Box<[f32]>,
     /// Each window frame's gain after release, averaged for a smooth attack.
     gains: Box<[f32]>,
+    inv_window: f64,
     sum: f64,
     /// Rising (frame, wanted gain) pairs: the front is the window's lowest.
+    /// Sized to a power of two so ring indexing uses `& low_mask`.
     lows: Box<[(u32, f32)]>,
+    low_mask: usize,
     low_head: usize,
     low_len: usize,
     /// Where the next frame goes in `delay` and in `gains`.
@@ -36,15 +41,25 @@ pub(super) struct Limiter {
     since_sound: usize,
 }
 
+#[inline(always)]
+fn wrap_inc(i: usize, len: usize) -> usize {
+    let next = i + 1;
+    if next == len { 0 } else { next }
+}
+
 impl Limiter {
     /// Sizes it for a device opening, before its callback runs, and clears it.
     pub(super) fn prepare(&mut self, rate: u32, channels: usize) {
         if (rate, channels) != (self.rate, self.channels) {
             let window = ((LOOKAHEAD_SECS * rate as f32).round() as usize).max(1);
+            let low_cap = window.next_power_of_two();
             (self.rate, self.channels) = (rate, channels);
             self.delay = vec![0.0; (window - 1) * channels].into();
+            self.scratch_delay = vec![0.0; (window - 1) * channels].into();
             self.gains = vec![1.0; window].into();
-            self.lows = vec![(0, 1.0); window].into();
+            self.inv_window = 1.0 / window as f64;
+            self.lows = vec![(0, 1.0); low_cap].into();
+            self.low_mask = low_cap - 1;
             self.coef = 1.0 - (-1.0 / (RELEASE_SECS * rate.max(1) as f32)).exp();
         }
         self.reset();
@@ -64,11 +79,13 @@ impl Limiter {
         if held == 0 {
             return self.reset();
         }
-        let gain = (self.sum / self.gains.len() as f64) as f32;
+        let gain = (self.sum * self.inv_window) as f32;
         let mut sound = false;
         // Oldest first, the order they play out in.
+        let mut idx = self.delay_at;
         for played in 0..held {
-            let at = (self.delay_at + played) % held * channels;
+            let at = idx * channels;
+            idx = wrap_inc(idx, held);
             let frame = &mut self.delay[at..][..channels];
             let peak = frame.iter().fold(0f32, |m, s| m.max(s.abs()));
             // A peak caught mid-attack still gets its own turn-down.
@@ -85,7 +102,8 @@ impl Limiter {
     fn reset_gain(&mut self) {
         self.gains.fill(1.0);
         self.sum = self.gains.len() as f64;
-        (self.low_len, self.release, self.since_peak) = (0, 1.0, self.gains.len());
+        (self.low_head, self.low_len, self.release, self.since_peak) =
+            (0, 0, 1.0, self.gains.len());
     }
 
     /// Whether nothing of the music is still held back in the delay.
@@ -97,71 +115,155 @@ impl Limiter {
     /// left alone until `prepare` sized it for this format.
     pub(super) fn process(&mut self, samples: &mut [f32], rate: u32, channels: usize) {
         let window = self.gains.len();
-        if (rate, channels) != (self.rate, self.channels) || window == 0 {
+        if (rate, channels) != (self.rate, self.channels) || window == 0 || channels == 0 {
             return;
         }
+        let whole = samples.len() - samples.len() % channels;
+        if whole == 0 {
+            return;
+        }
+        let samples = &mut samples[..whole];
+        let frames = whole / channels;
         let held = window - 1;
         let idle = self.since_peak >= window;
-        if idle && samples.iter().all(|s| s.abs() <= CEILING) {
-            // Nothing to turn down: only the delay runs.
-            self.low_len = 0;
-            for frame in samples.chunks_exact_mut(channels) {
-                let sound = frame.iter().any(|&s| s != 0.0);
-                self.since_sound = if sound { 0 } else { self.since_sound + 1 };
-                self.delay_frame(frame, held);
+        if idle {
+            let max_abs = samples.iter().fold(0f32, |m, &s| {
+                if s.is_finite() {
+                    m.max(s.abs())
+                } else {
+                    f32::INFINITY
+                }
+            });
+            if max_abs <= CEILING {
+                // Nothing to turn down: only the delay runs.
+                self.low_len = 0;
+                self.since_sound = match samples.iter().rposition(|&s| s != 0.0) {
+                    Some(last) => frames - 1 - last / channels,
+                    None => self.since_sound.saturating_add(frames),
+                };
+                self.delay_block(samples, channels, held, frames);
+                return;
             }
+        }
+        if channels == 2 {
+            for frame in samples.as_chunks_mut::<2>().0 {
+                let l = if frame[0].is_finite() { frame[0] } else { 0.0 };
+                let r = if frame[1].is_finite() { frame[1] } else { 0.0 };
+                let peak = l.abs().max(r.abs());
+                let gain = self.step_gain(peak, window);
+                let (out_l, out_r) = if held > 0 {
+                    let at = self.delay_at * 2;
+                    let out = (self.delay[at], self.delay[at + 1]);
+                    self.delay[at] = l;
+                    self.delay[at + 1] = r;
+                    self.delay_at = wrap_inc(self.delay_at, held);
+                    out
+                } else {
+                    (l, r)
+                };
+                // Clamped too, should rounding leave a hair over full scale.
+                frame[0] = (out_l * gain).clamp(-1.0, 1.0);
+                frame[1] = (out_r * gain).clamp(-1.0, 1.0);
+            }
+        } else {
+            for frame in samples.chunks_exact_mut(channels) {
+                let mut peak = 0f32;
+                for s in frame.iter_mut() {
+                    if !s.is_finite() {
+                        *s = 0.0;
+                    }
+                    peak = peak.max(s.abs());
+                }
+                let gain = self.step_gain(peak, window);
+                self.delay_frame(frame, held);
+                for sample in frame {
+                    // Clamped too, should rounding leave a hair over full scale.
+                    *sample = (*sample * gain).clamp(-1.0, 1.0);
+                }
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn step_gain(&mut self, peak: f32, window: usize) -> f32 {
+        self.since_sound = if peak > 0.0 {
+            0
+        } else {
+            self.since_sound.saturating_add(1)
+        };
+        let want = if peak > CEILING { CEILING / peak } else { 1.0 };
+        let mask = self.low_mask;
+        // Fallen out of the window, making room for this frame's.
+        if self.low_len > 0
+            && self.frame.wrapping_sub(self.lows[self.low_head].0) as usize >= window
+        {
+            self.low_head = (self.low_head + 1) & mask;
+            self.low_len -= 1;
+        }
+        // A newer, lower want makes any higher one before it irrelevant.
+        while self.low_len > 0 {
+            let back = (self.low_head + self.low_len - 1) & mask;
+            if self.lows[back].1 < want {
+                break;
+            }
+            self.low_len -= 1;
+        }
+        self.lows[(self.low_head + self.low_len) & mask] = (self.frame, want);
+        self.low_len += 1;
+        self.frame = self.frame.wrapping_add(1);
+        let low = self.lows[self.low_head].1;
+        // Down at once to the window's lowest, back up over `RELEASE_SECS`.
+        self.release = (self.release + (RELEASE_TO - self.release) * self.coef)
+            .min(1.0)
+            .min(low);
+        self.since_peak = if self.release < 1.0 {
+            0
+        } else {
+            self.since_peak.saturating_add(1)
+        };
+        // Averaged over the window, every gain it holds is at most the
+        // want of the frame now leaving the delay, so it reaches it in time.
+        let slot = &mut self.gains[self.gain_at];
+        self.sum += f64::from(self.release) - f64::from(*slot);
+        *slot = self.release;
+        self.gain_at = wrap_inc(self.gain_at, window);
+        if self.since_peak >= window {
+            // Snapped back, so rounding leaves nothing below 1 once idle.
+            self.sum = window as f64;
+            1.0
+        } else {
+            (self.sum * self.inv_window) as f32
+        }
+    }
+
+    /// Delays an entire idle buffer in bulk, normalizing `delay_at` to 0 when
+    /// `samples` is at least as long as the delay line.
+    fn delay_block(&mut self, samples: &mut [f32], channels: usize, held: usize, frames: usize) {
+        let dlen = self.delay.len();
+        if dlen == 0 {
             return;
         }
-        for frame in samples.chunks_exact_mut(channels) {
-            let peak = frame.iter().fold(0f32, |m, s| m.max(s.abs()));
-            self.since_sound = if peak > 0.0 { 0 } else { self.since_sound + 1 };
-            let want = if peak > CEILING { CEILING / peak } else { 1.0 };
-            // Fallen out of the window, making room for this frame's.
-            if self.low_len > 0
-                && self.frame.wrapping_sub(self.lows[self.low_head].0) as usize >= window
-            {
-                self.low_head = (self.low_head + 1) % window;
-                self.low_len -= 1;
+        let slen = samples.len();
+        let split = self.delay_at * channels;
+        if slen >= dlen {
+            self.scratch_delay.copy_from_slice(&samples[slen - dlen..]);
+            samples.copy_within(..slen - dlen, dlen);
+            let first = dlen - split;
+            samples[..first].copy_from_slice(&self.delay[split..]);
+            if split > 0 {
+                samples[first..dlen].copy_from_slice(&self.delay[..split]);
             }
-            // A newer, lower want makes any higher one before it irrelevant.
-            while self.low_len > 0 {
-                let back = (self.low_head + self.low_len - 1) % window;
-                if self.lows[back].1 < want {
-                    break;
-                }
-                self.low_len -= 1;
+            std::mem::swap(&mut self.delay, &mut self.scratch_delay);
+            self.delay_at = 0;
+        } else {
+            let first = (dlen - split).min(slen);
+            samples[..first].swap_with_slice(&mut self.delay[split..split + first]);
+            let second = slen - first;
+            if second > 0 {
+                samples[first..].swap_with_slice(&mut self.delay[..second]);
             }
-            self.lows[(self.low_head + self.low_len) % window] = (self.frame, want);
-            self.low_len += 1;
-            self.frame = self.frame.wrapping_add(1);
-            let low = self.lows[self.low_head].1;
-            // Down at once to the window's lowest, back up over `RELEASE_SECS`.
-            self.release = (self.release + (RELEASE_TO - self.release) * self.coef)
-                .min(1.0)
-                .min(low);
-            self.since_peak = if self.release < 1.0 {
-                0
-            } else {
-                self.since_peak + 1
-            };
-            // Averaged over the window, every gain it holds is at most the
-            // want of the frame now leaving the delay, so it reaches it in time.
-            let slot = &mut self.gains[self.gain_at];
-            self.sum += f64::from(self.release) - f64::from(*slot);
-            *slot = self.release;
-            self.gain_at = (self.gain_at + 1) % window;
-            let gain = if self.since_peak >= window {
-                // Snapped back, so rounding leaves nothing below 1 once idle.
-                self.sum = window as f64;
-                1.0
-            } else {
-                (self.sum / window as f64) as f32
-            };
-            self.delay_frame(frame, held);
-            for sample in frame {
-                // Clamped too, should rounding leave a hair over full scale.
-                *sample = (*sample * gain).clamp(-1.0, 1.0);
-            }
+            let next = self.delay_at + frames;
+            self.delay_at = if next >= held { next - held } else { next };
         }
     }
 
@@ -170,7 +272,7 @@ impl Limiter {
         if held > 0 {
             let channels = frame.len();
             frame.swap_with_slice(&mut self.delay[self.delay_at * channels..][..channels]);
-            self.delay_at = (self.delay_at + 1) % held;
+            self.delay_at = wrap_inc(self.delay_at, held);
         }
     }
 }
@@ -296,5 +398,34 @@ mod tests {
         limiter.process(&mut silence, RATE, 1);
         assert!(silence.iter().all(|&s| s > 0.0), "held music played out");
         assert!(limiter.drained());
+    }
+
+    #[test]
+    fn sanitises_non_finite_samples_and_bulk_delays_after_offset() {
+        let mut limiter = limiter(2);
+        let held = limiter.delay.len() / 2;
+        // Advance delay_at to a non-zero offset with a short quiet buffer.
+        let mut short: Vec<f32> = (0..40).map(|i| i as f32 * 0.01).collect();
+        limiter.process(&mut short, RATE, 2);
+        assert_eq!(limiter.delay_at, 20);
+        // A longer quiet buffer normalises delay_at back to 0 and preserves order.
+        let mut long: Vec<f32> = (0..400).map(|i| (i as f32 * 0.1).sin() * 0.5).collect();
+        limiter.process(&mut long, RATE, 2);
+        assert_eq!(limiter.delay_at, 0);
+        assert_eq!(
+            long[(held - 20) * 2..held * 2],
+            (0..40).map(|i| i as f32 * 0.01).collect::<Vec<_>>()[..]
+        );
+
+        // Non-finite inputs never leak out as NaN or infinity.
+        let mut bad = vec![0.25; 400];
+        bad[10] = f32::NAN;
+        bad[11] = f32::INFINITY;
+        bad[12] = f32::NEG_INFINITY;
+        limiter.process(&mut bad, RATE, 2);
+        assert!(bad.iter().all(|s| s.is_finite() && s.abs() <= 1.0));
+        let mut flush = vec![0.0; held * 2];
+        limiter.process(&mut flush, RATE, 2);
+        assert!(flush.iter().all(|s| s.is_finite() && s.abs() <= 1.0));
     }
 }

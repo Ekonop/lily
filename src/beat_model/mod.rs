@@ -513,7 +513,9 @@ impl Tracker {
         {
             state.model = None;
             state.last_used = None;
-        } else if state.model.is_some() {
+        } else if let Some(model) = state.model.as_ref() {
+            // Each ask is one window, so its scratch goes now; the mapped weights stay warm.
+            model.release_workspace();
             state.last_used = Some(Instant::now());
         }
         drop(state);
