@@ -29,10 +29,18 @@ struct Pick {
     picked: i64,
 }
 
-/// Maps original video ID -> picked replacement `Track`, with reverse lookup.
-#[derive(Debug, Default, Clone, PartialEq)]
+/// Maps original video ID -> picked replacement `Track`, with O(1) reverse lookup.
+#[derive(Debug, Default, Clone)]
 pub struct Versions {
     picks: HashMap<String, Pick>,
+    /// Reverse index: picked version ID -> winning original ID (newest `picked`, then largest key).
+    by_version: HashMap<String, String>,
+}
+
+impl PartialEq for Versions {
+    fn eq(&self, other: &Self) -> bool {
+        self.picks == other.picks
+    }
 }
 
 impl Serialize for Versions {
@@ -58,7 +66,12 @@ impl<'de> Deserialize<'de> for Versions {
                 picks.remove(&key);
             }
         }
-        Ok(Self { picks })
+        let mut versions = Self {
+            picks,
+            by_version: HashMap::new(),
+        };
+        versions.rebuild_by_version();
+        Ok(versions)
     }
 }
 
@@ -112,18 +125,53 @@ impl Versions {
         self.picks.get(original_id).map(|p| &p.version)
     }
 
-    /// The original track `picked_id` stands in for; newest pick wins if two share it.
-    pub fn original_of(&self, picked_id: &str) -> Option<&Track> {
+    fn winner_key(&self, picked_id: &str) -> Option<String> {
         self.picks
             .iter()
             .filter(|(_, p)| p.version.id == picked_id)
             .max_by(|(ka, a), (kb, b)| a.picked.cmp(&b.picked).then_with(|| ka.cmp(kb)))
-            .map(|(_, p)| &p.original)
+            .map(|(k, _)| k.clone())
+    }
+
+    fn rebuild_by_version(&mut self) {
+        self.by_version.clear();
+        for (orig_id, pick) in &self.picks {
+            let replace = match self.by_version.get(&pick.version.id) {
+                None => true,
+                Some(prev_orig) => match self.picks.get(prev_orig) {
+                    None => true,
+                    Some(prev_pick) => {
+                        (pick.picked, orig_id.as_str()) > (prev_pick.picked, prev_orig.as_str())
+                    }
+                },
+            };
+            if replace {
+                self.by_version
+                    .insert(pick.version.id.clone(), orig_id.clone());
+            }
+        }
+    }
+
+    fn refresh_version(&mut self, picked_id: &str) {
+        match self.winner_key(picked_id) {
+            Some(orig) => {
+                self.by_version.insert(picked_id.to_owned(), orig);
+            }
+            None => {
+                self.by_version.remove(picked_id);
+            }
+        }
+    }
+
+    /// The original track `picked_id` stands in for; newest pick wins if two share it.
+    pub fn original_of(&self, picked_id: &str) -> Option<&Track> {
+        let orig_id = self.by_version.get(picked_id)?;
+        self.picks.get(orig_id).map(|p| &p.original)
     }
 
     /// True if `id` is a hand-picked version, so automatic song-version swaps leave it alone.
     pub fn is_picked(&self, id: &str) -> bool {
-        self.original_of(id).is_some()
+        self.by_version.contains_key(id)
     }
 
     /// Returns `(original, active_version)` for `track`, or `(track, track)` with no pick.
@@ -141,21 +189,34 @@ impl Versions {
     /// Like `pick`, with an explicit timestamp for deterministic LRU eviction.
     pub fn pick_at(&mut self, version: Track, original: Track, now: i64) -> bool {
         if version.id == original.id {
-            return self.picks.remove(&original.id).is_some();
-        }
-        // Drop any pick owned by the target version so picks can never chain.
-        self.picks.remove(&version.id);
-        // Collapse incoming 2-hop chains (X -> original -> version), dropping self-loops.
-        self.picks.retain(|key, pick| {
-            if pick.version.id != original.id {
+            if let Some(removed) = self.picks.remove(&original.id) {
+                if self.by_version.get(&removed.version.id).map(String::as_str)
+                    == Some(original.id.as_str())
+                {
+                    self.refresh_version(&removed.version.id);
+                }
                 return true;
             }
-            if key == &version.id || pick.original.id == version.id {
-                return false;
-            }
-            pick.version = version.clone();
-            true
-        });
+            return false;
+        }
+        let mut dirty_versions: Vec<String> = Vec::new();
+        // Drop any pick owned by the target version so picks can never chain.
+        if let Some(dropped) = self.picks.remove(&version.id) {
+            dirty_versions.push(dropped.version.id);
+        }
+        // Collapse incoming 2-hop chains (X -> original -> version), dropping self-loops.
+        if self.by_version.remove(&original.id).is_some() {
+            self.picks.retain(|key, pick| {
+                if pick.version.id != original.id {
+                    return true;
+                }
+                if key == &version.id || pick.original.id == version.id {
+                    return false;
+                }
+                pick.version = version.clone();
+                true
+            });
+        }
         if !self.picks.contains_key(&original.id)
             && self.picks.len() >= LIMIT
             && let Some(oldest) = self
@@ -163,17 +224,27 @@ impl Versions {
                 .iter()
                 .min_by(|(ka, a), (kb, b)| a.picked.cmp(&b.picked).then_with(|| ka.cmp(kb)))
                 .map(|(k, _)| k.clone())
+            && let Some(evicted) = self.picks.remove(&oldest)
         {
-            self.picks.remove(&oldest);
+            dirty_versions.push(evicted.version.id);
         }
-        self.picks.insert(
-            original.id.clone(),
+        let orig_id = original.id.clone();
+        let ver_id = version.id.clone();
+        if let Some(prev) = self.picks.insert(
+            orig_id,
             Pick {
                 original,
                 version,
                 picked: now,
             },
-        );
+        ) && prev.version.id != ver_id
+        {
+            dirty_versions.push(prev.version.id);
+        }
+        dirty_versions.push(ver_id);
+        for vid in dirty_versions {
+            self.refresh_version(&vid);
+        }
         true
     }
 }

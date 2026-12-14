@@ -10,7 +10,9 @@ mod tidal;
 pub mod video;
 
 use std::{
-    collections::HashMap,
+    cell::RefCell,
+    collections::{HashMap, HashSet},
+    ffi::{OsStr, OsString},
     io::Write,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard, PoisonError},
@@ -38,6 +40,8 @@ const MISS_FILE_LIMIT: u64 = 1 << 20;
 const DISK_BUDGET: u64 = 200 << 20;
 /// Far past any clip, so a hostile answer can't fill the disk.
 const CLIP_LIMIT: usize = 64 << 20;
+/// Batches incoming clip bytes before flushing on a blocking thread.
+const DOWNLOAD_BUF: usize = 64 << 10;
 
 fn unix_secs() -> u64 {
     SystemTime::now()
@@ -149,6 +153,54 @@ fn write_misses_file(path: &Path, entries: &[(String, u64)]) {
     crate::settings::save_json(path, &entries, "motion misses");
 }
 
+#[derive(Default)]
+struct ClipIndex {
+    /// Cached `.mp4` clip filenames known to exist in `dir`.
+    files: HashSet<OsString>,
+}
+
+fn scan_dir_clips(dir: &Path) -> HashSet<OsString> {
+    let mut found = HashSet::new();
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return found;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().is_some_and(|x| x == "mp4")
+            && entry.file_type().is_ok_and(|t| t.is_file())
+            && let Some(name) = path.file_name()
+        {
+            found.insert(name.to_os_string());
+        }
+    }
+    found
+}
+
+fn scan_clip_index(dir: &Path, clips: &Mutex<ClipIndex>) {
+    let found = scan_dir_clips(dir);
+    lock(clips).files.extend(found);
+}
+
+enum DownloadChunk {
+    Data(Vec<u8>),
+    Finish,
+}
+
+/// Removes an unfinished `.part` file when dropped unless disarmed after rename.
+struct PartialFileGuard(Option<PathBuf>);
+
+impl Drop for PartialFileGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+fn keep_failed(e: std::io::Error) -> String {
+    format!("could not keep a clip: {e}")
+}
+
 pub struct Motion {
     dir: PathBuf,
     misses_path: PathBuf,
@@ -162,11 +214,36 @@ pub struct Motion {
     /// kept, so the next play asks again.
     lookups: Mutex<LruCache<String, Option<Url>>>,
     misses: Arc<Mutex<MissStore>>,
+    clips: Arc<Mutex<ClipIndex>>,
     finding: Finding,
 }
 
 /// Clips being found, by file, each answer shared by all waiting on it.
 type Finding = Mutex<HashMap<PathBuf, Arc<tokio::sync::OnceCell<Result<bool, String>>>>>;
+
+/// Removes an in-flight `finding` entry when its last caller finishes or aborts.
+struct FindingGuard<'a> {
+    finding: &'a Finding,
+    path: &'a Path,
+    cell: Option<Arc<tokio::sync::OnceCell<Result<bool, String>>>>,
+    completed: bool,
+}
+
+impl Drop for FindingGuard<'_> {
+    fn drop(&mut self) {
+        let mut finding = lock(self.finding);
+        if let Some(cell) = self.cell.take() {
+            let is_kept = finding
+                .get(self.path)
+                .is_some_and(|kept| Arc::ptr_eq(kept, &cell));
+            if is_kept && (self.completed || Arc::strong_count(&cell) == 2) {
+                finding.remove(self.path);
+            }
+            // Drop under the lock so concurrent aborts cannot both observe strong_count > 2.
+            drop(cell);
+        }
+    }
+}
 
 /// Whether the clip at `path` is on disk, else found by `find`; a caller
 /// while another finds it shares that answer.
@@ -176,18 +253,22 @@ async fn once(
     find: impl Future<Output = Result<bool, String>>,
 ) -> Result<bool, String> {
     let cell = lock(finding).entry(path.to_owned()).or_default().clone();
-    let found = cell
+    let mut guard = FindingGuard {
+        finding,
+        path,
+        cell: Some(cell),
+        completed: false,
+    };
+    let found = guard
+        .cell
+        .as_ref()
+        .expect("cell lives until guard drops")
         .get_or_init(|| async move { if touch(path) { Ok(true) } else { find.await } })
         .await
         .clone();
     // Never a cache.
-    let mut finding = lock(finding);
-    if finding
-        .get(path)
-        .is_some_and(|kept| Arc::ptr_eq(kept, &cell))
-    {
-        finding.remove(path);
-    }
+    guard.completed = true;
+    drop(guard);
     found
 }
 
@@ -205,6 +286,16 @@ impl Motion {
     pub fn new() -> Self {
         let dir = dir();
         let storefront = apple::storefront();
+        let clips = Arc::new(Mutex::new(ClipIndex::default()));
+        let scan_dir = dir.clone();
+        let scan_clips = Arc::clone(&clips);
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn_blocking(move || scan_clip_index(&scan_dir, &scan_clips));
+        } else {
+            let _ = std::thread::Builder::new()
+                .name("motion index".into())
+                .spawn(move || scan_clip_index(&scan_dir, &scan_clips));
+        }
         Self {
             tidal: tidal::Tidal::new(storefront.to_ascii_uppercase()),
             apple: apple::Apple::new(storefront, dir.join("apple-token.txt")),
@@ -213,6 +304,7 @@ impl Motion {
             lookups: Mutex::new(LruCache::new(LOOKUP_LIMIT)),
             misses: Arc::new(Mutex::new(MissStore::new())),
             misses_path: dir.join("misses.json"),
+            clips,
             finding: Mutex::default(),
             dir,
         }
@@ -222,9 +314,10 @@ impl Motion {
         lock(&self.cookie).is_some()
     }
 
-    /// Metadata-only probe for an already-downloaded clip without touching mtime or network.
+    /// An already-downloaded clip, found by the in-memory index and one stat.
     pub fn cached_clip(&self, track: &Track) -> Option<PathBuf> {
-        cached_clip_in(&self.dir, track, self.spotify_signed_in())
+        let signed_in = self.spotify_signed_in();
+        cached_clip_from_index(&self.dir, &mut lock(&self.clips).files, track, signed_in)
     }
 
     /// Checks the cookie with Spotify, then keeps it, encrypted.
@@ -288,7 +381,12 @@ impl Motion {
             };
             // Spotify failing still leaves Apple's cover.
             match once(&self.finding, &path, find).await {
-                Ok(true) => return Ok(Some(path)),
+                Ok(true) => {
+                    if let Some(name) = path.file_name() {
+                        lock(&self.clips).files.insert(name.to_os_string());
+                    }
+                    return Ok(Some(path));
+                }
                 Ok(false) => {}
                 Err(e) => log::warn!("Spotify's Canvas couldn't be had: {e}"),
             }
@@ -302,15 +400,20 @@ impl Motion {
         let path = self.dir.join(name);
         let find = async {
             let client = crate::http::motion_client();
+            let apple_key = format!("{APPLE}{album}");
             let search = self
                 .apple
                 .square_cover(client, track.album_name(), &artist.name);
-            if let Some(master) = self.lookup(format!("{APPLE}{album}"), search).await? {
-                let media = apple::clip_media(client, &master).await?;
-                return self
-                    .download(&media.url, &path, media.byte_end)
-                    .await
-                    .map(|()| true);
+            if let Some(master) = self.lookup(apple_key.clone(), search).await? {
+                if let Some(media) = apple::clip_media(client, &master).await? {
+                    return self
+                        .download(&media.url, &path, media.byte_end)
+                        .await
+                        .map(|()| true);
+                }
+                // HEVC-only or multi-file playlist: record the Apple miss so
+                // future plays skip straight to Tidal without looping on HLS.
+                self.remember(apple_key, None);
             }
             // Tidal's only where Apple surely has none.
             let Some(clip) = self.tidal_cover(track, album, &artist.name).await? else {
@@ -319,7 +422,11 @@ impl Motion {
             self.download(&clip, &path, None).await?;
             Ok(true)
         };
-        Ok(once(&self.finding, &path, find).await?.then_some(path))
+        let found = once(&self.finding, &path, find).await?;
+        if found && let Some(name) = path.file_name() {
+            lock(&self.clips).files.insert(name.to_os_string());
+        }
+        Ok(found.then_some(path))
     }
 
     /// Kept by album once Tidal named an edition of it, else by song, as a
@@ -512,70 +619,138 @@ impl Motion {
         });
     }
 
-    /// Streamed to a file of its own and renamed in, so the clip is never
-    /// held in memory and one cut short is never kept.
+    /// Streamed to a file of its own on a blocking writer task and renamed in,
+    /// so Tokio workers never block on NTFS writes and an aborted download
+    /// never leaks its `.part` file.
     async fn download(&self, url: &Url, path: &Path, byte_end: Option<u64>) -> Result<(), String> {
         let ranged = byte_end.filter(|&end| end > 0 && end <= CLIP_LIMIT as u64);
         let mut response = get_range(crate::http::motion_client(), url.as_str(), ranged)
             .await
             .map_err(|e| format!("could not download a clip: {e}"))?;
-        let keep_failed = |e: std::io::Error| format!("could not keep a clip: {e}");
-        let partial = crate::settings::partial(path, "part");
-        let (dir, open) = (self.dir.clone(), partial.clone());
-        let mut file = tokio::task::spawn_blocking(move || {
-            std::fs::create_dir_all(&dir)?;
-            std::fs::File::create(&open)
-        })
-        .await
-        .unwrap_or_else(|e| Err(std::io::Error::other(e)))
-        .map_err(keep_failed)?;
         // If a server ignored `Range` and answered 200 OK, stop after `end` bytes.
-        let written = if response.status() == reqwest::StatusCode::OK
-            && let Some(end) = ranged
-        {
-            let cap = end as usize;
-            let mut total = 0usize;
-            let mut result = Ok(());
-            while total < cap {
-                match response.chunk().await {
-                    Ok(Some(chunk)) => {
-                        let take = chunk.len().min(cap - total);
-                        if let Err(e) = file.write_all(&chunk[..take]) {
-                            result = Err(e.to_string());
-                            break;
-                        }
-                        total += take;
-                    }
-                    Ok(None) => break,
-                    Err(e) => {
-                        result = Err(e.without_url().to_string());
+        let truncate_to = if response.status() == reqwest::StatusCode::OK {
+            ranged.map(|end| end as usize)
+        } else {
+            None
+        };
+        let limit = ranged.map_or(CLIP_LIMIT, |end| end as usize);
+        if truncate_to.is_none() && response.content_length().is_some_and(|n| n > limit as u64) {
+            return Err("could not download a clip: the answer was far too large".to_owned());
+        }
+
+        let partial = crate::settings::partial(path, "part");
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<DownloadChunk>(2);
+        let (dir, final_path, clips) = (
+            self.dir.clone(),
+            path.to_path_buf(),
+            Arc::clone(&self.clips),
+        );
+        let writer = tokio::task::spawn_blocking(move || -> Result<(), String> {
+            // Declared before `file` so `file` drops and closes before `guard` unlinks `partial`.
+            let mut guard = PartialFileGuard(Some(partial.clone()));
+            std::fs::create_dir_all(&dir).map_err(keep_failed)?;
+            let mut file = std::fs::File::create(&partial).map_err(keep_failed)?;
+            let mut finished = false;
+            while let Some(msg) = rx.blocking_recv() {
+                match msg {
+                    DownloadChunk::Data(chunk) => file.write_all(&chunk).map_err(keep_failed)?,
+                    DownloadChunk::Finish => {
+                        finished = true;
                         break;
                     }
                 }
             }
-            result
-        } else {
-            let limit = ranged.map_or(CLIP_LIMIT, |end| end as usize);
-            crate::http::each_chunk(response, limit, |chunk| {
-                file.write_all(chunk).map_err(|e| e.to_string())
-            })
-            .await
-        }
-        .map_err(|e| format!("could not download a clip: {e}"));
-        let (dir, path) = (self.dir.clone(), path.to_path_buf());
-        tokio::task::spawn_blocking(move || -> Result<(), String> {
-            // Closed first, as Windows renames no open file.
+            // Closed first, as Windows renames or deletes no open file.
             drop(file);
-            let kept = written.and_then(|()| std::fs::rename(&partial, &path).map_err(keep_failed));
-            if kept.is_err() {
-                let _ = std::fs::remove_file(&partial);
+            if !finished {
+                return Err("clip download aborted".to_owned());
             }
-            kept?;
-            prune(&dir, &path, DISK_BUDGET);
+            std::fs::rename(&partial, &final_path).map_err(keep_failed)?;
+            guard.0 = None;
+            if let Some(name) = final_path.file_name() {
+                lock(&clips).files.insert(name.to_os_string());
+            }
+            let evicted = prune(&dir, &final_path, DISK_BUDGET);
+            if !evicted.is_empty() {
+                let mut index = lock(&clips);
+                for name in evicted {
+                    index.files.remove(&name);
+                }
+            }
             Ok(())
-        })
-        .await
-        .unwrap_or_else(|e| Err(keep_failed(std::io::Error::other(e))))
+        });
+
+        let mut buf = Vec::with_capacity(DOWNLOAD_BUF);
+        let mut total = 0usize;
+        let mut net_err: Option<String> = None;
+        let mut write_closed = false;
+
+        if let Some(cap) = truncate_to {
+            while total < cap {
+                match response.chunk().await {
+                    Ok(Some(chunk)) => {
+                        let take = chunk.len().min(cap - total);
+                        buf.extend_from_slice(&chunk[..take]);
+                        total += take;
+                        if buf.len() >= DOWNLOAD_BUF {
+                            let batch =
+                                std::mem::replace(&mut buf, Vec::with_capacity(DOWNLOAD_BUF));
+                            if tx.send(DownloadChunk::Data(batch)).await.is_err() {
+                                write_closed = true;
+                                break;
+                            }
+                        }
+                    }
+                    Ok(None) => break,
+                    Err(e) => {
+                        net_err = Some(format!("could not download a clip: {}", e.without_url()));
+                        break;
+                    }
+                }
+            }
+        } else {
+            loop {
+                match response.chunk().await {
+                    Ok(Some(chunk)) => {
+                        total = total.saturating_add(chunk.len());
+                        if total > limit {
+                            net_err = Some(
+                                "could not download a clip: the answer was far too large"
+                                    .to_owned(),
+                            );
+                            break;
+                        }
+                        buf.extend_from_slice(&chunk);
+                        if buf.len() >= DOWNLOAD_BUF {
+                            let batch =
+                                std::mem::replace(&mut buf, Vec::with_capacity(DOWNLOAD_BUF));
+                            if tx.send(DownloadChunk::Data(batch)).await.is_err() {
+                                write_closed = true;
+                                break;
+                            }
+                        }
+                    }
+                    Ok(None) => break,
+                    Err(e) => {
+                        net_err = Some(format!("could not download a clip: {}", e.without_url()));
+                        break;
+                    }
+                }
+            }
+        }
+
+        if let Some(err) = net_err {
+            drop(tx);
+            let _ = writer.await;
+            return Err(err);
+        }
+        if !write_closed && (buf.is_empty() || tx.send(DownloadChunk::Data(buf)).await.is_ok()) {
+            let _ = tx.send(DownloadChunk::Finish).await;
+        }
+        drop(tx);
+        writer
+            .await
+            .unwrap_or_else(|e| Err(keep_failed(std::io::Error::other(e))))
     }
 }
 
@@ -583,21 +758,33 @@ const CANVAS: &str = "canvas ";
 const APPLE: &str = "apple ";
 const TIDAL: &str = "tidal ";
 
-/// Metadata-only probe in `dir` for a cached Canvas (when signed in to Spotify) or album clip.
-fn cached_clip_in(dir: &Path, track: &Track, spotify_signed_in: bool) -> Option<PathBuf> {
+/// In-memory lookup against the cached clip filename index for a Canvas (when signed in)
+/// or album clip, skipping local files, uploads, and episodes.
+fn cached_clip_from_index(
+    dir: &Path,
+    clips: &mut HashSet<OsString>,
+    track: &Track,
+    spotify_signed_in: bool,
+) -> Option<PathBuf> {
     if track.is_local() || track.upload || track.is_episode() {
         return None;
     }
-    if spotify_signed_in && let Some(name) = file_name(&track.id, "canvas") {
-        let path = dir.join(name);
+    let canvas = spotify_signed_in
+        .then(|| file_name(&track.id, "canvas"))
+        .flatten();
+    let square = track.album_id().and_then(|id| file_name(id, "square"));
+    for name in [canvas, square].into_iter().flatten() {
+        if !clips.contains(OsStr::new(&name)) {
+            continue;
+        }
+        let path = dir.join(&name);
+        // Clearing the cache in Settings deletes clips behind the index, so drop what's gone.
         if path.is_file() {
             return Some(path);
         }
+        clips.remove(OsStr::new(&name));
     }
-    let album = track.album_id()?;
-    let name = file_name(album, "square")?;
-    let path = dir.join(name);
-    path.is_file().then_some(path)
+    None
 }
 
 /// A Canvas's by song, Apple's and Tidal's by album, so songs sharing their
@@ -612,16 +799,27 @@ fn file_name(id: &str, kind: &str) -> Option<String> {
 }
 
 /// Deletes the clips used longest ago until the rest fit `budget`, never the
-/// one just kept. A `.part` counts too, so one a crash left behind goes in
-/// turn; one being written is the newest, so it never does.
-fn prune(dir: &Path, kept: &Path, budget: u64) {
+/// one just kept, returning the removed filenames. A `.part` counts too, so one
+/// a crash left behind goes in turn; one being written is the newest, so it never does.
+fn prune(dir: &Path, kept: &Path, budget: u64) -> Vec<OsString> {
+    let removed = RefCell::new(Vec::new());
     crate::settings::prune(
         dir,
         budget,
         None,
-        |path| path != kept && std::fs::remove_file(path).is_ok(),
+        |path| {
+            if path != kept && std::fs::remove_file(path).is_ok() {
+                if let Some(name) = path.file_name() {
+                    removed.borrow_mut().push(name.to_os_string());
+                }
+                true
+            } else {
+                false
+            }
+        },
         is_clip,
     );
+    removed.into_inner()
 }
 
 /// A clip or one still downloading, never the tokens and misses kept beside them.
@@ -700,6 +898,51 @@ mod tests {
         assert!(lock(&finding).is_empty(), "never a cache");
         assert!(once(&finding, &path, find()).await.is_err());
         assert_eq!(runs.load(Ordering::Relaxed), 2, "asked again once done");
+    }
+
+    #[tokio::test]
+    async fn once_removes_entry_on_abort_without_leaking_finding_map() {
+        let finding = Arc::new(Finding::default());
+        let path = std::env::temp_dir().join("lily-motion-once-abort.mp4");
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let finding_task = Arc::clone(&finding);
+        let path_task = path.clone();
+        let handle = tokio::spawn(async move {
+            once(&finding_task, &path_task, async move {
+                let _ = entered_tx.send(());
+                std::future::pending::<Result<bool, String>>().await
+            })
+            .await
+        });
+        entered_rx.await.unwrap();
+        assert_eq!(lock(&finding).len(), 1);
+        handle.abort();
+        assert!(handle.await.unwrap_err().is_cancelled());
+        assert!(
+            lock(&finding).is_empty(),
+            "aborted task cleans up finding map"
+        );
+    }
+
+    #[test]
+    fn partial_file_guard_removes_on_drop_unless_disarmed() {
+        let dir = std::env::temp_dir().join(format!("lily-motion-guard-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let leaked = dir.join("aborted.part");
+        std::fs::write(&leaked, b"partial").unwrap();
+        {
+            let _guard = PartialFileGuard(Some(leaked.clone()));
+        }
+        assert!(!leaked.exists(), "guard unlinks aborted .part file");
+
+        let kept = dir.join("kept.mp4");
+        std::fs::write(&kept, b"done").unwrap();
+        {
+            let mut guard = PartialFileGuard(Some(kept.clone()));
+            guard.0 = None;
+        }
+        assert!(kept.exists(), "disarmed guard leaves renamed file intact");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -836,10 +1079,14 @@ mod tests {
         };
         let canvas = dir.join("dQw4w9WgXcQ-canvas.mp4");
         let square = dir.join("MPREb_album1-square.mp4");
+        let probe = |signed_in| {
+            let mut clips = scan_dir_clips(&dir);
+            cached_clip_from_index(&dir, &mut clips, &track, signed_in)
+        };
 
         // Nothing on disk returns None without creating files.
-        assert_eq!(cached_clip_in(&dir, &track, true), None);
-        assert_eq!(cached_clip_in(&dir, &track, false), None);
+        assert_eq!(probe(true), None);
+        assert_eq!(probe(false), None);
 
         std::fs::write(&square, b"sq").unwrap();
         let old = UNIX_EPOCH + Duration::from_secs(1_000);
@@ -849,32 +1096,35 @@ mod tests {
             .unwrap()
             .set_modified(old)
             .unwrap();
-        assert_eq!(
-            cached_clip_in(&dir, &track, false).as_deref(),
-            Some(square.as_path())
-        );
+        assert_eq!(probe(false).as_deref(), Some(square.as_path()));
         assert_eq!(
             std::fs::metadata(&square).unwrap().modified().unwrap(),
             old,
-            "probing stays metadata-only without touching mtime"
+            "scanning and probing stay metadata-only without touching mtime"
         );
         // Signed in without a Canvas still reuses the cached album cover.
-        assert_eq!(
-            cached_clip_in(&dir, &track, true).as_deref(),
-            Some(square.as_path())
-        );
+        assert_eq!(probe(true).as_deref(), Some(square.as_path()));
 
         std::fs::write(&canvas, b"cv").unwrap();
         assert_eq!(
-            cached_clip_in(&dir, &track, true).as_deref(),
+            probe(true).as_deref(),
             Some(canvas.as_path()),
             "signed in prefers Canvas"
         );
         assert_eq!(
-            cached_clip_in(&dir, &track, false).as_deref(),
+            probe(false).as_deref(),
             Some(square.as_path()),
             "signed out ignores Canvas"
         );
+
+        // A clip deleted behind the index falls back and leaves the index.
+        let mut clips = scan_dir_clips(&dir);
+        std::fs::remove_file(&canvas).unwrap();
+        assert_eq!(
+            cached_clip_from_index(&dir, &mut clips, &track, true).as_deref(),
+            Some(square.as_path())
+        );
+        assert!(!clips.contains(OsStr::new("dQw4w9WgXcQ-canvas.mp4")));
 
         let upload = Track {
             upload: true,
@@ -888,9 +1138,15 @@ mod tests {
             id: "C:\\Music\\track.flac".into(),
             ..track
         };
-        assert_eq!(cached_clip_in(&dir, &upload, true), None);
-        assert_eq!(cached_clip_in(&dir, &episode, true), None);
-        assert_eq!(cached_clip_in(&dir, &local, true), None);
+        assert_eq!(
+            cached_clip_from_index(&dir, &mut clips, &upload, true),
+            None
+        );
+        assert_eq!(
+            cached_clip_from_index(&dir, &mut clips, &episode, true),
+            None
+        );
+        assert_eq!(cached_clip_from_index(&dir, &mut clips, &local, true), None);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

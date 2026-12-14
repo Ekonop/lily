@@ -366,7 +366,11 @@ fn pixels(
 ) -> Result<SharedPixelBuffer<Rgba8Pixel>> {
     // SAFETY: sample is live, we stay inside locked bounds, and we always unlock before returning.
     unsafe {
-        let buffer = sample.ConvertToContiguousBuffer()?;
+        let buffer = if sample.GetBufferCount() == Ok(1) {
+            sample.GetBufferByIndex(0)?
+        } else {
+            sample.ConvertToContiguousBuffer()?
+        };
         if let Ok(buf2d) = buffer.cast::<IMF2DBuffer2>() {
             let (mut scanline0, mut pitch, mut start, mut length) =
                 (std::ptr::null_mut(), 0i32, std::ptr::null_mut(), 0u32);
@@ -438,28 +442,404 @@ fn chroma_terms(u: u8, v: u8, c: ColorMatrix) -> (i32, i32, i32) {
 }
 
 #[inline(always)]
-fn yuv_pixel(y: u8, r_uv: i32, g_uv: i32, b_uv: i32, c: ColorMatrix) -> Rgba8Pixel {
+fn yuv_rgba(y: u8, r_uv: i32, g_uv: i32, b_uv: i32, c: ColorMatrix) -> [u8; 4] {
     let yy = c.y_scale * (i32::from(y) - c.y_offset);
-    Rgba8Pixel::new(
+    [
         ((yy + r_uv) >> 16).clamp(0, 255) as u8,
         ((yy + g_uv) >> 16).clamp(0, 255) as u8,
         ((yy + b_uv) >> 16).clamp(0, 255) as u8,
         255,
-    )
+    ]
 }
 
-fn convert_row(
-    y_row: &[u8],
-    uv_row: &[u8],
-    crop_x: usize,
-    out_row: &mut [Rgba8Pixel],
-    color: ColorMatrix,
-) {
-    for (dx, dst) in out_row.iter_mut().enumerate() {
+fn convert_row(y_row: &[u8], uv_row: &[u8], crop_x: usize, out_row: &mut [u8], color: ColorMatrix) {
+    for (dx, dst) in out_row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
         let sx = crop_x + dx;
         let uv_i = (sx >> 1) * 2;
         let (r_uv, g_uv, b_uv) = chroma_terms(uv_row[uv_i], uv_row[uv_i + 1], color);
-        *dst = yuv_pixel(y_row[sx], r_uv, g_uv, b_uv, color);
+        *dst = yuv_rgba(y_row[sx], r_uv, g_uv, b_uv, color);
+    }
+}
+
+/// Scalar conversion for a 2-row NV12 pair starting at even column `start_x`.
+fn convert_pair_scalar(
+    y0: &[u8],
+    y1: &[u8],
+    uv: &[u8],
+    o0: &mut [u8],
+    o1: &mut [u8],
+    start_x: usize,
+    color: ColorMatrix,
+) {
+    let y0 = &y0[start_x..];
+    let y1 = &y1[start_x..];
+    let uv = &uv[start_x..];
+    let o0 = &mut o0[start_x * 4..];
+    let o1 = &mut o1[start_x * 4..];
+    let w = y0.len();
+    for ((((yp0, yp1), &[u, v]), d0), d1) in y0
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .zip(y1.as_chunks::<2>().0)
+        .zip(uv.as_chunks::<2>().0)
+        .zip(o0.as_chunks_mut::<8>().0)
+        .zip(o1.as_chunks_mut::<8>().0)
+    {
+        let (r_uv, g_uv, b_uv) = chroma_terms(u, v, color);
+        d0[..4].copy_from_slice(&yuv_rgba(yp0[0], r_uv, g_uv, b_uv, color));
+        d0[4..].copy_from_slice(&yuv_rgba(yp0[1], r_uv, g_uv, b_uv, color));
+        d1[..4].copy_from_slice(&yuv_rgba(yp1[0], r_uv, g_uv, b_uv, color));
+        d1[4..].copy_from_slice(&yuv_rgba(yp1[1], r_uv, g_uv, b_uv, color));
+    }
+    if !w.is_multiple_of(2) {
+        let last = w - 1;
+        let (r_uv, g_uv, b_uv) = chroma_terms(uv[last], uv[last + 1], color);
+        o0[last * 4..last * 4 + 4].copy_from_slice(&yuv_rgba(y0[last], r_uv, g_uv, b_uv, color));
+        o1[last * 4..last * 4 + 4].copy_from_slice(&yuv_rgba(y1[last], r_uv, g_uv, b_uv, color));
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+mod simd {
+    use std::arch::x86_64::*;
+
+    use super::ColorMatrix;
+
+    #[derive(Clone, Copy)]
+    pub(super) enum Level {
+        Avx2,
+        Ssse3,
+        Scalar,
+    }
+
+    pub(super) fn detect() -> Level {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            Level::Avx2
+        } else if std::arch::is_x86_feature_detected!("ssse3") {
+            Level::Ssse3
+        } else {
+            Level::Scalar
+        }
+    }
+
+    /// 16-bit fixed-point YUV coefficients for Q5 `mulhrs_epi16` arithmetic
+    /// (zero 16-bit overflow across all Y,U,V in 0..=255 and <= +-1 vs Q16 scalar).
+    #[derive(Clone, Copy)]
+    struct Coeffs {
+        y_offset: i16,
+        y_scale: i16, // Q14
+        cr_r: i16,    // Q13
+        cb_g: i16,    // Q13
+        cr_g: i16,    // Q13
+        cb_b: i16,    // Q13
+    }
+
+    impl Coeffs {
+        const fn from_matrix(c: ColorMatrix) -> Self {
+            const fn round_shift(v: i32, shift: u32) -> i16 {
+                let half = 1 << (shift - 1);
+                let rounded = if v >= 0 {
+                    (v + half) >> shift
+                } else {
+                    -(((-v) + half) >> shift)
+                };
+                rounded as i16
+            }
+            Self {
+                y_offset: c.y_offset as i16,
+                y_scale: round_shift(c.y_scale, 2),
+                cr_r: round_shift(c.cr_r, 3),
+                cb_g: round_shift(c.cb_g, 3),
+                cr_g: round_shift(c.cr_g, 3),
+                cb_b: round_shift(c.cb_b, 3),
+            }
+        }
+    }
+
+    /// Packs 16 signed i16 R/G/B lanes + alpha 255 into 64 RGBA bytes at `dst`.
+    ///
+    /// # Safety
+    /// Caller must ensure AVX2 is supported and `dst` has at least 64 writable bytes.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    unsafe fn pack_store_16_rgba_avx2(
+        r16: __m256i,
+        g16: __m256i,
+        b16: __m256i,
+        a255: __m256i,
+        interleave: __m256i,
+        dst: *mut u8,
+    ) {
+        // SAFETY: caller guarantees AVX2 and 64 writable bytes at `dst`.
+        unsafe {
+            let rg_pack = _mm256_packus_epi16(r16, g16);
+            let ba_pack = _mm256_packus_epi16(b16, a255);
+            let rg = _mm256_shuffle_epi8(rg_pack, interleave);
+            let ba = _mm256_shuffle_epi8(ba_pack, interleave);
+            let lo_lanes = _mm256_unpacklo_epi16(rg, ba);
+            let hi_lanes = _mm256_unpackhi_epi16(rg, ba);
+            let out0 = _mm256_permute2x128_si256(lo_lanes, hi_lanes, 0x20);
+            let out1 = _mm256_permute2x128_si256(lo_lanes, hi_lanes, 0x31);
+            _mm256_storeu_si256(dst.cast::<__m256i>(), out0);
+            _mm256_storeu_si256(dst.add(32).cast::<__m256i>(), out1);
+        }
+    }
+
+    /// Packs 8 signed i16 R/G/B lanes + alpha 255 into 32 RGBA bytes at `dst`.
+    ///
+    /// # Safety
+    /// Caller must ensure SSSE3 is supported and `dst` has at least 32 writable bytes.
+    #[inline]
+    #[target_feature(enable = "ssse3")]
+    unsafe fn pack_store_8_rgba_ssse3(
+        r16: __m128i,
+        g16: __m128i,
+        b16: __m128i,
+        a255: __m128i,
+        interleave: __m128i,
+        dst: *mut u8,
+    ) {
+        // SAFETY: caller guarantees SSSE3 and 32 writable bytes at `dst`.
+        unsafe {
+            let rg_pack = _mm_packus_epi16(r16, g16);
+            let ba_pack = _mm_packus_epi16(b16, a255);
+            let rg = _mm_shuffle_epi8(rg_pack, interleave);
+            let ba = _mm_shuffle_epi8(ba_pack, interleave);
+            _mm_storeu_si128(dst.cast::<__m128i>(), _mm_unpacklo_epi16(rg, ba));
+            _mm_storeu_si128(dst.add(16).cast::<__m128i>(), _mm_unpackhi_epi16(rg, ba));
+        }
+    }
+
+    /// Converts a 2-row NV12 pair (16 px/row AVX2 + 8 px/row VEX tail), returning pixels converted.
+    ///
+    /// # Safety
+    /// Caller must ensure AVX2 is supported on the current CPU.
+    #[target_feature(enable = "avx2")]
+    pub(super) unsafe fn convert_pair_avx2(
+        y0: &[u8],
+        y1: &[u8],
+        uv: &[u8],
+        o0: &mut [u8],
+        o1: &mut [u8],
+        color: ColorMatrix,
+    ) -> usize {
+        let w = y0
+            .len()
+            .min(y1.len())
+            .min(uv.len())
+            .min(o0.len() / 4)
+            .min(o1.len() / 4);
+        let c = Coeffs::from_matrix(color);
+        let y0_ptr = y0.as_ptr();
+        let y1_ptr = y1.as_ptr();
+        let uv_ptr = uv.as_ptr();
+        let o0_ptr = o0.as_mut_ptr();
+        let o1_ptr = o1.as_mut_ptr();
+        let mut x = 0usize;
+
+        // SAFETY: AVX2 is guaranteed by the caller, and each iteration checks `x + 16 <= w`
+        // or `x + 8 <= w`, keeping every luma, chroma, and RGBA read/write strictly in bounds.
+        unsafe {
+            let u8_mask_128 = _mm_set1_epi16(0x00FF);
+            let bias128_128 = _mm_set1_epi16(128);
+            let round16_128 = _mm_set1_epi16(16);
+            let k_cr_r_128 = _mm_set1_epi16(c.cr_r);
+            let k_cb_g_128 = _mm_set1_epi16(c.cb_g);
+            let k_cr_g_128 = _mm_set1_epi16(c.cr_g);
+            let k_cb_b_128 = _mm_set1_epi16(c.cb_b);
+
+            let y_off_256 = _mm256_set1_epi16(c.y_offset);
+            let k_y_256 = _mm256_set1_epi16(c.y_scale);
+            let a255_256 = _mm256_set1_epi16(255);
+            let interleave_256 = _mm256_setr_epi8(
+                0, 8, 1, 9, 2, 10, 3, 11, 4, 12, 5, 13, 6, 14, 7, 15, 0, 8, 1, 9, 2, 10, 3, 11, 4,
+                12, 5, 13, 6, 14, 7, 15,
+            );
+
+            while x + 16 <= w {
+                let uv_v = _mm_loadu_si128(uv_ptr.add(x).cast::<__m128i>());
+                let u_16 = _mm_and_si128(uv_v, u8_mask_128);
+                let v_16 = _mm_srli_epi16(uv_v, 8);
+                let du = _mm_slli_epi16(_mm_sub_epi16(u_16, bias128_128), 7);
+                let dv = _mm_slli_epi16(_mm_sub_epi16(v_16, bias128_128), 7);
+
+                let r_uv8 = _mm_add_epi16(_mm_mulhrs_epi16(dv, k_cr_r_128), round16_128);
+                let g_uv8 = _mm_add_epi16(
+                    _mm_add_epi16(
+                        _mm_mulhrs_epi16(du, k_cb_g_128),
+                        _mm_mulhrs_epi16(dv, k_cr_g_128),
+                    ),
+                    round16_128,
+                );
+                let b_uv8 = _mm_add_epi16(_mm_mulhrs_epi16(du, k_cb_b_128), round16_128);
+
+                let r_uv16 = _mm256_set_m128i(
+                    _mm_unpackhi_epi16(r_uv8, r_uv8),
+                    _mm_unpacklo_epi16(r_uv8, r_uv8),
+                );
+                let g_uv16 = _mm256_set_m128i(
+                    _mm_unpackhi_epi16(g_uv8, g_uv8),
+                    _mm_unpacklo_epi16(g_uv8, g_uv8),
+                );
+                let b_uv16 = _mm256_set_m128i(
+                    _mm_unpackhi_epi16(b_uv8, b_uv8),
+                    _mm_unpacklo_epi16(b_uv8, b_uv8),
+                );
+
+                // Row 0 (16 pixels)
+                let y0_16 = _mm256_cvtepu8_epi16(_mm_loadu_si128(y0_ptr.add(x).cast::<__m128i>()));
+                let y0_q5 = _mm256_mulhrs_epi16(
+                    _mm256_slli_epi16(_mm256_sub_epi16(y0_16, y_off_256), 6),
+                    k_y_256,
+                );
+                let r0 = _mm256_srai_epi16(_mm256_add_epi16(y0_q5, r_uv16), 5);
+                let g0 = _mm256_srai_epi16(_mm256_add_epi16(y0_q5, g_uv16), 5);
+                let b0 = _mm256_srai_epi16(_mm256_add_epi16(y0_q5, b_uv16), 5);
+                pack_store_16_rgba_avx2(r0, g0, b0, a255_256, interleave_256, o0_ptr.add(x * 4));
+
+                // Row 1 (16 pixels)
+                let y1_16 = _mm256_cvtepu8_epi16(_mm_loadu_si128(y1_ptr.add(x).cast::<__m128i>()));
+                let y1_q5 = _mm256_mulhrs_epi16(
+                    _mm256_slli_epi16(_mm256_sub_epi16(y1_16, y_off_256), 6),
+                    k_y_256,
+                );
+                let r1 = _mm256_srai_epi16(_mm256_add_epi16(y1_q5, r_uv16), 5);
+                let g1 = _mm256_srai_epi16(_mm256_add_epi16(y1_q5, g_uv16), 5);
+                let b1 = _mm256_srai_epi16(_mm256_add_epi16(y1_q5, b_uv16), 5);
+                pack_store_16_rgba_avx2(r1, g1, b1, a255_256, interleave_256, o1_ptr.add(x * 4));
+
+                x += 16;
+            }
+
+            if x + 8 <= w {
+                let zero = _mm_setzero_si128();
+                let y_off_128 = _mm_set1_epi16(c.y_offset);
+                let k_y_128 = _mm_set1_epi16(c.y_scale);
+                let a255_128 = _mm_set1_epi16(255);
+                let interleave_128 =
+                    _mm_setr_epi8(0, 8, 1, 9, 2, 10, 3, 11, 4, 12, 5, 13, 6, 14, 7, 15);
+
+                let uv_v = _mm_loadl_epi64(uv_ptr.add(x).cast::<__m128i>());
+                let u_16 = _mm_and_si128(uv_v, u8_mask_128);
+                let v_16 = _mm_srli_epi16(uv_v, 8);
+                let du = _mm_slli_epi16(_mm_sub_epi16(u_16, bias128_128), 7);
+                let dv = _mm_slli_epi16(_mm_sub_epi16(v_16, bias128_128), 7);
+
+                let r_uv4 = _mm_add_epi16(_mm_mulhrs_epi16(dv, k_cr_r_128), round16_128);
+                let g_uv4 = _mm_add_epi16(
+                    _mm_add_epi16(
+                        _mm_mulhrs_epi16(du, k_cb_g_128),
+                        _mm_mulhrs_epi16(dv, k_cr_g_128),
+                    ),
+                    round16_128,
+                );
+                let b_uv4 = _mm_add_epi16(_mm_mulhrs_epi16(du, k_cb_b_128), round16_128);
+
+                let r_uv8 = _mm_unpacklo_epi16(r_uv4, r_uv4);
+                let g_uv8 = _mm_unpacklo_epi16(g_uv4, g_uv4);
+                let b_uv8 = _mm_unpacklo_epi16(b_uv4, b_uv4);
+
+                for (y_ptr, out_ptr) in [(y0_ptr, o0_ptr), (y1_ptr, o1_ptr)] {
+                    let y_16 =
+                        _mm_unpacklo_epi8(_mm_loadl_epi64(y_ptr.add(x).cast::<__m128i>()), zero);
+                    let y_q5 = _mm_mulhrs_epi16(
+                        _mm_slli_epi16(_mm_sub_epi16(y_16, y_off_128), 6),
+                        k_y_128,
+                    );
+                    let r = _mm_srai_epi16(_mm_add_epi16(y_q5, r_uv8), 5);
+                    let g = _mm_srai_epi16(_mm_add_epi16(y_q5, g_uv8), 5);
+                    let b = _mm_srai_epi16(_mm_add_epi16(y_q5, b_uv8), 5);
+                    let rg = _mm_shuffle_epi8(_mm_packus_epi16(r, g), interleave_128);
+                    let ba = _mm_shuffle_epi8(_mm_packus_epi16(b, a255_128), interleave_128);
+                    _mm_storeu_si128(
+                        out_ptr.add(x * 4).cast::<__m128i>(),
+                        _mm_unpacklo_epi16(rg, ba),
+                    );
+                    _mm_storeu_si128(
+                        out_ptr.add(x * 4 + 16).cast::<__m128i>(),
+                        _mm_unpackhi_epi16(rg, ba),
+                    );
+                }
+                x += 8;
+            }
+        }
+        x
+    }
+
+    /// Converts a 2-row NV12 pair (8 px/row SSSE3), returning pixels converted.
+    ///
+    /// # Safety
+    /// Caller must ensure SSSE3 is supported on the current CPU.
+    #[target_feature(enable = "ssse3")]
+    pub(super) unsafe fn convert_pair_ssse3(
+        y0: &[u8],
+        y1: &[u8],
+        uv: &[u8],
+        o0: &mut [u8],
+        o1: &mut [u8],
+        color: ColorMatrix,
+    ) -> usize {
+        let w = y0
+            .len()
+            .min(y1.len())
+            .min(uv.len())
+            .min(o0.len() / 4)
+            .min(o1.len() / 4);
+        let c = Coeffs::from_matrix(color);
+        let y0_ptr = y0.as_ptr();
+        let y1_ptr = y1.as_ptr();
+        let uv_ptr = uv.as_ptr();
+        let o0_ptr = o0.as_mut_ptr();
+        let o1_ptr = o1.as_mut_ptr();
+        let mut x = 0usize;
+
+        // SAFETY: SSSE3 is guaranteed by the caller, and `x + 8 <= w` keeps all reads and writes in bounds.
+        unsafe {
+            let zero = _mm_setzero_si128();
+            let u8_mask = _mm_set1_epi16(0x00FF);
+            let bias128 = _mm_set1_epi16(128);
+            let round16 = _mm_set1_epi16(16);
+            let y_off = _mm_set1_epi16(c.y_offset);
+            let k_y = _mm_set1_epi16(c.y_scale);
+            let k_cr_r = _mm_set1_epi16(c.cr_r);
+            let k_cb_g = _mm_set1_epi16(c.cb_g);
+            let k_cr_g = _mm_set1_epi16(c.cr_g);
+            let k_cb_b = _mm_set1_epi16(c.cb_b);
+            let a255 = _mm_set1_epi16(255);
+            let interleave = _mm_setr_epi8(0, 8, 1, 9, 2, 10, 3, 11, 4, 12, 5, 13, 6, 14, 7, 15);
+
+            while x + 8 <= w {
+                let uv_v = _mm_loadl_epi64(uv_ptr.add(x).cast::<__m128i>());
+                let u_16 = _mm_and_si128(uv_v, u8_mask);
+                let v_16 = _mm_srli_epi16(uv_v, 8);
+                let du = _mm_slli_epi16(_mm_sub_epi16(u_16, bias128), 7);
+                let dv = _mm_slli_epi16(_mm_sub_epi16(v_16, bias128), 7);
+
+                let r_uv4 = _mm_add_epi16(_mm_mulhrs_epi16(dv, k_cr_r), round16);
+                let g_uv4 = _mm_add_epi16(
+                    _mm_add_epi16(_mm_mulhrs_epi16(du, k_cb_g), _mm_mulhrs_epi16(dv, k_cr_g)),
+                    round16,
+                );
+                let b_uv4 = _mm_add_epi16(_mm_mulhrs_epi16(du, k_cb_b), round16);
+
+                let r_uv8 = _mm_unpacklo_epi16(r_uv4, r_uv4);
+                let g_uv8 = _mm_unpacklo_epi16(g_uv4, g_uv4);
+                let b_uv8 = _mm_unpacklo_epi16(b_uv4, b_uv4);
+
+                for (y_ptr, out_ptr) in [(y0_ptr, o0_ptr), (y1_ptr, o1_ptr)] {
+                    let y_16 =
+                        _mm_unpacklo_epi8(_mm_loadl_epi64(y_ptr.add(x).cast::<__m128i>()), zero);
+                    let y_q5 = _mm_mulhrs_epi16(_mm_slli_epi16(_mm_sub_epi16(y_16, y_off), 6), k_y);
+                    let r = _mm_srai_epi16(_mm_add_epi16(y_q5, r_uv8), 5);
+                    let g = _mm_srai_epi16(_mm_add_epi16(y_q5, g_uv8), 5);
+                    let b = _mm_srai_epi16(_mm_add_epi16(y_q5, b_uv8), 5);
+                    pack_store_8_rgba_ssse3(r, g, b, a255, interleave, out_ptr.add(x * 4));
+                }
+                x += 8;
+            }
+        }
+        x
     }
 }
 
@@ -493,10 +873,14 @@ fn nv12_to_rgba(
     }
     let (y_plane, uv_plane) = bytes.split_at(uv_offset);
     let color = layout.color;
+    #[cfg(target_arch = "x86_64")]
+    let simd_level = simd::detect();
+
     let mut out = recycle
         .map(|rx| take_recycled(rx, layout.width, layout.height))
         .unwrap_or_else(|| SharedPixelBuffer::new(layout.width, layout.height));
-    let out_pixels = out.make_mut_slice();
+    let out_bytes = out.make_mut_bytes();
+    let row_bytes = w * 4;
     let mut dy = 0;
     while dy < h {
         let sy = cy + dy;
@@ -508,33 +892,29 @@ fn nv12_to_rgba(
             let y0 = &y_plane[y0_start + cx..y0_start + cx + w];
             let y1 = &y_plane[y1_start + cx..y1_start + cx + w];
             let uv = &uv_plane[uv_start + cx..uv_start + cx + uv_bytes];
-            let (o0, o1) = out_pixels[dy * w..(dy + 2) * w].split_at_mut(w);
-            for ((((yp0, yp1), &[u, v]), d0), d1) in y0
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .zip(y1.as_chunks::<2>().0)
-                .zip(uv.as_chunks::<2>().0)
-                .zip(o0.as_chunks_mut::<2>().0)
-                .zip(o1.as_chunks_mut::<2>().0)
-            {
-                let (r_uv, g_uv, b_uv) = chroma_terms(u, v, color);
-                d0[0] = yuv_pixel(yp0[0], r_uv, g_uv, b_uv, color);
-                d0[1] = yuv_pixel(yp0[1], r_uv, g_uv, b_uv, color);
-                d1[0] = yuv_pixel(yp1[0], r_uv, g_uv, b_uv, color);
-                d1[1] = yuv_pixel(yp1[1], r_uv, g_uv, b_uv, color);
-            }
-            if !w.is_multiple_of(2) {
-                let last = w - 1;
-                let (r_uv, g_uv, b_uv) = chroma_terms(uv[last], uv[last + 1], color);
-                o0[last] = yuv_pixel(y0[last], r_uv, g_uv, b_uv, color);
-                o1[last] = yuv_pixel(y1[last], r_uv, g_uv, b_uv, color);
+            let (o0, o1) = out_bytes[dy * row_bytes..(dy + 2) * row_bytes].split_at_mut(row_bytes);
+            #[cfg(target_arch = "x86_64")]
+            let done = match simd_level {
+                simd::Level::Avx2 => {
+                    // SAFETY: `simd::detect()` verified AVX2 support.
+                    unsafe { simd::convert_pair_avx2(y0, y1, uv, o0, o1, color) }
+                }
+                simd::Level::Ssse3 => {
+                    // SAFETY: `simd::detect()` verified SSSE3 support.
+                    unsafe { simd::convert_pair_ssse3(y0, y1, uv, o0, o1, color) }
+                }
+                simd::Level::Scalar => 0,
+            };
+            #[cfg(not(target_arch = "x86_64"))]
+            let done = 0;
+            if done < w {
+                convert_pair_scalar(y0, y1, uv, o0, o1, done, color);
             }
             dy += 2;
         } else {
             let y_row = &y_plane[sy * stride..sy * stride + y_row_end];
             let uv_row = &uv_plane[uv_start..uv_start + last_uv_col_end];
-            let dst = &mut out_pixels[dy * w..(dy + 1) * w];
+            let dst = &mut out_bytes[dy * row_bytes..(dy + 1) * row_bytes];
             convert_row(y_row, uv_row, cx, dst, color);
             dy += 1;
         }
@@ -780,6 +1160,98 @@ mod tests {
         )
         .unwrap();
         near_rgb(out601.as_slice()[0], [255, 0, 0]);
+    }
+
+    #[test]
+    #[cfg(target_arch = "x86_64")]
+    fn simd_kernels_match_scalar_within_one_across_all_matrices() {
+        let matrices = [
+            ColorMatrix::BT709_LIMITED,
+            ColorMatrix::BT709_FULL,
+            ColorMatrix::BT601_LIMITED,
+            ColorMatrix::BT601_FULL,
+            ColorMatrix::BT2020_LIMITED,
+            ColorMatrix::BT2020_FULL,
+        ];
+        // Odd width exercising 16-px AVX2 loop, 8-px tail, and odd scalar remainder.
+        let w = 51usize;
+        let uv_len = w.div_ceil(2) * 2;
+        let mut y0 = vec![0u8; w];
+        let mut y1 = vec![0u8; w];
+        let mut uv = vec![0u8; uv_len];
+        for i in 0..w {
+            y0[i] = match i {
+                0 => 0,
+                1 => 16,
+                2 => 235,
+                3 => 255,
+                _ => ((i * 37 + 11) & 0xFF) as u8,
+            };
+            y1[i] = match i {
+                0 => 255,
+                1 => 235,
+                2 => 16,
+                3 => 0,
+                _ => ((i * 53 + 29) & 0xFF) as u8,
+            };
+        }
+        for i in 0..uv_len / 2 {
+            uv[i * 2] = match i {
+                0 => 0,
+                1 => 128,
+                2 => 255,
+                3 => 90,
+                _ => ((i * 41 + 17) & 0xFF) as u8,
+            };
+            uv[i * 2 + 1] = match i {
+                0 => 255,
+                1 => 128,
+                2 => 0,
+                3 => 240,
+                _ => ((i * 67 + 101) & 0xFF) as u8,
+            };
+        }
+
+        let assert_near_bytes = |got: &[u8], want: &[u8], tag: &str| {
+            assert_eq!(got.len(), want.len());
+            for (idx, (&a, &b)) in got.iter().zip(want).enumerate() {
+                if idx % 4 == 3 {
+                    assert_eq!(a, 255, "{tag} alpha at byte {idx}");
+                } else {
+                    assert!(a.abs_diff(b) <= 1, "{tag} byte {idx}: got {a}, scalar {b}");
+                }
+            }
+        };
+
+        for color in matrices {
+            let mut ref0 = vec![0u8; w * 4];
+            let mut ref1 = vec![0u8; w * 4];
+            convert_pair_scalar(&y0, &y1, &uv, &mut ref0, &mut ref1, 0, color);
+
+            if std::arch::is_x86_feature_detected!("avx2") {
+                let mut o0 = vec![0u8; w * 4];
+                let mut o1 = vec![0u8; w * 4];
+                // SAFETY: AVX2 verified immediately above.
+                let done =
+                    unsafe { simd::convert_pair_avx2(&y0, &y1, &uv, &mut o0, &mut o1, color) };
+                assert_eq!(done, 48);
+                convert_pair_scalar(&y0, &y1, &uv, &mut o0, &mut o1, done, color);
+                assert_near_bytes(&o0, &ref0, "avx2 row0");
+                assert_near_bytes(&o1, &ref1, "avx2 row1");
+            }
+
+            if std::arch::is_x86_feature_detected!("ssse3") {
+                let mut o0 = vec![0u8; w * 4];
+                let mut o1 = vec![0u8; w * 4];
+                // SAFETY: SSSE3 verified immediately above.
+                let done =
+                    unsafe { simd::convert_pair_ssse3(&y0, &y1, &uv, &mut o0, &mut o1, color) };
+                assert_eq!(done, 48);
+                convert_pair_scalar(&y0, &y1, &uv, &mut o0, &mut o1, done, color);
+                assert_near_bytes(&o0, &ref0, "ssse3 row0");
+                assert_near_bytes(&o1, &ref1, "ssse3 row1");
+            }
+        }
     }
 
     /// Checks the size, the bands ffmpeg drew (red, white, the picture,

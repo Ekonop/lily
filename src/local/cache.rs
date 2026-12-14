@@ -76,7 +76,7 @@ impl LocalCache {
             .or_else(|| local_file.and_then(tags::cover))
     }
 
-    /// Saves a matched song's lyrics as JSON for offline playback.
+    /// Saves a matched song's lyrics as gzipped JSON for offline playback.
     pub fn keep_lyrics(&self, video_id: &str, lyrics: &[Lyrics]) -> bool {
         let Some(path) = self.lyrics_path(video_id) else {
             return false;
@@ -84,7 +84,11 @@ impl LocalCache {
         if std::fs::create_dir_all(&self.dir).is_err() {
             return false;
         }
-        settings::save_json(&path, &lyrics, "matched local file lyrics")
+        if let Err(e) = settings::try_write_json_gz(&path, &lyrics) {
+            log::warn!("could not save matched local file lyrics: {e}");
+            return false;
+        }
+        true
     }
 
     /// Reads `video_id`'s cached lyrics, checking limits against hand edits.

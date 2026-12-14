@@ -60,13 +60,49 @@ pub fn sure(
 /// Lowercase, without accents, without Apple's " - Single" or " - EP", and
 /// only letters and digits.
 pub fn normalised(name: &str) -> String {
-    alphanumeric(&folded(name))
+    let stripped = strip_release_suffix(name);
+    if stripped.is_ascii() {
+        let mut out = String::with_capacity(stripped.len());
+        for b in stripped.bytes() {
+            if b.is_ascii_alphanumeric() {
+                out.push(b.to_ascii_lowercase() as char);
+            }
+        }
+        return out;
+    }
+    // Decomposed, an accent is a mark of its own, which we drop here.
+    let decomposed = DecomposingNormalizerBorrowed::new_nfd().normalize(stripped);
+    let mut out = String::with_capacity(decomposed.len());
+    for ch in decomposed.chars().flat_map(char::to_lowercase) {
+        if ch.is_alphanumeric() {
+            out.push(ch);
+        }
+    }
+    out
 }
 
 /// An album's name as a match compares it; one of only symbols stays itself,
 /// so "÷" matches only "÷".
 pub fn album(name: &str) -> String {
-    let folded = folded(name);
+    let stripped = strip_release_suffix(name);
+    if stripped.is_ascii() {
+        let mut plain = String::with_capacity(stripped.len());
+        for b in stripped.bytes() {
+            if b.is_ascii_alphanumeric() {
+                plain.push(b.to_ascii_lowercase() as char);
+            }
+        }
+        if plain.is_empty() {
+            plain.extend(
+                stripped
+                    .trim()
+                    .bytes()
+                    .map(|b| b.to_ascii_lowercase() as char),
+            );
+        }
+        return plain;
+    }
+    let folded = folded_unicode(stripped);
     let plain = alphanumeric(&folded);
     if plain.is_empty() {
         folded.trim().to_owned()
@@ -75,15 +111,24 @@ pub fn album(name: &str) -> String {
     }
 }
 
+fn strip_release_suffix(name: &str) -> &str {
+    let mut name = name.trim();
+    for suffix in [" - Single", " - EP"] {
+        if let Some(split) = name.len().checked_sub(suffix.len())
+            && name.is_char_boundary(split)
+            && name[split..].eq_ignore_ascii_case(suffix)
+        {
+            name = &name[..split];
+        }
+    }
+    name
+}
+
 fn alphanumeric(folded: &str) -> String {
     folded.chars().filter(|c| c.is_alphanumeric()).collect()
 }
 
-fn folded(name: &str) -> String {
-    let mut name = name.trim();
-    for suffix in [" - Single", " - EP"] {
-        name = name.strip_suffix(suffix).unwrap_or(name);
-    }
+fn folded_unicode(name: &str) -> String {
     // Decomposed, an accent is a mark of its own, which `normalised` drops.
     DecomposingNormalizerBorrowed::new_nfd()
         .normalize(name)
@@ -109,12 +154,16 @@ mod tests {
         assert_eq!(normalised("Beyoncé"), "beyonce");
         assert_eq!(normalised("AC/DC"), "acdc");
         assert_eq!(normalised("Midnights - Single"), "midnights");
+        assert_eq!(normalised("Midnights - single"), "midnights");
         assert_eq!(normalised("Red - EP"), "red");
+        assert_eq!(normalised("Red - ep"), "red");
         assert_eq!(normalised("÷"), "");
         assert_eq!(album("÷"), "÷");
         assert_eq!(album(" ÷ - Single "), "÷");
+        assert_eq!(album(" ÷ - single "), "÷");
         assert_eq!(album("★"), "★");
         assert_eq!(album("+"), "+");
+        assert_eq!(album(" + - EP "), "+");
         assert_eq!(album("   "), "");
         assert_ne!(album("÷ (Deluxe)"), album("÷"));
     }

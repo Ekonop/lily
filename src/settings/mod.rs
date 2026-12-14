@@ -55,7 +55,9 @@ pub use files::{
     remove_old_cookie, set_data_dir, size, touch, try_read_json_within, write_atomic,
     write_atomic_parts, write_etag, write_json_pretty,
 };
-pub(crate) use files::{SaveHold, read_json, read_json_within, read_or_set_aside, save_json};
+pub(crate) use files::{
+    SaveHold, read_json, read_json_within, read_or_set_aside, save_json, try_write_json_gz,
+};
 pub use history::History;
 pub use library_artists::LibraryArtistsDisk;
 pub use local_library::{LocalLibrary, LocalPlaylist};
@@ -1668,12 +1670,9 @@ impl Settings {
         }
     }
 
-    pub fn save(&self) {
-        self.save_ticket(SETTINGS_SAVES.ticket());
-    }
-
     /// `save` with a ticket taken on the UI thread, for a save run elsewhere.
-    pub fn save_ticket(&self, ticket: u64) {
+    /// Returns whether it was saved.
+    pub fn save_ticket(&self, ticket: u64) -> bool {
         SETTINGS_SAVES.save_with(ticket, || {
             let dir = data_dir();
             if !KEEP_SETTINGS_FILE.allows::<Fields>(
@@ -1684,7 +1683,7 @@ impl Settings {
                 return false;
             }
             self.write_settings_in(&dir)
-        });
+        })
     }
 
     /// `save` for a backup the user chose to restore, which may replace a

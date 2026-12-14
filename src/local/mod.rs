@@ -14,7 +14,7 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
-use crate::api::Track;
+use crate::api::{ArtistRef, Track};
 
 pub mod cache;
 mod matches;
@@ -101,7 +101,6 @@ fn library_path() -> PathBuf {
 const VERSION: u32 = 2;
 
 /// A file as read, with what its track sorts and shares a cover by.
-#[derive(Serialize, Deserialize)]
 struct Song {
     track: Track,
     /// The album artist, or else the track's own.
@@ -109,11 +108,262 @@ struct Song {
     disc: u16,
     cover: bool,
     /// Lossless codec (FLAC or ALAC), preferred over lossy AAC when matching.
-    #[serde(default)]
     lossless: bool,
     /// Its ReplayGain track gain, in dB.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     gain: Option<f32>,
+}
+
+mod compact_files {
+    use std::{
+        collections::HashMap,
+        fmt,
+        path::{Path, PathBuf},
+        time::Duration,
+    };
+
+    use serde::{
+        Deserialize, Deserializer, Serialize, Serializer,
+        de::{MapAccess, SeqAccess, Visitor},
+        ser::SerializeMap,
+    };
+
+    use super::{ArtistRef, Song, Track};
+
+    fn is_zero_u16(v: &u16) -> bool {
+        *v == 0
+    }
+
+    struct CompactDuration(Duration);
+
+    impl Serialize for CompactDuration {
+        fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            let nanos = self.0.subsec_nanos();
+            if nanos == 0 {
+                serializer.serialize_u64(self.0.as_secs())
+            } else {
+                (self.0.as_secs(), nanos).serialize(serializer)
+            }
+        }
+    }
+
+    #[derive(Deserialize)]
+    #[serde(rename_all = "lowercase")]
+    enum DurationField {
+        Secs,
+        Nanos,
+        #[serde(other)]
+        Other,
+    }
+
+    impl<'de> Deserialize<'de> for CompactDuration {
+        fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            struct DurationVisitor;
+
+            impl<'de> Visitor<'de> for DurationVisitor {
+                type Value = CompactDuration;
+
+                fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                    f.write_str("a duration as seconds, [secs, nanos], or {secs, nanos}")
+                }
+
+                fn visit_u64<E: serde::de::Error>(self, secs: u64) -> Result<Self::Value, E> {
+                    Ok(CompactDuration(Duration::from_secs(secs)))
+                }
+
+                fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                    let secs = seq
+                        .next_element::<u64>()?
+                        .ok_or_else(|| serde::de::Error::invalid_length(0, &self))?;
+                    let nanos = seq.next_element::<u32>()?.unwrap_or(0);
+                    Ok(CompactDuration(Duration::new(secs, nanos)))
+                }
+
+                fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                    let mut secs = None;
+                    let mut nanos = None;
+                    while let Some(key) = map.next_key::<DurationField>()? {
+                        match key {
+                            DurationField::Secs => secs = Some(map.next_value::<u64>()?),
+                            DurationField::Nanos => nanos = Some(map.next_value::<u32>()?),
+                            DurationField::Other => {
+                                let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                            }
+                        }
+                    }
+                    let secs = secs.ok_or_else(|| serde::de::Error::missing_field("secs"))?;
+                    Ok(CompactDuration(Duration::new(secs, nanos.unwrap_or(0))))
+                }
+            }
+
+            deserializer.deserialize_any(DurationVisitor)
+        }
+    }
+
+    #[derive(Serialize)]
+    struct CompactSong<'a> {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        id: Option<&'a str>,
+        t: &'a str,
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        a: Vec<&'a str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        al: Option<&'a str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        d: Option<u32>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        n: Option<u16>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        by: Option<&'a str>,
+        #[serde(skip_serializing_if = "is_zero_u16")]
+        dc: u16,
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        c: bool,
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        l: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        g: Option<f32>,
+    }
+
+    impl<'a> CompactSong<'a> {
+        fn from_song(path: &Path, song: &'a Song) -> Self {
+            let id =
+                (path.to_str() != Some(song.track.id.as_str())).then_some(song.track.id.as_str());
+            let by_matches_artists = match song.track.artists.as_slice() {
+                [] => song.by.is_empty(),
+                [only] => song.by == only.name,
+                _ => song.by == song.track.artist_names(),
+            };
+            let by = (!by_matches_artists).then_some(song.by.as_str());
+            Self {
+                id,
+                t: song.track.title.as_str(),
+                a: song.track.artists.iter().map(|a| a.name.as_str()).collect(),
+                al: song.track.album.as_ref().map(|(_, name)| name.as_str()),
+                d: song.track.duration,
+                n: song.track.track_nr,
+                by,
+                dc: song.disc,
+                c: song.cover,
+                l: song.lossless,
+                g: song.gain,
+            }
+        }
+    }
+
+    #[derive(Deserialize)]
+    struct RawSong {
+        // Legacy v2 format
+        track: Option<Track>,
+        #[serde(default)]
+        disc: u16,
+        #[serde(default)]
+        cover: bool,
+        #[serde(default)]
+        lossless: bool,
+        gain: Option<f32>,
+        // Shared across legacy and compact formats
+        by: Option<String>,
+        // Compact format
+        id: Option<String>,
+        t: Option<String>,
+        #[serde(default)]
+        a: Vec<String>,
+        al: Option<String>,
+        d: Option<u32>,
+        n: Option<u16>,
+        #[serde(default)]
+        dc: u16,
+        #[serde(default)]
+        c: bool,
+        #[serde(default)]
+        l: bool,
+        g: Option<f32>,
+    }
+
+    impl RawSong {
+        fn into_song(self, path: &Path) -> Song {
+            if let Some(track) = self.track {
+                let by = self.by.unwrap_or_else(|| track.artist_names());
+                return Song {
+                    track,
+                    by,
+                    disc: self.disc,
+                    cover: self.cover,
+                    lossless: self.lossless,
+                    gain: self.gain,
+                };
+            }
+            let id = self
+                .id
+                .unwrap_or_else(|| path.to_str().unwrap_or_default().to_owned());
+            let track = Track {
+                id,
+                title: self.t.unwrap_or_default(),
+                artists: self
+                    .a
+                    .into_iter()
+                    .map(|name| ArtistRef { id: None, name })
+                    .collect(),
+                album: self.al.map(|name| (name.clone(), name)),
+                duration: self.d,
+                track_nr: self.n,
+                ..Default::default()
+            };
+            let by = self.by.unwrap_or_else(|| track.artist_names());
+            Song {
+                track,
+                by,
+                disc: self.dc,
+                cover: self.c,
+                lossless: self.l,
+                gain: self.g,
+            }
+        }
+    }
+
+    pub(super) fn serialize<S: Serializer>(
+        files: &HashMap<PathBuf, (Duration, Option<Song>)>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        let mut map = serializer.serialize_map(Some(files.len()))?;
+        for (path, (modified, song)) in files {
+            let entry = (
+                CompactDuration(*modified),
+                song.as_ref().map(|s| CompactSong::from_song(path, s)),
+            );
+            map.serialize_entry(path, &entry)?;
+        }
+        map.end()
+    }
+
+    type FilesMap = HashMap<PathBuf, (Duration, Option<Song>)>;
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<FilesMap, D::Error> {
+        struct FilesVisitor;
+
+        impl<'de> Visitor<'de> for FilesVisitor {
+            type Value = FilesMap;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a map of local file paths to cached songs")
+            }
+
+            fn visit_map<M: MapAccess<'de>>(self, mut access: M) -> Result<Self::Value, M::Error> {
+                let mut map = HashMap::with_capacity(access.size_hint().unwrap_or(0));
+                while let Some((path, (CompactDuration(modified), raw))) =
+                    access.next_entry::<PathBuf, (CompactDuration, Option<RawSong>)>()?
+                {
+                    let song = raw.map(|r| r.into_song(&path));
+                    map.insert(path, (modified, song));
+                }
+                Ok(map)
+            }
+        }
+
+        deserializer.deserialize_map(FilesVisitor)
+    }
 }
 
 /// Each file's song by path, with its modified time since 1970 when read, so
@@ -123,6 +373,7 @@ struct Song {
 pub struct Library {
     #[serde(default)]
     version: u32,
+    #[serde(with = "compact_files")]
     files: HashMap<PathBuf, (Duration, Option<Song>)>,
     /// The online-only files the last scan listed, which `files` leaves out.
     #[serde(skip)]
@@ -161,7 +412,9 @@ impl Library {
     }
 
     pub fn save(&self) {
-        crate::settings::save_json(&library_path(), self, "the local files");
+        if let Err(e) = crate::settings::try_write_json_gz(&library_path(), self) {
+            log::warn!("could not save the local files: {e}");
+        }
     }
 
     pub fn revision(&self) -> u64 {
@@ -171,8 +424,8 @@ impl Library {
     /// The tracks in `folders` and below, by album artist, album, disc and
     /// track number, and whether any file was new, changed or gone. Blocking.
     pub fn scan(&mut self, folders: &[PathBuf]) -> (Vec<Track>, bool) {
-        let mut found = HashMap::with_capacity(self.files.len());
-        let mut kept = Vec::new();
+        let mut surviving = HashSet::with_capacity(self.files.len());
+        let mut to_read = Vec::new();
         let mut away = HashSet::new();
         // Listed by name and not kept, so they're read once downloaded.
         let mut online = Vec::new();
@@ -186,30 +439,39 @@ impl Library {
                     log::debug!("could not list a music folder: {e}");
                     // An unplugged drive or a sleeping share keeps what was
                     // read of it, so it isn't all read again once it's back.
-                    if roots.contains(&dir) {
-                        let before = kept.len();
-                        kept.extend(self.files.extract_if(|path, _| path.starts_with(&dir)));
-                        if kept.len() > before {
-                            away.insert(dir.clone());
-                        }
+                    if roots.contains(&dir) && self.files.keys().any(|p| p.starts_with(&dir)) {
+                        away.insert(dir);
                     }
                     continue;
                 }
             };
             for entry in entries.flatten() {
                 // Links aren't followed, so a loop of them can't trap the scan.
-                let (Ok(kind), Ok(metadata)) = (entry.file_type(), entry.metadata()) else {
+                let Ok(kind) = entry.file_type() else {
                     continue;
                 };
-                let path = entry.path();
                 if kind.is_dir() {
-                    if metadata.file_attributes() & HIDDEN_AND_SYSTEM != HIDDEN_AND_SYSTEM {
-                        dirs.push(path);
+                    if entry
+                        .metadata()
+                        .is_ok_and(|m| m.file_attributes() & HIDDEN_AND_SYSTEM != HIDDEN_AND_SYSTEM)
+                    {
+                        dirs.push(entry.path());
                     }
                     continue;
                 }
+                if !kind.is_file() {
+                    continue;
+                }
+                let file_name = entry.file_name();
+                if !is_audio(Path::new(&file_name)) {
+                    continue;
+                }
+                let Ok(metadata) = entry.metadata() else {
+                    continue;
+                };
+                let path = entry.path();
                 // Paths that aren't Unicode can't be a track's ID.
-                if !kind.is_file() || !is_audio(&path) || path.to_str().is_none() {
+                if path.to_str().is_none() {
                     continue;
                 }
                 let Ok(modified) = metadata.modified() else {
@@ -218,28 +480,38 @@ impl Library {
                 // A file dated before 1970 reads as 1970.
                 let modified =
                     (modified.duration_since(SystemTime::UNIX_EPOCH)).unwrap_or_default();
-                let song = match self.files.remove(&path) {
-                    Some((at, song)) if at == modified => song,
-                    _ if metadata.file_attributes() & ONLINE_ONLY != 0 => {
-                        online.extend(song(&path, Tags::default(), false, false, None));
-                        continue;
-                    }
-                    _ => match read_song(&path) {
-                        Ok(song) => {
-                            changed = true;
-                            song
-                        }
-                        // Not kept, so it's tried again next time.
-                        Err(e) => {
-                            log::debug!("could not read an audio file: {e}");
-                            continue;
-                        }
-                    },
-                };
-                found.insert(path, (modified, song));
+                if let Some((at, _)) = self.files.get(&path)
+                    && *at == modified
+                {
+                    surviving.insert(path);
+                    continue;
+                }
+                if metadata.file_attributes() & ONLINE_ONLY != 0 {
+                    online.extend(song(&path, Tags::default(), false, false, None));
+                    continue;
+                }
+                to_read.push((path, modified));
             }
         }
-        changed |= !self.files.is_empty();
+
+        // Update `self.files` in-place: drop gone/replaced entries, then insert newly read ones.
+        let before_len = self.files.len();
+        self.files.retain(|path, _| {
+            surviving.contains(path) || away.iter().any(|dir| path.starts_with(dir))
+        });
+        changed |= self.files.len() != before_len;
+        // Read on this thread, as the panic hook aborts on any unnamed thread.
+        for (path, modified) in to_read {
+            match read_song(&path) {
+                Ok(song) => {
+                    changed = true;
+                    self.files.insert(path, (modified, song));
+                }
+                // Not kept, so it's tried again next time.
+                Err(e) => log::debug!("could not read an audio file: {e}"),
+            }
+        }
+
         let online_now: HashSet<String> = online.iter().map(|s| s.track.id.clone()).collect();
         // Their songs aren't listed while they're away, nor kept in `files`.
         changed |= online_now != self.online || away != self.away;
@@ -248,10 +520,13 @@ impl Library {
         if changed {
             self.revision = NEXT_REVISION.fetch_add(1, Ordering::AcqRel) + 1;
         }
-        self.files = found;
-        let songs = self.files.values().filter_map(|(_, s)| s.as_ref());
+        let songs = self.files.iter().filter_map(|(path, (_, s))| {
+            if !self.away.is_empty() && self.away.iter().any(|dir| path.starts_with(dir)) {
+                return None;
+            }
+            s.as_ref()
+        });
         let tracks = tracks(songs.chain(&online));
-        self.files.extend(kept);
         (tracks, changed)
     }
 }

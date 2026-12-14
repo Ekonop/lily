@@ -73,6 +73,13 @@ impl Tidal {
                 for_album: true,
             });
         }
+        // `names::sure` rejects symbol-only titles and artists, so skip Deezer.
+        if names::normalised(title).is_empty() || names::normalised(artist).is_empty() {
+            return Ok(Found {
+                clip: None,
+                for_album: false,
+            });
+        }
         if self.withdrawn.load(Ordering::Relaxed) {
             return Err(REFUSED.to_owned());
         }
@@ -469,5 +476,26 @@ mod tests {
         assert!(search.as_str().contains("limit=5"));
         let editions = Tidal::new("US".to_owned()).editions_url("USSM11600001");
         assert!(editions.as_str().contains("limit=25"));
+    }
+
+    #[tokio::test]
+    async fn square_cover_short_circuits_symbol_only_title_or_artist() {
+        let client = reqwest::Client::new();
+        let tidal = Tidal::new("US".to_owned());
+        let no_title = tidal
+            .square_cover(&client, "!!!", "Artist", "Album", None)
+            .await
+            .unwrap();
+        assert_eq!((no_title.clip, no_title.for_album), (None, false));
+        let no_artist = tidal
+            .square_cover(&client, "Song", "???", "Album", None)
+            .await
+            .unwrap();
+        assert_eq!((no_artist.clip, no_artist.for_album), (None, false));
+        let no_album = tidal
+            .square_cover(&client, "Song", "Artist", "   ", None)
+            .await
+            .unwrap();
+        assert_eq!((no_album.clip, no_album.for_album), (None, true));
     }
 }

@@ -16,7 +16,7 @@ use url::Url;
 
 use crate::api::import::{ImportRow, MAX_ROWS};
 use crate::http::motion_allowed;
-use crate::motion::names::{Candidate, sure};
+use crate::motion::names::{Candidate, normalised, sure};
 use crate::proto;
 
 const PLAYER: &str = "https://open.spotify.com/";
@@ -218,6 +218,9 @@ impl Spotify {
         let Some(artist) = artists.first() else {
             return Ok(None);
         };
+        if normalised(title).is_empty() || normalised(artist).is_empty() {
+            return Ok(None);
+        }
         let looked_up = self
             .signed_in(client, cookie, true, |session| async move {
                 lookup(client, &session, title, artist, album, duration).await
@@ -949,9 +952,20 @@ fn script_url(html: &str) -> Option<Url> {
 }
 
 fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    haystack
-        .windows(needle.len())
-        .position(|window| window == needle)
+    let Some((&first, rest)) = needle.split_first() else {
+        return Some(0);
+    };
+    let end = haystack.len().checked_sub(needle.len())? + 1;
+    let mut pos = 0;
+    while pos < end {
+        let rel = haystack[pos..end].iter().position(|&b| b == first)?;
+        let start = pos + rel;
+        if haystack[start + 1..start + needle.len()] == *rest {
+            return Some(start);
+        }
+        pos = start + 1;
+    }
+    None
 }
 
 const SEARCH_MARKER: &[u8] = br#""searchSuggestions","query",""#;
@@ -1686,6 +1700,44 @@ mod tests {
         send(spotify.check(&client, ""));
         send(spotify.playlists(&client, ""));
         send(spotify.rows(&client, "", ""));
+    }
+
+    #[test]
+    fn find_matches_first_byte_skip_scan_edge_cases() {
+        assert_eq!(find(b"abc", b""), Some(0));
+        assert_eq!(find(b"", b"a"), None);
+        assert_eq!(find(b"a", b"ab"), None);
+        assert_eq!(find(b"a", b"a"), Some(0));
+        assert_eq!(find(b"a", b"b"), None);
+        assert_eq!(find(b"aab", b"ab"), Some(1));
+        assert_eq!(find(b"secret:x,secret:'k'", b"secret:'"), Some(9));
+        assert_eq!(find(b"abc", b"abd"), None);
+    }
+
+    #[tokio::test]
+    async fn canvas_short_circuits_symbol_only_title_or_artist() {
+        let client = reqwest::Client::new();
+        let spotify = Spotify::new(PathBuf::from("unused"));
+        let artist = vec!["Artist".to_owned()];
+        let symbol_artist = vec!["!!!".to_owned()];
+        assert!(
+            matches!(
+                spotify
+                    .canvas(&client, "cookie", "!!!", &artist, None, None)
+                    .await,
+                Ok(None)
+            ),
+            "symbol-only title short-circuits before auth or search"
+        );
+        assert!(
+            matches!(
+                spotify
+                    .canvas(&client, "cookie", "Song", &symbol_artist, None, None)
+                    .await,
+                Ok(None)
+            ),
+            "symbol-only artist short-circuits before auth or search"
+        );
     }
 
     // Import

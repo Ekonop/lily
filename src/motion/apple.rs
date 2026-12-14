@@ -246,18 +246,26 @@ fn should_back_off(offline: bool, host_held: bool) -> bool {
 }
 
 /// The one MP4 file the master's chosen variant is byte ranges of, plus its
-/// exclusive end byte when every segment is ranged.
-pub async fn clip_media(client: &reqwest::Client, master: &Url) -> Result<hls::MediaFile, String> {
-    let variant = hls::variant(
+/// exclusive end byte when every segment is ranged. Returns `Ok(None)` when
+/// the playlist has no single-file H.264 stream (such as HEVC-only covers) so
+/// callers can record the miss and fall through to Tidal, and `Err` on network
+/// failures.
+pub async fn clip_media(
+    client: &reqwest::Client,
+    master: &Url,
+) -> Result<Option<hls::MediaFile>, String> {
+    let Some(variant) = hls::variant(
         &fetch(client, master.as_str()).await?,
         master,
         crate::platform::network::metered(),
     )
-    .filter(motion_allowed)
-    .ok_or("The cover's playlist has no H.264 video.")?;
-    hls::media_file(&fetch(client, variant.as_str()).await?, &variant)
-        .filter(|media| motion_allowed(&media.url))
-        .ok_or_else(|| "The cover's video isn't one file.".to_owned())
+    .filter(motion_allowed) else {
+        return Ok(None);
+    };
+    Ok(
+        hls::media_file(&fetch(client, variant.as_str()).await?, &variant)
+            .filter(|media| motion_allowed(&media.url)),
+    )
 }
 
 /// Windows' region as Apple's storefront, lowercase two letters, "us" if
@@ -373,8 +381,15 @@ fn script_path(html: &str) -> Option<&str> {
 /// Apple's catalogue takes only the web player's.
 fn web_play_token(script: &[u8]) -> Option<(String, f64)> {
     let mut rest = script;
-    while let Some(start) = rest.windows(3).position(|w| w == b"eyJ") {
-        let tail = rest.get(start..)?;
+    while rest.len() >= 3 {
+        let Some(rel) = rest[..rest.len() - 2].iter().position(|&b| b == b'e') else {
+            break;
+        };
+        if &rest[rel + 1..rel + 3] != b"yJ" {
+            rest = &rest[rel + 1..];
+            continue;
+        }
+        let tail = &rest[rel..];
         let (jwt, after) =
             tail.split_at_checked(tail.iter().take_while(|b| token_byte(b)).count())?;
         // Token characters are ASCII, so this never fails.
@@ -658,7 +673,11 @@ mod tests {
             .await
             .unwrap()
             .expect("SOS has a motion cover");
-        let clip = clip_media(client, &master).await.unwrap().url;
+        let clip = clip_media(client, &master)
+            .await
+            .unwrap()
+            .expect("SOS has an H.264 motion cover")
+            .url;
         let head = client
             .get(clip)
             .header(reqwest::header::RANGE, "bytes=0-63")

@@ -1,7 +1,7 @@
 //! Where podcast episodes and long tracks were left, which episodes are
 //! finished, and each show's speed.
 
-use std::{collections::VecDeque, path::PathBuf};
+use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
@@ -12,6 +12,7 @@ use super::{
 use crate::{
     api::Track,
     audio::{MAX_SPEED, MIN_SPEED},
+    lru::LruCache,
 };
 
 const PLACES_LIMIT: usize = 200;
@@ -28,35 +29,87 @@ const END_SECS: f64 = 30.0;
 /// Tracks this long keep their place as episodes do.
 const LONG_SECS: f64 = 20.0 * 60.0;
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 struct Kept<T> {
     id: String,
     value: T,
 }
 
 /// Saved episode playback position with optional total length for progress bars.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 struct PlaceEntry {
     id: String,
     value: f64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     length: Option<f64>,
 }
 
-/// Each newest first. Kept in memory until `save`, as History is.
-#[derive(Debug, Default, Clone, Serialize)]
+#[derive(Serialize)]
+struct PlaceRef<'a> {
+    id: &'a str,
+    value: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    length: Option<f64>,
+}
+
+#[derive(Serialize)]
+struct KeptRef<'a, T> {
+    id: &'a str,
+    value: T,
+}
+
+/// Backed by O(1) LRU caches; serialized newest first. Kept in memory until `save`, as History is.
+#[derive(Debug, Clone)]
 pub struct Episodes {
     /// By episode, in seconds, with episode length when known.
-    places: VecDeque<PlaceEntry>,
+    places: LruCache<String, (f64, Option<f64>)>,
     /// By show.
-    speeds: VecDeque<Kept<f32>>,
-    /// Episode IDs finished or marked listened, newest first.
-    #[serde(skip_serializing_if = "VecDeque::is_empty")]
-    listened: VecDeque<String>,
-    #[serde(skip)]
+    speeds: LruCache<String, f32>,
+    /// Episode IDs finished or marked listened.
+    listened: LruCache<String, ()>,
     revision: u64,
-    #[serde(skip)]
     saved: u64,
+}
+
+impl Default for Episodes {
+    fn default() -> Self {
+        Self {
+            places: LruCache::new(PLACES_LIMIT),
+            speeds: LruCache::new(SPEEDS_LIMIT),
+            listened: LruCache::new(LISTENED_LIMIT),
+            revision: 0,
+            saved: 0,
+        }
+    }
+}
+
+impl Serialize for Episodes {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let has_listened = !self.listened.is_empty();
+        let mut st = serializer.serialize_struct("Episodes", if has_listened { 3 } else { 2 })?;
+        let places: Vec<PlaceRef<'_>> = self
+            .places
+            .rev_iter()
+            .map(|(id, &(value, length))| PlaceRef { id, value, length })
+            .collect();
+        let speeds: Vec<KeptRef<'_, f32>> = self
+            .speeds
+            .rev_iter()
+            .map(|(id, &value)| KeptRef { id, value })
+            .collect();
+        st.serialize_field("places", &places)?;
+        st.serialize_field("speeds", &speeds)?;
+        if has_listened {
+            let listened: Vec<&str> = self
+                .listened
+                .rev_iter()
+                .map(|(id, _)| id.as_str())
+                .collect();
+            st.serialize_field("listened", &listened)?;
+        }
+        st.end()
+    }
 }
 
 impl PartialEq for Episodes {
@@ -99,83 +152,17 @@ fn store() -> Store<'static> {
     )
 }
 
-/// Puts `id` first with `value`, or drops it for `None`, dropping oldest past `limit`.
-fn set<T: PartialEq>(
-    list: &mut VecDeque<Kept<T>>,
-    id: &str,
-    value: Option<T>,
-    limit: usize,
-) -> bool {
-    let at = list.iter().position(|k| k.id == id);
-    match (at, value) {
-        (None, None) => false,
-        (Some(0), Some(value)) => {
-            let changed = list[0].value != value;
-            list[0].value = value;
-            changed
-        }
-        (at, value) => {
-            if let Some(at) = at {
-                list.remove(at);
+/// Updates `id` at MRU tail with `value`, or drops it for `None`; returns whether anything changed.
+fn set_lru<V: PartialEq>(cache: &mut LruCache<String, V>, id: &str, value: Option<V>) -> bool {
+    match value {
+        None => cache.remove(id).is_some(),
+        Some(v) => match cache.update_existing(id, v) {
+            Ok(changed) => changed,
+            Err(v) => {
+                cache.set(id.to_owned(), v);
+                true
             }
-            if let Some(value) = value {
-                list.push_front(Kept {
-                    id: id.to_owned(),
-                    value,
-                });
-                list.truncate(limit);
-            }
-            true
-        }
-    }
-}
-
-/// Updates or drops `id` in `places`, keeping newest first within `PLACES_LIMIT`.
-fn set_place(list: &mut VecDeque<PlaceEntry>, id: &str, value: Option<(f64, Option<f64>)>) -> bool {
-    let at = list.iter().position(|k| k.id == id);
-    match (at, value) {
-        (None, None) => false,
-        // Already first, as each tick of the playing episode hits index 0.
-        (Some(0), Some((pos, len))) => {
-            let changed = list[0].value != pos || list[0].length != len;
-            list[0].value = pos;
-            list[0].length = len;
-            changed
-        }
-        (at, value) => {
-            if let Some(at) = at {
-                list.remove(at);
-            }
-            if let Some((pos, len)) = value {
-                list.push_front(PlaceEntry {
-                    id: id.to_owned(),
-                    value: pos,
-                    length: len,
-                });
-                list.truncate(PLACES_LIMIT);
-            }
-            true
-        }
-    }
-}
-
-/// Moves `id` to the front of `listened` or removes it; returns whether anything changed.
-fn set_listened_entry(list: &mut VecDeque<String>, id: &str, on: bool) -> bool {
-    let at = list.iter().position(|kept| kept == id);
-    match (at, on) {
-        (None, false) | (Some(0), true) => false,
-        (Some(at), false) => {
-            list.remove(at);
-            true
-        }
-        (at, true) => {
-            if let Some(at) = at {
-                list.remove(at);
-            }
-            list.push_front(id.to_owned());
-            list.truncate(LISTENED_LIMIT);
-            true
-        }
+        },
     }
 }
 
@@ -196,18 +183,18 @@ impl Episodes {
         for PlaceEntry { id, value, length } in stored.places.into_iter().rev() {
             if value.is_finite() && value >= START_SECS {
                 let len = length.filter(|l| l.is_finite() && *l > 0.0);
-                set_place(&mut episodes.places, &id, Some((value, len)));
+                set_lru(&mut episodes.places, &id, Some((value, len)));
             }
         }
         for Kept { id, value } in stored.speeds.into_iter().rev() {
             if value.is_finite() {
                 let speed = value.clamp(MIN_SPEED, MAX_SPEED);
-                set(&mut episodes.speeds, &id, Some(speed), SPEEDS_LIMIT);
+                set_lru(&mut episodes.speeds, &id, Some(speed));
             }
         }
         for id in stored.listened.into_iter().rev() {
             if !id.is_empty() {
-                set_listened_entry(&mut episodes.listened, &id, true);
+                set_lru(&mut episodes.listened, &id, Some(()));
             }
         }
         episodes
@@ -219,14 +206,12 @@ impl Episodes {
     }
 
     pub fn place(&self, id: &str) -> Option<f64> {
-        (self.places.iter()).find(|k| k.id == id).map(|k| k.value)
+        self.places.peek(id).map(|&(value, _)| value)
     }
 
     #[cfg(test)]
     pub fn length(&self, id: &str) -> Option<f64> {
-        (self.places.iter())
-            .find(|k| k.id == id)
-            .and_then(|k| k.length)
+        self.places.peek(id).and_then(|&(_, length)| length)
     }
 
     /// Fraction through episode `id` (`0.0..=1.0`), or `None` without a saved place and length.
@@ -237,27 +222,28 @@ impl Episodes {
 
     /// Like `progress`, falling back to a row's `duration` for legacy entries lacking `length`.
     pub fn progress_with_duration(&self, id: &str, duration: Option<u32>) -> Option<f32> {
-        let entry = self.places.iter().find(|k| k.id == id)?;
-        let len = entry
-            .length
-            .or_else(|| duration.filter(|&d| d > 0).map(f64::from))?;
-        (len > 0.0).then(|| (entry.value / len).clamp(0.0, 1.0) as f32)
+        let &(value, length) = self.places.peek(id)?;
+        let len = length.or_else(|| duration.filter(|&d| d > 0).map(f64::from))?;
+        (len > 0.0).then(|| (value / len).clamp(0.0, 1.0) as f32)
     }
 
     pub fn is_listened(&self, id: &str) -> bool {
-        self.listened.iter().any(|kept| kept == id)
+        self.listened.peek(id).is_some()
     }
 
     /// Episode IDs marked listened, newest first.
     #[cfg(test)]
-    pub fn listened(&self) -> &VecDeque<String> {
-        &self.listened
+    pub fn listened(&self) -> Vec<&str> {
+        self.listened
+            .rev_iter()
+            .map(|(id, _)| id.as_str())
+            .collect()
     }
 
     /// Marks `id` listened or unlistened, forgetting any saved place either way.
     pub fn set_listened(&mut self, id: &str, on: bool) -> bool {
-        let place_changed = set_place(&mut self.places, id, None);
-        let mark_changed = set_listened_entry(&mut self.listened, id, on);
+        let place_changed = set_lru(&mut self.places, id, None);
+        let mark_changed = set_lru(&mut self.listened, id, on.then_some(()));
         let changed = place_changed || mark_changed;
         self.revision += u64::from(changed);
         changed
@@ -271,7 +257,7 @@ impl Episodes {
         let ended =
             length > 1.0 && position >= START_SECS.min(length - 1.0) && position > length - tail;
         let marked = if episode && ended && !self.is_listened(id) {
-            set_listened_entry(&mut self.listened, id, true)
+            set_lru(&mut self.listened, id, Some(()))
         } else {
             false
         };
@@ -279,19 +265,19 @@ impl Episodes {
             let len = (length > 0.0 && length.is_finite()).then_some(length);
             (position, len)
         });
-        let place_changed = set_place(&mut self.places, id, kept);
+        let place_changed = set_lru(&mut self.places, id, kept);
         let changed = place_changed || marked;
         self.revision += u64::from(changed);
         changed
     }
 
     pub fn speed(&self, show: &str) -> Option<f32> {
-        (self.speeds.iter()).find(|k| k.id == show).map(|k| k.value)
+        self.speeds.peek(show).copied()
     }
 
     /// `None` leaves the show to Settings' speed. Returns whether it changed.
     pub fn set_speed(&mut self, show: &str, speed: Option<f32>) -> bool {
-        let changed = set(&mut self.speeds, show, speed, SPEEDS_LIMIT);
+        let changed = set_lru(&mut self.speeds, show, speed);
         self.revision += u64::from(changed);
         changed
     }

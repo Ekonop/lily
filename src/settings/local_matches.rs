@@ -89,6 +89,9 @@ impl LocalMatches {
     }
 
     pub fn get(&self, path: &str) -> Option<&MatchOverride> {
+        if self.overrides.is_empty() {
+            return None;
+        }
         self.overrides.get(&normalise_path(path))
     }
 }
@@ -126,7 +129,7 @@ impl LocalMatches {
 
     /// Drops any manual override for `path`, letting auto-matching run again.
     pub fn clear(&mut self, path: &str) -> bool {
-        if self.overrides.remove(&normalise_path(path)).is_none() {
+        if self.overrides.is_empty() || self.overrides.remove(&normalise_path(path)).is_none() {
             return false;
         }
         self.revision += 1;

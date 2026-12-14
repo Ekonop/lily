@@ -5,12 +5,13 @@ use std::sync::{Mutex, PoisonError};
 use std::{
     collections::HashMap,
     path::PathBuf,
+    sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
 };
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-use super::{AUTOMIX_SAVES, data_dir, read_json_within};
+use super::{AUTOMIX_SAVES, data_dir, read_json_within, try_write_json_gz};
 use crate::audio::AutomixAnalyses;
 
 /// Hard ceiling against corrupt files; 2,000 entries fit well inside a few megabytes.
@@ -22,7 +23,7 @@ struct Entry {
     bytes: u64,
     /// Unix timestamp in seconds of the most recent read or write.
     used: u64,
-    analyses: AutomixAnalyses,
+    analyses: Arc<AutomixAnalyses>,
 }
 
 /// LRU cache of per-file Automix analyses, persisted atomically to `%APPDATA%\Lily\automix.json`.
@@ -107,7 +108,7 @@ impl AutomixMemory {
             self.revision += 1;
         }
         entry.used = now;
-        Some(entry.analyses.clone())
+        Some((*entry.analyses).clone())
     }
 
     /// Bumps on every change worth saving, for callers to tell whether a call made one.
@@ -133,7 +134,7 @@ impl AutomixMemory {
             Entry {
                 bytes,
                 used: now,
-                analyses: kept,
+                analyses: Arc::new(kept),
             },
         );
         self.trim();
@@ -172,7 +173,13 @@ impl AutomixMemory {
     }
 
     pub fn save(&self, ticket: u64) -> bool {
-        AUTOMIX_SAVES.save(ticket, &automix_path(), self, "the Automix cache")
+        AUTOMIX_SAVES.save_with(ticket, || {
+            let written = try_write_json_gz(&automix_path(), self);
+            if let Err(e) = &written {
+                log::warn!("could not save the Automix cache: {e}");
+            }
+            written.is_ok()
+        })
     }
 }
 
@@ -253,7 +260,9 @@ mod tests {
         assert!(mem.analyses_at("garbage", 4200, 200).is_none());
 
         let path = std::env::temp_dir().join(format!("lily-automix-{}.json", std::process::id()));
-        assert!(AUTOMIX_SAVES.save(AUTOMIX_SAVES.ticket(), &path, &mem, "test automix"));
+        assert!(AUTOMIX_SAVES.save_with(AUTOMIX_SAVES.ticket(), || {
+            try_write_json_gz(&path, &mem).is_ok()
+        }));
         let mut loaded = AutomixMemory::load_from(&path).unwrap();
         let _ = std::fs::remove_file(&path);
         assert!(loaded.analyses_at("good-251", 4200, 300).is_some());

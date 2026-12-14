@@ -4,7 +4,10 @@ use std::{
     cell::{Cell, RefCell},
     collections::HashMap,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, OnceLock, PoisonError},
+    sync::{
+        Arc, Mutex, OnceLock, PoisonError,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -21,8 +24,9 @@ mod disk;
 use colour::{Decoded, Pixels, downscale, look_for_edge};
 pub use colour::{accent_from_rgba, frost_from_rgba, frost_scrim, look_from_rgba, readable, vivid};
 pub(crate) use colour::{decode, valid_image_dimensions};
-pub use disk::{disk_dir, prune_disk};
-use disk::{disk_name, read as read_disk, save};
+pub(crate) use disk::read_cached;
+pub use disk::{disk_dir, forget_disk_index, prune_disk};
+use disk::{disk_name, has_in_index, is_index_ready, read as read_disk, save};
 
 // Logical sizes artwork is drawn at.
 pub const ROW: u32 = 48;
@@ -50,6 +54,10 @@ const PARALLEL_FETCHES: usize = 16;
 const PREFETCH_SLOTS: usize = 4;
 /// Global cap on concurrent blocking decode, downscale, and disk-tier tasks.
 const DECODE_SLOTS: usize = 4;
+/// Bounded negative cache so dead/404 thumbnails aren't re-fetched on every scroll-back.
+const FAILED_CAP: usize = 256;
+const FAILED_PERMANENT_TTL: Duration = Duration::from_secs(5 * 60);
+const FAILED_TRANSIENT_TTL: Duration = Duration::from_secs(30);
 
 thread_local! {
     static CACHE: RefCell<Cache> = RefCell::new(Cache::default());
@@ -87,6 +95,7 @@ pub fn evict(url: &str) {
         return;
     }
     let canon = crate::api::canonical_key(url);
+    clear_failed_for(&canon);
     CACHE.with(|c| {
         let mut cache = c.borrow_mut();
         for tier in crate::api::ARTWORK_TIERS {
@@ -141,6 +150,8 @@ struct Cache {
     backdrops: HashMap<String, Backdrops>,
     bytes: usize,
     budget: usize,
+    large_count: usize,
+    large_bytes: usize,
 }
 
 impl Default for Cache {
@@ -151,6 +162,8 @@ impl Default for Cache {
             backdrops: HashMap::new(),
             bytes: 0,
             budget: CACHE_BUDGET,
+            large_count: 0,
+            large_bytes: 0,
         }
     }
 }
@@ -175,6 +188,16 @@ impl Cache {
         larger_tiers(tier)
             .find_map(|larger| self.images.get(&square_key(canonical, larger)))
             .map(|entry| entry.image.clone())
+    }
+
+    /// Finds an already-cached adjacent larger tier (`<= tier * 3 / 2`) that can be
+    /// reused directly with zero resize and zero extra cache slot.
+    fn adjacent_larger_key(&self, canonical: &str, tier: u32) -> Option<String> {
+        let max_tier = tier.saturating_mul(3) / 2;
+        larger_tiers(tier)
+            .take_while(|&candidate| candidate <= max_tier)
+            .map(|candidate| square_key(canonical, candidate))
+            .find(|k| self.images.contains_key(k))
     }
 
     fn set_backdrop(&mut self, key: String, edge: u32, image: Image) {
@@ -208,13 +231,21 @@ impl Cache {
             self.accents.insert(key.to_owned(), accent);
         }
         if let Some(backdrop) = backdrop {
-            self.set_backdrop(key.to_owned(), edge, Image::from_rgba8(backdrop));
+            self.set_backdrop(
+                key.to_owned(),
+                edge,
+                Image::from_rgba8_premultiplied(backdrop),
+            );
         }
     }
 
     fn insert(&mut self, key: String, image: Image, now: Instant) {
         let bytes = image_bytes(&image);
         self.bytes += bytes;
+        if bytes >= LARGE {
+            self.large_count += 1;
+            self.large_bytes += bytes;
+        }
         let entry = Cached {
             image,
             bytes,
@@ -222,15 +253,26 @@ impl Cache {
         };
         if let Some(old) = self.images.insert(key, entry) {
             self.bytes = self.bytes.saturating_sub(old.bytes);
+            if old.bytes >= LARGE {
+                self.large_count = self.large_count.saturating_sub(1);
+                self.large_bytes = self.large_bytes.saturating_sub(old.bytes);
+            }
         }
-        // Evict stale large art on insert so one-off covers don't pin RAM forever.
-        self.evict(|e| e.bytes >= LARGE && now.duration_since(e.used) > LARGE_UNUSED_FOR);
+        // Evict stale large art on insert so one-off covers don't pin RAM forever,
+        // skipping the O(N) scan entirely while only small thumbnails are cached.
+        if self.large_count > 0 {
+            self.evict(|e| e.bytes >= LARGE && now.duration_since(e.used) > LARGE_UNUSED_FOR);
+        }
         self.shrink();
     }
 
     fn remove(&mut self, key: &str) {
         if let Some(old) = self.images.remove(key) {
             self.bytes = self.bytes.saturating_sub(old.bytes);
+            if old.bytes >= LARGE {
+                self.large_count = self.large_count.saturating_sub(1);
+                self.large_bytes = self.large_bytes.saturating_sub(old.bytes);
+            }
         }
         self.accents.remove(key);
         if let Some(old) = self.backdrops.remove(key) {
@@ -258,6 +300,44 @@ impl Cache {
 
     fn shrink_to(&mut self, trigger: usize, target: usize) {
         if self.bytes <= trigger {
+            return;
+        }
+        // When small thumbnails coexist with large art (banners/covers), cap large art at
+        // half the budget first so one banner never evicts hundreds of small thumbnails.
+        let large_cap = self.budget / 2;
+        if self.large_count > 1
+            && self.large_bytes > large_cap
+            && self.images.len() > self.large_count
+        {
+            let mut large_ages: Vec<_> = self
+                .images
+                .iter()
+                .filter(|(_, e)| e.bytes >= LARGE)
+                .map(|(key, e)| {
+                    (
+                        e.used,
+                        e.bytes,
+                        e.bytes + self.backdrops.get(key).map_or(0, Backdrops::bytes),
+                    )
+                })
+                .collect();
+            large_ages.sort_unstable_by_key(|&(used, ..)| used);
+            let mut rem_bytes = self.bytes;
+            let mut rem_large = self.large_bytes;
+            let mut cutoff = None;
+            for (used, lbytes, total_bytes) in large_ages {
+                if rem_bytes <= target || rem_large <= large_cap {
+                    break;
+                }
+                rem_bytes = rem_bytes.saturating_sub(total_bytes);
+                rem_large = rem_large.saturating_sub(lbytes);
+                cutoff = Some(used);
+            }
+            if let Some(cutoff) = cutoff {
+                self.evict(|e| e.bytes >= LARGE && e.used <= cutoff);
+            }
+        }
+        if self.bytes <= target {
             return;
         }
         let mut ages: Vec<_> = self
@@ -288,6 +368,8 @@ impl Cache {
             accents,
             backdrops,
             bytes,
+            large_count,
+            large_bytes,
             ..
         } = self;
         images.retain(|key, e| {
@@ -295,6 +377,10 @@ impl Cache {
                 return true;
             }
             *bytes = bytes.saturating_sub(e.bytes);
+            if e.bytes >= LARGE {
+                *large_count = large_count.saturating_sub(1);
+                *large_bytes = large_bytes.saturating_sub(e.bytes);
+            }
             accents.remove(key);
             if let Some(removed) = backdrops.remove(key) {
                 *bytes = bytes.saturating_sub(removed.bytes());
@@ -327,53 +413,150 @@ pub(crate) async fn acquire_decode_slot() -> Option<OwnedSemaphorePermit> {
     Arc::clone(decode_permits()).acquire_owned().await.ok()
 }
 
-fn in_flight() -> &'static Mutex<HashMap<String, watch::Receiver<bool>>> {
-    static IN_FLIGHT: OnceLock<Mutex<HashMap<String, watch::Receiver<bool>>>> = OnceLock::new();
+/// `None` while still downloading, `Some(Some(bytes))` on success, `Some(None)` on failure/abort.
+type InFlightPayload = Option<Option<Arc<Vec<u8>>>>;
+type InFlightEntry = (u64, u32, watch::Receiver<InFlightPayload>);
+
+fn in_flight() -> &'static Mutex<HashMap<String, InFlightEntry>> {
+    static IN_FLIGHT: OnceLock<Mutex<HashMap<String, InFlightEntry>>> = OnceLock::new();
     IN_FLIGHT.get_or_init(Default::default)
 }
 
-/// Removes `url` from `in_flight` and wakes waiters even if the download task aborts.
+/// Removes `key` from `in_flight` and wakes waiters even if the download task aborts.
 struct InFlightGuard {
-    url: String,
-    tx: watch::Sender<bool>,
+    key: String,
+    id: u64,
+    tx: watch::Sender<InFlightPayload>,
+}
+
+impl InFlightGuard {
+    fn finish(&self, bytes: Option<Arc<Vec<u8>>>) {
+        let _ = self.tx.send(Some(bytes));
+    }
 }
 
 impl Drop for InFlightGuard {
     fn drop(&mut self) {
-        in_flight()
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(&self.url);
-        let _ = self.tx.send(true);
+        {
+            let mut map = in_flight().lock().unwrap_or_else(PoisonError::into_inner);
+            if map.get(&self.key).is_some_and(|(id, _, _)| *id == self.id) {
+                map.remove(&self.key);
+            }
+        }
+        let _ = self.tx.send_if_modified(|state| {
+            if state.is_none() {
+                *state = Some(None);
+                true
+            } else {
+                false
+            }
+        });
     }
 }
 
 enum Claim {
     Owned(InFlightGuard),
-    Wait(watch::Receiver<bool>),
+    Wait(watch::Receiver<InFlightPayload>),
 }
 
-fn claim_in_flight(url: &str) -> Claim {
+/// Coalesces concurrent downloads for `key`: if an equal or larger tier is already in flight,
+/// returns `Claim::Wait` so waiters decode directly from its RAM bytes; otherwise claims or
+/// upgrades the slot for `tier`.
+fn claim_in_flight(key: &str, tier: u32) -> Claim {
+    static NEXT_ID: AtomicU64 = AtomicU64::new(1);
     let mut map = in_flight().lock().unwrap_or_else(PoisonError::into_inner);
-    if let Some(rx) = map.get(url) {
+    if let Some((_, existing_tier, rx)) = map.get(key)
+        && *existing_tier >= tier
+    {
         return Claim::Wait(rx.clone());
     }
-    let (tx, rx) = watch::channel(false);
-    map.insert(url.to_owned(), rx);
+    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    let (tx, rx) = watch::channel(None);
+    map.insert(key.to_owned(), (id, tier, rx));
     Claim::Owned(InFlightGuard {
-        url: url.to_owned(),
+        key: key.to_owned(),
+        id,
         tx,
     })
+}
+
+fn failed_cache() -> &'static Mutex<HashMap<String, Instant>> {
+    static FAILED: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
+    FAILED.get_or_init(Default::default)
+}
+
+fn is_failed(req_url: &str) -> bool {
+    let now = Instant::now();
+    let mut map = failed_cache()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    match map.get(req_url) {
+        Some(&until) if now < until => true,
+        Some(_) => {
+            map.remove(req_url);
+            false
+        }
+        None => false,
+    }
+}
+
+fn record_failed(req_url: &str, permanent: bool) {
+    let now = Instant::now();
+    let ttl = if permanent {
+        FAILED_PERMANENT_TTL
+    } else {
+        FAILED_TRANSIENT_TTL
+    };
+    let mut map = failed_cache()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    if map.len() >= FAILED_CAP && !map.contains_key(req_url) {
+        map.retain(|_, &mut until| now < until);
+        if map.len() >= FAILED_CAP
+            && let Some(oldest) = map
+                .iter()
+                .min_by_key(|(_, until)| **until)
+                .map(|(k, _)| k.clone())
+        {
+            map.remove(&oldest);
+        }
+    }
+    map.insert(req_url.to_owned(), now + ttl);
+}
+
+fn clear_failed_for(canon: &str) {
+    let mut map = failed_cache()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    map.retain(|req_url, _| crate::api::canonical_key(req_url) != canon);
 }
 
 /// Returns a cached image without fetching. `edge` is in logical pixels.
 /// None while its look is missing, so callers go through `load`, which works it out off-thread.
 pub fn cached(url: &str, edge: u32) -> Option<Image> {
-    let key = key(url, edge);
-    if CACHE.with(|c| c.borrow().needs_look(&key, edge)) {
-        return None;
-    }
-    cached_key(&key)
+    let pixels = physical(edge);
+    let key = key_for(url, edge, pixels);
+    let now = Instant::now();
+    CACHE.with(|c| {
+        let mut cache = c.borrow_mut();
+        if cache.images.contains_key(&key) {
+            if cache.needs_look(&key, edge) {
+                return None;
+            }
+            return cache.used(&key, now).cloned();
+        }
+        if edge != BANNER {
+            let tier = crate::api::snap_artwork_tier(pixels);
+            let canon = crate::api::canonical_key(url);
+            if let Some(adj_key) = cache.adjacent_larger_key(&canon, tier) {
+                if cache.needs_look(&adj_key, edge) {
+                    return None;
+                }
+                return cache.used(&adj_key, now).cloned();
+            }
+        }
+        None
+    })
 }
 
 fn cached_key(key: &str) -> Option<Image> {
@@ -383,7 +566,7 @@ fn cached_key(key: &str) -> Option<Image> {
 /// The cached artwork for `url`, or an empty image, which the UI shows as a
 /// placeholder until it loads.
 pub fn cached_or_empty(url: Option<&str>, edge: u32) -> Image {
-    url.and_then(|url| cached_key(&key(url, edge)))
+    url.and_then(|url| cached_key(&key_for(url, edge, physical(edge))))
         .unwrap_or_default()
 }
 
@@ -405,12 +588,21 @@ pub fn cached_file(url: &str) -> Option<PathBuf> {
     cached_file_in(disk_dir(), url)
 }
 
+/// True when `resize_thumb` definitely left a non-FIFE URL untouched (e.g. `i.ytimg.com`).
+fn is_non_fife(raw_url: &str, req_url: &str) -> bool {
+    req_url == raw_url && !raw_url.ends_with("-l80-rj")
+}
+
 fn cached_file_in(dir: &Path, url: &str) -> Option<PathBuf> {
     if url.is_empty() {
         return None;
     }
-    let found = |url: &str| {
-        let file = dir.join(disk_name(url));
+    // An index hit is still checked, as a clear in Settings can delete files behind it.
+    let found = |candidate: &str| {
+        if has_in_index(dir, candidate) == Some(false) {
+            return None;
+        }
+        let file = dir.join(disk_name(candidate));
         std::fs::metadata(&file)
             .is_ok_and(|meta| meta.len() > 0)
             .then_some(file)
@@ -419,10 +611,13 @@ fn cached_file_in(dir: &Path, url: &str) -> Option<PathBuf> {
     for tier in crate::api::ARTWORK_TIERS.into_iter().rev() {
         let req_url = crate::api::resize_thumb(url, tier);
         if last.as_deref() == Some(req_url.as_str()) {
-            continue;
+            break;
         }
         if let Some(file) = found(&req_url) {
             return Some(file);
+        }
+        if is_non_fife(url, &req_url) {
+            return None;
         }
         last = Some(req_url);
     }
@@ -434,20 +629,46 @@ fn cached_file_in(dir: &Path, url: &str) -> Option<PathBuf> {
 
 /// A colour from the artwork for backgrounds behind it, once loaded.
 pub fn accent(url: &str, edge: u32) -> Option<Color> {
-    let key = key(url, edge);
-    CACHE.with(|c| c.borrow().accents.get(&key).copied())
+    let pixels = physical(edge);
+    let key = key_for(url, edge, pixels);
+    CACHE.with(|c| {
+        let cache = c.borrow();
+        if let Some(&color) = cache.accents.get(&key) {
+            return Some(color);
+        }
+        if edge != BANNER {
+            let tier = crate::api::snap_artwork_tier(pixels);
+            let canon = crate::api::canonical_key(url);
+            if let Some(adj_key) = cache.adjacent_larger_key(&canon, tier) {
+                return cache.accents.get(&adj_key).copied();
+            }
+        }
+        None
+    })
 }
 
 /// What is drawn behind artwork at `edge`, once loaded: the player's colours
 /// where they sit, or a page header's blurred copy.
 pub fn backdrop(url: &str, edge: u32) -> Option<Image> {
-    let key = key(url, edge);
+    let pixels = physical(edge);
+    let key = key_for(url, edge, pixels);
     CACHE.with(|c| {
-        c.borrow()
-            .backdrops
-            .get(&key)
-            .and_then(|b| b.get(edge))
-            .cloned()
+        let cache = c.borrow();
+        if let Some(img) = cache.backdrops.get(&key).and_then(|b| b.get(edge)) {
+            return Some(img.clone());
+        }
+        if edge != BANNER {
+            let tier = crate::api::snap_artwork_tier(pixels);
+            let canon = crate::api::canonical_key(url);
+            if let Some(adj_key) = cache.adjacent_larger_key(&canon, tier) {
+                return cache
+                    .backdrops
+                    .get(&adj_key)
+                    .and_then(|b| b.get(edge))
+                    .cloned();
+            }
+        }
+        None
     })
 }
 
@@ -478,8 +699,16 @@ fn key_for(url: &str, edge: u32, pixels: u32) -> String {
     }
 }
 
-fn key(url: &str, edge: u32) -> String {
-    key_for(url, edge, physical(edge))
+fn flight_key_and_tier(url: &str, req_url: &str, edge: u32, pixels: u32) -> (String, u32) {
+    let canon = crate::api::canonical_key(url);
+    if edge == BANNER {
+        let (w, h) = banner_size(pixels);
+        (format!("banner:{w}x{h}:{canon}"), h)
+    } else if is_non_fife(url, req_url) {
+        (canon, u32::MAX)
+    } else {
+        (canon, crate::api::snap_artwork_tier(pixels))
+    }
 }
 
 /// Larger canonical square tiers above `tier`, smallest first.
@@ -527,6 +756,21 @@ pub async fn load(
         fill_look(rt, &key, edge, &image).await;
         return Some(image);
     }
+    // Adjacent-tier RAM reuse: return a cached tier within 1.5x (96 for 64, 256 for 192,
+    // 384 for 256) directly with zero resize and zero extra cache slot.
+    if edge != BANNER {
+        let tier = crate::api::snap_artwork_tier(pixels);
+        let canon = crate::api::canonical_key(url);
+        if let Some((adj_key, image)) = CACHE.with(|c| {
+            let mut cache = c.borrow_mut();
+            let adj_key = cache.adjacent_larger_key(&canon, tier)?;
+            let image = cache.used(&adj_key, Instant::now())?.clone();
+            Some((adj_key, image))
+        }) {
+            fill_look(rt, &adj_key, edge, &image).await;
+            return Some(image);
+        }
+    }
     let waiting = PENDING.with(|p| {
         let mut pending = p.borrow_mut();
         match pending.get_mut(&key) {
@@ -564,7 +808,7 @@ pub async fn load(
             let canon = crate::api::canonical_key(url);
             CACHE
                 .with(|c| c.borrow().larger_cached(&canon, tier))
-                .and_then(|img| img.to_rgba8())
+                .and_then(|img| img.to_rgba8_premultiplied())
         }
     {
         // Reuse the larger in-memory tier locally instead of touching disk or wire.
@@ -585,7 +829,7 @@ pub async fn load(
         fetch(rt, url.to_owned(), edge, pixels, permit).await
     };
     let image = fetched.map(|(buffer, accent, backdrop)| {
-        let image = Image::from_rgba8(buffer);
+        let image = Image::from_rgba8_premultiplied(buffer);
         CACHE.with(|c| {
             let mut cache = c.borrow_mut();
             cache.set_look(&key, edge, (accent, backdrop));
@@ -605,7 +849,7 @@ async fn fill_look(rt: &Handle, key: &str, edge: u32, image: &Image) {
     if !CACHE.with(|c| c.borrow().needs_look(key, edge)) {
         return;
     }
-    let Some(rgba) = image.to_rgba8() else {
+    let Some(rgba) = image.to_rgba8_premultiplied() else {
         return;
     };
     let Some(slot) = acquire_decode_slot().await else {
@@ -629,19 +873,46 @@ async fn fill_look(rt: &Handle, key: &str, edge: u32, image: &Image) {
 
 /// True when `req_url` or any larger canonical square tier already sits on disk.
 fn disk_has_tier(dir: &Path, raw_url: &str, req_url: &str, tier: u32) -> bool {
-    if dir.join(disk_name(req_url)).is_file() {
+    let present = |candidate: &str| {
+        has_in_index(dir, candidate).unwrap_or_else(|| dir.join(disk_name(candidate)).is_file())
+    };
+    if present(req_url) {
         return true;
     }
-    larger_tiers(tier).any(|larger| {
+    if is_non_fife(raw_url, req_url) {
+        return false;
+    }
+    for larger in larger_tiers(tier) {
         let larger_url = crate::api::resize_thumb(raw_url, larger);
-        larger_url != req_url && dir.join(disk_name(&larger_url)).is_file()
-    })
+        if larger_url == req_url {
+            break;
+        }
+        if present(&larger_url) {
+            return true;
+        }
+    }
+    false
+}
+
+fn disk_has_tier_for_edge(
+    dir: &Path,
+    raw_url: &str,
+    req_url: &str,
+    edge: u32,
+    target: u32,
+) -> bool {
+    if edge == BANNER {
+        return has_in_index(dir, req_url)
+            .unwrap_or_else(|| dir.join(disk_name(req_url)).is_file());
+    }
+    disk_has_tier(dir, raw_url, req_url, target)
 }
 
 /// Warms `url` at logical square `edge` into the disk cache using the prefetch lane,
-/// returning `None` on a RAM hit, in-flight download, or disallowed host.
+/// returning `None` on a RAM hit, in-flight download, negative-cache hit, or disallowed host.
 pub fn prefetch(rt: &Handle, url: &str, edge: u32) -> Option<AbortHandle> {
-    let tier = crate::api::snap_artwork_tier(physical(edge));
+    let pixels = physical(edge);
+    let tier = crate::api::snap_artwork_tier(pixels);
     let canon = crate::api::canonical_key(url);
     let key = square_key(&canon, tier);
     let in_ram = CACHE.with(|c| {
@@ -655,13 +926,15 @@ pub fn prefetch(rt: &Handle, url: &str, edge: u32) -> Option<AbortHandle> {
         return None;
     }
     let req_url = crate::api::resize_thumb(url, tier);
-    if !crate::http::allowed(&req_url) {
+    if !crate::http::allowed(&req_url) || is_failed(&req_url) {
         return None;
     }
+    let (flight_key, flight_tier) = flight_key_and_tier(url, &req_url, edge, pixels);
     if in_flight()
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
-        .contains_key(&req_url)
+        .get(&flight_key)
+        .is_some_and(|(_, existing_tier, _)| *existing_tier >= flight_tier)
     {
         return None;
     }
@@ -671,34 +944,43 @@ pub fn prefetch(rt: &Handle, url: &str, edge: u32) -> Option<AbortHandle> {
         let Ok(_prefetch_permit) = Arc::clone(prefetch_permits()).acquire_owned().await else {
             return;
         };
-        let on_disk = tokio::task::spawn_blocking({
-            let raw_url = raw_url.clone();
-            let req_url = req_url.clone();
-            move || disk_has_tier(disk_dir(), &raw_url, &req_url, tier)
-        })
-        .await
-        .unwrap_or(false);
+        let on_disk = if is_index_ready(disk_dir()) {
+            disk_has_tier(disk_dir(), &raw_url, &req_url, tier)
+        } else {
+            tokio::task::spawn_blocking({
+                let raw_url = raw_url.clone();
+                let req_url = req_url.clone();
+                move || disk_has_tier(disk_dir(), &raw_url, &req_url, tier)
+            })
+            .await
+            .unwrap_or(false)
+        };
         if on_disk {
             return;
         }
         let Ok(_other_permit) = Arc::clone(permits(CARD)).acquire_owned().await else {
             return;
         };
-        let Claim::Owned(_guard) = claim_in_flight(&req_url) else {
+        let Claim::Owned(guard) = claim_in_flight(&flight_key, flight_tier) else {
             return;
         };
-        let Some(bytes) = download(&req_url).await else {
-            return;
+        let bytes = match download(&req_url).await {
+            Ok(bytes) => Arc::new(bytes),
+            Err(permanent) => {
+                record_failed(&req_url, permanent);
+                return;
+            }
         };
-        let Some(slot) = acquire_decode_slot().await else {
-            return;
-        };
-        // Validate under the decode slot, then drop it before disk save and prune run.
+        // Header check + disk save run off-thread without taking a decode slot so
+        // background prefetch never stalls visible artwork decodes.
         let _ = tokio::task::spawn_blocking(move || {
-            let valid = valid_image_dimensions(&bytes).is_some();
-            drop(slot);
-            if valid {
+            if valid_image_dimensions(&bytes).is_some() {
+                // Hand bytes directly to any coalesced `fetch()` waiter in RAM before writing disk.
+                guard.finish(Some(Arc::clone(&bytes)));
                 save(disk_dir(), &req_url, &bytes);
+            } else {
+                record_failed(&req_url, true);
+                guard.finish(None);
             }
         })
         .await;
@@ -717,14 +999,15 @@ fn read_disk_tier_bytes(
     if let Some(bytes) = read_disk(dir, req_url) {
         return Some(bytes);
     }
-    if edge == BANNER {
+    if edge == BANNER || is_non_fife(raw_url, req_url) {
         return None;
     }
     for larger in larger_tiers(target) {
         let larger_url = crate::api::resize_thumb(raw_url, larger);
-        if larger_url != req_url
-            && let Some(bytes) = read_disk(dir, &larger_url)
-        {
+        if larger_url == req_url {
+            break;
+        }
+        if let Some(bytes) = read_disk(dir, &larger_url) {
             return Some(bytes);
         }
     }
@@ -737,6 +1020,12 @@ async fn read_disk_tier_bounded(
     edge: u32,
     target: u32,
 ) -> Option<Decoded> {
+    // When DiskIndex is ready, skip the blocking-pool hop entirely on cache miss.
+    if is_index_ready(disk_dir())
+        && !disk_has_tier_for_edge(disk_dir(), &url, &req_url, edge, target)
+    {
+        return None;
+    }
     // Probe disk cache before grabbing a decode slot so misses never stall real decodes.
     let bytes = tokio::task::spawn_blocking(move || {
         read_disk_tier_bytes(disk_dir(), &url, &req_url, edge, target)
@@ -753,16 +1042,23 @@ async fn read_disk_tier_bounded(
 }
 
 /// The artwork at `req_url`, capped so a misbehaving host can't balloon memory.
-async fn download(req_url: &str) -> Option<Vec<u8>> {
+/// Returns `Err(true)` for permanent client errors (4xx except 408/429) and `Err(false)`
+/// for transient network/server errors.
+async fn download(req_url: &str) -> Result<Vec<u8>, bool> {
     const LIMIT: usize = 16 << 20;
     let response = crate::http::client()
         .get(req_url)
         .timeout(Duration::from_secs(20))
         .send()
         .await
-        .and_then(|r| r.error_for_status())
-        .ok()?;
-    crate::http::body(response, LIMIT).await.ok()
+        .map_err(|_| false)?;
+    let status = response.status();
+    if !status.is_success() {
+        let permanent =
+            status.is_client_error() && status.as_u16() != 408 && status.as_u16() != 429;
+        return Err(permanent);
+    }
+    crate::http::body(response, LIMIT).await.map_err(|_| false)
 }
 
 async fn fetch(
@@ -799,6 +1095,10 @@ async fn fetch(
         log::debug!("skipped artwork from a host YouTube does not use");
         return None;
     }
+    if is_failed(&req_url) {
+        return None;
+    }
+    let (flight_key, flight_tier) = flight_key_and_tier(&url, &req_url, edge, pixels);
     rt.spawn(async move {
         let _permit = permit;
         if let Some(decoded) =
@@ -806,31 +1106,66 @@ async fn fetch(
         {
             return Some(decoded);
         }
-        // If a background prefetch is already downloading this URL, wait for its disk write.
-        let guard = match claim_in_flight(&req_url) {
-            Claim::Owned(guard) => Some(guard),
+        // Coalesce with any concurrent download of an equal or larger tier (prefetch or load)
+        // and decode directly from its shared RAM bytes with zero disk re-read.
+        let guard = match claim_in_flight(&flight_key, flight_tier) {
+            Claim::Owned(guard) => guard,
             Claim::Wait(mut rx) => {
-                let _ = rx.wait_for(|&done| done).await;
+                let _ = rx.wait_for(Option::is_some).await;
+                let bytes = rx.borrow().clone().flatten();
+                if let Some(bytes) = bytes {
+                    let slot = acquire_decode_slot().await?;
+                    return tokio::task::spawn_blocking(move || {
+                        let _slot = slot;
+                        decode(&bytes, target, edge)
+                    })
+                    .await
+                    .ok()?;
+                }
                 if let Some(decoded) =
                     read_disk_tier_bounded(url.clone(), req_url.clone(), edge, target).await
                 {
                     return Some(decoded);
                 }
-                match claim_in_flight(&req_url) {
-                    Claim::Owned(guard) => Some(guard),
-                    Claim::Wait(_) => None,
+                if is_failed(&req_url) {
+                    return None;
+                }
+                match claim_in_flight(&flight_key, flight_tier) {
+                    Claim::Owned(guard) => guard,
+                    Claim::Wait(mut rx2) => {
+                        let _ = rx2.wait_for(Option::is_some).await;
+                        let bytes = rx2.borrow().clone().flatten()?;
+                        let slot = acquire_decode_slot().await?;
+                        return tokio::task::spawn_blocking(move || {
+                            let _slot = slot;
+                            decode(&bytes, target, edge)
+                        })
+                        .await
+                        .ok()?;
+                    }
                 }
             }
         };
-        let bytes = download(&req_url).await?;
+        let bytes = match download(&req_url).await {
+            Ok(bytes) => Arc::new(bytes),
+            Err(permanent) => {
+                record_failed(&req_url, permanent);
+                return None;
+            }
+        };
         let slot = acquire_decode_slot().await?;
         // Release the decode slot right after decoding so disk save and prune never hold it.
         tokio::task::spawn_blocking(move || {
             let decoded = decode(&bytes, target, edge);
             drop(slot);
-            let decoded = decoded?;
+            let Some(decoded) = decoded else {
+                record_failed(&req_url, true);
+                guard.finish(None);
+                return None;
+            };
+            // Broadcast verified bytes in RAM to coalesced waiters before writing to disk.
+            guard.finish(Some(Arc::clone(&bytes)));
             save(disk_dir(), &req_url, &bytes);
-            drop(guard);
             Some(decoded)
         })
         .await
@@ -1217,5 +1552,87 @@ mod tests {
 
         evict(other);
         assert!(cached(other, AVATAR).is_none());
+    }
+
+    #[test]
+    fn adjacent_tier_reuse_keeps_placeholders_to_their_own_tier() {
+        use crate::api::SMALL_TIER;
+
+        set_scale(1.0);
+        let url = "https://lh3.googleusercontent.com/adjacent=w120-h120-l80-rj";
+        let canon = crate::api::canonical_key(url);
+        let now = Instant::now();
+
+        // 96 serves 64 directly, but a placeholder stays empty so its row still loads 64.
+        CACHE.with(|c| {
+            let mut cache = c.borrow_mut();
+            cache.insert(square_key(&canon, 96), blank(96), now);
+        });
+        assert_eq!(cached(url, ROW).unwrap().size().width, 96);
+        assert_eq!(cached_or_empty(Some(url), ROW).size().width, 0);
+
+        CACHE.with(|c| {
+            let mut cache = c.borrow_mut();
+            cache.insert(square_key(&canon, SMALL_TIER), blank(64), now);
+        });
+        assert_eq!(cached_or_empty(Some(url), ROW).size().width, 64);
+        assert_eq!(cached_or_empty(Some(url), CARD).size().width, 0);
+        evict(url);
+        assert!(cached(url, ROW).is_none());
+    }
+
+    #[test]
+    fn large_banners_do_not_wipe_out_small_thumbnails() {
+        let mut cache = Cache::default();
+        let start = Instant::now();
+        // 100 small 64x64 thumbnails (~1.6 MiB total).
+        for i in 0..100 {
+            cache.insert(
+                format!("thumb-{i}"),
+                blank(64),
+                start + Duration::from_secs(i),
+            );
+        }
+        assert_eq!(cache.large_count, 0);
+        assert_eq!(cache.large_bytes, 0);
+
+        // Insert three 3 MiB banners (9 MiB > 8 MiB budget) after the thumbnails.
+        let banner_img = || Image::from_rgba8_premultiplied(SharedPixelBuffer::new(1536, 512));
+        for b in 0..3 {
+            cache.insert(
+                format!("banner-{b}"),
+                banner_img(),
+                start + Duration::from_secs(200 + b),
+            );
+        }
+        // Old banners shed first; all 100 small thumbnails survive.
+        let surviving_thumbs = (0..100)
+            .filter(|i| cache.images.contains_key(&format!("thumb-{i}")))
+            .count();
+        assert_eq!(surviving_thumbs, 100);
+        assert!(cache.images.contains_key("banner-2"));
+        assert!(!cache.images.contains_key("banner-0"));
+        assert!(cache.bytes <= CACHE_BUDGET);
+    }
+
+    #[test]
+    fn cross_tier_in_flight_coalesces_and_hands_off_bytes_in_ram() {
+        let key = "https://lh3.googleusercontent.com/coalesce-test";
+        let Claim::Owned(guard) = claim_in_flight(key, 640) else {
+            panic!("first claim should own the slot");
+        };
+        let Claim::Wait(rx) = claim_in_flight(key, 64) else {
+            panic!("smaller tier should wait on larger in-flight tier");
+        };
+        let payload = Arc::new(vec![1u8, 2, 3, 4]);
+        guard.finish(Some(Arc::clone(&payload)));
+        assert_eq!(rx.borrow().clone().flatten().as_deref(), Some(&*payload));
+        drop(guard);
+        assert!(
+            !in_flight()
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .contains_key(key)
+        );
     }
 }

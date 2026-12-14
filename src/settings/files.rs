@@ -4,7 +4,7 @@
 
 use std::{
     fs::File,
-    io::{self, BufRead, BufReader, BufWriter, Read, Write},
+    io::{self, BufWriter, Read, Write},
     path::{Path, PathBuf},
     sync::{
         Mutex, OnceLock, PoisonError,
@@ -277,42 +277,56 @@ pub(super) fn save_restored_with(
     })
 }
 
-// Streams JSON from `path` up to `max` bytes without buffering the raw file twice.
+// Reads bounded bytes (transparently inflating gzip and stripping UTF-8 BOM) and parses via `from_slice`.
 pub fn try_read_json_within<T: DeserializeOwned>(
     path: &Path,
     max: u64,
 ) -> Result<T, ReadJsonError> {
     let file = File::open(path).map_err(ReadJsonError::Io)?;
-    if file.metadata().map_err(ReadJsonError::Io)?.len() > max {
+    let len = file.metadata().map_err(ReadJsonError::Io)?.len();
+    if len > max {
         return Err(ReadJsonError::TooLarge);
     }
-    let mut reader = BufReader::new(file.take(max.saturating_add(1)));
-    let buf = reader.fill_buf().map_err(ReadJsonError::Io)?;
-    if buf.starts_with(b"\xEF\xBB\xBF") {
-        reader.consume(3);
+    let mut bytes = Vec::with_capacity(usize::try_from(len).unwrap_or(0));
+    file.take(max.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(ReadJsonError::Io)?;
+    if bytes.len() as u64 > max {
+        return Err(ReadJsonError::TooLarge);
     }
-    match serde_json::from_reader(&mut reader) {
-        Ok(value) => {
-            if reader.get_ref().limit() == 0 {
-                Err(ReadJsonError::TooLarge)
-            } else {
-                Ok(value)
-            }
+    if bytes.starts_with(&[0x1F, 0x8B]) {
+        let mut inflated = Vec::new();
+        flate2::read::GzDecoder::new(bytes.as_slice())
+            .take(max.saturating_add(1))
+            .read_to_end(&mut inflated)
+            .map_err(|_| ReadJsonError::Invalid)?;
+        if inflated.len() as u64 > max {
+            return Err(ReadJsonError::TooLarge);
         }
-        Err(err) if err.is_io() => Err(ReadJsonError::Io(err.into())),
-        Err(_) if reader.get_ref().limit() == 0 => Err(ReadJsonError::TooLarge),
-        Err(_) => Err(ReadJsonError::Invalid),
+        bytes = inflated;
     }
+    let slice = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes);
+    serde_json::from_slice(slice).map_err(|_| ReadJsonError::Invalid)
 }
 
 pub(crate) fn read_json<T: DeserializeOwned>(path: &Path) -> Option<T> {
-    let file = File::open(path).ok()?;
-    serde_json::from_reader(BufReader::new(file)).ok()
+    try_read_json_within(path, u64::MAX).ok()
 }
 
 // Same as `read_json`, returning `None` for files larger than `max` bytes.
 pub(crate) fn read_json_within<T: DeserializeOwned>(path: &Path, max: u64) -> Option<T> {
     try_read_json_within(path, max).ok()
+}
+
+// Writes compact gzip-compressed JSON atomically via a buffered temp file.
+pub(crate) fn try_write_json_gz<T: Serialize + ?Sized>(path: &Path, value: &T) -> io::Result<()> {
+    write_atomic_parts(path, |file| {
+        let mut encoder =
+            flate2::write::GzEncoder::new(BufWriter::new(file), flate2::Compression::fast());
+        serde_json::to_writer(&mut encoder, value).map_err(io::Error::other)?;
+        let mut writer = encoder.finish()?;
+        writer.flush()
+    })
 }
 
 pub(super) fn try_write_json<T: Serialize + ?Sized>(
@@ -370,6 +384,17 @@ pub fn prune(
     remove: impl Fn(&Path) -> bool,
     counts: impl Fn(&Path) -> bool,
 ) {
+    let _ = prune_total(dir, budget, max_age, remove, counts);
+}
+
+/// Like `prune`, returning the total byte size of the remaining counted files.
+pub(super) fn prune_total(
+    dir: &Path,
+    budget: u64,
+    max_age: Option<Duration>,
+    remove: impl Fn(&Path) -> bool,
+    counts: impl Fn(&Path) -> bool,
+) -> u64 {
     let mut files: Vec<_> = scan(dir, counts).collect();
     files.sort_unstable_by_key(|(modified, ..)| *modified);
     let mut total: u64 = files.iter().map(|(_, size, _)| size).sum();
@@ -385,6 +410,7 @@ pub fn prune(
             total -= size;
         }
     }
+    total
 }
 
 /// Deletes all but the newest `max` files in `dir` that `counts` takes.
@@ -688,5 +714,37 @@ mod tests {
         );
         assert_eq!(read_json::<Vec<u8>>(&dir.join("missing.json")), None);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn transparently_reads_gzip_and_caps_inflated_size() {
+        let dir = std::env::temp_dir().join(format!("lily-gz-json-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("data.json");
+
+        let payload = vec!["hello world".to_owned(); 50];
+        try_write_json_gz(&path, &payload).unwrap();
+        let raw = std::fs::read(&path).unwrap();
+        assert!(raw.starts_with(&[0x1F, 0x8B]), "written as gzip");
+        assert_eq!(read_json::<Vec<String>>(&path), Some(payload.clone()));
+        assert_eq!(read_json_within::<Vec<String>>(&path, 4096), Some(payload));
+        // Compressed size is small (~80 B), but inflated JSON exceeds 128 B.
+        assert!(matches!(
+            try_read_json_within::<Vec<String>>(&path, 128),
+            Err(ReadJsonError::TooLarge)
+        ));
+
+        // Corrupt gzip header yields Invalid, not Io.
+        std::fs::write(&path, [0x1F, 0x8B, 0x08, 0xFF, 0x00]).unwrap();
+        assert!(matches!(
+            try_read_json_within::<Vec<String>>(&path, 4096),
+            Err(ReadJsonError::Invalid)
+        ));
+
+        // UTF-8 BOM on plain JSON still reads cleanly.
+        std::fs::write(&path, b"\xEF\xBB\xBF[1,2,3]").unwrap();
+        assert_eq!(read_json::<Vec<u8>>(&path), Some(vec![1, 2, 3]));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

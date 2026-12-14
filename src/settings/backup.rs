@@ -435,6 +435,16 @@ mod tests {
         let parsed_plain = Settings::read_backup(&plain).unwrap();
         assert!(parsed_plain.data.is_none());
 
+        // read_backup also transparently accepts gzip-compressed backup files
+        let gz_path = dir.join("backup-gz.json");
+        super::super::try_write_json_gz(&gz_path, &settings.backup_envelope(Some(&data))).unwrap();
+        let parsed_gz = Settings::read_backup(&gz_path).unwrap();
+        assert_eq!(
+            Settings::default().with_backup(parsed_gz.settings),
+            settings
+        );
+        assert_eq!(parsed_gz.data.unwrap().sections(), BackupSection::ALL);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

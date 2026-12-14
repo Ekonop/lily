@@ -14,8 +14,8 @@ use crate::{
 
 struct File {
     path: String,
-    title: String,
-    artists: String,
+    /// Precomputed normalized artist credits (`matching::credits`) for fast matching.
+    artist_credits: Box<[Box<str>]>,
     /// The album's name as `matching::parts` has it, empty for none.
     album: String,
     secs: u32,
@@ -43,7 +43,7 @@ impl Matches {
         let mut files: HashMap<_, Vec<File>> = HashMap::new();
         for (path, (_, song)) in &library.files {
             // Those in a folder that is away aren't listed, nor played.
-            if library.away.iter().any(|dir| path.starts_with(dir)) {
+            if !library.away.is_empty() && library.away.iter().any(|dir| path.starts_with(dir)) {
                 continue;
             }
             let Some(Song {
@@ -56,31 +56,45 @@ impl Matches {
                 continue;
             };
             let is_lossless = *lossless || tags::is_flac(path);
-            let entry = |secs| File {
-                path: track.id.clone(),
-                title: track.title.clone(),
-                artists: track.artist_names(),
-                album: album(track),
-                secs,
-                lossless: is_lossless,
-                loudness: gain.map(|db| -(db + 4.0)),
-            };
+            let loudness = gain.map(|db| -(db + 4.0));
             match overrides.get(&track.id) {
                 Some(MatchOverride::Unmatched) => continue,
                 Some(MatchOverride::Matched(m)) => {
-                    manual
-                        .entry(m.video_id.clone())
-                        .or_default()
-                        .push(entry(track.duration.unwrap_or(0)));
+                    manual.entry(m.video_id.clone()).or_default().push(File {
+                        path: track.id.clone(),
+                        artist_credits: Box::default(),
+                        album: String::new(),
+                        secs: track.duration.unwrap_or(0),
+                        lossless: is_lossless,
+                        loudness,
+                    });
                 }
                 None => {
                     if let Some(secs) = track.duration
                         && (tags::is_flac(path) || tags::is_m4a(path))
                     {
+                        let artist_credits: Box<[Box<str>]> = match track.artists.as_slice() {
+                            [] => Box::default(),
+                            [only] => matching::credits(&only.name)
+                                .into_iter()
+                                .map(String::into_boxed_str)
+                                .collect(),
+                            _ => matching::credits(&track.artist_names())
+                                .into_iter()
+                                .map(String::into_boxed_str)
+                                .collect(),
+                        };
                         files
                             .entry(matching::parts(&track.title))
                             .or_default()
-                            .push(entry(secs));
+                            .push(File {
+                                path: track.id.clone(),
+                                artist_credits,
+                                album: album(track),
+                                secs,
+                                lossless: is_lossless,
+                                loudness,
+                            });
                     }
                 }
             }
@@ -95,11 +109,13 @@ impl Matches {
     /// Finds a song's local file and loudness, checking manual overrides first.
     /// Auto-match checks title, artist and ±3 s length, preferring lossless and album match.
     pub fn find(&self, song: &Track) -> Option<(&str, Option<f32>)> {
-        let stalled = self.stalled.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(picked) = self.manual.get(&song.id)
-            && let Some(file) = picked
+        if !self.manual.is_empty()
+            && let Some(picked) = self.manual.get(&song.id)
+        {
+            let stalled = self.stalled.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(file) = picked
                 .iter()
-                .filter(|f| !stalled.contains(&f.path))
+                .filter(|f| stalled.is_empty() || !stalled.contains(&f.path))
                 .min_by_key(|f| {
                     (
                         !f.lossless,
@@ -107,30 +123,60 @@ impl Matches {
                         f.path.as_str(),
                     )
                 })
-        {
-            return Some((file.path.as_str(), file.loudness));
+            {
+                return Some((file.path.as_str(), file.loudness));
+            }
         }
         // A video's sound is its own.
-        if song.video {
+        if song.video || self.files.is_empty() {
             return None;
         }
-        let (album, secs) = (album(song), song.duration?);
-        self.files
-            .get(&matching::parts(&song.title))?
-            .iter()
-            .filter(|f| {
-                !stalled.contains(&f.path)
-                    && matching::same_song(song, &f.title, &f.artists, Some(f64::from(f.secs)))
-            })
-            .min_by_key(|f| {
-                (
-                    !f.lossless,
-                    f.album != album,
-                    f.secs.abs_diff(secs),
-                    f.path.as_str(),
-                )
-            })
-            .map(|f| (f.path.as_str(), f.loudness))
+        let secs = song.duration?;
+        let candidates = self.files.get(&matching::parts(&song.title))?;
+        let stalled = self.stalled.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut best: Option<&File> = None;
+        let mut song_credits: Option<Vec<String>> = None;
+        let mut song_album: Option<String> = None;
+        for f in candidates {
+            if f.secs.abs_diff(secs) > 3
+                || f.artist_credits.is_empty()
+                || (!stalled.is_empty() && stalled.contains(&f.path))
+            {
+                continue;
+            }
+            let ours = song_credits.get_or_insert_with(|| {
+                song.artists
+                    .iter()
+                    .flat_map(|a| matching::credits(&a.name))
+                    .collect()
+            });
+            if !ours
+                .iter()
+                .any(|name| f.artist_credits.iter().any(|c| c.as_ref() == name.as_str()))
+            {
+                continue;
+            }
+            best = match best {
+                None => Some(f),
+                Some(cur) => {
+                    let target_album = song_album.get_or_insert_with(|| album(song));
+                    let f_key = (
+                        !f.lossless,
+                        f.album != *target_album,
+                        f.secs.abs_diff(secs),
+                        f.path.as_str(),
+                    );
+                    let cur_key = (
+                        !cur.lossless,
+                        cur.album != *target_album,
+                        cur.secs.abs_diff(secs),
+                        cur.path.as_str(),
+                    );
+                    Some(if f_key < cur_key { f } else { cur })
+                }
+            };
+        }
+        best.map(|f| (f.path.as_str(), f.loudness))
     }
 
     /// Passes over the file at `path` from now on.

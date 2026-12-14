@@ -32,6 +32,8 @@ const SONGS_PER_DAY: usize = 100;
 const MONTHS_OFFERED: usize = 11;
 /// Far past what the limits above let it grow to.
 pub(super) const MOST_BYTES: u64 = 32 << 20;
+/// Compact `replay.wal` into `replay.json` once the WAL exceeds 64 KiB.
+const WAL_COMPACT_BYTES: u64 = 64 * 1024;
 /// Silence that starts a new import span, so another file picked later can fill the gap.
 const SPAN_GAP: i64 = 86_400;
 /// Other apps time the same play slightly apart.
@@ -45,12 +47,54 @@ const CHANGE_MIN_MS: u64 = 30 * 60_000;
 const PLAY_STEPS: [u32; 9] = [10, 25, 50, 100, 250, 500, 1000, 2500, 5000];
 const HOUR_STEPS: [u64; 9] = [10, 24, 50, 100, 250, 500, 1000, 2500, 5000];
 
-/// Saves and reads go one at a time; holds the file as artist pages last
-/// read it, so opening another skips the read while it is unchanged.
-static FILE: Mutex<Option<(Option<Stamp>, Replay)>> = Mutex::new(None);
+/// Saves and reads go one at a time; holds the file as `load` or `artist_stats` last
+/// read it, so repeated queries skip disk reads while both `replay.json` and `replay.wal` match.
+static FILE: Mutex<Option<(PathBuf, FileStamp, Replay)>> = Mutex::new(None);
 
-/// When the file was last written and its size.
+/// When a file was last written and its size.
 type Stamp = (std::time::SystemTime, u64);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FileStamp {
+    json: Option<Stamp>,
+    wal: Option<Stamp>,
+}
+
+fn wal_path(path: &Path) -> PathBuf {
+    path.with_extension("wal")
+}
+
+/// Where `write` puts the new file until the WAL it folds in is gone.
+fn staged_path(path: &Path) -> PathBuf {
+    path.with_extension("compacted")
+}
+
+/// Ends a `write` cut short: the WAL's deletion is its commit, so a staged copy
+/// beside a WAL never happened and one without it is moved into place.
+fn recover(path: &Path) -> io::Result<()> {
+    let staged = staged_path(path);
+    if !staged.try_exists()? {
+        return Ok(());
+    }
+    if wal_path(path).try_exists()? {
+        let _ = std::fs::remove_file(&staged);
+        return Ok(());
+    }
+    std::fs::rename(&staged, path)
+}
+
+fn file_stamp(path: &Path) -> Option<Stamp> {
+    std::fs::metadata(path)
+        .and_then(|m| Ok((m.modified()?, m.len())))
+        .ok()
+}
+
+fn replay_stamp(path: &Path) -> FileStamp {
+    FileStamp {
+        json: file_stamp(path),
+        wal: file_stamp(&wal_path(path)),
+    }
+}
 /// Plays handed over to be saved and not yet in the file, which reads take
 /// in too; taken and put back only under `FILE`, never held across a write,
 /// so the UI thread hands over without waiting on the disk.
@@ -286,7 +330,7 @@ impl<'de> Deserialize<'de> for Replay {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Serialize, Deserialize)]
 struct DayBucket {
     total: Tally,
     songs: HashMap<String, Tally>,
@@ -315,6 +359,66 @@ pub struct Plays {
     daily: HashMap<i32, DayBucket>,
     tracks: HashMap<String, Track>,
     since: Option<i64>,
+}
+
+// Wire form for `replay.wal` lines (`ReplayMonth` is a struct, so it encodes as pairs in JSON).
+#[derive(Serialize)]
+struct PlaysRef<'a> {
+    heard: Vec<(&'a ReplayMonth, &'a HashMap<String, Tally>)>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    days: Vec<(&'a ReplayMonth, &'a HashMap<u8, Tally>)>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    hours: Vec<(&'a ReplayMonth, &'a [Tally; 24])>,
+    #[serde(skip_serializing_if = "HashMap::is_empty")]
+    daily: &'a HashMap<i32, DayBucket>,
+    #[serde(skip_serializing_if = "HashMap::is_empty")]
+    tracks: &'a HashMap<String, Track>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    since: Option<i64>,
+}
+
+#[derive(Deserialize)]
+struct PlaysOwned {
+    #[serde(default)]
+    heard: Vec<(ReplayMonth, HashMap<String, Tally>)>,
+    #[serde(default)]
+    days: Vec<(ReplayMonth, HashMap<u8, Tally>)>,
+    #[serde(default)]
+    hours: Vec<(ReplayMonth, [Tally; 24])>,
+    #[serde(default)]
+    daily: HashMap<i32, DayBucket>,
+    #[serde(default)]
+    tracks: HashMap<String, Track>,
+    #[serde(default)]
+    since: Option<i64>,
+}
+
+impl Serialize for Plays {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        PlaysRef {
+            heard: self.heard.iter().collect(),
+            days: self.days.iter().collect(),
+            hours: self.hours.iter().collect(),
+            daily: &self.daily,
+            tracks: &self.tracks,
+            since: self.since,
+        }
+        .serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for Plays {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let owned = PlaysOwned::deserialize(deserializer)?;
+        Ok(Self {
+            heard: owned.heard.into_iter().collect(),
+            days: owned.days.into_iter().collect(),
+            hours: owned.hours.into_iter().collect(),
+            daily: owned.daily,
+            tracks: owned.tracks,
+            since: owned.since,
+        })
+    }
 }
 
 /// Most played first, ties going to the longer heard.
@@ -423,9 +527,15 @@ pub fn local_offset_at(dt: time::OffsetDateTime) -> time::UtcOffset {
 // Gives the offset at each instant; tests pin it, the app passes `local_offset_at`.
 type OffsetAt = fn(time::OffsetDateTime) -> time::UtcOffset;
 
-fn local_time(at: i64, offset_at: OffsetAt) -> Option<time::OffsetDateTime> {
+fn local_time_cached(
+    at: i64,
+    offset_at: OffsetAt,
+    offsets: &mut HashMap<i64, time::UtcOffset>,
+) -> Option<time::OffsetDateTime> {
     let dt = time::OffsetDateTime::from_unix_timestamp(at).ok()?;
-    Some(dt.to_offset(offset_at(dt)))
+    let hour = at.div_euclid(3600);
+    let offset = *offsets.entry(hour).or_insert_with(|| offset_at(dt));
+    Some(dt.to_offset(offset))
 }
 
 fn month_of(dt: time::OffsetDateTime) -> ReplayMonth {
@@ -641,6 +751,11 @@ impl Replay {
         save(&path())
     }
 
+    /// Saves and leaves no WAL behind, so older builds, which never read it, see every play.
+    pub fn save_and_fold() -> io::Result<()> {
+        store(&path(), true)
+    }
+
     /// Merges an imported history into `replay.json` atomically; returns whether anything was new.
     pub fn save_import(
         history: &ListeningHistory,
@@ -742,6 +857,33 @@ impl Replay {
                 });
             }
         }
+    }
+
+    /// Like `month_index`, deferring `tracks` pruning to a single end-of-import sweep.
+    fn month_index_deferred(&mut self, month: ReplayMonth, making: bool) -> Option<usize> {
+        if let Some(at) = self.months.iter().position(|m| m.month == month) {
+            return Some(at);
+        }
+        if !making {
+            return None;
+        }
+        let at = (self.months.iter().position(|m| m.month < month)).unwrap_or(self.months.len());
+        self.months.insert(at, MonthPlays::new(month));
+        if self.months.len() > MONTHS_KEPT {
+            self.months.pop();
+        }
+        (at < self.months.len()).then_some(at)
+    }
+
+    fn sweep_unheld_tracks(&mut self) {
+        let mut held: HashSet<&str> = HashSet::with_capacity(self.tracks.len());
+        for month in &self.months {
+            held.extend(month.songs.keys().map(String::as_str));
+        }
+        for day in &self.daily {
+            held.extend(day.songs.keys().map(String::as_str));
+        }
+        self.tracks.retain(|id, _| held.contains(id.as_str()));
     }
 
     /// Finds `month`, or inserts it if `making` and within `MONTHS_KEPT`.
@@ -938,16 +1080,17 @@ impl Replay {
     }
 
     fn build_summary(&self, songs: HashMap<&str, Tally>, total: Tally, top: usize) -> Summary {
-        let mut heard = Vec::new();
+        let mut heard = Vec::with_capacity(songs.len());
         // By name, as some rows lack an ID, taking any song's ID.
         let mut artists: HashMap<String, (&ArtistRef, Tally)> = HashMap::new();
         let mut albums: HashMap<&str, (&Track, Tally)> = HashMap::new();
+        let mut scratch = String::new();
         for (id, tally) in songs {
             let Some(track) = self.tracks.get(id) else {
                 continue;
             };
             heard.push((track, tally));
-            add_artists(&mut artists, track, tally);
+            add_artists(&mut artists, track, tally, &mut scratch);
             if let Some(album) = track.album_id() {
                 let (_, sum) = albums.entry(album).or_insert((track, Tally::default()));
                 sum.add(tally);
@@ -1072,9 +1215,10 @@ impl Replay {
     fn artist(&self, id: &str, name: &str, top: usize) -> Option<ReplayArtist> {
         let (heard, _) = self.songs_of(ReplayPeriod::AllTime);
         let mut artists: HashMap<String, (&ArtistRef, Tally)> = HashMap::new();
+        let mut scratch = String::new();
         for (&song_id, &tally) in &heard {
             if let Some(track) = self.tracks.get(song_id) {
-                add_artists(&mut artists, track, tally);
+                add_artists(&mut artists, track, tally, &mut scratch);
             }
         }
         let key = (!id.is_empty())
@@ -1264,15 +1408,20 @@ impl Replay {
             return None;
         }
         // By name, as the ranking groups an artist's channels.
-        let name = self.top_artist(newest)?;
+        let mut scratch = String::new();
+        let name = self
+            .top_artist_in_months(std::iter::once(&self.months[0]), &mut scratch)?
+            .0
+            .name
+            .as_str();
         let key = name.to_lowercase();
         let mut run = 1u32;
         for pair in self.months.windows(2) {
             let (newer, older) = (pair[0].month, pair[1].month);
             if older != newer.before()
                 || !self
-                    .top_artist(older)
-                    .is_some_and(|t| eq_lowercased(t, &key))
+                    .top_artist_in_months(std::iter::once(&pair[1]), &mut scratch)
+                    .is_some_and(|(artist, _)| eq_lowercased(&artist.name, &key))
             {
                 break;
             }
@@ -1281,22 +1430,29 @@ impl Replay {
         (run > 1).then(|| (name.to_owned(), run))
     }
 
-    /// The artist `summary` would put first for `month`, without building the rest.
-    fn top_artist(&self, month: ReplayMonth) -> Option<&str> {
-        let (songs, _) = self.songs_of(ReplayPeriod::Month(month));
-        let mut artists = HashMap::new();
-        for (id, tally) in songs {
-            if let Some(track) = self.tracks.get(id) {
-                add_artists(&mut artists, track, tally);
+    /// Top-1 artist directly over `months` without building a full `Summary` or song map.
+    fn top_artist_in_months<'a>(
+        &'a self,
+        months: impl Iterator<Item = &'a MonthPlays>,
+        scratch: &mut String,
+    ) -> Option<(&'a ArtistRef, Tally)> {
+        let mut artists: HashMap<String, (&'a ArtistRef, Tally)> = HashMap::new();
+        for month in months {
+            for (id, &tally) in &month.songs {
+                if let Some(track) = self.tracks.get(id) {
+                    add_artists(&mut artists, track, tally, scratch);
+                }
             }
         }
-        let artists = (artists.into_values())
+        artists
+            .into_values()
             .filter(|(artist, _)| artist.id.is_some())
-            .collect();
-        let top = ranked(artists, 1, |a| (&a.name, a.id.as_deref().unwrap_or("")));
-        top.into_iter()
-            .next()
-            .map(|(artist, _)| artist.name.as_str())
+            .min_by(|(a, x), (b, y)| {
+                y.cmp(x).then_with(|| {
+                    (a.name.as_str(), a.id.as_deref().unwrap_or(""))
+                        .cmp(&(b.name.as_str(), b.id.as_deref().unwrap_or("")))
+                })
+            })
     }
 
     /// Day 1 at index 0 up to the last recorded day in `month`; empty if none recorded.
@@ -1322,6 +1478,7 @@ impl Replay {
     /// Top artist IDs across all time (for Release Radar's pool), most played first.
     pub fn top_artists(&self, limit: usize) -> Vec<String> {
         let mut artists: HashMap<String, (&ArtistRef, Tally)> = HashMap::new();
+        let mut scratch = String::new();
         for month in &self.months {
             for (id, &tally) in &month.songs {
                 let Some(track) = self.tracks.get(id) else {
@@ -1331,7 +1488,7 @@ impl Replay {
                 if track.video || track.is_episode() {
                     continue;
                 }
-                add_artists(&mut artists, track, tally);
+                add_artists(&mut artists, track, tally, &mut scratch);
             }
         }
         let items: Vec<_> = artists
@@ -1397,9 +1554,18 @@ impl Replay {
             .filter(|&(_, count)| count >= first_step)
             .filter_map(|(id, count)| self.tracks.get(id).map(|t| (t, count)))
             .collect();
-        milestone_songs
-            .sort_unstable_by(|(a, pa), (b, pb)| pb.cmp(pa).then_with(|| a.title.cmp(&b.title)));
-        milestone_songs.truncate(top);
+        let cmp_songs = |(a, pa): &(&Track, u32), (b, pb): &(&Track, u32)| {
+            pb.cmp(pa).then_with(|| a.title.cmp(&b.title))
+        };
+        if top == 0 {
+            milestone_songs.clear();
+        } else {
+            if milestone_songs.len() > top {
+                milestone_songs.select_nth_unstable_by(top, cmp_songs);
+                milestone_songs.truncate(top);
+            }
+            milestone_songs.sort_unstable_by(cmp_songs);
+        }
         let songs = milestone_songs
             .into_iter()
             .filter_map(|(track, count)| {
@@ -1412,14 +1578,25 @@ impl Replay {
 
         years.sort_unstable_by(|a, b| b.cmp(a));
         years.dedup();
+        let mut scratch = String::new();
         let top_artists = years
             .into_iter()
             .filter_map(|year| {
-                self.summary(ReplayPeriod::Year(year), 1)
-                    .artists
-                    .into_iter()
-                    .next()
-                    .map(|artist| MilestoneYear { year, artist })
+                let (artist, tally) = self.top_artist_in_months(
+                    self.months.iter().filter(|m| m.month.year == year),
+                    &mut scratch,
+                )?;
+                Some(MilestoneYear {
+                    year,
+                    artist: Card {
+                        subtitle: api::plays(tally.plays.into()),
+                        ..Card::bare(
+                            CardKind::Artist,
+                            artist.id.clone().unwrap_or_default(),
+                            &artist.name,
+                        )
+                    },
+                })
             })
             .collect();
 
@@ -1468,6 +1645,7 @@ impl Replay {
         // A play from the future is a bad row; a day's slack covers time zones.
         let latest = time::OffsetDateTime::now_utc().unix_timestamp() + SPAN_GAP;
 
+        let mut offsets: HashMap<i64, time::UtcOffset> = HashMap::new();
         let fresh: Vec<(&HistoryPlay, ReplayMonth)> = history
             .plays()
             .iter()
@@ -1481,7 +1659,10 @@ impl Replay {
                 {
                     return None;
                 }
-                Some((play, month_of(local_time(play.at, offset_at)?)))
+                Some((
+                    play,
+                    month_of(local_time_cached(play.at, offset_at, &mut offsets)?),
+                ))
             })
             .collect();
 
@@ -1585,20 +1766,27 @@ impl Replay {
             .filter_map(|t| t.duration)
             .fold((0u64, 0u64), |(s, c), d| (s + u64::from(d), c + 1));
         let average_secs = sum_dur.checked_div(count_dur).unwrap_or(0);
+        let mut offsets: HashMap<i64, time::UtcOffset> = HashMap::new();
         // Days older than the newest play's window would only be dropped.
         let recent_jd = times
             .last()
-            .and_then(|&last| local_time(last, offset_at))
+            .and_then(|&last| local_time_cached(last, offset_at, &mut offsets))
             .map(|dt| dt.date().to_julian_day() - DAYS_KEPT as i32);
+
+        // Pre-resolve unique history rows once instead of recomputing `SongKey` per play.
+        let matched: Vec<Option<&Track>> = filtered
+            .songs()
+            .iter()
+            .map(|row| found.get(&SongKey::from_row(row)))
+            .collect();
 
         let mut heard: HashMap<ReplayMonth, HeardMonth> = HashMap::new();
         for play in filtered.plays() {
-            let Some(dt) = local_time(play.at, offset_at) else {
+            let Some(dt) = local_time_cached(play.at, offset_at, &mut offsets) else {
                 continue;
             };
             let month = month_of(dt);
-            let row = &filtered.songs()[play.song];
-            let track = found.get(&SongKey::from_row(row));
+            let track = matched[play.song];
             let ms = play
                 .seconds
                 .map(|s| (s * 1000.0).round() as u64)
@@ -1632,50 +1820,109 @@ impl Replay {
             }
         }
 
-        // Newest month first so oldest go; least-played first so a full month spares top songs.
+        // Newest month first so oldest go; batch-trim per month/day and sweep `tracks` once.
         let mut by_month: Vec<(ReplayMonth, HeardMonth)> = heard.into_iter().collect();
         by_month.sort_unstable_by(|(a, _), (b, _)| b.cmp(a));
         let today = today_jd();
         for (month, bucket) in by_month {
-            let mut songs: Vec<(&str, Tally)> = bucket
-                .songs
-                .iter()
-                .map(|(id, (_, tally))| (id.as_str(), *tally))
-                .collect();
-            songs.sort_unstable_by(|(ia, ta), (ib, tb)| ta.cmp(tb).then_with(|| ia.cmp(ib)));
-            for (id, tally) in songs {
-                if let Some((track, _)) = bucket.songs.get(id) {
-                    self.add(id, Some(track), month, tally, None, None);
-                }
-            }
-            if let Some(at) = self.month_index(month, true) {
+            let Some(at) = self.month_index_deferred(month, true) else {
+                continue;
+            };
+            {
                 let entry = &mut self.months[at];
                 entry.total.add(bucket.unmatched);
+                for (id, (_, tally)) in &bucket.songs {
+                    entry.total.add(*tally);
+                    match entry.songs.get_mut(id) {
+                        Some(kept) => kept.add(*tally),
+                        None => {
+                            entry.songs.insert(id.clone(), *tally);
+                        }
+                    }
+                }
+                trim_songs(&mut entry.songs, SONGS_PER_MONTH);
                 for (day, tally) in bucket.days {
                     entry.add_day_hour(Some(day), None, tally);
                 }
                 for (hour, tally) in bucket.hours.into_iter().enumerate() {
                     entry.add_day_hour(None, Some(hour as u8), tally);
                 }
-                if !bucket.detail.is_empty()
-                    && let Ok(m) = time::Month::try_from(month.month)
-                    && let Ok(first) = time::Date::from_calendar_date(month.year, m, 1)
-                {
-                    let first_jd = first.to_julian_day();
-                    let mut details: Vec<(u8, DayBucket)> = bucket.detail.into_iter().collect();
-                    details.sort_unstable_by(|(a, _), (b, _)| b.cmp(a));
-                    for (day, detail) in details {
-                        self.add_day(
-                            first_jd + i32::from(day) - 1,
-                            today,
-                            detail.total,
-                            &detail.songs,
-                            |id| bucket.songs.get(id).map(|(t, _)| t),
-                        );
+                for (id, (track, _)) in &bucket.songs {
+                    if entry.songs.contains_key(id) {
+                        keep_track(&mut self.tracks, id, track);
+                    }
+                }
+            }
+            if !bucket.detail.is_empty()
+                && let Ok(m) = time::Month::try_from(month.month)
+                && let Ok(first) = time::Date::from_calendar_date(month.year, m, 1)
+            {
+                let first_jd = first.to_julian_day();
+                let mut details: Vec<(u8, DayBucket)> = bucket.detail.into_iter().collect();
+                details.sort_unstable_by(|(a, _), (b, _)| b.cmp(a));
+                let latest = today + 1;
+                for (day_num, detail) in details {
+                    let day = first_jd + i32::from(day_num) - 1;
+                    if detail.total == Tally::default() || day > latest {
+                        continue;
+                    }
+                    let newest = (self.daily.iter().map(|d| d.day))
+                        .find(|&d| d <= latest)
+                        .map_or(day, |d| d.max(day));
+                    let oldest = newest - DAYS_KEPT as i32;
+                    if day <= oldest {
+                        continue;
+                    }
+                    let day_at =
+                        if let Some(found_at) = self.daily.iter().position(|d| d.day == day) {
+                            found_at
+                        } else {
+                            let pos = self
+                                .daily
+                                .iter()
+                                .position(|d| d.day < day)
+                                .unwrap_or(self.daily.len());
+                            self.daily.insert(
+                                pos,
+                                DayPlays {
+                                    day,
+                                    songs: HashMap::new(),
+                                    total: Tally::default(),
+                                },
+                            );
+                            pos
+                        };
+                    {
+                        let kept = &mut self.daily[day_at];
+                        kept.total.add(detail.total);
+                        for (id, &tally) in &detail.songs {
+                            if tally == Tally::default() {
+                                continue;
+                            }
+                            let has_track =
+                                bucket.songs.contains_key(id) || self.tracks.contains_key(id);
+                            if let Some(sum) = kept.songs.get_mut(id) {
+                                sum.add(tally);
+                            } else if tally.plays > 0 && has_track {
+                                kept.songs.insert(id.clone(), tally);
+                            }
+                        }
+                        trim_songs(&mut kept.songs, SONGS_PER_DAY);
+                        for id in detail.songs.keys() {
+                            if kept.songs.contains_key(id)
+                                && let Some((track, _)) = bucket.songs.get(id)
+                            {
+                                keep_track(&mut self.tracks, id, track);
+                            }
+                        }
+                    }
+                    while self.daily.last().is_some_and(|d| d.day <= oldest) {
+                        self.daily.pop();
                     }
                 }
             }
         }
+        self.sweep_unheld_tracks();
 
         let mut from = first_time;
         let mut to = first_time;
@@ -1692,7 +1939,7 @@ impl Replay {
         if self.months.len() == MONTHS_KEPT
             && let Some(oldest) = self.months.last()
             && let Some(utc) = month_start_ts(oldest.month, time::UtcOffset::UTC)
-            && let Some(at) = local_time(utc, offset_at)
+            && let Some(at) = local_time_cached(utc, offset_at, &mut offsets)
             && let Some(start) = month_start_ts(oldest.month, at.offset())
         {
             self.imports.retain(|span| span.to + SPAN_SLACK >= start);
@@ -1710,6 +1957,19 @@ impl Replay {
         }
         plays
     }
+}
+
+/// Keeps the `limit` most-played songs in O(N) via selection instead of repeated linear scans.
+fn trim_songs(songs: &mut HashMap<String, Tally>, limit: usize) {
+    if songs.len() <= limit {
+        return;
+    }
+    let mut ranked: Vec<(String, Tally)> = songs.drain().collect();
+    ranked.select_nth_unstable_by(limit, |(ia, ta), (ib, tb)| {
+        tb.cmp(ta).then_with(|| ia.cmp(ib))
+    });
+    ranked.truncate(limit);
+    songs.extend(ranked);
 }
 
 /// The song to drop for `new`, sparing it, or a full list would take none.
@@ -1762,19 +2022,42 @@ fn eq_lowercased(name: &str, lower_key: &str) -> bool {
     name.to_lowercase() == lower_key
 }
 
+/// Lowercases `name` into a reusable buffer without allocating on ASCII or non-sigma Unicode.
+fn lowercase_into(name: &str, scratch: &mut String) {
+    scratch.clear();
+    if name.is_ascii() {
+        scratch.reserve(name.len());
+        for b in name.bytes() {
+            scratch.push(b.to_ascii_lowercase() as char);
+        }
+    } else if !name.contains('Σ') {
+        scratch.reserve(name.len());
+        for c in name.chars() {
+            for lc in c.to_lowercase() {
+                scratch.push(lc);
+            }
+        }
+    } else {
+        scratch.push_str(&name.to_lowercase());
+    }
+}
+
 /// Merges `track`'s artists into `artists` by lower-cased name, filling in any ID seen.
 fn add_artists<'a>(
     artists: &mut HashMap<String, (&'a ArtistRef, Tally)>,
     track: &'a Track,
     tally: Tally,
+    scratch: &mut String,
 ) {
     for artist in &track.artists {
-        let (kept, sum) = artists
-            .entry(artist.name.to_lowercase())
-            .or_insert((artist, Tally::default()));
-        sum.add(tally);
-        if kept.id.is_none() {
-            *kept = artist;
+        lowercase_into(&artist.name, scratch);
+        if let Some((kept, sum)) = artists.get_mut(scratch.as_str()) {
+            sum.add(tally);
+            if kept.id.is_none() {
+                *kept = artist;
+            }
+        } else {
+            artists.insert(scratch.clone(), (artist, tally));
         }
     }
 }
@@ -1786,27 +2069,61 @@ fn ranked<'a, T: ?Sized>(
     top: usize,
     name: impl Fn(&'a T) -> (&'a str, &'a str),
 ) -> Vec<(&'a T, Tally)> {
-    items.sort_unstable_by(|(a, x), (b, y)| y.cmp(x).then_with(|| name(*a).cmp(&name(*b))));
-    items.truncate(top);
+    if top == 0 || items.is_empty() {
+        items.clear();
+        return items;
+    }
+    let cmp = |(a, x): &(&'a T, Tally), (b, y): &(&'a T, Tally)| {
+        y.cmp(x).then_with(|| name(*a).cmp(&name(*b)))
+    };
+    if top == 1 {
+        return items.into_iter().min_by(cmp).into_iter().collect();
+    }
+    if items.len() > top {
+        items.select_nth_unstable_by(top, &cmp);
+        items.truncate(top);
+    }
+    items.sort_unstable_by(cmp);
     items
 }
 
 fn load(path: &Path) -> io::Result<Replay> {
-    let _file = lock(&FILE);
-    let mut replay = read(path)?;
+    let mut held = lock(&FILE);
+    let stamp = replay_stamp(path);
+    let cached = match held.as_ref() {
+        Some((cached_path, cached_stamp, cached))
+            if cached_path == path && *cached_stamp == stamp =>
+        {
+            Some(cached.clone())
+        }
+        _ => None,
+    };
+    let mut replay = match cached {
+        Some(replay) => replay,
+        None => {
+            held.take();
+            let fresh = read(path)?;
+            let fresh_stamp = replay_stamp(path);
+            held.insert((path.to_path_buf(), fresh_stamp, fresh))
+                .2
+                .clone()
+        }
+    };
     replay.merge(&lock(&UNSAVED));
     Ok(replay)
 }
 
 fn artist_stats(path: &Path, id: &str, name: &str, top: usize) -> io::Result<Option<ReplayArtist>> {
     let mut held = lock(&FILE);
-    let stamp = std::fs::metadata(path)
-        .and_then(|m| Ok((m.modified()?, m.len())))
-        .ok();
+    let stamp = replay_stamp(path);
     // Taken first so the old copy goes before a new one is read.
-    let (_, file) = match held.take() {
-        Some(kept) if kept.0 == stamp => held.insert(kept),
-        _ => held.insert((stamp, read(path)?)),
+    let (_, _, file) = match held.take() {
+        Some(kept) if kept.0 == path && kept.1 == stamp => held.insert(kept),
+        _ => {
+            let fresh = read(path)?;
+            let fresh_stamp = replay_stamp(path);
+            held.insert((path.to_path_buf(), fresh_stamp, fresh))
+        }
     };
     // UNSAVED is held only to look and to merge, as the UI thread hands plays over through it.
     if lock(&UNSAVED).is_empty() {
@@ -1819,6 +2136,7 @@ fn artist_stats(path: &Path, id: &str, name: &str, top: usize) -> io::Result<Opt
 
 fn load_strict(path: &Path) -> io::Result<Replay> {
     let _file = lock(&FILE);
+    recover(path)?;
     let mut replay = match try_read_json_within(path, MOST_BYTES) {
         Ok(replay) => replay,
         Err(ReadJsonError::Io(e)) if e.kind() == io::ErrorKind::NotFound => Replay::default(),
@@ -1836,12 +2154,13 @@ fn load_strict(path: &Path) -> io::Result<Replay> {
             ));
         }
     };
+    replay_wal(path, &mut replay)?;
     replay.merge(&lock(&UNSAVED));
     Ok(replay)
 }
 
 fn restore(path: &Path, backup: &Replay) -> io::Result<()> {
-    let _file = lock(&FILE);
+    let mut held = lock(&FILE);
     let dropped = std::mem::take(&mut *lock(&UNSAVED));
     let written = match path.parent().filter(|p| !p.as_os_str().is_empty()) {
         Some(dir) => std::fs::create_dir_all(dir),
@@ -1852,28 +2171,151 @@ fn restore(path: &Path, backup: &Replay) -> io::Result<()> {
         lock(&UNSAVED).absorb(dropped);
         return Err(e);
     }
+    held.take();
     Ok(())
 }
 
-// Streams Replay JSON straight to a temp file and renames it into place.
+// Stages the new file, deletes the WAL it folds in as the commit, then moves it into place.
 fn write(path: &Path, replay: &Replay) -> io::Result<()> {
-    try_write_json(path, replay, false)
+    let staged = staged_path(path);
+    // Plain JSON, not gzip: older builds read this file and would set a gzipped one aside.
+    try_write_json(&staged, replay, false)?;
+    let committed = match std::fs::remove_file(wal_path(path)) {
+        Ok(()) => true,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+        Err(e) => {
+            let _ = std::fs::remove_file(&staged);
+            return Err(e);
+        }
+    };
+    if let Err(e) = std::fs::rename(&staged, path) {
+        // With no WAL gone, dropping the copy undoes the write; otherwise `recover` moves it in.
+        if !committed && std::fs::remove_file(&staged).is_ok() {
+            return Err(e);
+        }
+        log::warn!("could not move Replay's file into place: {e}");
+    }
+    Ok(())
+}
+
+fn append_wal(wal: &Path, plays: &Plays) -> io::Result<u64> {
+    // Leading newline isolates this entry from any crash-truncated previous line.
+    let mut line = Vec::with_capacity(256);
+    line.push(b'\n');
+    serde_json::to_writer(&mut line, plays).map_err(io::Error::other)?;
+    line.push(b'\n');
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(wal)?;
+    io::Write::write_all(&mut file, &line)?;
+    Ok(file.metadata().map_or(line.len() as u64, |m| m.len()))
+}
+
+fn replay_wal(path: &Path, replay: &mut Replay) -> io::Result<()> {
+    let wal = wal_path(path);
+    let file = match std::fs::File::open(&wal) {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    let mut bytes = Vec::new();
+    io::Read::read_to_end(&mut io::Read::take(file, MOST_BYTES), &mut bytes)?;
+    for line in bytes.split(|&b| b == b'\n') {
+        if line.is_empty() {
+            continue;
+        }
+        // Ignore a truncated or corrupt trailing WAL line cleanly.
+        if let Ok(plays) = serde_json::from_slice::<Plays>(line) {
+            replay.merge(&plays);
+        }
+    }
+    Ok(())
 }
 
 fn save(path: &Path) -> io::Result<()> {
-    let _file = lock(&FILE);
+    store(path, false)
+}
+
+/// Saves, then with `fold` also folds the WAL into `replay.json` whatever its size.
+fn store(path: &Path, fold: bool) -> io::Result<()> {
+    let mut held = lock(&FILE);
+    // Before any append, as a new WAL would make a committed staged copy look cut short.
+    recover(path)?;
     let plays = std::mem::take(&mut *lock(&UNSAVED));
-    if plays.is_empty() {
+    let wal = wal_path(path);
+    if plays.is_empty() && (!fold || file_stamp(&wal).is_none()) {
         return Ok(());
     }
-    let written = read(path).and_then(|mut replay| {
-        replay.merge(&plays);
-        write(path, &replay)
-    });
-    if written.is_err() {
-        lock(&UNSAVED).absorb(plays);
+    let current_json = file_stamp(path);
+    let json_changed_externally = matches!(
+        held.as_ref(),
+        Some((cached_path, cached_stamp, _))
+            if cached_path == path && cached_stamp.json != current_json
+    );
+    if json_changed_externally {
+        held.take();
+        let written = read(path).and_then(|mut replay| {
+            replay.merge(&plays);
+            write(path, &replay)?;
+            *held = Some((path.to_path_buf(), replay_stamp(path), replay));
+            Ok(())
+        });
+        if written.is_err() {
+            lock(&UNSAVED).absorb(plays);
+        }
+        return written;
     }
-    written
+
+    let pre_wal = file_stamp(&wal);
+    // Appended even when folding, so a fold that fails at exit leaves the plays in the WAL.
+    let wal_size = if plays.is_empty() {
+        0
+    } else {
+        match append_wal(&wal, &plays) {
+            Ok(size) => size,
+            Err(e) => {
+                lock(&UNSAVED).absorb(plays);
+                return Err(e);
+            }
+        }
+    };
+
+    if fold || wal_size > WAL_COMPACT_BYTES {
+        let compacted = match held.take() {
+            Some((cached_path, cached_stamp, mut cached))
+                if cached_path == path
+                    && cached_stamp.json == current_json
+                    && cached_stamp.wal == pre_wal =>
+            {
+                cached.merge(&plays);
+                Ok(cached)
+            }
+            _ => read(path),
+        };
+        // The plays are in the WAL either way, so a failed fold only waits for the next.
+        match compacted.and_then(|replay| write(path, &replay).map(|()| replay)) {
+            Ok(replay) => *held = Some((path.to_path_buf(), replay_stamp(path), replay)),
+            Err(e) => log::warn!("could not fold Replay's log into its file: {e}"),
+        }
+        return Ok(());
+    }
+
+    let mut invalidate = false;
+    if let Some((cached_path, cached_stamp, cached)) = held.as_mut()
+        && cached_path == path
+    {
+        if cached_stamp.json == current_json && cached_stamp.wal == pre_wal {
+            cached.merge(&plays);
+            cached_stamp.wal = file_stamp(&wal);
+        } else {
+            invalidate = true;
+        }
+    }
+    if invalidate {
+        held.take();
+    }
+    Ok(())
 }
 
 fn save_import(
@@ -1882,7 +2324,7 @@ fn save_import(
     found: &HashMap<SongKey, Track>,
     offset_at: OffsetAt,
 ) -> io::Result<bool> {
-    let _file = lock(&FILE);
+    let mut held = lock(&FILE);
     let plays = std::mem::take(&mut *lock(&UNSAVED));
     let mut replay = match read(path) {
         Ok(replay) => replay,
@@ -1899,13 +2341,18 @@ fn save_import(
     let written = write(path, &replay);
     if written.is_err() {
         lock(&UNSAVED).absorb(plays);
+    } else {
+        held.take();
     }
     written.map(|()| added)
 }
 
 fn clear(path: &Path) -> io::Result<()> {
-    let _file = lock(&FILE);
+    let mut held = lock(&FILE);
     *lock(&UNSAVED) = Plays::default();
+    held.take();
+    // An empty Replay goes through the staged write, so a clear cut short finishes on the next load.
+    write(path, &Replay::default())?;
     match std::fs::remove_file(path) {
         Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
         _ => Ok(()),
@@ -1913,7 +2360,11 @@ fn clear(path: &Path) -> io::Result<()> {
 }
 
 fn read(path: &Path) -> io::Result<Replay> {
-    Ok(read_or_set_aside(path, MOST_BYTES, "Replay's file")?.unwrap_or_default())
+    recover(path)?;
+    let mut replay: Replay =
+        read_or_set_aside(path, MOST_BYTES, "Replay's file")?.unwrap_or_default();
+    replay_wal(path, &mut replay)?;
+    Ok(replay)
 }
 
 #[cfg(test)]
@@ -2450,7 +2901,7 @@ mod tests {
             .map(|entry| std::fs::read(entry.path()).unwrap())
             .collect();
         assert_eq!(set_aside, [b"{"], "set aside rather than saved over");
-        assert_eq!(saved(), 1);
+        assert_eq!(saved(), 3, "the WAL's plays weren't in it, so they stay");
 
         Replay::hand_over(a());
         clear(&file).unwrap();
@@ -3229,6 +3680,168 @@ mod tests {
         );
 
         *lock(&UNSAVED) = Plays::default();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wal_appends_recovers_corrupt_tail_and_compacts_past_threshold() {
+        let _serial = lock(&FILE_TEST_LOCK);
+        *lock(&UNSAVED) = Plays::default();
+        *lock(&FILE) = None;
+        let dir = std::env::temp_dir().join(format!("lily-replay-wal-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("replay.json");
+        let wal = wal_path(&file);
+
+        // Initial base file, plain JSON so older builds can still read it.
+        let mut base = Replay::default();
+        base.record(
+            &song("base", &[(Some("UCb"), "Base")], None),
+            Duration::from_secs(120),
+            moment(2026, 11, 1, 10),
+        );
+        write(&file, &base).unwrap();
+        assert!(std::fs::read(&file).unwrap().starts_with(b"{"));
+        assert!(!wal.exists());
+
+        // Incremental save appends to WAL without rewriting replay.json.
+        let mut p1 = Plays::default();
+        p1.count_at(
+            &song("w1", &[(Some("UC1"), "One")], None),
+            Duration::from_secs(60),
+            moment(2026, 11, 2, 11),
+        );
+        Replay::hand_over(p1);
+        save(&file).unwrap();
+        assert!(wal.exists());
+
+        // Truncated/corrupt trailing WAL line is cleanly ignored on read.
+        let mut raw_wal = std::fs::read(&wal).unwrap();
+        raw_wal.extend_from_slice(b"{\"heard\":[truncated");
+        std::fs::write(&wal, &raw_wal).unwrap();
+        *lock(&FILE) = None;
+        let loaded = load(&file).unwrap();
+        assert_eq!(loaded.summary(ReplayPeriod::AllTime, 5).plays, 2);
+
+        // Exceeding WAL_COMPACT_BYTES compacts into plain replay.json and removes WAL.
+        let mut big = Plays::default();
+        for i in 0..400 {
+            big.count_at(
+                &song(&format!("s{i:04}"), &[(Some("UCm"), "Many")], Some("M")),
+                Duration::from_secs(180),
+                moment(2026, 11, 3, 12),
+            );
+        }
+        Replay::hand_over(big);
+        save(&file).unwrap();
+        assert!(!wal.exists(), "WAL compacted into replay.json");
+        assert!(std::fs::read(&file).unwrap().starts_with(b"{"));
+        *lock(&FILE) = None;
+        assert_eq!(
+            load(&file).unwrap().summary(ReplayPeriod::AllTime, 5).plays,
+            402
+        );
+
+        *lock(&UNSAVED) = Plays::default();
+        *lock(&FILE) = None;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn exit_folds_the_wal_in_and_writes_nothing_when_nothing_waits() {
+        let _serial = lock(&FILE_TEST_LOCK);
+        *lock(&UNSAVED) = Plays::default();
+        *lock(&FILE) = None;
+        let dir = std::env::temp_dir().join(format!("lily-replay-fold-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("replay.json");
+        let (wal, staged) = (wal_path(&file), staged_path(&file));
+        let hand_over = |id: &str, day: u8| {
+            let mut plays = Plays::default();
+            plays.count_at(
+                &song(id, &[], None),
+                Duration::from_secs(60),
+                moment(2026, 11, day, 11),
+            );
+            Replay::hand_over(plays);
+        };
+
+        hand_over("saved", 1);
+        save(&file).unwrap();
+        assert!(
+            wal.exists() && !file.exists(),
+            "a save in session only appends"
+        );
+        hand_over("unsaved", 2);
+        store(&file, true).unwrap();
+        assert!(!wal.exists() && !staged.exists());
+        *lock(&FILE) = None;
+        let summary = load(&file).unwrap().summary(ReplayPeriod::AllTime, 5);
+        assert_eq!((summary.songs.len(), summary.plays), (2, 2));
+
+        // With no WAL and nothing handed over, the fold doesn't write the file back.
+        std::fs::remove_file(&file).unwrap();
+        store(&file, true).unwrap();
+        assert!(!file.exists() && !wal.exists());
+
+        *lock(&FILE) = None;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_cut_short_compaction_counts_each_play_once() {
+        let _serial = lock(&FILE_TEST_LOCK);
+        *lock(&UNSAVED) = Plays::default();
+        let dir = std::env::temp_dir().join(format!("lily-replay-staged-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("replay.json");
+        let (wal, staged) = (wal_path(&file), staged_path(&file));
+        let mut base = Replay::default();
+        base.record(
+            &song("base", &[], None),
+            Duration::from_secs(120),
+            moment(2026, 11, 1, 10),
+        );
+        let mut play = Plays::default();
+        play.count_at(
+            &song("w", &[], None),
+            Duration::from_secs(60),
+            moment(2026, 11, 2, 11),
+        );
+        let mut merged = base.clone();
+        merged.merge(&play);
+        let plays = || {
+            *lock(&FILE) = None;
+            load(&file).unwrap().summary(ReplayPeriod::AllTime, 5).plays
+        };
+
+        // Cut before the WAL went: the staged copy never counts. A gzipped base still loads.
+        crate::settings::try_write_json_gz(&file, &base).unwrap();
+        append_wal(&wal, &play).unwrap();
+        try_write_json(&staged, &merged, false).unwrap();
+        assert_eq!(plays(), 2);
+        assert!(!staged.exists());
+        assert_eq!(plays(), 2);
+
+        // Cut after the WAL went: the staged copy moves into place.
+        try_write_json(&staged, &merged, false).unwrap();
+        std::fs::remove_file(&wal).unwrap();
+        assert_eq!(plays(), 2);
+        assert!(!staged.exists() && file.exists());
+        assert_eq!(plays(), 2);
+
+        // A save finishes a committed copy before its append, so the copy isn't dropped.
+        try_write_json(&file, &base, false).unwrap();
+        try_write_json(&staged, &merged, false).unwrap();
+        *lock(&FILE) = None;
+        Replay::hand_over(play);
+        save(&file).unwrap();
+        assert_eq!(plays(), 3);
+
+        *lock(&FILE) = None;
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

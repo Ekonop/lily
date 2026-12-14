@@ -1,7 +1,7 @@
 //! Decodes artwork at the size it is drawn, and picks the colours drawn
 //! behind it and in it.
 
-use std::io::Cursor;
+use std::{io::Cursor, sync::OnceLock};
 
 use image::GenericImageView;
 use slint::{Color, Rgba8Pixel, SharedPixelBuffer};
@@ -89,11 +89,199 @@ fn fit_dimensions(w: u32, h: u32, nw: u32, nh: u32) -> (u32, u32) {
     )
 }
 
+/// Fast 2x integer box filter on tightly packed RGB8 bytes; LLVM auto-vectorizes the slice loop.
+fn box_halve_rgb(src: &[u8], w: u32, h: u32) -> image::RgbImage {
+    let nw = (w / 2).max(1);
+    let nh = (h / 2).max(1);
+    let stride = w as usize * 3;
+    let row_bytes = nw as usize * 6;
+    let out_stride = nw as usize * 3;
+    let mut dst = vec![0u8; out_stride * nh as usize];
+    for y in 0..nh as usize {
+        let r0 = &src[y * 2 * stride..y * 2 * stride + row_bytes];
+        let r1 = &src[(y * 2 + 1) * stride..(y * 2 + 1) * stride + row_bytes];
+        let out = &mut dst[y * out_stride..(y + 1) * out_stride];
+        let (r0_pairs, _) = r0.as_chunks::<6>();
+        let (r1_pairs, _) = r1.as_chunks::<6>();
+        let (out_px, _) = out.as_chunks_mut::<3>();
+        for ((p0, p1), dst_px) in r0_pairs.iter().zip(r1_pairs).zip(out_px) {
+            for c in 0..3 {
+                let sum = u16::from(p0[c])
+                    + u16::from(p0[c + 3])
+                    + u16::from(p1[c])
+                    + u16::from(p1[c + 3])
+                    + 2;
+                dst_px[c] = (sum >> 2) as u8;
+            }
+        }
+    }
+    image::RgbImage::from_raw(nw, nh, dst).expect("exact RGB buffer size")
+}
+
+/// Fast 2x integer box filter on tightly packed RGBA8 bytes.
+fn box_halve_rgba(src: &[u8], w: u32, h: u32) -> image::RgbaImage {
+    let nw = (w / 2).max(1);
+    let nh = (h / 2).max(1);
+    let stride = w as usize * 4;
+    let row_bytes = nw as usize * 8;
+    let out_stride = nw as usize * 4;
+    let mut dst = vec![0u8; out_stride * nh as usize];
+    for y in 0..nh as usize {
+        let r0 = &src[y * 2 * stride..y * 2 * stride + row_bytes];
+        let r1 = &src[(y * 2 + 1) * stride..(y * 2 + 1) * stride + row_bytes];
+        let out = &mut dst[y * out_stride..(y + 1) * out_stride];
+        let (r0_pairs, _) = r0.as_chunks::<8>();
+        let (r1_pairs, _) = r1.as_chunks::<8>();
+        let (out_px, _) = out.as_chunks_mut::<4>();
+        for ((p0, p1), dst_px) in r0_pairs.iter().zip(r1_pairs).zip(out_px) {
+            for c in 0..4 {
+                let sum = u16::from(p0[c])
+                    + u16::from(p0[c + 4])
+                    + u16::from(p1[c])
+                    + u16::from(p1[c + 4])
+                    + 2;
+                dst_px[c] = (sum >> 2) as u8;
+            }
+        }
+    }
+    image::RgbaImage::from_raw(nw, nh, dst).expect("exact RGBA buffer size")
+}
+
+/// 2x box filter directly from an RGB8 sub-rectangle `(cx, cy, cw, ch)` into an `RgbImage`.
+fn box_halve_crop_rgb(
+    src: &[u8],
+    src_w: u32,
+    cx: u32,
+    cy: u32,
+    cw: u32,
+    ch: u32,
+) -> image::RgbImage {
+    let nw = (cw / 2).max(1);
+    let nh = (ch / 2).max(1);
+    let stride = src_w as usize * 3;
+    let x_off = cx as usize * 3;
+    let row_bytes = nw as usize * 6;
+    let out_stride = nw as usize * 3;
+    let mut dst = vec![0u8; out_stride * nh as usize];
+    for y in 0..nh as usize {
+        let sy = cy as usize + y * 2;
+        let r0 = &src[sy * stride + x_off..sy * stride + x_off + row_bytes];
+        let r1 = &src[(sy + 1) * stride + x_off..(sy + 1) * stride + x_off + row_bytes];
+        let out = &mut dst[y * out_stride..(y + 1) * out_stride];
+        let (r0_pairs, _) = r0.as_chunks::<6>();
+        let (r1_pairs, _) = r1.as_chunks::<6>();
+        let (out_px, _) = out.as_chunks_mut::<3>();
+        for ((p0, p1), dst_px) in r0_pairs.iter().zip(r1_pairs).zip(out_px) {
+            for c in 0..3 {
+                let sum = u16::from(p0[c])
+                    + u16::from(p0[c + 3])
+                    + u16::from(p1[c])
+                    + u16::from(p1[c + 3])
+                    + 2;
+                dst_px[c] = (sum >> 2) as u8;
+            }
+        }
+    }
+    image::RgbImage::from_raw(nw, nh, dst).expect("exact RGB buffer size")
+}
+
+/// 2x box filter directly from an RGBA8 sub-rectangle `(cx, cy, cw, ch)` into an `RgbImage`.
+fn box_halve_crop_rgba_to_rgb(
+    src: &[u8],
+    src_w: u32,
+    cx: u32,
+    cy: u32,
+    cw: u32,
+    ch: u32,
+) -> image::RgbImage {
+    let nw = (cw / 2).max(1);
+    let nh = (ch / 2).max(1);
+    let stride = src_w as usize * 4;
+    let x_off = cx as usize * 4;
+    let row_bytes = nw as usize * 8;
+    let out_stride = nw as usize * 3;
+    let mut dst = vec![0u8; out_stride * nh as usize];
+    for y in 0..nh as usize {
+        let sy = cy as usize + y * 2;
+        let r0 = &src[sy * stride + x_off..sy * stride + x_off + row_bytes];
+        let r1 = &src[(sy + 1) * stride + x_off..(sy + 1) * stride + x_off + row_bytes];
+        let out = &mut dst[y * out_stride..(y + 1) * out_stride];
+        let (r0_pairs, _) = r0.as_chunks::<8>();
+        let (r1_pairs, _) = r1.as_chunks::<8>();
+        let (out_px, _) = out.as_chunks_mut::<3>();
+        for ((p0, p1), dst_px) in r0_pairs.iter().zip(r1_pairs).zip(out_px) {
+            for c in 0..3 {
+                let sum = u16::from(p0[c])
+                    + u16::from(p0[c + 4])
+                    + u16::from(p1[c])
+                    + u16::from(p1[c + 4])
+                    + 2;
+                dst_px[c] = (sum >> 2) as u8;
+            }
+        }
+    }
+    image::RgbImage::from_raw(nw, nh, dst).expect("exact RGB buffer size")
+}
+
+fn resize_rgb(
+    mut img: image::RgbImage,
+    rw: u32,
+    rh: u32,
+    filter: image::imageops::FilterType,
+) -> image::RgbImage {
+    while img.width() >= rw.saturating_mul(2) && img.height() >= rh.saturating_mul(2) {
+        img = box_halve_rgb(img.as_raw(), img.width(), img.height());
+    }
+    if img.width() == rw && img.height() == rh {
+        img
+    } else {
+        image::imageops::resize(&img, rw, rh, filter)
+    }
+}
+
+/// Box-halves while still at least twice the target, then resizes sharply with CatmullRom.
+fn resize_rgba_raw(src: &[u8], w: u32, h: u32, rw: u32, rh: u32) -> image::RgbaImage {
+    let filter = image::imageops::FilterType::CatmullRom;
+    if w >= rw.saturating_mul(2) && h >= rh.saturating_mul(2) {
+        let mut img = box_halve_rgba(src, w, h);
+        while img.width() >= rw.saturating_mul(2) && img.height() >= rh.saturating_mul(2) {
+            img = box_halve_rgba(img.as_raw(), img.width(), img.height());
+        }
+        if img.width() == rw && img.height() == rh {
+            img
+        } else {
+            image::imageops::resize(&img, rw, rh, filter)
+        }
+    } else {
+        let view = RgbaView::from_raw(w, h, src).expect("exact RGBA buffer size");
+        image::imageops::resize(&view, rw, rh, filter)
+    }
+}
+
 /// Scales `image` so its short side hits `pixels`, capping the long side at 8x for banners or 4x otherwise.
 fn scale_image(image: image::DynamicImage, pixels: u32, edge: u32) -> image::DynamicImage {
-    match scale_dims(image.width(), image.height(), pixels, edge) {
-        Some((nw, nh)) => image.resize(nw, nh, image::imageops::FilterType::CatmullRom),
-        None => image,
+    let (w, h) = image.dimensions();
+    let Some((nw, nh)) = scale_dims(w, h, pixels, edge) else {
+        return image;
+    };
+    let (rw, rh) = fit_dimensions(w, h, nw, nh);
+    let filter = image::imageops::FilterType::CatmullRom;
+    match image {
+        image::DynamicImage::ImageRgb8(rgb) => {
+            image::DynamicImage::ImageRgb8(resize_rgb(rgb, rw, rh, filter))
+        }
+        image::DynamicImage::ImageRgba8(rgba) => {
+            let (w, h) = rgba.dimensions();
+            image::DynamicImage::ImageRgba8(resize_rgba_raw(rgba.as_raw(), w, h, rw, rh))
+        }
+        other if !other.color().has_alpha() => {
+            image::DynamicImage::ImageRgb8(resize_rgb(other.into_rgb8(), rw, rh, filter))
+        }
+        other => {
+            let rgba = other.into_rgba8();
+            let (w, h) = rgba.dimensions();
+            image::DynamicImage::ImageRgba8(resize_rgba_raw(rgba.as_raw(), w, h, rw, rh))
+        }
     }
 }
 
@@ -110,28 +298,46 @@ fn look_for_image(source: Source<'_>, edge: u32) -> (Option<Color>, Option<Pixel
     (accent, backdrop)
 }
 
-/// Converts a decoded image straight into Slint's pixel buffer without an extra RGB-to-RGBA Vec.
-fn to_pixels(image: image::DynamicImage) -> Pixels {
+fn rgb_slice_to_pixels(raw: &[u8], w: u32, h: u32) -> Pixels {
+    let mut buffer = Pixels::new(w, h);
+    let (chunks, _) = raw.as_chunks::<3>();
+    for (dst, &[r, g, b]) in buffer.make_mut_slice().iter_mut().zip(chunks) {
+        *dst = Rgba8Pixel::new(r, g, b, 255);
+    }
+    buffer
+}
+
+fn rgb_to_pixels(rgb: &image::RgbImage) -> Pixels {
+    rgb_slice_to_pixels(rgb.as_raw(), rgb.width(), rgb.height())
+}
+
+/// Converts a decoded image straight into premultiplied Slint RGBA pixels off the UI thread.
+fn to_pixels_premultiplied(image: image::DynamicImage) -> Pixels {
     match image {
-        image::DynamicImage::ImageRgb8(rgb) => {
-            let (w, h) = rgb.dimensions();
-            let mut buffer = Pixels::new(w, h);
-            let (chunks, _) = rgb.as_raw().as_chunks::<3>();
-            for (dst, &[r, g, b]) in buffer.make_mut_slice().iter_mut().zip(chunks) {
-                *dst = Rgba8Pixel::new(r, g, b, 255);
-            }
-            buffer
-        }
+        image::DynamicImage::ImageRgb8(rgb) => rgb_to_pixels(&rgb),
         other => {
             let rgba = other.into_rgba8();
-            Pixels::clone_from_slice(rgba.as_raw(), rgba.width(), rgba.height())
+            let (w, h) = rgba.dimensions();
+            let mut buffer = Pixels::new(w, h);
+            let (chunks, _) = rgba.as_raw().as_chunks::<4>();
+            for (dst, &[r, g, b, a]) in buffer.make_mut_slice().iter_mut().zip(chunks) {
+                *dst = if a == 255 {
+                    Rgba8Pixel::new(r, g, b, 255)
+                } else if a == 0 {
+                    Rgba8Pixel::new(0, 0, 0, 0)
+                } else {
+                    let pm = |c: u8| ((u16::from(c) * u16::from(a) + 127) / 255) as u8;
+                    Rgba8Pixel::new(pm(r), pm(g), pm(b), a)
+                };
+            }
+            buffer
         }
     }
 }
 
 fn finish(image: image::DynamicImage, edge: u32) -> Decoded {
     let (accent, backdrop) = look_for_image(Source::Dynamic(&image), edge);
-    (to_pixels(image), accent, backdrop)
+    (to_pixels_premultiplied(image), accent, backdrop)
 }
 
 /// Decodes artwork at `pixels`, drawn at `edge` logical pixels.
@@ -140,15 +346,17 @@ pub(crate) fn decode(bytes: &[u8], pixels: u32, edge: u32) -> Option<Decoded> {
     Some(finish(image, edge))
 }
 
-/// Downscales an already-decoded larger tier to `target` without cloning its RGBA bytes first.
+/// Downscales an already-decoded (premultiplied) larger tier to `target` without cloning first.
 pub(super) fn downscale(pixels: &Pixels, target: u32, edge: u32) -> Option<Decoded> {
     let view = rgba_view(pixels)?;
     let (w, h) = view.dimensions();
     if let Some((nw, nh)) = scale_dims(w, h, target, edge) {
         let (rw, rh) = fit_dimensions(w, h, nw, nh);
-        let resized =
-            image::imageops::resize(&view, rw, rh, image::imageops::FilterType::CatmullRom);
-        Some(finish(image::DynamicImage::ImageRgba8(resized), edge))
+        let resized = resize_rgba_raw(pixels.as_bytes(), w, h, rw, rh);
+        let resized_view = RgbaView::from_raw(rw, rh, resized.as_raw())?;
+        let (accent, backdrop) = look_for_image(Source::Rgba(&resized_view), edge);
+        let out = Pixels::clone_from_slice(resized.as_raw(), rw, rh);
+        Some((out, accent, backdrop))
     } else {
         let (accent, backdrop) = look_for_image(Source::Rgba(&view), edge);
         Some((pixels.clone(), accent, backdrop))
@@ -161,83 +369,283 @@ pub(super) fn look_for_edge(pixels: &Pixels, edge: u32) -> Option<(Option<Color>
     Some(look_for_image(Source::Rgba(&view), edge))
 }
 
-const SAMPLE: u32 = 16;
+const SAMPLE: usize = 16;
+type SampleGrid = [[u8; 3]; SAMPLE * SAMPLE];
 const MESH: usize = 4;
 /// Enough pixels that the GPU's bilinear stretch shows no creases.
 const BACKDROP: usize = 24;
 
-fn sample(source: Source<'_>) -> image::RgbImage {
+/// The 16x16 grid of `source`'s colours, each cell the exact mean of every pixel it covers.
+fn sample(source: Source<'_>) -> SampleGrid {
     match source {
-        Source::Dynamic(image) => image
-            .resize_exact(SAMPLE, SAMPLE, image::imageops::FilterType::Triangle)
-            .into_rgb8(),
         Source::Rgba(view) => {
-            let small = image::imageops::resize(
-                view,
-                SAMPLE,
-                SAMPLE,
-                image::imageops::FilterType::Triangle,
-            );
-            image::DynamicImage::ImageRgba8(small).into_rgb8()
+            area_means(view.dimensions(), packed::<4>(view.as_raw(), view.width()))
+        }
+        Source::Dynamic(image::DynamicImage::ImageRgb8(rgb)) => {
+            area_means(rgb.dimensions(), packed::<3>(rgb.as_raw(), rgb.width()))
+        }
+        Source::Dynamic(image::DynamicImage::ImageRgba8(rgba)) => {
+            area_means(rgba.dimensions(), packed::<4>(rgba.as_raw(), rgba.width()))
+        }
+        Source::Dynamic(other) => area_means(other.dimensions(), |y, xs| {
+            xs.fold([0; 3], |sum, x| {
+                let [r, g, b, _] = other.get_pixel(x as u32, y as u32).0;
+                add_colour(sum, [r, g, b])
+            })
+        }),
+    }
+}
+
+fn add_colour(sum: [u32; 3], [r, g, b]: [u8; 3]) -> [u32; 3] {
+    [
+        sum[0] + u32::from(r),
+        sum[1] + u32::from(g),
+        sum[2] + u32::from(b),
+    ]
+}
+
+/// Sums a run of row `y` in tightly packed 8-bit rows; one slice a run keeps the loop check-free.
+fn packed<const BPP: usize>(
+    raw: &[u8],
+    w: u32,
+) -> impl Fn(usize, std::ops::Range<usize>) -> [u32; 3] + '_ {
+    let stride = w as usize * BPP;
+    move |y, xs| {
+        raw[y * stride + xs.start * BPP..y * stride + xs.end * BPP]
+            .as_chunks::<BPP>()
+            .0
+            .iter()
+            .fold([0; 3], |sum, p| add_colour(sum, [p[0], p[1], p[2]]))
+    }
+}
+
+/// Exact means over a `(w, h)` image, so the grid stays the same at any size of the same artwork.
+fn area_means(
+    (w, h): (u32, u32),
+    run_sum: impl Fn(usize, std::ops::Range<usize>) -> [u32; 3],
+) -> SampleGrid {
+    // Cells split the image exactly; under 16 pixels a side, they share pixels so none is empty.
+    let spans = |len: u32| -> [std::ops::Range<usize>; SAMPLE] {
+        std::array::from_fn(|i| {
+            let start = i * len as usize / SAMPLE;
+            start..((i + 1) * len as usize / SAMPLE).max(start + 1)
+        })
+    };
+    let (columns, rows) = (spans(w), spans(h));
+    let mut grid = [[0u8; 3]; SAMPLE * SAMPLE];
+    for (cy, ys) in rows.iter().enumerate() {
+        // Images stop at 16M pixels, so a cell's sum stays far below `u32::MAX`.
+        let mut sums = [[0u32; 3]; SAMPLE];
+        for y in ys.clone() {
+            for (sum, xs) in sums.iter_mut().zip(&columns) {
+                for (s, c) in sum.iter_mut().zip(run_sum(y, xs.clone())) {
+                    *s += c;
+                }
+            }
+        }
+        let cells = grid[cy * SAMPLE..(cy + 1) * SAMPLE]
+            .iter_mut()
+            .zip(sums)
+            .zip(&columns);
+        for ((out, sum), xs) in cells {
+            let n = (ys.len() * xs.len()) as u32;
+            *out = sum.map(|s| ((s + n / 2) / n) as u8);
+        }
+    }
+    grid
+}
+
+/// Source crop rectangle matching `(nwidth, nheight)` aspect ratio, centred in `(w, h)`.
+fn crop_rect(w: u32, h: u32, nwidth: u32, nheight: u32) -> (u32, u32, u32, u32) {
+    let src_by_dst_h = u64::from(w) * u64::from(nheight);
+    let dst_w_by_src_h = u64::from(nwidth) * u64::from(h);
+    if src_by_dst_h > dst_w_by_src_h {
+        let cw = ((u64::from(h) * u64::from(nwidth) + u64::from(nheight) / 2) / u64::from(nheight))
+            .clamp(1, u64::from(w)) as u32;
+        ((w - cw) / 2, 0, cw, h)
+    } else if src_by_dst_h < dst_w_by_src_h {
+        let ch = ((u64::from(w) * u64::from(nheight) + u64::from(nwidth) / 2) / u64::from(nwidth))
+            .clamp(1, u64::from(h)) as u32;
+        (0, (h - ch) / 2, w, ch)
+    } else {
+        (0, 0, w, h)
+    }
+}
+
+/// Crops to the target aspect ratio before resizing so off-strip pixels are never resampled.
+fn resize_to_fill_rgb(source: Source<'_>, nwidth: u32, nheight: u32) -> image::RgbImage {
+    let (w, h) = match source {
+        Source::Dynamic(image) => image.dimensions(),
+        Source::Rgba(view) => view.dimensions(),
+    };
+    let (cx, cy, cw, ch) = crop_rect(w, h, nwidth, nheight);
+    let can_halve = cw >= nwidth.saturating_mul(2) && ch >= nheight.saturating_mul(2);
+    match source {
+        Source::Dynamic(image::DynamicImage::ImageRgb8(rgb)) => {
+            if can_halve {
+                let half = box_halve_crop_rgb(rgb.as_raw(), w, cx, cy, cw, ch);
+                resize_rgb(half, nwidth, nheight, image::imageops::FilterType::Triangle)
+            } else {
+                let cropped = image::imageops::crop_imm(rgb, cx, cy, cw, ch);
+                if cw == nwidth && ch == nheight {
+                    cropped.to_image()
+                } else {
+                    image::imageops::resize(
+                        &*cropped,
+                        nwidth,
+                        nheight,
+                        image::imageops::FilterType::Triangle,
+                    )
+                }
+            }
+        }
+        Source::Dynamic(image::DynamicImage::ImageRgba8(rgba)) => {
+            if can_halve {
+                let half = box_halve_crop_rgba_to_rgb(rgba.as_raw(), w, cx, cy, cw, ch);
+                resize_rgb(half, nwidth, nheight, image::imageops::FilterType::Triangle)
+            } else {
+                let cropped = image::imageops::crop_imm(rgba, cx, cy, cw, ch);
+                let resized = if cw == nwidth && ch == nheight {
+                    cropped.to_image()
+                } else {
+                    image::imageops::resize(
+                        &*cropped,
+                        nwidth,
+                        nheight,
+                        image::imageops::FilterType::Triangle,
+                    )
+                };
+                image::DynamicImage::ImageRgba8(resized).into_rgb8()
+            }
+        }
+        Source::Rgba(view) => {
+            if can_halve {
+                let half = box_halve_crop_rgba_to_rgb(view.as_raw(), w, cx, cy, cw, ch);
+                resize_rgb(half, nwidth, nheight, image::imageops::FilterType::Triangle)
+            } else if cw == nwidth && ch == nheight {
+                let raw = view.as_raw();
+                let mut out = Vec::with_capacity((cw * ch * 3) as usize);
+                for y in cy..cy + ch {
+                    let row = &raw[((y * w + cx) * 4) as usize..((y * w + cx + cw) * 4) as usize];
+                    for px in row.as_chunks::<4>().0 {
+                        out.extend_from_slice(&px[..3]);
+                    }
+                }
+                image::RgbImage::from_raw(cw, ch, out).expect("cropped rgb buffer size")
+            } else {
+                let cropped = image::imageops::crop_imm(view, cx, cy, cw, ch);
+                let resized = image::imageops::resize(
+                    &*cropped,
+                    nwidth,
+                    nheight,
+                    image::imageops::FilterType::Triangle,
+                );
+                image::DynamicImage::ImageRgba8(resized).into_rgb8()
+            }
+        }
+        Source::Dynamic(other) => {
+            let cropped = image::imageops::crop_imm(other, cx, cy, cw, ch);
+            if can_halve {
+                let rgb = image::DynamicImage::ImageRgba8(cropped.to_image()).into_rgb8();
+                resize_rgb(rgb, nwidth, nheight, image::imageops::FilterType::Triangle)
+            } else {
+                let resized = image::imageops::resize(
+                    &*cropped,
+                    nwidth,
+                    nheight,
+                    image::imageops::FilterType::Triangle,
+                );
+                image::DynamicImage::ImageRgba8(resized).into_rgb8()
+            }
         }
     }
 }
 
-fn resize_to_fill(source: Source<'_>, nwidth: u32, nheight: u32) -> image::DynamicImage {
-    match source {
-        Source::Dynamic(image) => {
-            image.resize_to_fill(nwidth, nheight, image::imageops::FilterType::Triangle)
+/// Fast 3-pass O(1)-per-pixel sliding-window box blur on tightly packed RGB bytes.
+fn box_blur_rgb(buf: &mut [u8], w: usize, h: usize, radii: [usize; 3]) {
+    if w == 0 || h == 0 {
+        return;
+    }
+    let row_len = w * 3;
+    let mut tmp = vec![0u8; row_len * h];
+    let mut sums = vec![0u32; row_len];
+    for r in radii {
+        if r == 0 {
+            continue;
         }
-        Source::Rgba(view) => {
-            let (w, h) = view.dimensions();
-            let ratio = (f64::from(nwidth) / f64::from(w)).max(f64::from(nheight) / f64::from(h));
-            let width2 = ((f64::from(w) * ratio).round() as u32).max(1);
-            let height2 = ((f64::from(h) * ratio).round() as u32).max(1);
-            let intermediate = image::imageops::resize(
-                view,
-                width2,
-                height2,
-                image::imageops::FilterType::Triangle,
-            );
-            let (iwidth, iheight) = intermediate.dimensions();
-            if iwidth == nwidth && iheight == nheight {
-                return image::DynamicImage::ImageRgba8(intermediate);
+        let d = (2 * r + 1) as u32;
+        let recip = (1u32 << 16) / d;
+
+        // Horizontal pass: buf -> tmp.
+        for y in 0..h {
+            let src = &buf[y * row_len..(y + 1) * row_len];
+            let dst = &mut tmp[y * row_len..(y + 1) * row_len];
+            let mut acc = [
+                u32::from(src[0]) * (r as u32 + 1),
+                u32::from(src[1]) * (r as u32 + 1),
+                u32::from(src[2]) * (r as u32 + 1),
+            ];
+            for k in 1..=r {
+                let ix = k.min(w - 1) * 3;
+                acc[0] += u32::from(src[ix]);
+                acc[1] += u32::from(src[ix + 1]);
+                acc[2] += u32::from(src[ix + 2]);
             }
-            let r = u64::from(iwidth) * u64::from(nheight);
-            let nr = u64::from(nwidth) * u64::from(iheight);
-            let cropped = if nr > r {
-                image::imageops::crop_imm(
-                    &intermediate,
-                    0,
-                    iheight.saturating_sub(nheight) / 2,
-                    nwidth,
-                    nheight,
-                )
-                .to_image()
-            } else {
-                image::imageops::crop_imm(
-                    &intermediate,
-                    iwidth.saturating_sub(nwidth) / 2,
-                    0,
-                    nwidth,
-                    nheight,
-                )
-                .to_image()
-            };
-            image::DynamicImage::ImageRgba8(cropped)
+            dst[0] = ((acc[0] * recip + 32_768) >> 16) as u8;
+            dst[1] = ((acc[1] * recip + 32_768) >> 16) as u8;
+            dst[2] = ((acc[2] * recip + 32_768) >> 16) as u8;
+            for x in 1..w {
+                let add = (x + r).min(w - 1) * 3;
+                let rem = (x - 1).saturating_sub(r) * 3;
+                acc[0] = acc[0] + u32::from(src[add]) - u32::from(src[rem]);
+                acc[1] = acc[1] + u32::from(src[add + 1]) - u32::from(src[rem + 1]);
+                acc[2] = acc[2] + u32::from(src[add + 2]) - u32::from(src[rem + 2]);
+                let ox = x * 3;
+                dst[ox] = ((acc[0] * recip + 32_768) >> 16) as u8;
+                dst[ox + 1] = ((acc[1] * recip + 32_768) >> 16) as u8;
+                dst[ox + 2] = ((acc[2] * recip + 32_768) >> 16) as u8;
+            }
+        }
+
+        // Vertical pass: tmp -> buf (row-major for L1 locality & auto-vectorization).
+        let first = &tmp[..row_len];
+        for (s, &v) in sums.iter_mut().zip(first) {
+            *s = u32::from(v) * (r as u32 + 1);
+        }
+        for k in 1..=r {
+            let ky = k.min(h - 1);
+            let row = &tmp[ky * row_len..(ky + 1) * row_len];
+            for (s, &v) in sums.iter_mut().zip(row) {
+                *s += u32::from(v);
+            }
+        }
+        for y in 0..h {
+            let dst = &mut buf[y * row_len..(y + 1) * row_len];
+            for (out, &s) in dst.iter_mut().zip(&sums) {
+                *out = ((s * recip + 32_768) >> 16) as u8;
+            }
+            if y + 1 < h {
+                let add_y = (y + 1 + r).min(h - 1);
+                let rem_y = y.saturating_sub(r);
+                let add_row = &tmp[add_y * row_len..(add_y + 1) * row_len];
+                let rem_row = &tmp[rem_y * row_len..(rem_y + 1) * row_len];
+                for ((s, &a), &m) in sums.iter_mut().zip(add_row).zip(rem_row) {
+                    *s = *s + u32::from(a) - u32::from(m);
+                }
+            }
         }
     }
 }
 
 /// The artwork's strongest colour, darkened enough for white text, as
 /// Spotify tints its page headers.
-fn accent_of(small: &image::RgbImage) -> Color {
+fn accent_of(small: &SampleGrid) -> Color {
     // Pixels are pooled by hue, so artwork of several colours gives its
     // strongest one rather than their average, which tends to grey.
     const HUES: usize = 12;
     let mut pools = [[0.0f32; 5]; HUES];
-    for p in small.pixels() {
-        let [pr, pg, pb] = p.0.map(|c| c as f32 / 255.0);
+    for p in small {
+        let [pr, pg, pb] = p.map(|c| c as f32 / 255.0);
         let (h, s, l) = rgb_to_hsl(pr, pg, pb);
         // Saturated mid-tones count; greys, black and white hardly do.
         let chroma = s * (1.0 - (2.0 * l - 1.0).abs());
@@ -277,17 +685,38 @@ fn accent_of(small: &image::RgbImage) -> Color {
     readable(from_hsl(h, s, 0.32), true)
 }
 
+/// Cached cubic B-spline axis weights for `backdrop_of` (non-negative, sum to 1).
+fn backdrop_axis() -> &'static [[f32; MESH]; BACKDROP] {
+    static AXIS: OnceLock<[[f32; MESH]; BACKDROP]> = OnceLock::new();
+    AXIS.get_or_init(|| {
+        std::array::from_fn(|v| {
+            let u = v as f32 / (BACKDROP - 1) as f32 * (MESH - 1) as f32;
+            let mut weights = [0.0; MESH];
+            for k in -1..=MESH as i32 {
+                let x = (u - k as f32).abs();
+                let weight = if x < 1.0 {
+                    (4.0 - 6.0 * x * x + 3.0 * x * x * x) / 6.0
+                } else {
+                    (2.0 - x).max(0.0).powi(3) / 6.0
+                };
+                weights[k.clamp(0, MESH as i32 - 1) as usize] += weight;
+            }
+            weights
+        })
+    })
+}
+
 /// The artwork's colours where they sit in it, as a blurred copy would show
 /// them without the cost of blurring: a grid of them, each readable behind
-/// white text and each row darker, blended smoothly.
-fn backdrop_of(small: &image::RgbImage) -> Pixels {
-    let block = SAMPLE as usize / MESH;
+/// white text and each row darker, blended smoothly via separable B-spline passes.
+fn backdrop_of(small: &SampleGrid) -> Pixels {
+    let block = SAMPLE / MESH;
     let mesh: [[f32; 3]; MESH * MESH] = std::array::from_fn(|cell| {
         let (row, column) = (cell / MESH, cell % MESH);
         let mut sum = [0.0f32; 3];
         for y in row * block..(row + 1) * block {
             for x in column * block..(column + 1) * block {
-                let pixel = small.get_pixel(x as u32, y as u32).0;
+                let pixel = small[y * SAMPLE + x];
                 for (total, c) in sum.iter_mut().zip(pixel) {
                     *total += f32::from(c) / 255.0;
                 }
@@ -304,43 +733,51 @@ fn backdrop_of(small: &image::RgbImage) -> Pixels {
         let dim = 1.0 + row as f32 / (2 * (MESH - 1)) as f32;
         [r, g, b].map(|c| c / dim)
     });
-    // Each grid row's or column's weight along an axis: a cubic B-spline,
-    // never negative, so no pixel is brighter than the cells it mixes.
-    let axis: [[f32; MESH]; BACKDROP] = std::array::from_fn(|v| {
-        let u = v as f32 / (BACKDROP - 1) as f32 * (MESH - 1) as f32;
-        let mut weights = [0.0; MESH];
-        for k in -1..=MESH as i32 {
-            let x = (u - k as f32).abs();
-            let weight = if x < 1.0 {
-                (4.0 - 6.0 * x * x + 3.0 * x * x * x) / 6.0
-            } else {
-                (2.0 - x).max(0.0).powi(3) / 6.0
-            };
-            weights[k.clamp(0, MESH as i32 - 1) as usize] += weight;
+    let axis = backdrop_axis();
+    // Pass 1 (horizontal): blend 4 mesh columns into 24 columns per mesh row.
+    let mut horiz = [[[0.0f32; 3]; BACKDROP]; MESH];
+    for (mr, row_out) in horiz.iter_mut().enumerate() {
+        let mrow = &mesh[mr * MESH..(mr + 1) * MESH];
+        for (x, out) in row_out.iter_mut().enumerate() {
+            let w = axis[x];
+            *out = [
+                w[0] * mrow[0][0] + w[1] * mrow[1][0] + w[2] * mrow[2][0] + w[3] * mrow[3][0],
+                w[0] * mrow[0][1] + w[1] * mrow[1][1] + w[2] * mrow[2][1] + w[3] * mrow[3][1],
+                w[0] * mrow[0][2] + w[1] * mrow[1][2] + w[2] * mrow[2][2] + w[3] * mrow[3][2],
+            ];
         }
-        weights
-    });
+    }
+    // Pass 2 (vertical): blend the 4 horizontally-filtered rows into 24x24 pixels.
     let mut pixels = Pixels::new(BACKDROP as u32, BACKDROP as u32);
-    for (i, pixel) in pixels.make_mut_slice().iter_mut().enumerate() {
-        let (rows, columns) = (axis[i / BACKDROP], axis[i % BACKDROP]);
-        let mut mixed = [0.0f32; 3];
-        for (cell, colour) in mesh.iter().enumerate() {
-            let weight = rows[cell / MESH] * columns[cell % MESH];
-            for (sum, c) in mixed.iter_mut().zip(colour) {
-                *sum += weight * c;
-            }
+    let slice = pixels.make_mut_slice();
+    let byte = |c: f32| (c * 255.0).round() as u8;
+    for y in 0..BACKDROP {
+        let w = axis[y];
+        let row_dst = &mut slice[y * BACKDROP..(y + 1) * BACKDROP];
+        for (x, pixel) in row_dst.iter_mut().enumerate() {
+            let r = w[0] * horiz[0][x][0]
+                + w[1] * horiz[1][x][0]
+                + w[2] * horiz[2][x][0]
+                + w[3] * horiz[3][x][0];
+            let g = w[0] * horiz[0][x][1]
+                + w[1] * horiz[1][x][1]
+                + w[2] * horiz[2][x][1]
+                + w[3] * horiz[3][x][1];
+            let b = w[0] * horiz[0][x][2]
+                + w[1] * horiz[1][x][2]
+                + w[2] * horiz[2][x][2]
+                + w[3] * horiz[3][x][2];
+            *pixel = Rgba8Pixel::new(byte(r), byte(g), byte(b), 255);
         }
-        let [r, g, b] = mixed;
-        let byte = |c: f32| (c * 255.0).round() as u8;
-        *pixel = Rgba8Pixel::new(byte(r), byte(g), byte(b), 255);
     }
     pixels
 }
 
 /// Shrinks and blurs header artwork while small so the GPU stretch smooths it out.
 fn blurred(source: Source<'_>) -> Pixels {
-    let small = resize_to_fill(source, BLURRED.0, BLURRED.1).blur(BLUR_SIGMA);
-    to_pixels(small)
+    let mut raw = resize_to_fill_rgb(source, BLURRED.0, BLURRED.1).into_raw();
+    box_blur_rgb(&mut raw, BLURRED.0 as usize, BLURRED.1 as usize, BLUR_RADII);
+    rgb_slice_to_pixels(&raw, BLURRED.0, BLURRED.1)
 }
 
 /// Square 64×64 frosted artwork and its mean WCAG luminance for adaptive scrims.
@@ -381,19 +818,32 @@ fn rgba_view(pixels: &Pixels) -> Option<RgbaView<'_>> {
 }
 
 fn frost(source: Source<'_>) -> (Pixels, f32) {
-    let small = resize_to_fill(source, FROST, FROST).blur(FROST_SIGMA);
-    let (w, h) = (small.width(), small.height());
-    let mut pixels = Pixels::new(w, h);
+    let mut raw = resize_to_fill_rgb(source, FROST, FROST).into_raw();
+    box_blur_rgb(&mut raw, FROST as usize, FROST as usize, FROST_RADII);
+    let mut pixels = Pixels::new(FROST, FROST);
     let mut sum = [0.0f32; 3];
-    // Lift saturation a touch since blurring washes neighbouring colours out.
-    for (dst, (_, _, pixel)) in pixels.make_mut_slice().iter_mut().zip(small.pixels()) {
-        let [r, g, b, _] = pixel.0;
-        let (h, s, l) = rgb_to_hsl(
-            f32::from(r) / 255.0,
-            f32::from(g) / 255.0,
-            f32::from(b) / 255.0,
-        );
-        let (r, g, b) = hsl_to_rgb(h, (s * FROST_SATURATION).min(1.0), l);
+    let (chunks, _) = raw.as_chunks::<3>();
+    // Lift saturation a touch since blurring washes neighbouring colours out,
+    // scaling chroma directly around lightness `l` (exact with HSL, hue-free).
+    for (dst, &[rb, gb, bb]) in pixels.make_mut_slice().iter_mut().zip(chunks) {
+        let r = f32::from(rb) / 255.0;
+        let g = f32::from(gb) / 255.0;
+        let b = f32::from(bb) / 255.0;
+        let max = r.max(g).max(b);
+        let min = r.min(g).min(b);
+        let d = max - min;
+        let (r, g, b) = if d < 1e-6 {
+            (r, g, b)
+        } else {
+            let l = f32::midpoint(max, min);
+            let c_max = 1.0 - (2.0 * l - 1.0).abs();
+            let k = FROST_SATURATION.min(c_max / d);
+            (
+                (l + (r - l) * k).clamp(0.0, 1.0),
+                (l + (g - l) * k).clamp(0.0, 1.0),
+                (l + (b - l) * k).clamp(0.0, 1.0),
+            )
+        };
         sum[0] += r;
         sum[1] += g;
         sum[2] += b;
@@ -405,12 +855,14 @@ fn frost(source: Source<'_>) -> (Pixels, f32) {
     (pixels, lum)
 }
 
-/// A wide strip, about a page header's shape.
-const BLURRED: (u32, u32) = (192, 64);
-/// About 40 logical pixels across a page.
-const BLUR_SIGMA: f32 = 6.0;
+/// A half-res wide strip, about a page header's shape; GPU bilinear stretches it smoothly.
+const BLURRED: (u32, u32) = (96, 32);
+/// σ≈2.94 at 96×32: σ 6 at 192×64 (~40 logical px across a page) less what the coarser
+/// resample and stretch already add.
+const BLUR_RADII: [usize; 3] = [3, 3, 1];
 const FROST: u32 = 64;
-const FROST_SIGMA: f32 = 3.2;
+/// 3-pass box blur radii approximating σ≈3.2 at 64×64.
+const FROST_RADII: [usize; 3] = [3, 3, 2];
 const FROST_SATURATION: f32 = 1.15;
 
 /// The least saturation `accent_of` gives, which greyish artwork gets.
@@ -448,10 +900,14 @@ pub fn readable(colour: Color, light: bool) -> Color {
     // Luminance rises with lightness, so halve the range towards the target.
     let (h, s, _) = rgb_to_hsl(r, g, b);
     let (mut low, mut high) = (0.0f32, 1.0f32);
-    for _ in 0..20 {
+    for _ in 0..10 {
         let mid = f32::midpoint(low, high);
         let (r, g, b) = hsl_to_rgb(h, s, mid);
-        if luminance(r, g, b) < target {
+        let l = luminance(r, g, b);
+        if (l - target).abs() < 0.002 {
+            return from_hsl(h, s, mid);
+        }
+        if l < target {
             low = mid;
         } else {
             high = mid;
@@ -460,16 +916,35 @@ pub fn readable(colour: Color, light: bool) -> Color {
     from_hsl(h, s, f32::midpoint(low, high))
 }
 
-/// WCAG's relative luminance.
+fn srgb_lut() -> &'static [f32; 256] {
+    static SRGB_LUT: OnceLock<[f32; 256]> = OnceLock::new();
+    SRGB_LUT.get_or_init(|| {
+        std::array::from_fn(|i| {
+            let c = i as f32 / 255.0;
+            if c <= 0.04045 {
+                c / 12.92
+            } else {
+                ((c + 0.055) / 1.055).powf(2.4)
+            }
+        })
+    })
+}
+
+#[inline]
+fn srgb_to_linear(c: f32) -> f32 {
+    let lut = srgb_lut();
+    let scaled = c.clamp(0.0, 1.0) * 255.0;
+    let idx = scaled as usize;
+    if idx >= 255 {
+        return lut[255];
+    }
+    let frac = scaled - idx as f32;
+    lut[idx] + (lut[idx + 1] - lut[idx]) * frac
+}
+
+/// WCAG's relative luminance, evaluated via the 256-entry sRGB->linear LUT.
 fn luminance(r: f32, g: f32, b: f32) -> f32 {
-    let linear = |c: f32| {
-        if c <= 0.04045 {
-            c / 12.92
-        } else {
-            ((c + 0.055) / 1.055).powf(2.4)
-        }
-    };
-    0.2126 * linear(r) + 0.7152 * linear(g) + 0.0722 * linear(b)
+    0.2126 * srgb_to_linear(r) + 0.7152 * srgb_to_linear(g) + 0.0722 * srgb_to_linear(b)
 }
 
 fn channels(colour: Color) -> (f32, f32, f32) {
@@ -622,6 +1097,28 @@ mod tests {
         ));
         let (r, g, b) = channels(accent_of(&sample(Source::Dynamic(&yellow))));
         assert!(luminance(r, g, b) <= 0.18, "white text still reads on it");
+    }
+
+    #[test]
+    fn samples_the_same_grid_at_any_size() {
+        // Noise, where picking a few pixels per cell would land on different ones at each size.
+        let small = image::RgbImage::from_fn(48, 32, |x, y| {
+            let n = (x * 7_919 + y * 104_729).wrapping_mul(2_654_435_761);
+            image::Rgb([n as u8, (n >> 8) as u8, (n >> 16) as u8])
+        });
+        let big = image::RgbaImage::from_fn(96, 64, |x, y| {
+            let [r, g, b] = small.get_pixel(x / 2, y / 2).0;
+            image::Rgba([r, g, b, 255])
+        });
+        let view = RgbaView::from_raw(96, 64, big.as_raw()).unwrap();
+        let at_big = sample(Source::Rgba(&view));
+        let at_small = sample(Source::Dynamic(&image::DynamicImage::ImageRgb8(small)));
+        for (a, b) in at_small.iter().zip(&at_big) {
+            assert!(
+                a.iter().zip(b).all(|(&a, &b)| a.abs_diff(b) <= 1),
+                "{a:?} vs {b:?}"
+            );
+        }
     }
 
     #[test]

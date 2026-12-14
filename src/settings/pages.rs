@@ -10,21 +10,26 @@ use std::{
         LazyLock, Mutex, PoisonError,
         atomic::{AtomicU64, Ordering},
     },
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 
 use serde::{Deserialize, Serialize};
 use sha1::{Digest, Sha1};
 
-use super::{data_dir, partial, prune, read_json, touch, write_atomic};
+use super::{data_dir, files::prune_total, partial, read_json_within, touch, write_atomic};
 use crate::api::{Header, Page, Route, Section, Track};
 
 /// Past this, those opened longest ago go: some 200 pages at their largest.
 const BUDGET: u64 = 50_000_000;
-/// Room for some 700 songs a page.
+/// Room for compressed pages up to 3,000 tracks.
 const LARGEST: usize = 256 * 1024;
-/// Well past what fits `LARGEST`, so a longer list isn't even copied.
-const MOST_SONGS: usize = 1000;
+/// Well past typical playlists while keeping gzipped copies under `LARGEST`.
+const MOST_SONGS: usize = 3000;
+/// Inflated JSON cap, several times `MOST_SONGS` tracks, so a bad file can't expand unbounded.
+const MOST_INFLATED: u64 = 8 << 20;
+/// Skip redundant mtime writes on repeated loads within an hour.
+const TOUCH_INTERVAL: Duration = Duration::from_secs(60 * 60);
+const UNKNOWN_BYTES: u64 = u64::MAX;
 
 #[derive(Serialize, Deserialize)]
 struct Kept {
@@ -280,6 +285,8 @@ struct Order {
 }
 
 static NEXT: AtomicU64 = AtomicU64::new(0);
+/// Approximate on-disk bytes of `pages/*.json`; avoids directory scans on every save.
+static PAGES_BYTES: AtomicU64 = AtomicU64::new(UNKNOWN_BYTES);
 // Maps page filename to (latest ticket, in-flight count) so finished entries prune cleanly.
 static ASKED: LazyLock<Mutex<HashMap<String, (u64, u32)>>> = LazyLock::new(Default::default);
 /// Held through each save, so they reach the disk one at a time. Taken
@@ -408,6 +415,27 @@ pub fn sweep_pages() {
     sweep_in(&pages_dir());
 }
 
+fn adjust_pages_bytes(add: u64, sub: u64) -> u64 {
+    let mut current = PAGES_BYTES.load(Ordering::Relaxed);
+    loop {
+        if current == UNKNOWN_BYTES {
+            return UNKNOWN_BYTES;
+        }
+        let next = current.saturating_sub(sub).saturating_add(add);
+        match PAGES_BYTES.compare_exchange_weak(current, next, Ordering::Relaxed, Ordering::Relaxed)
+        {
+            Ok(_) => return next,
+            Err(actual) => current = actual,
+        }
+    }
+}
+
+fn encode_kept(page: Page, opts: &SaveOpts<'_>) -> Option<Vec<u8>> {
+    let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    serde_json::to_writer(&mut enc, &Kept::from_page(page, opts)).ok()?;
+    enc.finish().ok()
+}
+
 fn load_in(
     dir: &Path,
     route: &Route,
@@ -425,9 +453,19 @@ fn load_in(
         return None;
     }
     let path = dir.join(name);
-    let kept: Kept = read_json(&path)?;
+    let kept: Kept = read_json_within(&path, MOST_INFLATED)?;
     // mtime tracks LRU eviction only; freshness uses the stored `fetched_at`.
-    touch(&path);
+    let stale_mtime = fs::metadata(&path)
+        .and_then(|m| m.modified())
+        .ok()
+        .is_none_or(|m| {
+            SystemTime::now()
+                .duration_since(m)
+                .is_ok_and(|age| age >= TOUCH_INTERVAL)
+        });
+    if stale_mtime {
+        touch(&path);
+    }
     let same_locale =
         kept.language.as_deref() == Some(language) && kept.region.as_deref() == region;
     let fetched_at = kept.fetched_at.filter(|_| same_locale);
@@ -445,9 +483,9 @@ fn save_in(dir: &Path, route: &Route, page: Option<Page>, ticket: u64, opts: Sav
     let Some(name) = file_name(route) else {
         return;
     };
-    let json = page
-        .and_then(|page| serde_json::to_vec(&Kept::from_page(page, &opts)).ok())
-        .filter(|json| json.len() <= LARGEST);
+    let bytes = page
+        .and_then(|page| encode_kept(page, &opts))
+        .filter(|bytes| bytes.len() <= LARGEST);
     let mut order = lock(&ORDER);
     if ticket <= order.dropped {
         return;
@@ -485,21 +523,37 @@ fn save_in(dir: &Path, route: &Route, page: Option<Page>, ticket: u64, opts: Sav
     }
     let path = dir.join(&name);
     order.done.insert(name.clone(), ticket);
-    let Some(json) = json else {
-        let _ = fs::remove_file(&path);
+    let old_len = fs::metadata(&path).ok().map(|m| m.len());
+    let Some(bytes) = bytes else {
+        if fs::remove_file(&path).is_ok()
+            && let Some(removed) = old_len
+        {
+            adjust_pages_bytes(0, removed);
+        }
         finish(&mut order);
         return;
     };
     // Always rewritten, even unchanged, as the new `fetched_at` keeps it fresh.
-    let added = !path.exists();
-    if let Err(e) = fs::create_dir_all(dir).and_then(|()| write_atomic(&path, &json)) {
+    let mut should_prune = false;
+    if let Err(e) = fs::create_dir_all(dir).and_then(|()| write_atomic(&path, &bytes)) {
         log::warn!("could not save a page: {e}");
         // An older copy would show what the user since changed.
-        let _ = fs::remove_file(&path);
-    } else if added {
-        prune(dir, BUDGET, None, |p| fs::remove_file(p).is_ok(), is_page);
+        if fs::remove_file(&path).is_ok()
+            && let Some(removed) = old_len
+        {
+            adjust_pages_bytes(0, removed);
+        }
+    } else {
+        let total = adjust_pages_bytes(bytes.len() as u64, old_len.unwrap_or(0));
+        should_prune = (old_len.is_none() && total == UNKNOWN_BYTES)
+            || (total != UNKNOWN_BYTES && total > BUDGET);
     }
     finish(&mut order);
+    drop(order);
+    if should_prune {
+        let remaining = prune_total(dir, BUDGET, None, |p| fs::remove_file(p).is_ok(), is_page);
+        PAGES_BYTES.store(remaining, Ordering::Relaxed);
+    }
 }
 
 /// Deleted off the UI thread, renamed aside first, else marked stale so
@@ -513,8 +567,11 @@ fn remove_in(dir: &Path) {
     asked.clear();
     asked.shrink_to_fit();
     drop(asked);
+    // Unknown while a folder left in place still holds pages; the next prune recounts.
+    PAGES_BYTES.store(UNKNOWN_BYTES, Ordering::Relaxed);
     let old = partial(dir, "old");
     if fs::rename(dir, &old).is_ok() {
+        PAGES_BYTES.store(0, Ordering::Relaxed);
         // Any stale pages went with it.
         let _ = fs::remove_file(stale_mark(dir));
         std::thread::spawn(move || fs::remove_dir_all(old));
@@ -542,15 +599,29 @@ fn remove_stale(dir: &Path) {
 fn sweep_in(dir: &Path) {
     if stale_mark(dir).exists() {
         remove_stale(dir);
+        PAGES_BYTES.store(0, Ordering::Relaxed);
     }
-    if let Ok(entries) = fs::read_dir(dir) {
-        // Under the lock, so no save's own temporary file goes.
-        let _order = lock(&ORDER);
-        for path in entries.filter_map(|e| Some(e.ok()?.path())) {
-            if path.extension().is_some_and(|x| x == "tmp") {
-                let _ = fs::remove_file(path);
+    match fs::read_dir(dir) {
+        Ok(entries) => {
+            // Under the lock, so no save's own temporary file goes.
+            let _order = lock(&ORDER);
+            let mut total = 0u64;
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.extension().is_some_and(|x| x == "tmp") {
+                    let _ = fs::remove_file(path);
+                } else if is_page(&path)
+                    && let Ok(meta) = entry.metadata()
+                {
+                    total = total.saturating_add(meta.len());
+                }
             }
+            PAGES_BYTES.store(total, Ordering::Relaxed);
         }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            PAGES_BYTES.store(0, Ordering::Relaxed);
+        }
+        Err(_) => {}
     }
     // Folders `remove_in` renamed, should the app have closed before they went.
     let (Some(parent), Some(name)) = (dir.parent(), dir.file_name()) else {
@@ -568,8 +639,7 @@ fn sweep_in(dir: &Path) {
 
 #[cfg(test)]
 mod tests {
-    use std::time::SystemTime;
-
+    use super::super::prune;
     use super::*;
     use crate::api::QueueMode;
 
@@ -674,6 +744,12 @@ mod tests {
         save(&dir, &mine, partial);
         assert_eq!(title(&dir, &mine), None, "a partial copy removes it");
         save(&dir, &mine, page("Long", 2000));
+        assert_eq!(
+            title(&dir, &mine).as_deref(),
+            Some("Long"),
+            "2000-track playlist compresses cleanly within LARGEST"
+        );
+        save(&dir, &mine, page("TooLong", MOST_SONGS + 1));
         assert_eq!(title(&dir, &mine), None, "too long to keep");
 
         let ticket = page_ticket(&mine);

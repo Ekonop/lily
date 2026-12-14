@@ -6,10 +6,11 @@ use std::{
     collections::HashMap,
     fmt, io,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Mutex, PoisonError},
     time::{Duration, SystemTime},
 };
 
+use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -128,11 +129,58 @@ fn audio_path(id: &str, mime: &str) -> PathBuf {
     audio_path_in(&dir(), id, mime)
 }
 
-/// Whether `id`'s audio is downloaded, in either format. Blocking.
+/// Large-thumb URL -> saved `.jpg` path so sibling tracks reuse album art via hard link.
+static SAVED_COVERS: Mutex<Option<HashMap<String, PathBuf>>> = Mutex::new(None);
+
+fn saved_cover_for(base: &Path, url: &str) -> Option<PathBuf> {
+    SAVED_COVERS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .as_ref()?
+        .get(url)
+        .filter(|p| p.parent() == Some(base))
+        .cloned()
+}
+
+fn remember_saved_cover(url: String, path: PathBuf) {
+    let mut guard = SAVED_COVERS.lock().unwrap_or_else(PoisonError::into_inner);
+    guard.get_or_insert_with(HashMap::new).insert(url, path);
+}
+
+fn forget_saved_cover(url: &str, path: &Path) {
+    if let Some(map) = SAVED_COVERS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .as_mut()
+        && map.get(url).is_some_and(|p| p == path)
+    {
+        map.remove(url);
+    }
+}
+
+fn sync_saved_covers(songs: &HashMap<String, Saved>) {
+    let mut map = HashMap::new();
+    for saved in songs.values() {
+        if saved.cover
+            && let Some(url) = saved.track.large_thumb()
+        {
+            map.insert(url, cover_path(&saved.track.id));
+        }
+    }
+    *SAVED_COVERS.lock().unwrap_or_else(PoisonError::into_inner) = Some(map);
+}
+
+/// Whether `id`'s audio is downloaded, in either format. Blocking, and asked of the
+/// disk, as only a played song's cache write asks and a file may go in Explorer.
 pub fn holds(id: &str) -> bool {
-    ["audio/webm", "audio/mp4"]
-        .into_iter()
-        .any(|mime| audio_path(id, mime).exists())
+    holds_in(&dir(), id)
+}
+
+fn holds_in(base: &Path, id: &str) -> bool {
+    crate::api::is_video_id(id)
+        && ["audio/webm", "audio/mp4"]
+            .into_iter()
+            .any(|mime| audio_path_in(base, id, mime).is_file())
 }
 
 fn cover_path_in(base: &Path, id: &str) -> PathBuf {
@@ -205,8 +253,11 @@ impl Saved {
         }
         let saving = |e: std::io::Error| format!("couldn't save it: {e}");
         std::fs::create_dir_all(base).map_err(saving)?;
+        let cover_url = track.large_thumb();
         // Fetch cover before moving audio so a mid-fetch exit leaves the cache intact.
-        let cover = track.large_thumb().and_then(|url| fetch_cover(&url));
+        let cover = cover_url
+            .as_deref()
+            .and_then(|url| prepare_cover_in(base, &track.id, url));
         let audio = audio_path_in(base, &track.id, &stream.mime);
         // Same volume as the cache, so a rename; on failure the caller downloads it afresh.
         std::fs::rename(&src_path, &audio).map_err(|e| {
@@ -215,7 +266,7 @@ impl Saved {
         })?;
         // Saved downloads derive their local path from `audio_path` on load.
         stream.file = None;
-        let cover = save_cover_in(base, &track.id, cover);
+        let cover = commit_cover_in(base, &track.id, cover_url.as_deref(), cover);
         Ok(Self {
             track,
             stream,
@@ -241,8 +292,11 @@ impl Saved {
         }
         let base = dir();
         std::fs::create_dir_all(&base).map_err(io_download_error)?;
+        let cover_url = track.large_thumb();
         // First, so the audio lands just before the index can hold it.
-        let cover = track.large_thumb().and_then(|url| fetch_cover(&url));
+        let cover = cover_url
+            .as_deref()
+            .and_then(|url| prepare_cover_in(&base, &track.id, url));
         if cancel.is_cancelled() {
             return Err(DownloadError::Cancelled);
         }
@@ -271,7 +325,7 @@ impl Saved {
             }
         }
         // Without its cover it still plays, with the cover online.
-        let cover = save_cover_in(&base, &track.id, cover);
+        let cover = commit_cover_in(&base, &track.id, cover_url.as_deref(), cover);
         // Not on disk twice.
         cache.remove(&track.id);
         Ok(Self {
@@ -400,15 +454,83 @@ fn set_aside_indexes(index: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
-fn save_cover_in(base: &Path, id: &str, bytes: Option<impl AsRef<[u8]>>) -> bool {
-    bytes.is_some_and(|cover| {
-        settings::write_atomic(&cover_path_in(base, id), cover.as_ref())
-            .map_err(|e| log::warn!("could not save a cover: {e}"))
-            .is_ok()
-    })
+enum PreparedCover {
+    HardLink(PathBuf),
+    Bytes(Bytes),
 }
 
-fn fetch_cover(url: &str) -> Option<impl AsRef<[u8]> + use<>> {
+fn prepare_cover_in(base: &Path, id: &str, url: &str) -> Option<PreparedCover> {
+    if !crate::http::allowed(url) {
+        return None;
+    }
+    let dest = cover_path_in(base, id);
+    if let Some(existing) = saved_cover_for(base, url) {
+        if existing == dest || existing.is_file() {
+            return Some(PreparedCover::HardLink(existing));
+        }
+        forget_saved_cover(url, &existing);
+    }
+    if let Some(bytes) = crate::images::read_cached(url)
+        && !bytes.is_empty()
+    {
+        return Some(PreparedCover::Bytes(Bytes::from(bytes)));
+    }
+    fetch_cover(url).map(PreparedCover::Bytes)
+}
+
+fn hard_link_over(existing: &Path, dest: &Path) -> bool {
+    match std::fs::hard_link(existing, dest) {
+        Ok(()) => true,
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            let tmp = settings::partial(dest, "tmp");
+            let linked =
+                std::fs::hard_link(existing, &tmp).and_then(|()| std::fs::rename(&tmp, dest));
+            if linked.is_err() {
+                let _ = std::fs::remove_file(&tmp);
+            }
+            linked.is_ok()
+        }
+        Err(_) => false,
+    }
+}
+
+fn write_cover_bytes(dest: &Path, bytes: &[u8]) -> bool {
+    settings::write_atomic(dest, bytes)
+        .map_err(|e| log::warn!("could not save a cover: {e}"))
+        .is_ok()
+}
+
+fn commit_cover_in(
+    base: &Path,
+    id: &str,
+    url: Option<&str>,
+    prepared: Option<PreparedCover>,
+) -> bool {
+    let dest = cover_path_in(base, id);
+    let saved = match prepared {
+        Some(PreparedCover::HardLink(existing)) => {
+            (existing == dest && dest.is_file())
+                || hard_link_over(&existing, &dest)
+                || url
+                    .and_then(|u| {
+                        forget_saved_cover(u, &existing);
+                        crate::images::read_cached(u)
+                            .filter(|b| !b.is_empty())
+                            .map(Bytes::from)
+                            .or_else(|| fetch_cover(u))
+                    })
+                    .is_some_and(|bytes| write_cover_bytes(&dest, &bytes))
+        }
+        Some(PreparedCover::Bytes(bytes)) => write_cover_bytes(&dest, &bytes),
+        None => false,
+    };
+    if saved && let Some(url) = url {
+        remember_saved_cover(url.to_owned(), dest);
+    }
+    saved
+}
+
+fn fetch_cover(url: &str) -> Option<Bytes> {
     if !crate::http::allowed(url) {
         return None;
     }
@@ -442,10 +564,21 @@ pub fn held() -> bool {
     KEEP_INDEX.is_held()
 }
 
+/// Writes `index_bytes` over the index unless a held one is still there. Blocking, so
+/// any thread; callers order saves through their ticket.
+pub fn save_index(bytes: &[u8]) -> bool {
+    let path = index_path();
+    KEEP_INDEX.allows::<Downloads>(&path, INDEX_MAX, "the downloads index")
+        && settings::write_atomic(&path, bytes)
+            .map_err(|e| log::warn!("could not save the downloads: {e}"))
+            .is_ok()
+}
+
 impl Downloads {
     pub fn load() -> Self {
         let downloads = Self::load_from(&index_path(), &KEEP_INDEX);
         downloads.show_covers();
+        sync_saved_covers(&downloads.songs);
         downloads
     }
 
@@ -511,6 +644,13 @@ impl Downloads {
             },
         );
         taken.songs.values().for_each(|s| s.show_cover(false));
+        if let Some(covers) = SAVED_COVERS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_mut()
+        {
+            covers.clear();
+        }
         taken
     }
 
@@ -518,13 +658,26 @@ impl Downloads {
     pub fn restore(&mut self, taken: Self) {
         *self = taken;
         self.show_covers();
+        // Only once `load` has filled the map, as `saved_cover_for` reads none before.
+        let loaded = SAVED_COVERS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_some();
+        if loaded {
+            sync_saved_covers(&self.songs);
+        }
     }
 
-    /// On the UI thread, as it changes only as a song finishes or is removed. Whether it saved.
+    /// Blocking, for an exit or Remove all. Whether it saved.
     pub fn save(&self) -> bool {
-        let path = index_path();
-        KEEP_INDEX.allows::<Self>(&path, INDEX_MAX, "the downloads index")
-            && settings::save_json(&path, self, "the downloads")
+        self.index_bytes().is_some_and(|bytes| save_index(&bytes))
+    }
+
+    /// The index as `save_index` takes it; cheap enough for the UI thread.
+    pub fn index_bytes(&self) -> Option<Vec<u8>> {
+        serde_json::to_vec(self)
+            .map_err(|e| log::warn!("could not serialise the downloads: {e}"))
+            .ok()
     }
 
     pub fn contains(&self, id: &str) -> bool {
@@ -560,6 +713,11 @@ impl Downloads {
 
     pub fn insert(&mut self, saved: Saved) {
         saved.show_cover(true);
+        if saved.cover
+            && let Some(url) = saved.track.large_thumb()
+        {
+            remember_saved_cover(url, cover_path(&saved.track.id));
+        }
         self.songs.insert(saved.track.id.clone(), saved);
     }
 
@@ -579,6 +737,11 @@ impl Downloads {
     pub fn take(&mut self, id: &str) -> Option<Saved> {
         let saved = self.songs.remove(id)?;
         saved.show_cover(false);
+        if saved.cover
+            && let Some(url) = saved.track.large_thumb()
+        {
+            forget_saved_cover(&url, &cover_path(id));
+        }
         Some(saved)
     }
 
@@ -635,6 +798,11 @@ mod tests {
         let dest = downloads_dir.join("dQw4w9WgXcQ.webm");
         assert_eq!(std::fs::read(&dest).unwrap(), b"opus-audio-bytes");
         assert!(saved.stream.file.is_none());
+        // Held only while its file is there, so one deleted in Explorer caches again.
+        assert!(holds_in(&downloads_dir, "dQw4w9WgXcQ"));
+        std::fs::remove_file(&dest).unwrap();
+        assert!(!holds_in(&downloads_dir, "dQw4w9WgXcQ"));
+        assert!(!holds_in(&root, "../evil"));
 
         // Missing source returns Err cleanly before creating the downloads folder.
         let untouched = root.join("missing-dest");

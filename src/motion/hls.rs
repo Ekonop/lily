@@ -50,8 +50,15 @@ impl Variant<'_> {
         )
     }
 
-    fn fallback_order(&self) -> (u32, bool, bool, bool) {
-        (self.bandwidth, self.has_audio, self.is_hdr, self.high_fps())
+    /// Within the size cap first, so the fallback never picks a clip too heavy to decode.
+    fn fallback_order(&self) -> (bool, bool, bool, u32, bool) {
+        (
+            self.long_edge() > MAX_EDGE,
+            self.is_hdr,
+            self.has_audio,
+            self.bandwidth,
+            self.high_fps(),
+        )
     }
 }
 
@@ -362,6 +369,33 @@ https://mvod.itunes.apple.com/a/avc_1080_sdr.m3u8
                 "https://mvod.itunes.apple.com/itunes-assets/HLSMusic112/v4/14/avc_1078x1438.m3u8"
             ),
             "relative URIs resolve"
+        );
+        // Above the bitrate cap, SDR always beats lower-bitrate HDR PQ, and video-only beats audio.
+        let hdr_vs_sdr = "#EXTM3U\n\
+            #EXT-X-STREAM-INF:AVERAGE-BANDWIDTH=1500000,BANDWIDTH=1800000,VIDEO-RANGE=PQ,CODECS=\"avc1.64001f\",RESOLUTION=720x720\n\
+            hdr_small.m3u8\n\
+            #EXT-X-STREAM-INF:AVERAGE-BANDWIDTH=1700000,BANDWIDTH=2000000,VIDEO-RANGE=SDR,CODECS=\"avc1.64001f,mp4a.40.2\",RESOLUTION=720x720\n\
+            sdr_audio.m3u8\n\
+            #EXT-X-STREAM-INF:AVERAGE-BANDWIDTH=2400000,BANDWIDTH=2800000,VIDEO-RANGE=SDR,CODECS=\"avc1.64001f\",RESOLUTION=720x720\n\
+            sdr_video_only.m3u8\n";
+        assert_eq!(
+            chosen(hdr_vs_sdr).as_deref(),
+            Some(
+                "https://mvod.itunes.apple.com/itunes-assets/HLSMusic112/v4/14/sdr_video_only.m3u8"
+            ),
+            "SDR video-only beats lower-bitrate HDR PQ and audio-muxed fallback streams"
+        );
+        let sized = "#EXTM3U\n\
+            #EXT-X-STREAM-INF:AVERAGE-BANDWIDTH=1300000,BANDWIDTH=1500000,VIDEO-RANGE=PQ,CODECS=\"avc1.64001f\",RESOLUTION=720x720\n\
+            hdr_small.m3u8\n\
+            #EXT-X-STREAM-INF:AVERAGE-BANDWIDTH=1500000,BANDWIDTH=1700000,VIDEO-RANGE=SDR,CODECS=\"avc1.640033\",RESOLUTION=2048x2732\n\
+            sdr_huge.m3u8\n\
+            #EXT-X-STREAM-INF:AVERAGE-BANDWIDTH=2000000,BANDWIDTH=2400000,VIDEO-RANGE=SDR,CODECS=\"avc1.64001f\",RESOLUTION=720x720\n\
+            sdr_small.m3u8\n";
+        assert_eq!(
+            chosen(sized).as_deref(),
+            Some("https://mvod.itunes.apple.com/itunes-assets/HLSMusic112/v4/14/sdr_small.m3u8"),
+            "within the size cap beats a lower-bitrate huge SDR stream and an HDR one"
         );
         assert_eq!(chosen("#EXTM3U\n"), None);
     }

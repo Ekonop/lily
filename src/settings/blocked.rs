@@ -3,7 +3,6 @@
 
 use std::{
     collections::{HashSet, VecDeque},
-    hash::{DefaultHasher, Hasher},
     sync::Arc,
 };
 
@@ -53,10 +52,17 @@ struct AiHold {
     tagged: HashSet<String>,
 }
 
-/// Artists named on a list, by `name_key` alone, sorted: about half a
-/// `HashSet`'s memory. Two names sharing a 64-bit hash is a risk accepted.
+#[derive(Debug, PartialEq)]
+struct ListedInner {
+    keys: Box<[u64]>,
+    /// Prefix offsets by top byte `(key >> 56) as usize`, narrowing binary search to ~N/256 keys.
+    buckets: [u32; 257],
+}
+
+/// Artists named on a list, by `name_key` alone, sorted with a 256-bucket prefix index.
+/// Two names sharing a 64-bit hash is a risk accepted.
 #[derive(Debug, Clone, PartialEq)]
-pub struct Listed(Arc<[u64]>);
+pub struct Listed(Arc<ListedInner>);
 
 // Collects hashed artist names straight into a sorted `Listed` without staging strings.
 #[derive(Default)]
@@ -70,7 +76,17 @@ impl ListedBuilder {
     pub fn finish(mut self) -> Listed {
         self.0.sort_unstable();
         self.0.dedup();
-        Listed(self.0.into())
+        let mut buckets = [0u32; 257];
+        for &key in &self.0 {
+            buckets[(key >> 56) as usize + 1] += 1;
+        }
+        for i in 1..257 {
+            buckets[i] += buckets[i - 1];
+        }
+        Listed(Arc::new(ListedInner {
+            keys: self.0.into_boxed_slice(),
+            buckets,
+        }))
     }
 }
 
@@ -89,12 +105,19 @@ impl Listed {
         ListedBuilder::default()
     }
 
+    pub fn builder_with_capacity(cap: usize) -> ListedBuilder {
+        ListedBuilder(Vec::with_capacity(cap))
+    }
+
     pub fn len(&self) -> usize {
-        self.0.len()
+        self.0.keys.len()
     }
 
     fn has(&self, key: u64) -> bool {
-        self.0.binary_search(&key).is_ok()
+        let b = (key >> 56) as usize;
+        let start = self.0.buckets[b] as usize;
+        let end = self.0.buckets[b + 1] as usize;
+        self.0.keys[start..end].binary_search(&key).is_ok()
     }
 }
 
@@ -102,11 +125,36 @@ fn folded(name: &str) -> impl Iterator<Item = char> + '_ {
     name.chars().flat_map(char::to_lowercase)
 }
 
-/// Hashed as it folds to lower case, so checking a name allocates nothing.
+/// Fast non-cryptographic 64-bit hash (FNV-1a + splitmix64 finalizer), folding case without allocating.
 fn name_key(name: &str) -> u64 {
-    let mut hasher = DefaultHasher::new();
-    folded(name).for_each(|c| hasher.write_u32(c.into()));
-    hasher.finish()
+    const OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+    const PRIME: u64 = 0x0000_0100_0000_01b3;
+
+    let mut h = OFFSET_BASIS;
+    if name.is_ascii() {
+        for b in name.bytes() {
+            h ^= u64::from(b.to_ascii_lowercase());
+            h = h.wrapping_mul(PRIME);
+        }
+    } else {
+        for c in folded(name) {
+            let v = u32::from(c);
+            if v < 0x80 {
+                h ^= u64::from(v);
+                h = h.wrapping_mul(PRIME);
+            } else {
+                for b in v.to_le_bytes() {
+                    h ^= u64::from(b);
+                    h = h.wrapping_mul(PRIME);
+                }
+            }
+        }
+    }
+    h ^= h >> 30;
+    h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    h ^= h >> 27;
+    h = h.wrapping_mul(0x94d0_49bb_1331_11eb);
+    h ^ (h >> 31)
 }
 
 impl FromIterator<ArtistRef> for Blocked {
@@ -185,19 +233,31 @@ impl Blocked {
     /// Block AI music is off. Never one blocked by hand, as sparing can't unblock.
     pub fn ai_artist<'a>(&self, track: &'a Track) -> Option<(&'a ArtistRef, bool)> {
         let hold = self.ai.as_deref()?;
-        let open = || track.artists.iter().filter(|a| !self.matches(a));
         let list = hold.listed.as_ref();
-        let listed = |a: &ArtistRef| list.is_some_and(|l| l.has(name_key(&a.name)));
-        let spared = |a: &&ArtistRef| hold.spared.matches(a);
-        if let Some(held) = open().find(|a| listed(a) && !spared(a)) {
-            return Some((held, false));
+        let mut first_spared: Option<&'a ArtistRef> = None;
+        let mut first_open: Option<&'a ArtistRef> = None;
+        for a in &track.artists {
+            if self.matches_id(a) {
+                continue;
+            }
+            let key = name_key(&a.name);
+            if self.matches_name(a, key) {
+                continue;
+            }
+            first_open.get_or_insert(a);
+            if hold.spared.matches_keyed(a, key) {
+                first_spared.get_or_insert(a);
+            } else if list.is_some_and(|l| l.has(key)) {
+                return Some((a, false));
+            }
         }
         // Any spared artist is offered back, as their songs' labels are never asked about.
-        let tagged = || open().next().filter(|_| hold.tagged.contains(&track.id));
-        open()
-            .find(spared)
-            .map(|a| (a, true))
-            .or_else(|| tagged().map(|a| (a, false)))
+        if let Some(spared) = first_spared {
+            return Some((spared, true));
+        }
+        first_open
+            .filter(|_| hold.tagged.contains(&track.id))
+            .map(|a| (a, false))
     }
 
     fn blocks_none(&self) -> bool {
@@ -231,17 +291,25 @@ impl Blocked {
             return false;
         }
         let hold = self.ai.as_deref();
-        let spared = |a: &ArtistRef, key| hold.is_some_and(|h| h.spared.matches_keyed(a, key));
+        let tagged = hold.is_some_and(|h| h.tagged.contains(&track.id));
         let listed = hold.and_then(|h| h.listed.as_ref());
-        hold.is_some_and(|h| {
-            h.tagged.contains(&track.id)
-                && !track.artists.iter().any(|a| spared(a, name_key(&a.name)))
-        }) || track.artists.iter().any(|a| {
-            self.matches_id(a) || {
-                let key = name_key(&a.name);
-                self.matches_name(a, key) || (listed.is_some_and(|l| l.has(key)) && !spared(a, key))
+        let spared_set = hold.map(|h| &h.spared).filter(|s| !s.artists.is_empty());
+        let mut any_spared = false;
+        for a in &track.artists {
+            if self.matches_id(a) {
+                return true;
             }
-        })
+            let key = name_key(&a.name);
+            if self.matches_name(a, key) {
+                return true;
+            }
+            if spared_set.is_some_and(|s| s.matches_keyed(a, key)) {
+                any_spared = true;
+            } else if listed.is_some_and(|l| l.has(key)) {
+                return true;
+            }
+        }
+        tagged && !any_spared
     }
 
     /// Blocks `artist`, or unblocks it, returning whether it is now blocked.
@@ -440,11 +508,24 @@ impl From<&Card> for HiddenCard {
 /// Most cards kept hidden; the oldest are shown again past it.
 const HIDDEN_LIMIT: usize = 500;
 
+const fn kind_index(kind: CardKind) -> usize {
+    match kind {
+        CardKind::Album => 0,
+        CardKind::Playlist => 1,
+        CardKind::Artist => 2,
+        CardKind::Genre => 3,
+        CardKind::Song => 4,
+        CardKind::Podcast => 5,
+    }
+}
+
 /// Cards hidden from Listen again, oldest first, keyed by kind and ID.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct HiddenListenAgain {
     cards: VecDeque<HiddenCard>,
     keys: HashSet<(&'static str, String)>,
+    /// Per-kind index for zero-allocation `contains` and `restore`.
+    by_kind: [HashSet<String>; 6],
 }
 
 impl Serialize for HiddenListenAgain {
@@ -474,17 +555,19 @@ impl HiddenListenAgain {
     }
 
     pub fn contains(&self, kind: CardKind, id: &str) -> bool {
-        self.keys.contains(&(kind.as_str(), id.to_owned()))
+        self.by_kind[kind_index(kind)].contains(id)
     }
 
     fn push_unique(&mut self, card: HiddenCard) -> bool {
-        if card.id.is_empty() || !self.keys.insert((card.kind.as_str(), card.id.clone())) {
+        if card.id.is_empty() || !self.by_kind[kind_index(card.kind)].insert(card.id.clone()) {
             return false;
         }
+        self.keys.insert((card.kind.as_str(), card.id.clone()));
         self.cards.push_back(card);
         if self.cards.len() > HIDDEN_LIMIT
             && let Some(old) = self.cards.pop_front()
         {
+            self.by_kind[kind_index(old.kind)].remove(&old.id);
             self.keys.remove(&(old.kind.as_str(), old.id));
         }
         true
@@ -497,9 +580,10 @@ impl HiddenListenAgain {
     }
 
     pub fn restore(&mut self, kind: CardKind, id: &str) -> bool {
-        if !self.keys.remove(&(kind.as_str(), id.to_owned())) {
+        if !self.by_kind[kind_index(kind)].remove(id) {
             return false;
         }
+        self.keys.remove(&(kind.as_str(), id.to_owned()));
         self.cards.retain(|c| !(c.kind == kind && c.id == id));
         true
     }
@@ -508,6 +592,7 @@ impl HiddenListenAgain {
         let Some(removed) = self.cards.remove(index) else {
             return false;
         };
+        self.by_kind[kind_index(removed.kind)].remove(&removed.id);
         self.keys.remove(&(removed.kind.as_str(), removed.id));
         true
     }
