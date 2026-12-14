@@ -21,8 +21,8 @@ pub const SITE_URL: &str = "https://sponsor.ajay.app";
 pub const PREFIX_LEN: usize = 5;
 /// Streamed entries stay fresh for a week; downloaded ones never expire.
 pub const FRESH_FOR_SECS: u64 = 7 * 24 * 60 * 60;
-/// Non-downloaded videos kept in the disk cache.
-pub const CACHE_LIMIT: usize = 500;
+/// Non-downloaded videos kept in the gzipped disk cache.
+pub const CACHE_LIMIT: usize = 1_000;
 /// A marked video may have been trimmed slightly since the segment was added.
 pub const LENGTH_SLACK_SECS: f64 = 2.0;
 /// Only skip a segment right near its start, never when seeking mid-segment.
@@ -811,7 +811,7 @@ mod tests {
             "new category asks again"
         );
 
-        // Single eviction past 500 spares downloaded entries and drops the oldest spare.
+        // Single eviction past CACHE_LIMIT spares downloaded entries and drops the oldest spare.
         let mut cap = SegmentMemory::default();
         cap.keep("dl".into(), entry(1), |id| id == "dl");
         for i in 0..=CACHE_LIMIT {

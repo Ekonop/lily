@@ -34,6 +34,8 @@ const HOST: &str = "raw.githubusercontent.com";
 const RESULTS: &str = "/jaakkopasanen/AutoEq/master/results/";
 /// AutoEq adds models rarely.
 const FRESH_FOR: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+/// A model's measured curve scarcely changes, so its correction keeps longer than the list.
+const GAINS_FRESH_FOR: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 /// About eight times the list today.
 const LIST_LIMIT: usize = 4 << 20;
 /// A correction is under 500 bytes.
@@ -202,9 +204,9 @@ struct GainsState {
 #[derive(Serialize, Deserialize)]
 struct StoredGains(String, Gains, #[serde(default)] u64);
 
-/// Refetched as often as AutoEq's list; a time ahead of the clock says nothing, so is stale.
+/// Measured curves rarely change; a time ahead of the clock says nothing, so is stale.
 fn gains_fresh(fetched: u64, now: u64) -> bool {
-    (fetched..fetched.saturating_add(FRESH_FOR.as_secs())).contains(&now)
+    (fetched..fetched.saturating_add(GAINS_FRESH_FOR.as_secs())).contains(&now)
 }
 
 fn gains_cache_path() -> PathBuf {
@@ -423,7 +425,8 @@ fn apply_list_reply(path: &Path, reply: ConditionalReply) -> Result<Option<Strin
 /// coalesced across concurrent requests for the same model.
 pub async fn gains(model: &Model) -> Result<Gains, String> {
     let target = url(&fixed_band_path(model)).ok_or("AutoEq's address was refused")?;
-    gains_with(&GAINS_STATE, model.path.clone(), || {
+    let metered = crate::platform::network::metered();
+    gains_with(&GAINS_STATE, model.path.clone(), metered, || {
         let target = target.clone();
         async move {
             let text = github_file(target, PROFILE_LIMIT).await?;
@@ -436,7 +439,12 @@ pub async fn gains(model: &Model) -> Result<Gains, String> {
     .await
 }
 
-async fn gains_with<F, Fut>(state: &Mutex<GainsState>, key: String, mut fetch: F) -> GainsResult
+async fn gains_with<F, Fut>(
+    state: &Mutex<GainsState>,
+    key: String,
+    metered: bool,
+    mut fetch: F,
+) -> GainsResult
 where
     F: FnMut() -> Fut,
     Fut: Future<Output = GainsResult>,
@@ -468,7 +476,7 @@ where
             let mut guard = state.lock().unwrap_or_else(PoisonError::into_inner);
             let cached = guard.cache.get(&key).copied();
             if let Some((gains, at)) = cached
-                && gains_fresh(at, now_secs())
+                && (gains_fresh(at, now_secs()) || metered)
             {
                 return Ok(gains);
             }
@@ -818,7 +826,7 @@ Filter 10: ON PK Fc 16000 Hz Gain -3.6 dB Q 1.41
         let st1 = Arc::clone(&started);
         let r1 = Arc::clone(&release);
         let t1 = tokio::spawn(async move {
-            gains_with(&s1, "m0".into(), || {
+            gains_with(&s1, "m0".into(), false, || {
                 let c = Arc::clone(&c1);
                 let st = Arc::clone(&st1);
                 let r = Arc::clone(&r1);
@@ -836,7 +844,7 @@ Filter 10: ON PK Fc 16000 Hz Gain -3.6 dB Q 1.41
         let s2 = Arc::clone(&state);
         let c2 = Arc::clone(&calls);
         let t2 = tokio::spawn(async move {
-            gains_with(&s2, "m0".into(), || {
+            gains_with(&s2, "m0".into(), false, || {
                 let c = Arc::clone(&c2);
                 async move {
                     c.fetch_add(1, Ordering::SeqCst);
@@ -857,7 +865,7 @@ Filter 10: ON PK Fc 16000 Hz Gain -3.6 dB Q 1.41
         );
 
         // Cache hit costs zero fetches.
-        let hit = gains_with(&state, "m0".into(), || {
+        let hit = gains_with(&state, "m0".into(), false, || {
             let c = Arc::clone(&calls);
             async move {
                 c.fetch_add(1, Ordering::SeqCst);
@@ -872,25 +880,28 @@ Filter 10: ON PK Fc 16000 Hz Gain -3.6 dB Q 1.41
         for i in 1..GAINS_DISK_CAP {
             let g = [i as f32; 10];
             assert_eq!(
-                gains_with(&state, format!("m{i}"), || async move { Ok(g) }).await,
+                gains_with(&state, format!("m{i}"), false, || async move { Ok(g) }).await,
                 Ok(g)
             );
         }
-        let _ = gains_with(&state, "m0".into(), || async { Err("should hit".into()) }).await;
+        let _ = gains_with(&state, "m0".into(), false, || async {
+            Err("should hit".into())
+        })
+        .await;
         let next = format!("m{GAINS_DISK_CAP}");
         assert_eq!(
-            gains_with(&state, next, || async { Ok([64.0; 10]) }).await,
+            gains_with(&state, next, false, || async { Ok([64.0; 10]) }).await,
             Ok([64.0; 10])
         );
         // m0 stayed hot; m1 was the oldest and got evicted.
         assert_eq!(
-            gains_with(&state, "m0".into(), || async {
+            gains_with(&state, "m0".into(), false, || async {
                 Err("should stay cached".into())
             })
             .await,
             Ok(g0)
         );
-        let refetched = gains_with(&state, "m1".into(), || {
+        let refetched = gains_with(&state, "m1".into(), false, || {
             let c = Arc::clone(&calls);
             async move {
                 c.fetch_add(1, Ordering::SeqCst);
@@ -903,12 +914,14 @@ Filter 10: ON PK Fc 16000 Hz Gain -3.6 dB Q 1.41
 
         // Errors are never cached.
         assert!(
-            gains_with(&state, "fail".into(), || async { Err("boom".into()) })
-                .await
-                .is_err()
+            gains_with(&state, "fail".into(), false, || async {
+                Err("boom".into())
+            })
+            .await
+            .is_err()
         );
         assert_eq!(
-            gains_with(&state, "fail".into(), || async { Ok([3.0; 10]) }).await,
+            gains_with(&state, "fail".into(), false, || async { Ok([3.0; 10]) }).await,
             Ok([3.0; 10])
         );
     }
@@ -916,8 +929,8 @@ Filter 10: ON PK Fc 16000 Hz Gain -3.6 dB Q 1.41
     #[tokio::test]
     async fn a_stale_correction_is_refetched_yet_serves_when_that_fails() {
         let now = now_secs();
-        let week = FRESH_FOR.as_secs();
-        assert!(gains_fresh(now - week + 1, now) && !gains_fresh(now - week, now));
+        let ttl = GAINS_FRESH_FOR.as_secs();
+        assert!(gains_fresh(now - ttl + 1, now) && !gains_fresh(now - ttl, now));
         assert!(!gains_fresh(0, now), "saved before fetch times");
         assert!(!gains_fresh(now + 60, now), "ahead of the clock");
 
@@ -931,20 +944,28 @@ Filter 10: ON PK Fc 16000 Hz Gain -3.6 dB Q 1.41
             let mut guard = state.lock().unwrap();
             guard.cache.set("fresh".into(), ([1.0; 10], now));
             guard.cache.set("old".into(), ([2.0; 10], 0));
-            guard.cache.set("stale".into(), ([3.0; 10], now - week));
+            guard.cache.set("stale".into(), ([3.0; 10], now - ttl));
         }
         let offline = || async { Err("offline".to_owned()) };
         let newer = || async { Ok([9.0; 10]) };
         assert_eq!(
-            gains_with(&state, "fresh".into(), newer).await,
+            gains_with(&state, "fresh".into(), false, newer).await,
             Ok([1.0; 10])
         );
+        // A metered connection serves a stale correction rather than refetching.
         assert_eq!(
-            gains_with(&state, "old".into(), offline).await,
+            gains_with(&state, "stale".into(), true, || async {
+                panic!("metered stale correction must not refetch")
+            })
+            .await,
+            Ok([3.0; 10])
+        );
+        assert_eq!(
+            gains_with(&state, "old".into(), false, offline).await,
             Ok([2.0; 10])
         );
         assert_eq!(
-            gains_with(&state, "stale".into(), newer).await,
+            gains_with(&state, "stale".into(), false, newer).await,
             Ok([9.0; 10])
         );
         let refetched = state.lock().unwrap().cache.peek("stale").copied();

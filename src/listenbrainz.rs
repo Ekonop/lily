@@ -1,13 +1,29 @@
 //! Submitting listens to ListenBrainz, with the user token from the
 //! user's ListenBrainz settings.
 
+use std::sync::OnceLock;
+
 use reqwest::{RequestBuilder, header};
 use serde::{Deserialize, Serialize};
 
-use crate::scrobbling::{Error, Play, Session, USER_AGENT, failed};
+use crate::scrobbling::{Error, Play, Session, failed};
 
+const API_HOSTS: &[&str] = &["api.listenbrainz.org"];
 const SUBMIT_URL: &str = "https://api.listenbrainz.org/1/submit-listens";
 const VALIDATE_URL: &str = "https://api.listenbrainz.org/1/validate-token";
+
+/// Dedicated client kept to ListenBrainz's host so redirects and pool state stay separate from YouTube's.
+fn client() -> &'static reqwest::Client {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    CLIENT.get_or_init(|| {
+        crate::http::site_client(
+            crate::scrobbling::USER_AGENT,
+            crate::scrobbling::TIMEOUT,
+            crate::scrobbling::TIMEOUT,
+            API_HOSTS,
+        )
+    })
+}
 
 #[derive(Serialize)]
 struct Submission<'a> {
@@ -77,7 +93,6 @@ async fn call(request: RequestBuilder, token: &str) -> Result<String, Error> {
     authorisation.set_sensitive(true);
     let response = request
         .header(header::AUTHORIZATION, authorisation)
-        .header(header::USER_AGENT, USER_AGENT)
         .timeout(crate::scrobbling::TIMEOUT)
         .send()
         .await
@@ -110,7 +125,7 @@ async fn send(
         payload,
     })
     .map_err(failed)?;
-    let request = crate::http::client()
+    let request = client()
         .post(SUBMIT_URL)
         .header(header::CONTENT_TYPE, "application/json")
         .body(body);
@@ -133,7 +148,7 @@ pub async fn validate(token: String) -> Result<Session, Error> {
     {
         return Err(Error::SignedOut);
     }
-    let request = crate::http::client().get(VALIDATE_URL);
+    let request = client().get(VALIDATE_URL);
     let reply: Reply = serde_json::from_str(&call(request, &token).await?).map_err(failed)?;
     if !reply.valid || reply.user_name.is_empty() {
         return Err(Error::SignedOut);

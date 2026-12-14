@@ -2,7 +2,7 @@
 
 use std::{collections::HashSet, rc::Rc, time::Duration};
 
-use slint::{Color, ComponentHandle, ModelRc, VecModel};
+use slint::{Color, ComponentHandle, ModelRc, Timer, VecModel};
 
 use super::super::{App, State, TICK};
 use crate::{
@@ -15,6 +15,8 @@ use crate::{
 
 /// Debounce before persisting `segments.json` to disk.
 const SAVE_AFTER: Duration = Duration::from_secs(10);
+/// Coalesces rapid SponsorBlock category toggles into one fetch.
+const TOGGLE_DEBOUNCE: Duration = Duration::from_millis(500);
 
 /// Tolerance when matching segment start timestamps against `passed`.
 const START_EPSILON: f64 = 0.05;
@@ -45,6 +47,8 @@ pub(in crate::app) struct SponsorState {
     passed: Vec<f64>,
     /// Video IDs with an in-flight SponsorBlock fetch.
     asking: HashSet<String>,
+    /// Coalesces settings toggles so enabling several categories fetches one bucket.
+    toggle_timer: Timer,
     /// Set whenever `State.segments` has entries not yet written to disk.
     pub(in crate::app) dirty: bool,
 }
@@ -341,13 +345,18 @@ impl App {
             self.segments_timer.stop();
             self.sponsor_timer.stop();
             let mut state = self.state.borrow_mut();
+            state.sponsor.toggle_timer.stop();
             state.segments = SegmentMemory::default();
             state.sponsor.dirty = false;
             state.sponsor.reset(None);
         }
         self.refresh_sponsor_bands();
         if on {
-            self.load_sponsorblock();
+            self.after(
+                &self.state.borrow().sponsor.toggle_timer,
+                TOGGLE_DEBOUNCE,
+                |app| app.load_sponsorblock(),
+            );
         }
     }
 
