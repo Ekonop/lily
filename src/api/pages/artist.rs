@@ -53,9 +53,10 @@ fn merged_releases(discography: Vec<Release>, shown: Vec<Release>) -> Vec<Releas
     merged
 }
 
-/// The page's songs alone, without the discography.
+/// The page's songs alone, without the discography or non-song shelves.
 pub(super) async fn top_songs(q: &Query, id: &str) -> Result<Vec<Track>> {
-    Ok(fetch(q, id).await?.songs)
+    let mask = masks::artist_top_songs(q.is_signed_in());
+    Ok(fetch_with_mask(q, id, mask).await?.songs)
 }
 
 /// The albums and singles the page shows, in one request: no discography,
@@ -76,17 +77,21 @@ pub(super) async fn releases(
 
 /// Asked again by the artist's own ID should `id` be an alias (a secondary channel).
 async fn fetch(q: &Query, id: &str) -> Result<Artist> {
+    fetch_with_mask(q, id, masks::artist(q.is_signed_in())).await
+}
+
+async fn fetch_with_mask(q: &Query, id: &str, mask: &'static str) -> Result<Artist> {
     let q = q.pinned();
     let lang = q.hl();
-    let answer = ask(&q, id).await?;
+    let answer = ask(&q, id, mask).await?;
     Ok(match answer.own_id().filter(|own| own != id) {
-        Some(own) => ask(&q, &own).await?.artist(own, &lang),
+        Some(own) => ask(&q, &own, mask).await?.artist(own, &lang),
         None => answer.artist(id.to_owned(), &lang),
     })
 }
 
-async fn ask(q: &Query, id: &str) -> Result<ArtistAnswer> {
-    let q = q.clone().field_mask(masks::artist(q.is_signed_in()));
+async fn ask(q: &Query, id: &str, mask: &'static str) -> Result<ArtistAnswer> {
+    let q = q.clone().field_mask(mask);
     read(&q.browse(id, None).await.map_err(err)?)
 }
 
@@ -140,7 +145,7 @@ async fn discography(q: &Query, id: &str) -> Result<Vec<Release>> {
 fn add_releases(releases: &mut Vec<Release>, grid: &List, artist: &str, language: &str) {
     let tiles = grid
         .items()
-        .filter_map(|item| tile_card(item.music_two_row_item_renderer?, language));
+        .filter_map(|item| tile_card(*item.music_two_row_item_renderer?, language));
     let albums = tiles.filter(|(card, _)| card.kind == CardKind::Album);
     // A tile without a label is a single.
     releases.extend(
@@ -174,7 +179,7 @@ impl Artist {
             && let Some(tile) = (item.music_two_row_item_renderer)
                 .take_if(|t| t.navigation_endpoint.watch_endpoint.is_none())
         {
-            return self.add_tile(tile, shelf_type, &by.name, language);
+            return self.add_tile(*tile, shelf_type, &by.name, language);
         }
         // Episodes aren't top songs.
         self.songs.extend(
@@ -350,7 +355,7 @@ impl ArtistAnswer {
                 let all = shelf
                     .bottom_endpoint
                     .browse_endpoint
-                    .as_ref()
+                    .as_deref()
                     .and_then(Browse::card);
                 artist.header.shuffle_playlist =
                     all.and_then(|(kind, id)| (kind == CardKind::Playlist).then_some(id));

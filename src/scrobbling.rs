@@ -205,7 +205,18 @@ impl Pending {
     /// Drops `sent`, taken or refused: the front, less any the limit dropped
     /// meanwhile.
     pub fn sent(&mut self, sent: &[Play]) {
-        let n = self.plays.iter().take_while(|p| sent.contains(p)).count();
+        let Some(first) = self.plays.front() else {
+            return;
+        };
+        let Some(offset) = sent.iter().position(|p| p == first) else {
+            return;
+        };
+        let n = self
+            .plays
+            .iter()
+            .zip(&sent[offset..])
+            .take_while(|(a, b)| a == b)
+            .count();
         if n == 0 {
             return;
         }

@@ -13,6 +13,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use bytes::Bytes;
 use reqwest::header::{CONTENT_ENCODING, CONTENT_TYPE, COOKIE, HeaderMap, SET_COOKIE, USER_AGENT};
 use serde_json::{Value, json};
 
@@ -808,9 +809,10 @@ impl Query {
         mut body: Value,
     ) -> Result<String, Error> {
         // Signed-in calls already carry cookies, so don't stall on a serial visitor fetch.
+        let mut current_login = if self.signed_in { self.login() } else { None };
         let (visitor, visitor_gen) = if self.needs_visitor && !self.signed_in {
             (Some(self.tube.visitor(false).await?), None)
-        } else if self.login().is_none_or(|(_, stored)| stored) {
+        } else if current_login.as_ref().is_none_or(|(_, stored)| *stored) {
             let (id, generation) = self.tube.cached_visitor();
             (id, Some(generation))
         } else {
@@ -821,11 +823,21 @@ impl Query {
         let mut built: Option<EncodedBody> = None;
         let mut attempt = 0;
         loop {
+            let active = match current_login.take() {
+                Some(login) => Some(login),
+                None if self.signed_in && attempt > 0 => self.login(),
+                None => None,
+            };
             // A pinned login no longer stored leaves the current account's watch alone.
-            let watched = self.watches_session && self.login().is_some_and(|(_, stored)| stored);
+            let watched =
+                self.watches_session && active.as_ref().is_some_and(|(_, stored)| *stored);
             let paused = watched && self.tube.wait_for_turn().await;
-            // Signed each attempt, as the hash carries the time; the body follows its channel.
-            let login = self.login().map(|(login, _)| login);
+            // Re-read after a refusal pause so renewed cookies or channel changes take effect.
+            let login = if paused {
+                self.login().map(|(login, _)| login)
+            } else {
+                active.map(|(login, _)| login)
+            };
             let page = effective_page(endpoint, login.as_deref());
             if built
                 .as_ref()
@@ -845,7 +857,7 @@ impl Query {
                     client,
                     endpoint,
                     visitor.as_deref(),
-                    &encoded.payload,
+                    encoded.payload.clone(),
                     encoded.gzipped,
                     login.as_deref(),
                 )
@@ -886,7 +898,7 @@ impl Query {
         client: Client,
         endpoint: &str,
         visitor: Option<&str>,
-        body: &[u8],
+        body: Bytes,
         gzipped: bool,
         login: Option<&Login>,
     ) -> Result<String, Error> {
@@ -894,7 +906,7 @@ impl Query {
             .header("X-Origin", client.origin)
             .header("X-YouTube-Client-Name", client.id)
             .header("X-YouTube-Client-Version", client.version())
-            .body(body.to_vec());
+            .body(body);
         if gzipped {
             request = request.header(CONTENT_ENCODING, "gzip");
         }
@@ -926,7 +938,7 @@ impl Query {
 
 struct EncodedBody {
     page: Option<String>,
-    payload: Vec<u8>,
+    payload: Bytes,
     gzipped: bool,
 }
 
@@ -947,11 +959,11 @@ fn build_request_body(body: &mut Value, client_ctx: &Value, endpoint: &str, logi
     body["context"] = context;
 }
 
-fn encode_payload(body: &Value) -> (Vec<u8>, bool) {
+fn encode_payload(body: &Value) -> (Bytes, bool) {
     let raw = body.to_string();
     match crate::http::gzip_body(raw.as_bytes()) {
-        Some(gz) => (gz, true),
-        None => (raw.into_bytes(), false),
+        Some(gz) => (Bytes::from(gz), true),
+        None => (Bytes::from(raw.into_bytes()), false),
     }
 }
 

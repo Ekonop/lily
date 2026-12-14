@@ -37,7 +37,18 @@ pub fn parts(runs: &[Run]) -> impl DoubleEndedIterator<Item = &[Run]> {
 }
 
 pub fn text(runs: &[Run]) -> String {
-    runs.iter().map(|r| r.text.as_str()).collect()
+    match runs {
+        [] => String::new(),
+        [only] => only.text.clone(),
+        runs => {
+            let cap = runs.iter().map(|r| r.text.len()).sum();
+            let mut out = String::with_capacity(cap);
+            for run in runs {
+                out.push_str(&run.text);
+            }
+            out
+        }
+    }
 }
 
 fn lone(part: &[Run]) -> Option<&str> {
@@ -144,7 +155,11 @@ pub fn episode_in<'a>(
             (Vec::new(), None, &parts[..])
         }
     };
-    let linked = |r: &Run| r.navigation_endpoint.browse_endpoint.is_some();
+    let linked = |r: &Run| {
+        r.navigation_endpoint
+            .as_deref()
+            .is_some_and(|n| n.browse_endpoint.is_some())
+    };
     let dated = |p: &&&[Run]| !p.iter().any(linked);
     let raw_dates: Vec<String> = rest.iter().filter(dated).map(|p| text(p)).collect();
     let now = OffsetDateTime::now_utc();
@@ -308,27 +323,32 @@ impl Runs {
 #[serde(default, rename_all = "camelCase")]
 pub struct Run {
     pub text: String,
-    pub navigation_endpoint: Navigation,
+    pub navigation_endpoint: Option<Box<Navigation>>,
 }
 
 impl Run {
     pub fn browse_id(&self) -> Option<&str> {
         self.navigation_endpoint
+            .as_deref()?
             .browse_endpoint
-            .as_ref()
+            .as_deref()
             .map(|b| b.browse_id.as_str())
     }
 
     /// The show it links, by its playlist ID.
     pub fn show(&self) -> Option<&str> {
-        self.navigation_endpoint.browse_endpoint.as_ref()?.show()
+        self.navigation_endpoint
+            .as_deref()?
+            .browse_endpoint
+            .as_deref()?
+            .show()
     }
 
     /// Links an artist's or channel's page, as "YouTube Charts" links `FEmusic_charts`.
     pub fn is_artist(&self) -> bool {
         self.navigation_endpoint
-            .browse_endpoint
-            .as_ref()
+            .as_deref()
+            .and_then(|n| n.browse_endpoint.as_deref())
             .is_some_and(|b| {
                 matches!(b.page_type(), "MUSIC_PAGE_TYPE_ARTIST" | CHANNEL)
                     || b.browse_id.starts_with("UC")
@@ -342,9 +362,9 @@ const CHANNEL: &str = "MUSIC_PAGE_TYPE_USER_CHANNEL";
 #[derive(Deserialize, Default)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Navigation {
-    pub watch_endpoint: Option<Watch>,
-    pub watch_playlist_endpoint: Option<Watch>,
-    pub browse_endpoint: Option<Browse>,
+    pub watch_endpoint: Option<Box<Watch>>,
+    pub watch_playlist_endpoint: Option<Box<Watch>>,
+    pub browse_endpoint: Option<Box<Browse>>,
 }
 
 #[derive(Deserialize, Default)]
@@ -546,7 +566,7 @@ impl TwoRow {
     }
 
     pub fn track_in(&self, language: &str) -> Option<Track> {
-        let watch = (self.navigation_endpoint.watch_endpoint.as_ref())
+        let watch = (self.navigation_endpoint.watch_endpoint.as_deref())
             .filter(|w| !w.video_id.is_empty())?;
         let mut track = Track {
             id: watch.video_id.clone(),
@@ -605,7 +625,7 @@ pub struct ListItem {
     pub menu: LikeMenu,
 }
 
-/// A song's menu, read only for its like button.
+/// A song's menu, read for its like button and history removal action.
 #[derive(Deserialize, Default)]
 #[serde(default, rename_all = "camelCase")]
 pub struct LikeMenu {
@@ -616,6 +636,7 @@ pub struct LikeMenu {
 #[serde(default, rename_all = "camelCase")]
 struct LikeMenuRenderer {
     top_level_buttons: Vec<LikeButton>,
+    items: Vec<MenuAction>,
 }
 
 #[derive(Deserialize, Default)]
@@ -630,11 +651,51 @@ struct LikeStatus {
     like_status: String,
 }
 
+#[derive(Deserialize, Default)]
+#[serde(default, rename_all = "camelCase")]
+struct MenuAction {
+    menu_service_item_renderer: Option<Box<ServiceMenuItem>>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default, rename_all = "camelCase")]
+struct ServiceMenuItem {
+    icon: BadgeIcon,
+    service_endpoint: FeedbackServiceEndpoint,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default, rename_all = "camelCase")]
+struct FeedbackServiceEndpoint {
+    feedback_endpoint: FeedbackEndpoint,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default, rename_all = "camelCase")]
+struct FeedbackEndpoint {
+    feedback_token: String,
+}
+
 impl LikeMenu {
     pub fn rating(&self) -> Rating {
         let buttons = &self.menu_renderer.top_level_buttons;
         (buttons.iter().find_map(|b| b.like_button_renderer.as_ref()))
             .map_or(Rating::None, |b| Rating::from_status(&b.like_status))
+    }
+
+    /// The row's Remove from history feedback token, if present.
+    pub fn history_removal_token(&self) -> Option<&str> {
+        let token = self
+            .menu_renderer
+            .items
+            .iter()
+            .filter_map(|item| item.menu_service_item_renderer.as_deref())
+            .find(|item| item.icon.icon_type == "REMOVE_FROM_HISTORY")?
+            .service_endpoint
+            .feedback_endpoint
+            .feedback_token
+            .as_str();
+        (!token.is_empty()).then_some(token)
     }
 }
 
@@ -650,10 +711,14 @@ impl ListItem {
         play.music_play_button_renderer
             .play_navigation_endpoint
             .watch_endpoint
-            .as_ref()
+            .as_deref()
             .or_else(|| {
                 let title = self.column(0)?.runs.first()?;
-                title.navigation_endpoint.watch_endpoint.as_ref()
+                title
+                    .navigation_endpoint
+                    .as_deref()?
+                    .watch_endpoint
+                    .as_deref()
             })
     }
 
@@ -706,7 +771,11 @@ impl ListItem {
                 .and_then(Runs::duration)
                 .or_else(|| subtitle?.duration()),
             thumb: self.thumbnail.pick(ROW_THUMB),
-            track_nr: self.index.text().trim().parse().ok(),
+            track_nr: self
+                .index
+                .runs
+                .first()
+                .and_then(|r| r.text.trim().parse().ok()),
             video: watch.is_some_and(Watch::is_video),
             upload: watch.is_some_and(Watch::is_upload),
             explicit: is_explicit(&self.badges),
@@ -742,7 +811,7 @@ pub fn browse_card_in(
     thumb: &ThumbnailRenderer,
     language: &str,
 ) -> Option<Card> {
-    let (kind, id) = open.browse_endpoint.as_ref()?.card()?;
+    let (kind, id) = open.browse_endpoint.as_deref()?.card()?;
     Some(Card {
         kind,
         id,
@@ -779,7 +848,7 @@ pub struct ProgressRenderer {
 
 impl MultiRow {
     pub fn track_in(&self, language: &str) -> Option<Track> {
-        let watch = self.on_tap.watch_endpoint.as_ref()?;
+        let watch = self.on_tap.watch_endpoint.as_deref()?;
         if watch.video_id.is_empty() {
             return None;
         }
@@ -893,9 +962,9 @@ pub struct ColumnText {
 #[derive(Deserialize, Default)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Item {
-    pub music_two_row_item_renderer: Option<TwoRow>,
-    pub music_responsive_list_item_renderer: Option<ListItem>,
-    pub music_multi_row_list_item_renderer: Option<MultiRow>,
+    pub music_two_row_item_renderer: Option<Box<TwoRow>>,
+    pub music_responsive_list_item_renderer: Option<Box<ListItem>>,
+    pub music_multi_row_list_item_renderer: Option<Box<MultiRow>>,
 }
 
 impl Item {
@@ -1048,12 +1117,12 @@ impl Sections {
 #[derive(Deserialize, Default)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Shelf {
-    pub music_playlist_shelf_renderer: Option<List>,
-    pub music_shelf_renderer: Option<List>,
-    pub music_carousel_shelf_renderer: Option<List>,
-    pub music_immersive_carousel_shelf_renderer: Option<List>,
-    pub grid_renderer: Option<List>,
-    pub item_section_renderer: Option<Sections>,
+    pub music_playlist_shelf_renderer: Option<Box<List>>,
+    pub music_shelf_renderer: Option<Box<List>>,
+    pub music_carousel_shelf_renderer: Option<Box<List>>,
+    pub music_immersive_carousel_shelf_renderer: Option<Box<List>>,
+    pub grid_renderer: Option<Box<List>>,
+    pub item_section_renderer: Option<Box<Sections>>,
 }
 
 impl Shelf {
@@ -1063,6 +1132,7 @@ impl Shelf {
             .or(self.music_carousel_shelf_renderer)
             .or(self.music_immersive_carousel_shelf_renderer)
             .or(self.grid_renderer)
+            .map(|list| *list)
             .or_else(|| self.item_section_renderer?.lists().next())
     }
 }
@@ -1109,7 +1179,11 @@ impl List {
     pub fn more(&self) -> Option<&Browse> {
         let header = &self.header.music_carousel_shelf_basic_header_renderer;
         let button = &header.more_content_button.button_renderer;
-        let title = header.title.runs.first().map(|r| &r.navigation_endpoint);
+        let title = header
+            .title
+            .runs
+            .first()
+            .and_then(|r| r.navigation_endpoint.as_deref());
         [
             Some(&button.navigation_endpoint),
             title,
@@ -1117,7 +1191,7 @@ impl List {
         ]
         .into_iter()
         .flatten()
-        .find_map(|open| open.browse_endpoint.as_ref())
+        .find_map(|open| open.browse_endpoint.as_deref())
     }
 }
 

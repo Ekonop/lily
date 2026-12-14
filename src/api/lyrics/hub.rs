@@ -11,7 +11,7 @@ use std::{
 
 use base64::Engine as _;
 use serde::Deserialize;
-use serde_json::Value;
+use serde_json::value::RawValue;
 use tokio::sync::watch;
 
 use super::{Lyrics, Source, formats, sites};
@@ -103,8 +103,15 @@ pub(crate) async fn lyrics(track: &Track, ignoring: &HashSet<Source>) -> Option<
 struct Event<'a> {
     #[serde(borrow)]
     provider: Cow<'a, str>,
-    #[serde(default)]
-    results: Value,
+    #[serde(borrow, default)]
+    results: Option<&'a RawValue>,
+}
+
+#[derive(Default, Deserialize)]
+struct EventResults {
+    lyrics: Option<String>,
+    synced: Option<String>,
+    plain: Option<String>,
 }
 
 /// Providers in the order their lyrics are preferred, Apple Music's kind first.
@@ -151,7 +158,11 @@ impl Answer {
     fn feed(&mut self, buffer: &mut Vec<u8>, chunk: &[u8]) {
         // The blank line ending an event may straddle the chunks.
         let mut scanned = buffer.len().saturating_sub(1);
-        buffer.extend(chunk.iter().filter(|&&b| b != b'\r'));
+        if !chunk.contains(&b'\r') {
+            buffer.extend_from_slice(chunk);
+        } else {
+            buffer.extend(chunk.iter().copied().filter(|&b| b != b'\r'));
+        }
         let mut start = 0;
         while let Some(at) = buffer[scanned..].windows(2).position(|w| w == b"\n\n") {
             let end = scanned + at;
@@ -183,25 +194,36 @@ impl Answer {
         if self.ignored[slot] {
             return;
         }
-        let results = &event.results;
-        let text = |key| results.get(key).and_then(Value::as_str);
+        // Read apart, so an odd `results` is heard with no lyrics; none clears the slot.
+        let results: EventResults = (event.results)
+            .and_then(|raw| serde_json::from_str(raw.get()).ok())
+            .unwrap_or_default();
         self.slots[slot] = match PROVIDERS[slot].0 {
-            "golyrics" => text("lyrics")
-                .and_then(|t| formats::ttml(&unwrapped(t, "ttml"), Source::BetterLyrics.label())),
-            "spicy" => text("lyrics").and_then(|t| formats::ttml(t, Source::SpicyLyrics.label())),
-            "binimum" => text("lyrics").and_then(|t| formats::ttml(t, sites::LRC_RED)),
+            "golyrics" => results
+                .lyrics
+                .as_deref()
+                .and_then(|t| formats::ttml(&unwrap_ttml(t), Source::BetterLyrics.label())),
+            "spicy" => results
+                .lyrics
+                .as_deref()
+                .and_then(|t| formats::ttml(t, Source::SpicyLyrics.label())),
+            "binimum" => results
+                .lyrics
+                .as_deref()
+                .and_then(|t| formats::ttml(t, sites::LRC_RED)),
             // QRC, bare or in QQ Music's XML.
-            "qq" => text("lyrics").and_then(|t| {
-                let t = unwrapped(t, "lyrics");
+            "qq" => results.lyrics.as_deref().and_then(|t| {
+                let t = unwrap_lyrics(t);
                 formats::qrc(
                     &formats::qrc_content(&t).map_or(t, Cow::Owned),
                     Source::QqMusic.label(),
                 )
             }),
-            "kugou" => {
-                text("lyrics").and_then(|t| formats::lrc(&unwrapped(t, "lyrics"), sites::KUGOU))
-            }
-            _ => sites::lrclib_lyrics(text("synced"), text("plain")),
+            "kugou" => results
+                .lyrics
+                .as_deref()
+                .and_then(|t| formats::lrc(&unwrap_lyrics(t), sites::KUGOU)),
+            _ => sites::lrclib_lyrics(results.synced.as_deref(), results.plain.as_deref()),
         };
     }
 
@@ -234,11 +256,32 @@ impl Answer {
     }
 }
 
-/// Some sites' lyrics come as JSON holding them under `key`.
-fn unwrapped<'a>(text: &'a str, key: &str) -> Cow<'a, str> {
+#[derive(Deserialize)]
+struct TtmlEnvelope {
+    ttml: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct LyricsEnvelope {
+    lyrics: Option<String>,
+}
+
+/// Some sites' lyrics come as JSON holding them under `ttml`.
+fn unwrap_ttml(text: &str) -> Cow<'_, str> {
     if text.starts_with('{')
-        && let Ok(Value::Object(mut json)) = serde_json::from_str(text)
-        && let Some(Value::String(inner)) = json.remove(key)
+        && let Ok(TtmlEnvelope { ttml: Some(inner) }) = serde_json::from_str(text)
+    {
+        return Cow::Owned(inner);
+    }
+    Cow::Borrowed(text)
+}
+
+/// Some sites' lyrics come as JSON holding them under `lyrics`.
+fn unwrap_lyrics(text: &str) -> Cow<'_, str> {
+    if text.starts_with('{')
+        && let Ok(LyricsEnvelope {
+            lyrics: Some(inner),
+        }) = serde_json::from_str(text)
     {
         return Cow::Owned(inner);
     }
@@ -610,8 +653,12 @@ pub async fn verify(token: String) -> Option<bool> {
         .await
         .map_err(|e| log::debug!("lyrics hub pass: {e}"))
         .ok()?;
-    let answer: Value = serde_json::from_slice(&sites::read(response).await?).ok()?;
-    let pass = Pass::read(answer.get("jwt")?.as_str()?.to_owned())?;
+    #[derive(Deserialize)]
+    struct VerifyAnswer {
+        jwt: Option<String>,
+    }
+    let answer: VerifyAnswer = serde_json::from_slice(&sites::read(response).await?).ok()?;
+    let pass = Pass::read(answer.jwt?)?;
     if let Err(e) = crate::platform::secret::write(&pass_path(), &pass.jwt) {
         log::warn!("could not save the lyrics pass: {e}");
     }
@@ -629,6 +676,7 @@ fn refused(jwt: &str) {
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    use serde_json::Value;
     use tokio::sync::Notify;
 
     use super::*;
@@ -757,6 +805,17 @@ mod tests {
             ["Source: Spicy Lyrics", "Source: lrc.red"]
         );
         assert!(found.asked_lrc_red && !found.asked_lrclib);
+    }
+
+    #[test]
+    fn an_odd_answer_is_heard_with_none_and_null_clears_the_slot() {
+        let mut answer = Answer::default();
+        answer.read(&event("binimum", serde_json::json!({ "lyrics": 5 })));
+        assert!(answer.heard[2] && answer.slots[2].is_none());
+        answer.read(&event("spicy", serde_json::json!({ "lyrics": WORD_TIMED })));
+        assert!(answer.slots[1].is_some());
+        answer.read(&event("spicy", Value::Null));
+        assert!(answer.slots[1].is_none());
     }
 
     #[test]

@@ -3,7 +3,7 @@
 
 use std::{
     fs::File,
-    io::{BufRead, BufReader, Read},
+    io::Read,
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -97,32 +97,30 @@ fn read_kept_etag() -> Option<String> {
         .flatten()
 }
 
-// Streams the cached CSV with a hard cap so growing or oversized files are rejected.
+// Reads the cached CSV with a hard cap so growing or oversized files are rejected.
 fn parse_file(path: &Path) -> Option<Listed> {
     let file = File::open(path).ok()?;
-    if file.metadata().ok()?.len() > LIMIT as u64 {
+    let len = file.metadata().ok()?.len();
+    if len > LIMIT as u64 {
         return None;
     }
-    let mut reader = BufReader::new(file.take(LIMIT as u64 + 1));
-    let listed = parse_reader(&mut reader)?;
-    (reader.get_ref().limit() > 0).then_some(listed)
+    let mut bytes = Vec::with_capacity(len as usize);
+    file.take(LIMIT as u64 + 1).read_to_end(&mut bytes).ok()?;
+    if bytes.len() > LIMIT {
+        return None;
+    }
+    parse_reader(&bytes)
 }
 
 /// `artist,id` lines under a header, the ID Spotify's; split at the last
 /// comma, as a name may hold one. Bytes that aren't UTF-8 give None.
-fn parse_reader(mut reader: impl BufRead) -> Option<Listed> {
-    let mut line = String::new();
+fn parse_reader(bytes: &[u8]) -> Option<Listed> {
+    let text = std::str::from_utf8(bytes).ok()?;
+    let mut lines = text.lines();
     // Skip the CSV header line.
-    if reader.read_line(&mut line).ok()? == 0 {
-        return None;
-    }
-    let mut builder = Listed::builder();
-    loop {
-        line.clear();
-        if reader.read_line(&mut line).ok()? == 0 {
-            break;
-        }
-        let row = line.trim_end_matches(['\r', '\n']);
+    lines.next()?;
+    let mut builder = Listed::builder_with_capacity(bytes.len() / 32);
+    for row in lines {
         if let Some((raw_name, _)) = row.rsplit_once(',') {
             let name = raw_name.trim();
             if !name.is_empty() {

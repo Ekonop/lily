@@ -1,11 +1,15 @@
 //! YouTube's most replayed heat map: how often each stretch of a song is
 //! played again. From YouTube's website, as YouTube Music's answers have none.
 
-use serde_json::{Value, json};
+use std::borrow::Cow;
+
+use serde::Deserialize;
+use serde_json::{json, value::RawValue};
 
 use crate::api::{
     Result, err,
     innertube::{Query, WEB, masks},
+    parse::each,
     video_id,
 };
 
@@ -62,19 +66,218 @@ pub(super) async fn markers(q: &Query, id: &str, include_chapters: bool) -> Resu
     Ok(read_markers(&fetch(q, id, include_chapters).await?))
 }
 
+/// Protobuf's JSON sends 64-bit millisecond fields as strings or numbers.
+fn deserialize_millis<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<f64>, D::Error> {
+    struct MillisVisitor;
+
+    impl serde::de::Visitor<'_> for MillisVisitor {
+        type Value = Option<f64>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("milliseconds as number or string")
+        }
+
+        fn visit_f64<E>(self, v: f64) -> std::result::Result<Self::Value, E> {
+            Ok(Some(v))
+        }
+
+        fn visit_i64<E>(self, v: i64) -> std::result::Result<Self::Value, E> {
+            Ok(Some(v as f64))
+        }
+
+        fn visit_u64<E>(self, v: u64) -> std::result::Result<Self::Value, E> {
+            Ok(Some(v as f64))
+        }
+
+        fn visit_str<E>(self, v: &str) -> std::result::Result<Self::Value, E> {
+            Ok(v.parse().ok())
+        }
+
+        fn visit_none<E>(self) -> std::result::Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_unit<E>(self) -> std::result::Result<Self::Value, E> {
+            Ok(None)
+        }
+    }
+
+    deserializer.deserialize_any(MillisVisitor)
+}
+
+/// A `null` reads as absent, so one odd field doesn't fail the whole answer.
+fn or_default<'de, D, T>(deserializer: D) -> std::result::Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de> + Default,
+{
+    Ok(Option::deserialize(deserializer)?.unwrap_or_default())
+}
+
+// Lists stay raw and are read item by item, so one odd item is skipped alone.
+#[derive(Deserialize, Default)]
+#[serde(default, rename_all = "camelCase")]
+struct MarkersResponse {
+    #[serde(deserialize_with = "or_default")]
+    framework_updates: FrameworkUpdates,
+    #[serde(deserialize_with = "or_default")]
+    player_overlays: PlayerOverlays,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default, rename_all = "camelCase")]
+struct FrameworkUpdates {
+    #[serde(deserialize_with = "or_default")]
+    entity_batch_update: EntityBatchUpdate,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct EntityBatchUpdate {
+    #[serde(deserialize_with = "or_default")]
+    mutations: Vec<Box<RawValue>>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct Mutation<'a> {
+    #[serde(borrow)]
+    payload: Option<MutationPayload<'a>>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default, rename_all = "camelCase")]
+struct MutationPayload<'a> {
+    #[serde(borrow)]
+    macro_markers_list_entity: Option<MacroMarkersEntity<'a>>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default, rename_all = "camelCase")]
+struct MacroMarkersEntity<'a> {
+    #[serde(borrow)]
+    markers_list: Option<MarkersList<'a>>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default, rename_all = "camelCase")]
+struct MarkersList<'a> {
+    #[serde(borrow)]
+    marker_type: Cow<'a, str>,
+    markers: Vec<Box<RawValue>>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default, rename_all = "camelCase")]
+struct RawMarker {
+    #[serde(deserialize_with = "deserialize_millis")]
+    start_millis: Option<f64>,
+    #[serde(deserialize_with = "deserialize_millis")]
+    duration_millis: Option<f64>,
+    intensity_score_normalized: Option<f64>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default, rename_all = "camelCase")]
+struct PlayerOverlays {
+    #[serde(deserialize_with = "or_default")]
+    player_overlay_renderer: PlayerOverlayRenderer,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default, rename_all = "camelCase")]
+struct PlayerOverlayRenderer {
+    #[serde(deserialize_with = "or_default")]
+    decorated_player_bar_renderer: DecoratedPlayerBarOuter,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default, rename_all = "camelCase")]
+struct DecoratedPlayerBarOuter {
+    #[serde(deserialize_with = "or_default")]
+    decorated_player_bar_renderer: DecoratedPlayerBarInner,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default, rename_all = "camelCase")]
+struct DecoratedPlayerBarInner {
+    #[serde(deserialize_with = "or_default")]
+    player_bar: PlayerBar,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default, rename_all = "camelCase")]
+struct PlayerBar {
+    #[serde(deserialize_with = "or_default")]
+    multi_markers_player_bar_renderer: MultiMarkersPlayerBar,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default, rename_all = "camelCase")]
+struct MultiMarkersPlayerBar {
+    #[serde(deserialize_with = "or_default")]
+    markers_map: Vec<Box<RawValue>>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct MarkersMapEntry<'a> {
+    #[serde(borrow)]
+    key: Cow<'a, str>,
+    value: MarkersMapValue,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct MarkersMapValue {
+    chapters: Vec<Box<RawValue>>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default, rename_all = "camelCase")]
+struct ChapterItem<'a> {
+    #[serde(borrow)]
+    chapter_renderer: Option<RawChapter<'a>>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default, rename_all = "camelCase")]
+struct RawChapter<'a> {
+    #[serde(borrow)]
+    title: ChapterTitle<'a>,
+    #[serde(deserialize_with = "deserialize_millis")]
+    time_range_start_millis: Option<f64>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default, rename_all = "camelCase")]
+struct ChapterTitle<'a> {
+    #[serde(borrow)]
+    simple_text: Option<Cow<'a, str>>,
+    #[serde(borrow)]
+    runs: Vec<TextRun<'a>>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct TextRun<'a> {
+    #[serde(borrow)]
+    text: Cow<'a, str>,
+}
+
 /// A marker's start and end in seconds, and its intensity.
-fn marker(m: &Value) -> Option<(f64, f64, f64)> {
-    // Protobuf's JSON sends 64-bit numbers as strings.
-    let millis = |v: &Value| v.as_str().map_or_else(|| v.as_f64(), |s| s.parse().ok());
-    let start = millis(&m["startMillis"])? / 1000.0;
-    let end = start + millis(&m["durationMillis"])? / 1000.0;
-    let value = m["intensityScoreNormalized"].as_f64()?;
+fn marker(m: RawMarker) -> Option<(f64, f64, f64)> {
+    let start = m.start_millis? / 1000.0;
+    let end = start + m.duration_millis? / 1000.0;
+    let value = m.intensity_score_normalized?;
     (end > start && end.is_finite() && value.is_finite())
         .then(|| (start, end, value.clamp(0.0, 1.0)))
 }
 
 fn read_markers(json: &str) -> Markers {
-    let Ok(answer) = serde_json::from_str::<Value>(json) else {
+    let Ok(answer) = serde_json::from_str::<MarkersResponse>(json) else {
         return Markers::default();
     };
     Markers {
@@ -83,30 +286,31 @@ fn read_markers(json: &str) -> Markers {
     }
 }
 
-fn read_chapters(answer: &Value) -> Vec<Chapter> {
-    let Some(maps) = answer
-        .pointer("/playerOverlays/playerOverlayRenderer/decoratedPlayerBarRenderer/decoratedPlayerBarRenderer/playerBar/multiMarkersPlayerBarRenderer/markersMap")
-        .and_then(Value::as_array)
-    else {
-        return Vec::new();
-    };
+fn read_chapters(answer: &MarkersResponse) -> Vec<Chapter> {
+    let maps: Vec<MarkersMapEntry<'_>> = each(
+        &answer
+            .player_overlays
+            .player_overlay_renderer
+            .decorated_player_bar_renderer
+            .decorated_player_bar_renderer
+            .player_bar
+            .multi_markers_player_bar_renderer
+            .markers_map,
+    )
+    .collect();
     // Uploader chapters beat YouTube's auto-generated ones.
     let map = maps
         .iter()
-        .find(|m| m["key"] == "DESCRIPTION_CHAPTERS")
-        .or_else(|| maps.iter().find(|m| m["key"] == "AUTO_CHAPTERS"));
-    let Some(items) = map
-        .and_then(|m| m.pointer("/value/chapters"))
-        .and_then(Value::as_array)
-    else {
+        .find(|m| m.key == "DESCRIPTION_CHAPTERS")
+        .or_else(|| maps.iter().find(|m| m.key == "AUTO_CHAPTERS"));
+    let Some(map) = map else {
         return Vec::new();
     };
-    let chapters: Vec<Chapter> = items
-        .iter()
-        .filter_map(|item| {
-            let chapter = &item["chapterRenderer"];
-            let title = chapter_title(&chapter["title"])?;
-            let ms = chapter_millis(&chapter["timeRangeStartMillis"])?;
+    let chapters: Vec<Chapter> = each(&map.value.chapters)
+        .filter_map(|item: ChapterItem<'_>| {
+            let chapter = item.chapter_renderer?;
+            let title = chapter_title(&chapter.title)?;
+            let ms = chapter.time_range_start_millis?;
             if !(0.0..i64::MAX as f64).contains(&ms) {
                 return None;
             }
@@ -124,43 +328,35 @@ fn read_chapters(answer: &Value) -> Vec<Chapter> {
     }
 }
 
-fn chapter_title(value: &Value) -> Option<String> {
-    let raw = value["simpleText"]
-        .as_str()
-        .map(str::to_owned)
-        .or_else(|| {
-            value["runs"].as_array().map(|runs| {
-                runs.iter()
-                    .filter_map(|r| r["text"].as_str())
-                    .collect::<String>()
-            })
-        })?;
+fn chapter_title(title: &ChapterTitle<'_>) -> Option<String> {
+    if let Some(simple) = title.simple_text.as_deref() {
+        let trimmed = simple.trim();
+        return (!trimmed.is_empty()).then(|| trimmed.to_owned());
+    }
+    if title.runs.is_empty() {
+        return None;
+    }
+    let cap = title.runs.iter().map(|r| r.text.len()).sum();
+    let mut raw = String::with_capacity(cap);
+    for run in &title.runs {
+        raw.push_str(&run.text);
+    }
     let trimmed = raw.trim();
     (!trimmed.is_empty()).then(|| trimmed.to_owned())
 }
 
-fn chapter_millis(value: &Value) -> Option<f64> {
-    value
-        .as_str()
-        .map_or_else(|| value.as_f64(), |s| s.parse().ok())
-}
-
 #[cfg(test)]
 fn read(json: &str) -> Option<Replays> {
-    let answer = serde_json::from_str::<Value>(json).ok()?;
+    let answer = serde_json::from_str::<MarkersResponse>(json).ok()?;
     read_replays(&answer)
 }
 
-fn read_replays(answer: &Value) -> Option<Replays> {
-    let mutations = answer.pointer("/frameworkUpdates/entityBatchUpdate/mutations")?;
-    let list = (mutations.as_array()?.iter())
-        .filter_map(|m| m.pointer("/payload/macroMarkersListEntity/markersList"))
-        .find(|l| l["markerType"] == "MARKER_TYPE_HEATMAP")?;
-    let markers: Vec<_> = list["markers"]
-        .as_array()?
-        .iter()
-        .filter_map(marker)
-        .collect();
+fn read_replays(answer: &MarkersResponse) -> Option<Replays> {
+    let mutations = &answer.framework_updates.entity_batch_update.mutations;
+    let list = each(mutations)
+        .filter_map(|m: Mutation<'_>| m.payload?.macro_markers_list_entity?.markers_list)
+        .find(|l| l.marker_type == "MARKER_TYPE_HEATMAP")?;
+    let markers: Vec<_> = each(&list.markers).filter_map(marker).collect();
     let total = markers.last().map(|m| m.1).filter(|&end| end > 0.0)?;
 
     let mut at = 0;
@@ -263,6 +459,20 @@ mod tests {
         );
         assert_eq!(read(&answer(&[])), None);
         assert_eq!(read("not json"), None);
+    }
+
+    #[test]
+    fn skips_an_odd_marker_and_reads_null_as_absent() {
+        let marks = [(0, 40, 1.0), (40, 40, 0.3), (80, 40, 0.9)];
+        let odd = answer(&marks)
+            .replacen('{', r#"{"playerOverlays":null,"#, 1)
+            .replace(
+                r#""markers":["#,
+                r#""markers":[{"startMillis":"0","durationMillis":"1","intensityScoreNormalized":"high"},"#,
+            );
+        let plain = read(&answer(&marks));
+        assert!(plain.is_some());
+        assert_eq!(read_markers(&odd).replays, plain);
     }
 
     #[test]

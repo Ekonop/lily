@@ -4,7 +4,10 @@
 use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
-    sync::OnceLock,
+    sync::{
+        Mutex, OnceLock, PoisonError,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 use serde::{Deserialize, Serialize};
@@ -13,7 +16,7 @@ use sha1::{Digest, Sha1};
 use windows_sys::Win32::Globalization::{GetUserDefaultUILanguage, LCIDToLocaleName};
 
 use super::is_break;
-use crate::{http, platform::romanise, settings};
+use crate::{http, lru::LruCache, platform::romanise, settings};
 
 const UNISON: &str = "https://unison.betterlyrics.org/translate";
 const GOOGLE: &str = "https://translate.googleapis.com/translate_a/single";
@@ -25,10 +28,32 @@ const MAX_BODY: usize = 1 << 20;
 const BATCH_CHARS: usize = 4000;
 /// Past this, those read longest ago go: some thousand songs.
 const BUDGET: u64 = 5_000_000;
+const RAM_CACHE_LIMIT: usize = 16;
+const PRUNE_EVERY: u64 = 20;
+
+static WRITES: AtomicU64 = AtomicU64::new(0);
+
+fn ram_cache() -> &'static Mutex<LruCache<String, Translated>> {
+    static CACHE: OnceLock<Mutex<LruCache<String, Translated>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(LruCache::new(RAM_CACHE_LIMIT)))
+}
+
+fn ram_get(key: &str, asked: &[&str]) -> Option<Translated> {
+    let mut cache = ram_cache().lock().unwrap_or_else(PoisonError::into_inner);
+    cache.get(key).filter(|k| k.covers(asked)).cloned()
+}
+
+fn ram_put(key: String, asked: &[&str], found: &Translated) {
+    if !found.covers(asked) {
+        return;
+    }
+    let mut cache = ram_cache().lock().unwrap_or_else(PoisonError::into_inner);
+    cache.set(key, found.clone());
+}
 
 /// Each distinct sung line's translation, `""` where it needs none, and its
 /// romanisation where a service gave one.
-#[derive(Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Translated {
     pub lines: HashMap<String, String>,
@@ -52,16 +77,22 @@ impl Translated {
     }
 }
 
-/// `lines`' translations, from the disk where kept whole for `id`'s lyrics
-/// from `source`; any line no service answered is left out.
-pub async fn translate(id: &str, source: &str, lines: &[String]) -> Translated {
+/// `lines`' translations, content-addressed by language and distinct lines so
+/// switching sources or toggling uncensoring reuses cached answers; any line no
+/// service answered is left out.
+pub async fn translate(lines: &[String]) -> Translated {
     let asked = asked(lines);
     if asked.is_empty() {
         return Translated::default();
     }
     let target = target();
-    let path = kept_path(&format!("{id} {source} {target}"));
+    let key = cache_key(target, &asked);
+    if let Some(hit) = ram_get(&key, &asked) {
+        return hit;
+    }
+    let path = kept_path(&key);
     if let Some(kept) = kept(&path, &asked).await {
+        ram_put(key, &asked, &kept);
         return kept;
     }
     let mut found = Translated::default();
@@ -70,27 +101,46 @@ pub async fn translate(id: &str, source: &str, lines: &[String]) -> Translated {
         .filter(|line| !found.lines.contains_key(*line))
         .collect();
     for batch in batches(&missed) {
-        let text = batch.join("\n");
-        // Readings come in the same answer, so romanisation needn't ask again.
-        let answer = ask_google(&text, target, &[("dt", "t"), ("dt", "rm")]).await;
-        if let Some(answer) = &answer {
-            take_readings(batch, answer, &mut found);
-        }
-        let translated = match answer.as_ref().and_then(google_text) {
-            Some(text) => Some(text),
-            None => busy(&text, target).await,
-        };
-        if let Some(translated) = translated {
-            take_google(batch, &translated, &mut found);
+        if !google_batch(batch, target, &mut found).await && batch.len() > 1 {
+            // Bisect once on newline drift so one bad line doesn't drop the whole batch.
+            let (left, right) = batch.split_at(batch.len() / 2);
+            google_batch(left, target, &mut found).await;
+            google_batch(right, target, &mut found).await;
         }
     }
+    ram_put(key, &asked, &found);
     keep_whole(path, &asked, &found).await;
     found
 }
 
+/// Translates `batch` via Google, returning `false` only when Google's answer
+/// had a different line count than `batch` (newline drift).
+async fn google_batch(batch: &[&str], target: &str, found: &mut Translated) -> bool {
+    let text = batch.join("\n");
+    let needs_rm = batch.iter().any(|l| romanise::online(l));
+    let dt: &[(&str, &str)] = if needs_rm {
+        &[("dt", "t"), ("dt", "rm")]
+    } else {
+        &[("dt", "t")]
+    };
+    // Readings come in the same answer when needed, so romanisation needn't ask again.
+    let answer = ask_google(&text, target, dt).await;
+    if needs_rm && let Some(answer) = &answer {
+        take_readings(batch, answer, found);
+    }
+    let translated = match answer.as_ref().and_then(google_text) {
+        Some(text) => Some(text),
+        None => busy(&text, target).await,
+    };
+    match translated {
+        Some(translated) => take_google(batch, &translated, found),
+        None => true,
+    }
+}
+
 /// Fills in `read`'s blanks for lines in scripts only Google romanises, kept
-/// on disk per song and source once whole.
-pub async fn romanise_online(id: &str, source: &str, lines: &[String], read: &mut [String]) {
+/// on disk by content key once whole.
+pub async fn romanise_online(lines: &[String], read: &mut [String]) {
     let mut seen = HashSet::new();
     let asked: Vec<&str> = (lines.iter().zip(&*read))
         .filter(|(line, read)| read.is_empty() && !is_break(line) && romanise::online(line))
@@ -100,24 +150,30 @@ pub async fn romanise_online(id: &str, source: &str, lines: &[String], read: &mu
     if asked.is_empty() {
         return;
     }
-    let path = kept_path(&format!("{id} {source} romanised"));
-    let found = match kept(&path, &asked).await {
-        Some(kept) => kept,
-        None => {
-            let mut found = Translated::default();
-            for batch in batches(&asked) {
-                let query = [("dt", "rm")];
-                if let Some(answer) = ask_google(&batch.join("\n"), target(), &query).await
-                    && take_readings(batch, &answer, &mut found)
-                {
-                    // Marked asked, read or not, so a whole answer is kept.
-                    found
-                        .lines
-                        .extend(batch.iter().map(|&l| (l.to_owned(), String::new())));
-                }
+    let key = cache_key("romanised", &asked);
+    let found = if let Some(hit) = ram_get(&key, &asked) {
+        hit
+    } else {
+        let path = kept_path(&key);
+        match kept(&path, &asked).await {
+            Some(kept) => {
+                ram_put(key, &asked, &kept);
+                kept
             }
-            keep_whole(path, &asked, &found).await;
-            found
+            None => {
+                let mut found = Translated::default();
+                let target = target();
+                for batch in batches(&asked) {
+                    if !romanise_batch(batch, target, &mut found).await && batch.len() > 1 {
+                        let (left, right) = batch.split_at(batch.len() / 2);
+                        romanise_batch(left, target, &mut found).await;
+                        romanise_batch(right, target, &mut found).await;
+                    }
+                }
+                ram_put(key, &asked, &found);
+                keep_whole(path, &asked, &found).await;
+                found
+            }
         }
     };
     for (read, line) in read.iter_mut().zip(lines) {
@@ -129,9 +185,38 @@ pub async fn romanise_online(id: &str, source: &str, lines: &[String], read: &mu
     }
 }
 
+/// Asks Google for readings of `batch`, returning `false` only on line-count drift.
+async fn romanise_batch(batch: &[&str], target: &str, found: &mut Translated) -> bool {
+    let query = [("dt", "rm")];
+    let Some(answer) = ask_google(&batch.join("\n"), target, &query).await else {
+        return true;
+    };
+    if take_readings(batch, &answer, found) {
+        // Marked asked, read or not, so a whole answer is kept.
+        found
+            .lines
+            .extend(batch.iter().map(|&l| (l.to_owned(), String::new())));
+        true
+    } else {
+        false
+    }
+}
+
+/// Content-addressed key for `(prefix, asked)` so identical line sets share one entry.
+fn cache_key(prefix: &str, asked: &[&str]) -> String {
+    let mut hasher = Sha1::new();
+    hasher.update(prefix.as_bytes());
+    hasher.update([0u8]);
+    for line in asked {
+        hasher.update(line.as_bytes());
+        hasher.update([0u8]);
+    }
+    format!("{:x}", hasher.finalize())
+}
+
 /// Where what's asked for `key` is kept.
 fn kept_path(key: &str) -> PathBuf {
-    data_dir().join(format!("{:x}.json", Sha1::digest(key)))
+    data_dir().join(format!("{key}.json"))
 }
 
 /// What was kept at `path`, if it answers every line `asked`.
@@ -175,15 +260,21 @@ fn keep(path: &Path, json: &[u8]) -> std::io::Result<()> {
     let dir = data_dir();
     std::fs::create_dir_all(&dir)?;
     settings::write_atomic(path, json)?;
-    // A write cut short leaves its `.tmp`, pruned as any other.
-    let is_kept = |p: &Path| p.extension().is_some_and(|x| x == "json" || x == "tmp");
-    settings::prune(
-        &dir,
-        BUDGET,
-        None,
-        |p| std::fs::remove_file(p).is_ok(),
-        is_kept,
-    );
+    // The first write of each launch prunes too, so a few songs a session still stay in budget.
+    if WRITES
+        .fetch_add(1, Ordering::Relaxed)
+        .is_multiple_of(PRUNE_EVERY)
+    {
+        // A write cut short leaves its `.tmp`, pruned as any other.
+        let is_kept = |p: &Path| p.extension().is_some_and(|x| x == "json" || x == "tmp");
+        settings::prune(
+            &dir,
+            BUDGET,
+            None,
+            |p| std::fs::remove_file(p).is_ok(),
+            is_kept,
+        );
+    }
     Ok(())
 }
 
@@ -380,17 +471,18 @@ fn busy_text(body: &[u8]) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// Google's text for `batch`, a line each; any other count is a miss.
-fn take_google(batch: &[&str], text: &str, found: &mut Translated) {
+/// Google's text for `batch`, a line each; returns `false` when counts drift.
+fn take_google(batch: &[&str], text: &str, found: &mut Translated) -> bool {
     let answers = lines_of(text);
     if answers.len() != batch.len() {
-        return;
+        return false;
     }
     for (&line, answer) in batch.iter().zip(answers) {
         if !answer.trim().is_empty() {
             found.take(line, answer);
         }
     }
+    true
 }
 
 #[cfg(test)]

@@ -19,13 +19,15 @@ use super::{
 use crate::lru::LruCache;
 
 const LYRICS_BROWSE_LIMIT: usize = 256;
+const LYRICS_BROWSE_IDLE_KEEP: usize = 64;
 /// Related only opens for the song playing, so few are worth keeping.
 const RELATED_BROWSE_LIMIT: usize = 64;
+const RELATED_BROWSE_IDLE_KEEP: usize = 16;
 const TIMED_LYRICS_LIMIT: usize = 8;
 const TIMED_LYRICS_IDLE_KEEP: usize = 2;
 const CREDITS_LIMIT: usize = 64;
 const SUGGESTIONS_LIMIT: usize = 64;
-const SEARCH_SHELVES_LIMIT: usize = 8;
+const SEARCH_SHELVES_LIMIT: usize = 25;
 const SEARCH_SHELF_TTL: Duration = Duration::from_secs(5 * 60);
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -131,6 +133,30 @@ where
             }
         }
     }
+
+    fn shrink_to_fit(&self) {
+        self.inflight
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .shrink_to_fit();
+    }
+}
+
+fn trim_lru<K: Eq + Hash + Clone, V>(cache: &Mutex<LruCache<K, V>>, keep: usize) {
+    let mut guard = cache.lock().unwrap_or_else(PoisonError::into_inner);
+    let drop_count = guard.len().saturating_sub(keep);
+    if drop_count > 0 {
+        let mut dropped = 0;
+        guard.retain(|_, _| {
+            if dropped < drop_count {
+                dropped += 1;
+                false
+            } else {
+                true
+            }
+        });
+    }
+    guard.shrink_to_fit();
 }
 
 /// Rating plus the tabs' browse IDs (`None` = no tabs).
@@ -209,7 +235,7 @@ impl ApiCache {
             .clear();
     }
 
-    // Clears cold caches and trims timed lyrics down to the newest few entries.
+    // Clears cold caches and trims warm LRU caches down to the newest entries.
     pub(crate) fn trim_idle(&self) {
         self.search_shelves
             .lock()
@@ -223,23 +249,12 @@ impl ApiCache {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clear();
-        let mut timed = self
-            .timed_lyrics
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let drop_count = timed.len().saturating_sub(TIMED_LYRICS_IDLE_KEEP);
-        if drop_count > 0 {
-            let mut dropped = 0;
-            timed.retain(|_, _| {
-                if dropped < drop_count {
-                    dropped += 1;
-                    false
-                } else {
-                    true
-                }
-            });
-        }
-        timed.shrink_to_fit();
+        trim_lru(&self.lyrics_browse_ids, LYRICS_BROWSE_IDLE_KEEP);
+        trim_lru(&self.related_browse_ids, RELATED_BROWSE_IDLE_KEEP);
+        trim_lru(&self.timed_lyrics, TIMED_LYRICS_IDLE_KEEP);
+        self.rating_inflight.shrink_to_fit();
+        self.tab_ids_inflight.shrink_to_fit();
+        self.android_lyrics_inflight.shrink_to_fit();
     }
 
     /// Cached Lyrics tab browse ID: `None` = uncached, `Some(None)` = confirmed unavailable.
@@ -261,7 +276,7 @@ impl ApiCache {
         cached_id(&self.related_browse_ids, video_id)
     }
 
-    fn store_tab_ids(&self, video_id: &str, (lyrics, related): TabIds, expected_gen: u64) {
+    pub fn store_tab_ids(&self, video_id: &str, (lyrics, related): TabIds, expected_gen: u64) {
         self.store_lyrics_browse_id(video_id, lyrics, expected_gen);
         self.store_id(&self.related_browse_ids, video_id, related, expected_gen);
     }
@@ -659,6 +674,17 @@ mod tests {
             g,
         );
         cache.store_lyrics_browse_id("v1", Some("MPLYt_1".into()), g);
+        for i in 0..80 {
+            cache.store_lyrics_browse_id(&format!("ly_{i}"), Some(format!("MPLYt_k{i}")), g);
+        }
+        for i in 0..24 {
+            cache.store_id(
+                &cache.related_browse_ids,
+                &format!("rel_{i}"),
+                Some(format!("MPTRt_{i}")),
+                g,
+            );
+        }
         for i in 0..4 {
             cache.store_timed_lyrics(
                 &format!("MPLYt_{i}"),
@@ -676,7 +702,25 @@ mod tests {
         );
         assert_eq!(cache.suggestions("en", "US", "q"), None);
         assert_eq!(cache.credits("en", "v1"), None);
-        assert_eq!(cache.lyrics_browse_id("v1"), Some(Some("MPLYt_1".into())));
+        assert_eq!(cache.lyrics_browse_id("v1"), None, "oldest evicted past 64");
+        assert_eq!(cache.lyrics_browse_id("ly_15"), None);
+        assert_eq!(
+            cache.lyrics_browse_id("ly_16"),
+            Some(Some("MPLYt_k16".into()))
+        );
+        assert_eq!(
+            cache.lyrics_browse_id("ly_79"),
+            Some(Some("MPLYt_k79".into()))
+        );
+        assert_eq!(cache.related_browse_id("rel_7"), None);
+        assert_eq!(
+            cache.related_browse_id("rel_8"),
+            Some(Some("MPTRt_8".into()))
+        );
+        assert_eq!(
+            cache.related_browse_id("rel_23"),
+            Some(Some("MPTRt_23".into()))
+        );
         assert_eq!(cache.timed_lyrics("MPLYt_0"), None);
         assert_eq!(cache.timed_lyrics("MPLYt_1"), None);
         assert!(cache.timed_lyrics("MPLYt_2").is_some());

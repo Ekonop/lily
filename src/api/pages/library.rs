@@ -1,10 +1,12 @@
 //! The account's library and history, asked signed in.
 
+use std::borrow::Cow;
+
 use crate::api::{
     Card, CardKind, LibraryList, LibrarySort, Result, Track, err,
     innertube::{Query, masks},
     of_account,
-    parse::{Browsed, Item, UNEXPECTED, continued, each},
+    parse::{Browsed, UNEXPECTED, continued},
     signed_in,
 };
 
@@ -60,44 +62,149 @@ pub(super) async fn history(q: &Query) -> Result<Vec<Track>> {
 fn read_history(page: &Browsed, language: &str) -> Result<Vec<Track>> {
     let mut tracks = Vec::new();
     for day in page.sections()?.lists() {
-        tracks.extend(day.contents.iter().filter_map(|row| {
-            let mut track = each::<Item>([row]).next()?.track_in(language)?;
-            track.set_video_id = removal_token(row.get());
+        tracks.extend(day.items().filter_map(|item| {
+            let token = item
+                .music_responsive_list_item_renderer
+                .as_deref()
+                .and_then(|row| row.menu.history_removal_token())
+                .and_then(checked_removal_token);
+            let mut track = item.track_in(language)?;
+            track.set_video_id = token;
             Some(track)
         }));
     }
     Ok(tracks)
 }
 
-/// A list row's menu alone, the rest skipped unread.
+/// Only sane base64, as it goes into an edit.
+fn checked_removal_token(token: &str) -> Option<String> {
+    let base64 = |b: u8| b.is_ascii_alphanumeric() || b"+/=_-".contains(&b);
+    ((1..=1024).contains(&token.len()) && token.bytes().all(base64)).then(|| token.to_owned())
+}
+
+/// A list row's upload-delete menu alone, borrowed without building a JSON DOM.
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct MenuRow {
-    music_responsive_list_item_renderer: RowMenu,
+struct UploadMenuRow<'a> {
+    #[serde(borrow)]
+    music_responsive_list_item_renderer: UploadRowMenu<'a>,
 }
 
-#[derive(serde::Deserialize)]
-struct RowMenu {
-    menu: serde_json::Value,
+#[derive(serde::Deserialize, Default)]
+#[serde(default)]
+struct UploadRowMenu<'a> {
+    #[serde(borrow)]
+    menu: UploadMenuWrap<'a>,
 }
 
-/// A list row's menu entries.
-fn menu_items(row: &str) -> Option<Vec<serde_json::Value>> {
-    let mut row: MenuRow = serde_json::from_str(row).ok()?;
-    let menu = &mut row.music_responsive_list_item_renderer.menu;
-    match menu.pointer_mut("/menuRenderer/items")?.take() {
-        serde_json::Value::Array(items) => Some(items),
-        _ => None,
-    }
+#[derive(serde::Deserialize, Default)]
+#[serde(default, rename_all = "camelCase")]
+struct UploadMenuWrap<'a> {
+    #[serde(borrow)]
+    menu_renderer: UploadMenuRenderer<'a>,
+}
+
+#[derive(serde::Deserialize, Default)]
+#[serde(default)]
+struct UploadMenuRenderer<'a> {
+    #[serde(borrow)]
+    items: Vec<UploadMenuItem<'a>>,
+}
+
+#[derive(serde::Deserialize, Default)]
+#[serde(default, rename_all = "camelCase")]
+struct UploadMenuItem<'a> {
+    #[serde(borrow)]
+    menu_navigation_item_renderer: Option<UploadNavItem<'a>>,
+}
+
+#[derive(serde::Deserialize, Default)]
+#[serde(default, rename_all = "camelCase")]
+struct UploadNavItem<'a> {
+    #[serde(borrow)]
+    navigation_endpoint: UploadNavEndpoint<'a>,
+}
+
+#[derive(serde::Deserialize, Default)]
+#[serde(default, rename_all = "camelCase")]
+struct UploadNavEndpoint<'a> {
+    #[serde(borrow)]
+    confirm_dialog_endpoint: UploadConfirmEndpoint<'a>,
+}
+
+#[derive(serde::Deserialize, Default)]
+#[serde(default)]
+struct UploadConfirmEndpoint<'a> {
+    #[serde(borrow)]
+    content: UploadConfirmContent<'a>,
+}
+
+#[derive(serde::Deserialize, Default)]
+#[serde(default, rename_all = "camelCase")]
+struct UploadConfirmContent<'a> {
+    #[serde(borrow)]
+    confirm_dialog_renderer: UploadConfirmDialog<'a>,
+}
+
+#[derive(serde::Deserialize, Default)]
+#[serde(default, rename_all = "camelCase")]
+struct UploadConfirmDialog<'a> {
+    #[serde(borrow)]
+    confirm_button: UploadConfirmButton<'a>,
+}
+
+#[derive(serde::Deserialize, Default)]
+#[serde(default, rename_all = "camelCase")]
+struct UploadConfirmButton<'a> {
+    #[serde(borrow)]
+    button_renderer: UploadButtonRenderer<'a>,
+}
+
+#[derive(serde::Deserialize, Default)]
+#[serde(default)]
+struct UploadButtonRenderer<'a> {
+    #[serde(borrow)]
+    command: UploadCommand<'a>,
+}
+
+#[derive(serde::Deserialize, Default)]
+#[serde(default, rename_all = "camelCase")]
+struct UploadCommand<'a> {
+    #[serde(borrow)]
+    music_delete_privately_owned_entity_command: UploadDeleteCmd<'a>,
+}
+
+#[derive(serde::Deserialize, Default)]
+#[serde(default, rename_all = "camelCase")]
+struct UploadDeleteCmd<'a> {
+    #[serde(borrow)]
+    entity_id: Option<Cow<'a, str>>,
 }
 
 /// What deleting an uploaded song's row takes, from its Delete entry's
 /// confirmation; a song's alone, as an album's would delete the whole album.
 pub(super) fn row_upload_entity(row: &str) -> Option<String> {
-    const COMMAND: &str = "/menuNavigationItemRenderer/navigationEndpoint/confirmDialogEndpoint/content/confirmDialogRenderer/confirmButton/buttonRenderer/command/musicDeletePrivatelyOwnedEntityCommand/entityId";
-    let items = menu_items(row)?;
-    let entity = (items.iter())
-        .filter_map(|item| item.pointer(COMMAND)?.as_str())
+    let row: UploadMenuRow<'_> = serde_json::from_str(row).ok()?;
+    let entity = row
+        .music_responsive_list_item_renderer
+        .menu
+        .menu_renderer
+        .items
+        .iter()
+        .filter_map(|item| {
+            item.menu_navigation_item_renderer
+                .as_ref()?
+                .navigation_endpoint
+                .confirm_dialog_endpoint
+                .content
+                .confirm_dialog_renderer
+                .confirm_button
+                .button_renderer
+                .command
+                .music_delete_privately_owned_entity_command
+                .entity_id
+                .as_deref()
+        })
         .find(|id| id.starts_with(crate::api::UPLOADED_SONG))?;
     crate::api::library::checked_entity(entity)
         .ok()
@@ -106,15 +213,15 @@ pub(super) fn row_upload_entity(row: &str) -> Option<String> {
 
 /// The row's Remove from history token, found by its icon as the entries
 /// vary; only sane base64, as it goes into an edit.
+#[cfg(test)]
 fn removal_token(row: &str) -> Option<String> {
-    let items = menu_items(row)?;
-    let token = (items.iter())
-        .map(|item| &item["menuServiceItemRenderer"])
-        .find(|item| item["icon"]["iconType"] == "REMOVE_FROM_HISTORY")?
-        .pointer("/serviceEndpoint/feedbackEndpoint/feedbackToken")?
-        .as_str()?;
-    let base64 = |b: u8| b.is_ascii_alphanumeric() || b"+/=_-".contains(&b);
-    ((1..=1024).contains(&token.len()) && token.bytes().all(base64)).then(|| token.to_owned())
+    let item: crate::api::parse::Item = serde_json::from_str(row).ok()?;
+    let token = item
+        .music_responsive_list_item_renderer
+        .as_deref()?
+        .menu
+        .history_removal_token()?;
+    checked_removal_token(token)
 }
 
 #[cfg(test)]

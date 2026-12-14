@@ -211,11 +211,15 @@ fn exact_lookup(data: Option<&[u8]>, track: &Track) -> LrclibLookup {
 
 /// The first timed record of the track's song, else the first untimed one.
 fn searched(records: Vec<Record>, track: &Track) -> Option<Lyrics> {
+    let matcher = matching::TrackMatch::new(track);
     let mut plain = None;
-    for found in records.into_iter().filter_map(|r| match record(r, track) {
-        LrclibLookup::Lyrics(lyrics) => Some(*lyrics),
-        LrclibLookup::Instrumental | LrclibLookup::Miss => None,
-    }) {
+    for found in records
+        .into_iter()
+        .filter_map(|r| match record_with(r, &matcher) {
+            LrclibLookup::Lyrics(lyrics) => Some(*lyrics),
+            LrclibLookup::Instrumental | LrclibLookup::Miss => None,
+        })
+    {
         if found.is_synced() {
             return Some(found);
         }
@@ -226,13 +230,16 @@ fn searched(records: Vec<Record>, track: &Track) -> Option<Lyrics> {
 
 /// Distinguishes matching lyrics, confirmed instrumentals, and non-matching misses.
 fn record(record: Record, track: &Track) -> LrclibLookup {
+    record_with(record, &matching::TrackMatch::new(track))
+}
+
+fn record_with(record: Record, matcher: &matching::TrackMatch) -> LrclibLookup {
     let (Some(track_name), Some(artist_name)) =
         (record.track_name.as_deref(), record.artist_name.as_deref())
     else {
         return LrclibLookup::Miss;
     };
-    let song = matching::same_song(track, track_name, artist_name, record.duration);
-    if !song {
+    if !matcher.same_song(track_name, artist_name, record.duration) {
         return LrclibLookup::Miss;
     }
     if record.instrumental == Some(true) {
@@ -324,14 +331,10 @@ struct LrcRedResult {
 /// ISRC, so nothing else can enter it.
 fn isrc(data: &[u8], track: &Track) -> Option<String> {
     let found: LrcRedResults = serde_json::from_slice(data).ok()?;
+    let matcher = matching::TrackMatch::new(track);
     found.results.into_iter().find_map(|result| {
         let timed = result.timing_type.as_deref() != Some("none");
-        let song = matching::same_song(
-            track,
-            &result.track_name,
-            &result.artist_name,
-            result.duration,
-        );
+        let song = matcher.same_song(&result.track_name, &result.artist_name, result.duration);
         let isrc = result.isrc.filter(|_| timed && song)?.to_ascii_uppercase();
         is_isrc(&isrc).then_some(isrc)
     })
@@ -412,6 +415,7 @@ struct KuGouSong {
 fn kugou_hash(data: &[u8], track: &Track) -> Option<String> {
     let length = f64::from(track.duration?);
     let found: KuGouSearch = serde_json::from_slice(data).ok()?;
+    let matcher = matching::TrackMatch::new(track);
     found
         .data
         .info
@@ -419,7 +423,7 @@ fn kugou_hash(data: &[u8], track: &Track) -> Option<String> {
         .filter(|song| {
             !song.hash.is_empty()
                 && song.hash.bytes().all(|c| c.is_ascii_hexdigit())
-                && matching::same_song(track, &song.songname, &song.singername, Some(song.duration))
+                && matcher.same_song(&song.songname, &song.singername, Some(song.duration))
         })
         .min_by(|a, b| {
             (a.duration - length)
@@ -448,6 +452,7 @@ struct KuGouCandidate {
 /// uploads of others.
 fn kugou_candidate(data: &[u8], track: &Track) -> Option<(String, String)> {
     let found: KuGouCandidates = serde_json::from_slice(data).ok()?;
+    let matcher = matching::TrackMatch::new(track);
     found.candidates.into_iter().find_map(|candidate| {
         let id = match candidate.id {
             Value::String(id) => id,
@@ -455,7 +460,8 @@ fn kugou_candidate(data: &[u8], track: &Track) -> Option<(String, String)> {
             _ => return None,
         };
         let seconds = Some(candidate.duration / 1000.0);
-        matching::same_song(track, &candidate.song, &candidate.singer, seconds)
+        matcher
+            .same_song(&candidate.song, &candidate.singer, seconds)
             .then_some((id, candidate.accesskey))
     })
 }
@@ -637,9 +643,10 @@ fn netease_songs(data: &[u8]) -> Vec<NetEaseSong> {
 /// The track's song among the hits, nearest in length, as covers share names.
 fn netease_id(data: &[u8], track: &Track) -> Option<String> {
     let length = f64::from(track.duration?);
+    let matcher = matching::TrackMatch::new(track);
     netease_songs(data)
         .into_iter()
-        .filter(|song| matching::same_song(track, &song.title, &song.artist, Some(song.duration)))
+        .filter(|song| matcher.same_song(&song.title, &song.artist, Some(song.duration)))
         .min_by(|a, b| {
             (a.duration - length)
                 .abs()

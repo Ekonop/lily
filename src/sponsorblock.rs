@@ -5,6 +5,7 @@ use std::{
     borrow::Cow,
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
+    sync::atomic::{AtomicU32, AtomicU64, Ordering},
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -259,6 +260,28 @@ pub fn active_segments(
     joined(&filtered)
 }
 
+/// Unix epoch seconds until which SponsorBlock requests are suppressed after HTTP 429/5xx.
+static RETRY_AFTER: AtomicU64 = AtomicU64::new(0);
+static CONSECUTIVE_FAILS: AtomicU32 = AtomicU32::new(0);
+/// Exponential backoff schedule on HTTP 429 / 5xx: 60 s -> 5 min -> 15 min.
+const BACKOFF_SECS: [u64; 3] = [60, 5 * 60, 15 * 60];
+
+fn record_backoff(now: u64) -> u64 {
+    let prev = CONSECUTIVE_FAILS
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+            Some(n.saturating_add(1))
+        })
+        .unwrap_or(0);
+    let delay = BACKOFF_SECS[(prev as usize).min(BACKOFF_SECS.len() - 1)];
+    RETRY_AFTER.fetch_max(now.saturating_add(delay), Ordering::Relaxed);
+    delay
+}
+
+fn reset_backoff() {
+    CONSECUTIVE_FAILS.store(0, Ordering::Relaxed);
+    RETRY_AFTER.store(0, Ordering::Relaxed);
+}
+
 /// Asks SponsorBlock for `video_id`; HTTP 404 means no known segments.
 pub async fn fetch(
     video_id: &str,
@@ -267,17 +290,33 @@ pub async fn fetch(
     let Some(url) = request_url(video_id, categories) else {
         return Ok(Vec::new());
     };
-    let request = crate::http::sponsorblock_client().get(url);
-    let response = crate::http::send_unless_busy(request).await?;
-    if response.status() == reqwest::StatusCode::NOT_FOUND {
-        return Ok(Vec::new());
-    }
-    if !response.status().is_success() {
+    let now = SegmentMemory::now_secs();
+    let retry_after = RETRY_AFTER.load(Ordering::Relaxed);
+    if now < retry_after {
         return Err(format!(
-            "SponsorBlock returned HTTP {}",
-            response.status().as_u16()
+            "SponsorBlock temporarily backed off ({}s left)",
+            retry_after - now
         ));
     }
+    let request = crate::http::sponsorblock_client().get(url);
+    let response = crate::http::send_unless_busy(request).await?;
+    let status = response.status();
+    if status == reqwest::StatusCode::NOT_FOUND {
+        reset_backoff();
+        return Ok(Vec::new());
+    }
+    if status == reqwest::StatusCode::TOO_MANY_REQUESTS || status.is_server_error() {
+        let delay = record_backoff(SegmentMemory::now_secs());
+        return Err(format!(
+            "SponsorBlock returned HTTP {} (backing off {}s)",
+            status.as_u16(),
+            delay
+        ));
+    }
+    if !status.is_success() {
+        return Err(format!("SponsorBlock returned HTTP {}", status.as_u16()));
+    }
+    reset_backoff();
     let bytes = crate::http::body(response, MAX_BODY).await?;
     parse_segments(&bytes, video_id)
 }
@@ -379,12 +418,22 @@ impl SegmentMemory {
 
     /// Saves in ticket order so an older background write can't overwrite a newer one.
     pub fn save(&self, ticket: u64) -> bool {
-        crate::settings::SEGMENTS_SAVES.save(ticket, &Self::path(), self, "SponsorBlock segments")
+        crate::settings::SEGMENTS_SAVES.save_with(ticket, || {
+            let written = crate::settings::try_write_json_gz(&Self::path(), self);
+            if let Err(e) = &written {
+                log::warn!("could not save SponsorBlock segments: {e}");
+            }
+            written.is_ok()
+        })
     }
 
     #[cfg(test)]
     pub fn save_to(&self, path: &Path) -> bool {
-        crate::settings::save_json(path, self, "SponsorBlock segments")
+        let written = crate::settings::try_write_json_gz(path, self);
+        if let Err(e) = &written {
+            log::warn!("could not save SponsorBlock segments: {e}");
+        }
+        written.is_ok()
     }
 
     pub fn get(&self, id: &str) -> Option<&SegmentEntry> {

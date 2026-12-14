@@ -65,14 +65,14 @@ const SINGLES_SHELF_FRAGMENTS: &[&str] = &[
     "сингл",
 ];
 
-const SONG_COUNT_SUBSTRINGS: &[&str] = &["曲", "곡", "首歌", "трек", "композиц"];
-const VIEW_COUNT_SUBSTRINGS: &[&str] = &[
+const SONG_COUNT_ASCII_SUBSTRINGS: &[&str] = &[];
+const SONG_COUNT_NON_ASCII_SUBSTRINGS: &[&str] = &["曲", "곡", "首歌", "трек", "композиц"];
+const VIEW_COUNT_ASCII_SUBSTRINGS: &[&str] = &["aufruf", "visualizza"];
+const VIEW_COUNT_NON_ASCII_SUBSTRINGS: &[&str] = &[
     "回視聴",
     "조회수",
     "次观看",
     "觀看次數",
-    "aufruf",
-    "visualizza",
     "visualizaç",
     "просмотр",
     "görüntüleme",
@@ -463,8 +463,19 @@ pub fn is_song_count(text: &str) -> bool {
         return false;
     }
     let lowered = normalise(text);
-    matches_count(&lowered, is_song_count_word, SONG_COUNT_SUBSTRINGS, false)
-        && !matches_count(&lowered, is_view_count_word, VIEW_COUNT_SUBSTRINGS, true)
+    matches_count(
+        &lowered,
+        is_song_count_word,
+        SONG_COUNT_ASCII_SUBSTRINGS,
+        SONG_COUNT_NON_ASCII_SUBSTRINGS,
+        false,
+    ) && !matches_count(
+        &lowered,
+        is_view_count_word,
+        VIEW_COUNT_ASCII_SUBSTRINGS,
+        VIEW_COUNT_NON_ASCII_SUBSTRINGS,
+        true,
+    )
 }
 
 pub fn is_view_count(text: &str) -> bool {
@@ -472,7 +483,13 @@ pub fn is_view_count(text: &str) -> bool {
         return false;
     }
     let lowered = normalise(text);
-    matches_count(&lowered, is_view_count_word, VIEW_COUNT_SUBSTRINGS, true)
+    matches_count(
+        &lowered,
+        is_view_count_word,
+        VIEW_COUNT_ASCII_SUBSTRINGS,
+        VIEW_COUNT_NON_ASCII_SUBSTRINGS,
+        true,
+    )
 }
 
 /// Parses a localised relative age such as `"2d ago"`, `"4 日前"`, `"5 YIL ÖNCE"`.
@@ -618,7 +635,8 @@ pub fn relative_unit(text: &str, language: &str) -> Option<(u32, RelativeUnit)> 
 fn matches_count(
     lowered: &str,
     is_exact_word: fn(&str) -> bool,
-    substrings: &[&str],
+    ascii_substrings: &[&str],
+    non_ascii_substrings: &[&str],
     exact_after_digit: bool,
 ) -> bool {
     let first_digit = exact_after_digit
@@ -642,7 +660,8 @@ fn matches_count(
             return true;
         }
     }
-    substrings.iter().any(|sub| lowered.contains(sub))
+    ascii_substrings.iter().any(|sub| lowered.contains(sub))
+        || (!lowered.is_ascii() && non_ascii_substrings.iter().any(|sub| lowered.contains(sub)))
 }
 
 pub(in crate::api) fn normalise(text: &str) -> Cow<'_, str> {

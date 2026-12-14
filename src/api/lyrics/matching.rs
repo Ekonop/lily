@@ -216,6 +216,49 @@ pub(super) fn artist(track: &Track) -> Option<String> {
         .map(str::to_owned)
 }
 
+/// A track's normalized title, version bits, artist credits, and duration
+/// precomputed once to compare against many search candidates.
+pub(super) struct TrackMatch {
+    name: String,
+    versions: u32,
+    artists: Vec<String>,
+    duration: Option<u32>,
+}
+
+impl TrackMatch {
+    pub(super) fn new(track: &Track) -> Self {
+        let (name, versions) = parts(&track.title);
+        let artists = track
+            .artists
+            .iter()
+            .flat_map(|a| credits(&a.name))
+            .collect();
+        Self {
+            name,
+            versions,
+            artists,
+            duration: track.duration,
+        }
+    }
+
+    /// The same name, the same version, a shared artist and within 3 s.
+    pub(super) fn same_song(&self, title: &str, artist: &str, duration: Option<f64>) -> bool {
+        let close = matches!(
+            (self.duration, duration),
+            (Some(length), Some(duration)) if (f64::from(length) - duration).abs() <= 3.0
+        );
+        if !close {
+            return false;
+        }
+        let (theirs, their_versions) = parts(title);
+        if self.name != theirs || (self.versions ^ their_versions) & LYRIC_VERSIONS != 0 {
+            return false;
+        }
+        let theirs = credits(artist);
+        self.artists.iter().any(|name| theirs.contains(name))
+    }
+}
+
 /// The same name, the same version, a shared artist and within 3 s. Remasters
 /// count as the same, as their words and timing are.
 pub(crate) fn same_song(track: &Track, title: &str, artist: &str, duration: Option<f64>) -> bool {
@@ -335,11 +378,26 @@ impl Reference {
         if (shared as f64) < needed {
             return false;
         }
+        if ours.starts.is_empty() || theirs.starts.is_empty() {
+            return (align_len(&ours.ids, &theirs.ids) as f64) >= needed;
+        }
         // How much later the candidate starts each line both start with the same word.
         let mut gaps = Vec::new();
+        let (mut oi, mut ti) = (0usize, 0usize);
         let kept = align(&ours.ids, &theirs.ids, |i, j| {
-            if let (Some(ours), Some(theirs)) = (ours.start(i), theirs.start(j)) {
-                gaps.push(theirs - ours);
+            let (i, j) = (i as u32, j as u32);
+            while oi < ours.starts.len() && ours.starts[oi].0 < i {
+                oi += 1;
+            }
+            while ti < theirs.starts.len() && theirs.starts[ti].0 < j {
+                ti += 1;
+            }
+            if oi < ours.starts.len()
+                && ours.starts[oi].0 == i
+                && ti < theirs.starts.len()
+                && theirs.starts[ti].0 == j
+            {
+                gaps.push(theirs.starts[ti].1 - ours.starts[oi].1);
             }
         });
         if (kept as f64) < needed {
@@ -535,14 +593,8 @@ pub(crate) fn credits(credit: &str) -> Vec<String> {
 #[derive(Default)]
 struct Tokens {
     ids: Vec<usize>,
-    /// Empty when untimed.
-    starts: Vec<Option<f64>>,
-}
-
-impl Tokens {
-    fn start(&self, i: usize) -> Option<f64> {
-        self.starts.get(i).copied().flatten()
-    }
+    /// Sorted `(token_index, line_start)` pairs for line starts; empty when untimed.
+    starts: Vec<(u32, f64)>,
 }
 
 /// The lyrics' tokens, each named by `id`, stopping after the line that takes
@@ -550,6 +602,8 @@ impl Tokens {
 fn tokens(lyrics: &Lyrics, most: usize, mut id: impl FnMut(&str) -> usize) -> Tokens {
     let mut tokens = Tokens::default();
     let timed = lyrics.is_synced();
+    let mut fold_buf = String::new();
+    let mut join_buf = String::new();
     let first_start = |words: &[Vec<Word>], line: usize| {
         (words.get(line).and_then(|words| words.first()))
             .map_or(f64::INFINITY, |w| f64::from(w.start))
@@ -557,15 +611,29 @@ fn tokens(lyrics: &Lyrics, most: usize, mut id: impl FnMut(&str) -> usize) -> To
     for (line, text) in lyrics.lines.iter().enumerate() {
         let first = tokens.ids.len();
         // Background vocals in sung order, as YouTube's lines hold them.
-        let joined = (lyrics.background.get(line).filter(|b| !b.is_empty())).map(|behind| {
-            if first_start(&lyrics.background_words, line) < first_start(&lyrics.words, line) {
-                format!("{behind} {text}")
-            } else {
-                format!("{text} {behind}")
+        let source: &str = match lyrics.background.get(line).filter(|b| !b.is_empty()) {
+            Some(behind) => {
+                join_buf.clear();
+                if first_start(&lyrics.background_words, line) < first_start(&lyrics.words, line) {
+                    join_buf.push_str(behind);
+                    join_buf.push(' ');
+                    join_buf.push_str(text);
+                } else {
+                    join_buf.push_str(text);
+                    join_buf.push(' ');
+                    join_buf.push_str(behind);
+                }
+                &join_buf
             }
-        });
-        let text = folded(joined.as_deref().unwrap_or(text));
-        for word in words(&text) {
+            None => text,
+        };
+        fold_into(source, &mut fold_buf);
+        if !fold_buf.is_ascii()
+            && let Cow::Owned(simple) = simplified(&fold_buf)
+        {
+            fold_buf = simple;
+        }
+        for word in words(&fold_buf) {
             let mut from = 0;
             for (at, c) in word.char_indices().filter(|&(_, c)| stands_alone(c)) {
                 if at > from {
@@ -578,15 +646,46 @@ fn tokens(lyrics: &Lyrics, most: usize, mut id: impl FnMut(&str) -> usize) -> To
                 tokens.ids.push(id(&word[from..]));
             }
         }
-        if timed && tokens.ids.len() > first {
-            tokens.starts.resize(tokens.ids.len(), None);
-            tokens.starts[first] = lyrics.starts.get(line).copied();
+        if timed
+            && tokens.ids.len() > first
+            && let Some(&start) = lyrics.starts.get(line)
+        {
+            tokens.starts.push((first as u32, start));
         }
         if tokens.ids.len() > most {
             break;
         }
     }
     tokens
+}
+
+/// Length of the longest common subsequence in O(m/64) space using a single
+/// bit-row updated in place, for untimed comparisons that need no index pairs.
+fn align_len(a: &[usize], b: &[usize]) -> usize {
+    let (n, m) = (a.len(), b.len());
+    if n == 0 || m == 0 {
+        return 0;
+    }
+    let words = m.div_ceil(64);
+    let ids = a.iter().max().map_or(0, |&id| id + 1);
+    let mut masks = vec![0u64; ids * words];
+    for (j, &id) in b.iter().enumerate() {
+        if id < ids {
+            masks[id * words + j / 64] |= 1 << (j % 64);
+        }
+    }
+    let mut row = vec![!0u64; words];
+    for &id in a {
+        let mask = &masks[id * words..][..words];
+        let mut carry = false;
+        for (cell, &mask) in row.iter_mut().zip(mask) {
+            let prev = *cell;
+            let (sum, over) = prev.carrying_add(prev & mask, carry);
+            carry = over;
+            *cell = sum | (prev & !mask);
+        }
+    }
+    row.iter().map(|w| w.count_zeros() as usize).sum()
 }
 
 /// The length of the longest common subsequence, calling `pair` with each pair
@@ -1151,6 +1250,7 @@ mod tests {
             let mut pairs = Vec::new();
             let kept = align(&a, &b, |i, j| pairs.push((i, j)));
             assert_eq!(kept, table[a.len()][b.len()]);
+            assert_eq!(align_len(&a, &b), kept);
             assert_eq!(pairs.len(), kept);
             assert!(pairs.iter().all(|&(i, j)| a[i] == b[j]));
             assert!(pairs.windows(2).all(|w| w[0].0 < w[1].0 && w[0].1 < w[1].1));

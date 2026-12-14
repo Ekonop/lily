@@ -26,8 +26,8 @@ fn section(shelf: List, language: &str) -> Option<Section> {
         && header.title.runs.first().is_none_or(|r| {
             !r.is_artist()
                 && r.navigation_endpoint
-                    .browse_endpoint
-                    .as_ref()
+                    .as_deref()
+                    .and_then(|n| n.browse_endpoint.as_deref())
                     .and_then(Browse::card)
                     .is_none()
         });
@@ -45,7 +45,7 @@ fn section(shelf: List, language: &str) -> Option<Section> {
                     quick_picks = list
                         .column(0)
                         .and_then(|c| c.runs.first())
-                        .and_then(|r| r.navigation_endpoint.watch_endpoint.as_ref())
+                        .and_then(|r| r.navigation_endpoint.as_deref()?.watch_endpoint.as_deref())
                         .is_some_and(|w| w.playlist_id.starts_with("RDAMVM"));
                 }
                 tracks.push(track);
@@ -56,7 +56,7 @@ fn section(shelf: List, language: &str) -> Option<Section> {
         } else if tracks.is_empty()
             && let Some(two_row) = item.music_two_row_item_renderer
         {
-            cards.extend(two_row.card_in(language));
+            cards.extend((*two_row).card_in(language));
         }
     }
     let title = if quick_picks {
@@ -79,7 +79,7 @@ fn shelves(list: &Sections, language: &str) -> (Vec<Section>, Option<String>) {
                 .or(s.music_shelf_renderer)
                 .or(s.grid_renderer)
         })
-        .filter_map(|shelf| section(shelf, language))
+        .filter_map(|shelf| section(*shelf, language))
         .collect();
     (shelves, next_token(&list.continuations))
 }

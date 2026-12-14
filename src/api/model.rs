@@ -28,6 +28,7 @@ pub struct SignedInAccount {
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ArtistRef {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
     pub name: String,
 }
@@ -50,15 +51,19 @@ pub struct Track {
     pub id: String,
     #[serde(default)]
     pub title: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub artists: Vec<ArtistRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub album: Option<(String, String)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub duration: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thumb: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub track_nr: Option<u16>,
     /// A music video, which may have a song version: audio only, and with
     /// Premium formats.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub video: bool,
     /// A file the account uploaded, which only it can play. Saved only when
     /// set, so files stay as they were.
@@ -232,10 +237,12 @@ pub struct Card {
     pub id: String,
     #[serde(default)]
     pub title: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub subtitle: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thumb: Option<String>,
     // Boxed so non-song cards don't carry a full Track inline.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub track: Option<Box<Track>>,
 }
 
@@ -376,36 +383,53 @@ pub enum PlaylistPrivacy {
 #[serde(default)]
 pub struct Header {
     /// "Album", "Playlist", "Artist"…, shown above the title.
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub label: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub title: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub subtitle: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub meta: String,
     /// Full artist bio or playlist/show description, trimmed and empty-free.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub thumb: Option<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub round: bool,
     /// Artists show their wide header image behind the title.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub banner: bool,
     /// Playlist whose tracks Shuffle loads when the page's are incomplete.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub shuffle_playlist: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub radio_id: Option<String>,
     /// A playlist's song count, counting those not loaded.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub count: Option<u64>,
     /// One of the account's own playlists, which it can edit.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub editable: bool,
     /// Who can see the account's own playlist.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub privacy: Option<PlaylistPrivacy>,
     /// Whether the album or playlist is in the library; unknown signed out
     /// and on the account's own playlists.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub saved: Option<bool>,
     /// The playlist saving it targets, an album's being its audio playlist.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub save_id: Option<String>,
     /// Whether the account is subscribed to the artist; unknown signed out.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub subscribed: Option<bool>,
     /// The channel subscribing to the artist takes.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub channel_id: Option<String>,
     /// The artist's own ID, which its songs name; the route's may be an alias.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub artist_id: Option<String>,
 }
 
@@ -1206,6 +1230,60 @@ mod tests {
         let raw = serde_json::to_string(&minimal).unwrap();
         assert!(!raw.contains("handle") && !raw.contains("photo"));
         assert_eq!(serde_json::from_str::<Account>(&raw).unwrap(), minimal);
+
+        let track = Track {
+            id: "v1".into(),
+            title: "Song".into(),
+            artists: vec![ArtistRef {
+                id: None,
+                name: "Artist".into(),
+            }],
+            ..Default::default()
+        };
+        let track_json = serde_json::to_string(&track).unwrap();
+        for omitted in [
+            "\"id\":null",
+            "album",
+            "duration",
+            "thumb",
+            "track_nr",
+            "video",
+        ] {
+            assert!(!track_json.contains(omitted), "{omitted} in {track_json}");
+        }
+        assert_eq!(serde_json::from_str::<Track>(&track_json).unwrap(), track);
+
+        let card = Card::bare(CardKind::Album, "MPREb_1", "LP");
+        let card_json = serde_json::to_string(&card).unwrap();
+        for omitted in ["subtitle", "thumb", "track"] {
+            assert!(!card_json.contains(omitted), "{omitted} in {card_json}");
+        }
+        assert_eq!(serde_json::from_str::<Card>(&card_json).unwrap(), card);
+
+        let header = Header {
+            title: "LP".into(),
+            saved: Some(false),
+            ..Default::default()
+        };
+        let header_json = serde_json::to_string(&header).unwrap();
+        for omitted in [
+            "label",
+            "subtitle",
+            "meta",
+            "description",
+            "thumb",
+            "round",
+            "banner",
+            "editable",
+            "privacy",
+            "subscribed",
+        ] {
+            assert!(!header_json.contains(omitted), "{omitted} in {header_json}");
+        }
+        assert_eq!(
+            serde_json::from_str::<Header>(&header_json).unwrap(),
+            header
+        );
     }
 
     #[test]

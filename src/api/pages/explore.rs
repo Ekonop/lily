@@ -1,6 +1,7 @@
 //! Explore's pages, the same for every account, so asked signed out.
 
 use std::{
+    collections::HashSet,
     io::Read,
     path::PathBuf,
     time::{SystemTime, UNIX_EPOCH},
@@ -263,7 +264,7 @@ pub(super) async fn genres(q: &Query) -> Result<Vec<Genre>> {
 /// The last two grids, moods first, as a third leading is the account's pick;
 /// a lone grid is the moods.
 fn read_genres(page: &Browsed) -> Result<Vec<Genre>> {
-    let grids: Vec<List> = each::<Shelf>(&page.sections()?.contents)
+    let grids: Vec<Box<List>> = each::<Shelf>(&page.sections()?.contents)
         .filter_map(|s| s.grid_renderer)
         .collect();
     let last = &grids[grids.len().saturating_sub(2)..];
@@ -376,14 +377,32 @@ pub(super) async fn new_release_albums(q: &Query, limit: usize) -> Result<Vec<Ca
 }
 
 fn read_new_release_albums(page: &Browsed, language: &str, limit: usize) -> Result<Vec<Card>> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
     let mut albums: Vec<Card> = Vec::with_capacity(limit);
+    let mut seen = (limit > 16).then(|| HashSet::with_capacity(limit));
     // Shelves can share an album, so each shows once.
     for list in page.sections()?.lists() {
         for card in list.items().filter_map(|item| item.card_in(language)) {
             if albums.len() == limit {
                 return Ok(albums);
             }
-            if card.kind == CardKind::Album && !albums.iter().any(|a| a.id == card.id) {
+            if card.kind != CardKind::Album {
+                continue;
+            }
+            let fresh = match &mut seen {
+                Some(set) => {
+                    if set.contains(&card.id) {
+                        false
+                    } else {
+                        set.insert(card.id.clone());
+                        true
+                    }
+                }
+                None => !albums.iter().any(|a| a.id == card.id),
+            };
+            if fresh {
                 albums.push(card);
             }
         }

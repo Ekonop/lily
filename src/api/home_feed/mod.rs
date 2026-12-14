@@ -628,8 +628,17 @@ pub fn add_recent<'a>(
     recent: impl Iterator<Item = &'a Track>,
     hidden: &HashSet<(&'static str, String)>,
 ) {
+    let hidden_borrowed: Option<HashSet<(&str, &str)>> =
+        (hidden.len() > 8).then(|| hidden.iter().map(|(k, id)| (*k, id.as_str())).collect());
     let hides = |kind: CardKind, id: &str| {
-        !hidden.is_empty() && hidden.contains(&(kind.as_str(), id.to_owned()))
+        if hidden.is_empty() {
+            return false;
+        }
+        let key = (kind.as_str(), id);
+        match &hidden_borrowed {
+            Some(set) => set.contains(&key),
+            None => hidden.iter().any(|(k, hid)| *k == key.0 && hid == key.1),
+        }
     };
     let recent = recent.filter(|t| !hides(CardKind::Song, &t.id));
     if let Some(index) = sections.iter().position(|s| s.title() == LISTEN_AGAIN) {
@@ -1240,5 +1249,14 @@ mod tests {
             all_hidden.is_empty(),
             "shelf drops when both feed cards and recent plays are hidden"
         );
+
+        // Large hidden sets switch to borrowed HashSet lookup without per-card clones.
+        let mut many_hidden: HashSet<(&'static str, String)> =
+            (0..12).map(|i| ("song", format!("h{i}"))).collect();
+        many_hidden.insert(("song", "h".to_owned()));
+        let recent = ["h", "h5", "x"].map(track);
+        let mut large = vec![shelf(LISTEN_AGAIN, &["a", "h", "h3", "b"])];
+        add_recent(&mut large, recent.iter(), &many_hidden);
+        assert_eq!(ids(&large[0]), ["a", "b", "x"]);
     }
 }

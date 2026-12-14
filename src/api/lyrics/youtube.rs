@@ -3,7 +3,7 @@
 //! It's also the only client `/next` tells which songs YouTube labels AI.
 
 use serde::Deserialize;
-use serde_json::{Value, json, value::RawValue};
+use serde_json::json;
 
 use super::Lyrics;
 
@@ -21,8 +21,6 @@ const USER_AGENT: &str = concat!(
     version!(),
     " (Linux; U; Android 14) gzip"
 );
-const LYRICS_DATA: &str =
-    "/elementRenderer/newElement/type/componentType/model/timedLyricsModel/lyricsData";
 
 /// Outcome of one masked `ANDROID_MUSIC /browse` lyrics request.
 #[derive(Debug, Clone, PartialEq)]
@@ -34,16 +32,58 @@ pub(in crate::api) enum AndroidLyricsOutcome {
 }
 
 #[derive(Deserialize)]
-struct Response<'a> {
-    /// Kept raw, so the large `frameworkUpdates` beside it is only scanned.
-    #[serde(borrow)]
-    contents: &'a RawValue,
+struct BrowseResponse {
+    contents: Option<BrowseContents>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BrowseContents {
+    element_renderer: Option<ElementRenderer>,
+    message_renderer: Option<serde::de::IgnoredAny>,
+    section_list_renderer: Option<SectionListRenderer>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ElementRenderer {
+    new_element: Option<NewElement>,
+}
+
+#[derive(Deserialize)]
+struct NewElement {
+    #[serde(rename = "type")]
+    kind: Option<ElementType>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ElementType {
+    component_type: Option<ComponentType>,
+}
+
+#[derive(Deserialize)]
+struct ComponentType {
+    model: Option<ComponentModel>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ComponentModel {
+    timed_lyrics_model: Option<TimedLyricsModel>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TimedLyricsModel {
+    lyrics_data: Option<LyricsData>,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct LyricsData {
-    timed_lyrics_data: Vec<Line>,
+    #[serde(default)]
+    timed_lyrics_data: Option<Vec<Line>>,
     #[serde(default)]
     source_message: String,
 }
@@ -60,6 +100,85 @@ struct Line {
 struct CueRange {
     start_time_milliseconds: String,
     end_time_milliseconds: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct SectionListRenderer {
+    contents: Option<Vec<SectionItem>>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SectionItem {
+    music_description_shelf_renderer: Option<DescriptionShelf>,
+}
+
+#[derive(Deserialize)]
+struct DescriptionShelf {
+    description: Option<TextRuns>,
+    footer: Option<TextRuns>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TextRuns {
+    simple_text: Option<String>,
+    runs: Option<Vec<TextRun>>,
+}
+
+#[derive(Deserialize)]
+struct TextRun {
+    text: Option<String>,
+}
+
+impl TextRuns {
+    fn text(&self) -> String {
+        if let Some(simple) = self.simple_text.as_deref() {
+            return simple.to_owned();
+        }
+        self.runs
+            .as_deref()
+            .into_iter()
+            .flatten()
+            .filter_map(|r| r.text.as_deref())
+            .collect()
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct NextResponse {
+    player_overlays: Option<PlayerOverlays>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PlayerOverlays {
+    player_overlay_renderer: Option<PlayerOverlayRenderer>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PlayerOverlayRenderer {
+    subtitle_badges: Option<Vec<SubtitleBadge>>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SubtitleBadge {
+    music_inline_badge_renderer: Option<InlineBadge>,
+}
+
+#[derive(Deserialize)]
+struct InlineBadge {
+    icon: Option<BadgeIcon>,
+    label: Option<TextRuns>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BadgeIcon {
+    icon_type: Option<String>,
 }
 
 /// Fetches timed or plain lyrics in one masked Android request, or `Unresolved` on unknown shapes.
@@ -102,40 +221,47 @@ async fn post(
 
 /// Icon and English text both, so no other info badge counts; no badges at all is unlabelled.
 fn labelled_ai(json: &str) -> Result<bool, String> {
-    let next: Value = serde_json::from_str(json).map_err(|e| e.to_string())?;
-    let badges = next.pointer("/playerOverlays/playerOverlayRenderer/subtitleBadges");
-    Ok(badges.and_then(Value::as_array).is_some_and(|badges| {
+    let next: NextResponse = serde_json::from_str(json).map_err(|e| e.to_string())?;
+    let badges = next
+        .player_overlays
+        .and_then(|o| o.player_overlay_renderer)
+        .and_then(|r| r.subtitle_badges);
+    Ok(badges.is_some_and(|badges| {
         badges.iter().any(|badge| {
-            let badge = &badge["musicInlineBadgeRenderer"];
-            badge["icon"]["iconType"] == "INFO_OUTLINE" && badge["label"]["runs"][0]["text"] == "AI"
+            let Some(badge) = badge.music_inline_badge_renderer.as_ref() else {
+                return false;
+            };
+            let info =
+                badge.icon.as_ref().and_then(|i| i.icon_type.as_deref()) == Some("INFO_OUTLINE");
+            let ai = badge
+                .label
+                .as_ref()
+                .and_then(|l| l.runs.as_deref())
+                .and_then(|runs| runs.first())
+                .and_then(|r| r.text.as_deref())
+                == Some("AI");
+            info && ai
         })
     }))
 }
 
-fn runs_text(value: &Value) -> String {
-    if let Some(simple) = value["simpleText"].as_str() {
-        return simple.to_owned();
-    }
-    value["runs"]
-        .as_array()
-        .map(|runs| {
-            runs.iter()
-                .filter_map(|r| r["text"].as_str())
-                .collect::<String>()
-        })
-        .unwrap_or_default()
-}
-
 fn parse(json: &str) -> AndroidLyricsOutcome {
-    let Ok(response) = serde_json::from_str::<Response>(json) else {
+    let Ok(BrowseResponse {
+        contents: Some(contents),
+    }) = serde_json::from_str::<BrowseResponse>(json)
+    else {
         return AndroidLyricsOutcome::Unresolved;
     };
-    let Ok(contents) = serde_json::from_str::<Value>(response.contents.get()) else {
-        return AndroidLyricsOutcome::Unresolved;
-    };
-    if let Some(node) = contents.pointer(LYRICS_DATA)
-        && let Ok(data) = LyricsData::deserialize(node)
-        && !data.timed_lyrics_data.is_empty()
+    if let Some(data) = contents
+        .element_renderer
+        .and_then(|e| e.new_element)
+        .and_then(|e| e.kind)
+        .and_then(|t| t.component_type)
+        .and_then(|c| c.model)
+        .and_then(|m| m.timed_lyrics_model)
+        .and_then(|m| m.lyrics_data)
+        && let Some(timed_lyrics_data) = data.timed_lyrics_data
+        && !timed_lyrics_data.is_empty()
     {
         // Kept only if every line has its time.
         let times = |time: fn(&CueRange) -> Option<&str>| -> Option<Vec<f64>> {
@@ -143,7 +269,7 @@ fn parse(json: &str) -> AndroidLyricsOutcome {
                 let ms: u64 = time(line.cue_range.as_ref()?)?.parse().ok()?;
                 Some(ms as f64 / 1000.0)
             };
-            data.timed_lyrics_data.iter().map(seconds).collect()
+            timed_lyrics_data.iter().map(seconds).collect()
         };
         let starts = times(|cue| Some(cue.start_time_milliseconds.as_str()));
         let ends = starts
@@ -151,8 +277,7 @@ fn parse(json: &str) -> AndroidLyricsOutcome {
             .then(|| times(|cue| cue.end_time_milliseconds.as_deref()))
             .flatten();
         return AndroidLyricsOutcome::Resolved(Some(Box::new(Lyrics {
-            lines: data
-                .timed_lyrics_data
+            lines: timed_lyrics_data
                 .into_iter()
                 .map(|line| line.lyric_line)
                 .collect(),
@@ -162,18 +287,22 @@ fn parse(json: &str) -> AndroidLyricsOutcome {
             ..Lyrics::default()
         })));
     }
-    if contents.get("messageRenderer").is_some() {
+    if contents.message_renderer.is_some() {
         return AndroidLyricsOutcome::Resolved(None);
     }
-    if let Some(sections) = contents
-        .pointer("/sectionListRenderer/contents")
-        .and_then(Value::as_array)
+    if let Some(sections) = contents.section_list_renderer.and_then(|s| s.contents)
         && let Some(shelf) = sections
-            .iter()
-            .find_map(|s| s.get("musicDescriptionShelfRenderer"))
+            .into_iter()
+            .find_map(|s| s.music_description_shelf_renderer)
     {
-        let body = runs_text(&shelf["description"]);
-        let footer = runs_text(&shelf["footer"]);
+        let body = shelf
+            .description
+            .as_ref()
+            .map_or_else(String::new, TextRuns::text);
+        let footer = shelf
+            .footer
+            .as_ref()
+            .map_or_else(String::new, TextRuns::text);
         return AndroidLyricsOutcome::Resolved(
             (!body.is_empty()).then(|| Box::new(Lyrics::plain(&body, footer))),
         );

@@ -617,13 +617,12 @@ impl Api {
         next::radio(&self.query(), radio_id).await
     }
 
-    // starts a song's radio on the song itself and caches its Lyrics tab ID when harvested
+    // starts a song's radio on the song itself and caches its Lyrics and Related tab IDs when harvested
     pub async fn track_radio(&self, video_id: &str) -> Result<Vec<Track>> {
         let generation = self.cache.generation();
-        let (tracks, lyrics_id) = next::track_radio(&self.query(), video_id).await?;
-        if let Some(lyrics_id) = lyrics_id {
-            self.cache
-                .store_lyrics_browse_id(video_id, lyrics_id, generation);
+        let (tracks, tabs) = next::track_radio(&self.query(), video_id).await?;
+        if let Some(tabs) = tabs {
+            self.cache.store_tab_ids(video_id, tabs, generation);
         }
         Ok(tracks)
     }
@@ -741,11 +740,15 @@ impl Api {
             )
             .await;
         }
-        // Home's rows lack duration, so ask `/next` for both length and the Lyrics tab first.
+        // Home's rows lack duration, so ask `/next` for length plus both tab IDs first.
         let generation = self.cache.generation();
         let details = next::lyrics_and_length(q, &track.id).await?;
-        self.cache
-            .store_lyrics_browse_id(&track.id, details.lyrics_id.clone(), generation);
+        let (cache, lyrics_id) = (&self.cache, details.lyrics_id.clone());
+        match details.related_id {
+            related @ Some(_) => cache.store_tab_ids(&track.id, (lyrics_id, related), generation),
+            // A missing Related tab may be a bare answer, so it isn't cached as none.
+            None => cache.store_lyrics_browse_id(&track.id, lyrics_id, generation),
+        }
         let track = Track {
             duration: details.duration,
             ..track.clone()

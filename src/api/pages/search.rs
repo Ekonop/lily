@@ -1,6 +1,6 @@
 //! Search: every kind's first results together, or one kind a page at a time.
 
-use std::collections::HashSet;
+use std::{collections::HashSet, hash::Hash};
 
 use serde::Deserialize;
 use serde_json::{json, value::RawValue};
@@ -57,6 +57,7 @@ async fn ask(q: &Query, query: &str, kind: Option<SearchKind>) -> Result<String>
         masks::SEARCH_TOP_RESULT
     };
     q.clone()
+        .without_visitor()
         .field_mask(mask)
         .post("search", body)
         .await
@@ -94,6 +95,48 @@ fn as_search_chip(section: Section, more: Option<String>) -> Page {
     }
 }
 
+/// Restores a cached chip page back into an `All`-view shelf (title + carousel for cards).
+fn from_cached_chip(page: Page, title: &str) -> Option<Section> {
+    let section = match page.sections.into_iter().next()? {
+        Section::Tracks {
+            tracks,
+            mode,
+            numbered,
+            ..
+        } => Section::Tracks {
+            title: title.to_owned(),
+            tracks,
+            mode,
+            numbered,
+        },
+        Section::Cards { cards, .. } => Section::Cards {
+            title: title.to_owned(),
+            cards,
+            layout: CardLayout::Carousel,
+        },
+    };
+    (!section.is_empty()).then_some(section)
+}
+
+enum ShelfSource {
+    Cached(Box<Page>),
+    Fetched(Box<List>),
+}
+
+async fn shelf_or_cached(
+    q: &Query,
+    query: &str,
+    kind: SearchKind,
+    cached: Option<Page>,
+) -> Result<ShelfSource> {
+    match cached {
+        Some(page) => Ok(ShelfSource::Cached(Box::new(page))),
+        None => Ok(ShelfSource::Fetched(Box::new(
+            first_page(q, query, kind).await?,
+        ))),
+    }
+}
+
 fn kind_page(shelf: &List, query: &str, kind: SearchKind, language: &str) -> Result<Page> {
     let mut section = if kind.songs() {
         Section::Tracks {
@@ -128,15 +171,20 @@ pub(super) async fn search(q: &Query, query: &str, cache: &ApiCache) -> Result<P
     let locale = q.resolved_locale();
     let lang = locale.hl();
     let gl = locale.gl().unwrap_or_default();
+    let cached_songs = cache.search_shelf(query, SearchKind::Songs, lang, gl);
+    let cached_videos = cache.search_shelf(query, SearchKind::Videos, lang, gl);
+    let cached_artists = cache.search_shelf(query, SearchKind::Artists, lang, gl);
+    let cached_albums = cache.search_shelf(query, SearchKind::Albums, lang, gl);
+    let cached_playlists = cache.search_shelf(query, SearchKind::Playlists, lang, gl);
     let (top_res, songs, videos, artists, albums, playlists) = tokio::join!(
         async { top(&ask(&q, query, None).await?, lang) },
-        first_page(&q, query, SearchKind::Songs),
-        first_page(&q, query, SearchKind::Videos),
-        first_page(&q, query, SearchKind::Artists),
-        first_page(&q, query, SearchKind::Albums),
-        first_page(&q, query, SearchKind::Playlists),
+        shelf_or_cached(&q, query, SearchKind::Songs, cached_songs),
+        shelf_or_cached(&q, query, SearchKind::Videos, cached_videos),
+        shelf_or_cached(&q, query, SearchKind::Artists, cached_artists),
+        shelf_or_cached(&q, query, SearchKind::Albums, cached_albums),
+        shelf_or_cached(&q, query, SearchKind::Playlists, cached_playlists),
     );
-    let songs_shelf = songs?;
+    let songs_source = songs?;
     let mut sections = Vec::new();
     let mut header = None;
     if let Ok(Some((card, artist))) = top_res {
@@ -144,68 +192,70 @@ pub(super) async fn search(q: &Query, query: &str, cache: &ApiCache) -> Result<P
         header = artist;
         sections.extend(card_section(tr!("Top result"), vec![card], CardLayout::Top));
     }
-    let cache_track_shelf = |title: &str, kind: SearchKind, list: &List| -> Option<Section> {
-        let mut chip = Section::Tracks {
-            title: title.to_owned(),
-            tracks: Vec::new(),
-            mode: QueueMode::Radio,
-            numbered: false,
-        };
-        let more = add_to_in(list, &mut chip, lang);
-        if chip.is_empty() {
-            return None;
+    let track_shelf = |title: &str, kind: SearchKind, source: ShelfSource| -> Option<Section> {
+        match source {
+            ShelfSource::Cached(page) => from_cached_chip(*page, title),
+            ShelfSource::Fetched(list) => {
+                let mut chip = Section::Tracks {
+                    title: title.to_owned(),
+                    tracks: Vec::new(),
+                    mode: QueueMode::Radio,
+                    numbered: false,
+                };
+                let more = add_to_in(&list, &mut chip, lang);
+                if chip.is_empty() {
+                    return None;
+                }
+                cache.store_search_shelf(
+                    query,
+                    kind,
+                    lang,
+                    gl,
+                    as_search_chip(chip.clone(), more),
+                    generation,
+                );
+                Some(chip)
+            }
         }
-        cache.store_search_shelf(
-            query,
-            kind,
-            lang,
-            gl,
-            as_search_chip(chip.clone(), more),
-            generation,
-        );
-        Some(chip)
     };
-    let cache_card_shelf = |title: &str, kind: SearchKind, list: &List| -> Option<Section> {
-        let mut chip = Section::Cards {
-            title: title.to_owned(),
-            cards: Vec::new(),
-            layout: CardLayout::Carousel,
-        };
-        let more = add_to_in(list, &mut chip, lang);
-        if chip.is_empty() {
-            return None;
+    let card_shelf = |title: &str, kind: SearchKind, source: ShelfSource| -> Option<Section> {
+        match source {
+            ShelfSource::Cached(page) => from_cached_chip(*page, title),
+            ShelfSource::Fetched(list) => {
+                let mut chip = Section::Cards {
+                    title: title.to_owned(),
+                    cards: Vec::new(),
+                    layout: CardLayout::Carousel,
+                };
+                let more = add_to_in(&list, &mut chip, lang);
+                if chip.is_empty() {
+                    return None;
+                }
+                cache.store_search_shelf(
+                    query,
+                    kind,
+                    lang,
+                    gl,
+                    as_search_chip(chip.clone(), more),
+                    generation,
+                );
+                Some(chip)
+            }
         }
-        cache.store_search_shelf(
-            query,
-            kind,
-            lang,
-            gl,
-            as_search_chip(chip.clone(), more),
-            generation,
-        );
-        Some(chip)
     };
-    sections.extend(cache_track_shelf(
-        tr!("Songs"),
-        SearchKind::Songs,
-        &songs_shelf,
-    ));
+    sections.extend(track_shelf(tr!("Songs"), SearchKind::Songs, songs_source));
     // Uploads too, as edits, mashups and live versions are videos there.
-    if let Ok(list) = videos {
-        sections.extend(cache_track_shelf(tr!("Videos"), SearchKind::Videos, &list));
+    if let Ok(source) = videos {
+        sections.extend(track_shelf(tr!("Videos"), SearchKind::Videos, source));
     }
-    if let Ok(list) = artists {
-        sections.extend(cache_card_shelf(tr!("Artists"), SearchKind::Artists, &list));
+    if let Ok(source) = artists {
+        sections.extend(card_shelf(tr!("Artists"), SearchKind::Artists, source));
     }
-    if let Ok(list) = albums {
-        sections.extend(cache_card_shelf(tr!("Albums"), SearchKind::Albums, &list));
+    if let Ok(source) = albums {
+        sections.extend(card_shelf(tr!("Albums"), SearchKind::Albums, source));
     }
-    if let Ok(list) = playlists {
-        sections.extend(cache_card_shelf(
-            tr!("Playlists"),
-            SearchKind::Playlists,
-            &list,
-        ));
+    if let Ok(source) = playlists {
+        sections.extend(card_shelf(tr!("Playlists"), SearchKind::Playlists, source));
     }
     if sections.is_empty() {
         return Err(no_results(query));
@@ -350,19 +400,52 @@ pub(super) async fn songs(q: &Query, query: &str) -> Result<Vec<Track>> {
 
 /// Adds those of `new` not in `list` already, as YouTube repeats some from
 /// page to page, up to `cap`; says whether it added any with room left.
-fn grow<T>(
+fn grow<T, K>(
     list: &mut Vec<T>,
     new: impl Iterator<Item = T>,
     cap: usize,
-    same: impl Fn(&T, &T) -> bool,
-) -> bool {
+    key: impl Fn(&T) -> &K,
+) -> bool
+where
+    K: Eq + Hash + ?Sized,
+{
     let before = list.len();
-    for item in new {
-        if list.len() >= cap {
-            break;
+    if before >= cap {
+        return false;
+    }
+    let incoming: Vec<T> = new.collect();
+    let total = before + incoming.len();
+    if total <= 16 {
+        for item in incoming {
+            if list.len() >= cap {
+                break;
+            }
+            let k = key(&item);
+            if !list.iter().any(|kept| key(kept) == k) {
+                list.push(item);
+            }
         }
-        if !list.iter().any(|kept| same(kept, &item)) {
-            list.push(item);
+    } else {
+        let keep = {
+            let mut seen: HashSet<&K> = HashSet::with_capacity(total.min(cap));
+            for kept in &*list {
+                seen.insert(key(kept));
+            }
+            let mut room = cap - before;
+            let mut keep = Vec::with_capacity(incoming.len());
+            for item in &incoming {
+                let take = room > 0 && seen.insert(key(item));
+                keep.push(take);
+                if take {
+                    room -= 1;
+                }
+            }
+            keep
+        };
+        for (item, take) in incoming.into_iter().zip(keep) {
+            if take {
+                list.push(item);
+            }
         }
     }
     (before + 1..cap).contains(&list.len())
@@ -476,7 +559,7 @@ fn top(json: &str, language: &str) -> Result<Option<(Card, Option<Header>)>> {
     Ok(Some((card, header)))
 }
 
-fn rows(list: &List) -> impl Iterator<Item = ListItem> + '_ {
+fn rows(list: &List) -> impl Iterator<Item = Box<ListItem>> + '_ {
     // Livestreams don't play.
     let playable =
         (list.contents.iter()).filter(|raw| !raw.get().contains("\"liveBadgeRenderer\""));
@@ -496,13 +579,13 @@ fn cards_in<'a>(list: &'a List, language: &'a str) -> impl Iterator<Item = Card>
 fn add_to_in(list: &List, section: &mut Section, language: &str) -> Option<String> {
     let room = match section {
         Section::Tracks { tracks: t, .. } => {
-            grow(t, tracks_in(list, language), PLAYLIST_LIMIT, |a, b| {
-                a.id == b.id
+            grow(t, tracks_in(list, language), PLAYLIST_LIMIT, |t: &Track| {
+                t.id.as_str()
             })
         }
         Section::Cards { cards: c, .. } => {
-            grow(c, cards_in(list, language), SEARCH_CARDS, |a, b| {
-                a.id == b.id
+            grow(c, cards_in(list, language), SEARCH_CARDS, |c: &Card| {
+                c.id.as_str()
             })
         }
     };
@@ -826,20 +909,31 @@ mod tests {
 
     #[test]
     fn results_stop_at_the_cap() {
-        let same = |a: &i32, b: &i32| a == b;
+        fn key(a: &i32) -> &i32 {
+            a
+        }
         let mut list = vec![0, 1];
         assert!(
-            grow(&mut list, [1, 2, 2, 3].into_iter(), 5, same),
+            grow(&mut list, [1, 2, 2, 3].into_iter(), 5, key),
             "added, with room left"
         );
         assert_eq!(list, [0, 1, 2, 3], "each once");
-        assert!(
-            !grow(&mut list, [0, 1].into_iter(), 5, same),
-            "only repeats"
-        );
-        assert!(!grow(&mut list, 4..14, 5, same), "full");
+        assert!(!grow(&mut list, [0, 1].into_iter(), 5, key), "only repeats");
+        assert!(!grow(&mut list, 4..14, 5, key), "full");
         assert_eq!(list, [0, 1, 2, 3, 4], "never past the cap");
-        assert!(!grow(&mut list, 5..6, 5, same), "nothing added");
+        assert!(!grow(&mut list, 5..6, 5, key), "nothing added");
+
+        // Large batches switch to HashSet deduplication with identical semantics.
+        let mut big: Vec<i32> = (0..12).collect();
+        assert!(grow(
+            &mut big,
+            [10, 11, 12, 13, 13, 14, 15, 16, 17].into_iter(),
+            20,
+            key
+        ));
+        assert_eq!(big, (0..18).collect::<Vec<_>>());
+        assert!(!grow(&mut big, 15..30, 20, key));
+        assert_eq!(big, (0..20).collect::<Vec<_>>());
     }
 
     #[test]

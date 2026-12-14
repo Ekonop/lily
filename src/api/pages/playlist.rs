@@ -234,7 +234,7 @@ impl Menu {
         let top = self.top_level_buttons.iter().map(|b| &b.button_renderer);
         let items = self.items.iter().map(|i| &i.menu_navigation_item_renderer);
         top.chain(items)
-            .filter_map(|e| e.navigation_endpoint.watch_playlist_endpoint.as_ref())
+            .filter_map(|e| e.navigation_endpoint.watch_playlist_endpoint.as_deref())
             .find(|w| !w.playlist_id.is_empty())
             .map(|w| w.playlist_id.clone())
     }
@@ -271,7 +271,7 @@ impl DetailHeader {
             let face: Facepile = serde_json::from_str(raw.get()).unwrap_or_default();
             let stack = &face.avatar_stack_view_model;
             let tap = &stack.renderer_context.command_context.on_tap;
-            let user = (tap.innertube_command.browse_endpoint.as_ref())
+            let user = (tap.innertube_command.browse_endpoint.as_deref())
                 .is_some_and(|b| b.page_type() == "MUSIC_PAGE_TYPE_USER_CHANNEL");
             return if user {
                 stack.text.content.clone()
@@ -319,8 +319,9 @@ struct Detail {
     editable: bool,
     privacy: Option<PlaylistPrivacy>,
     signed_in: bool,
-    shelf: Option<List>,
-    carousels: Vec<List>,
+    shelf: Option<Box<List>>,
+    #[allow(clippy::vec_box)]
+    carousels: Vec<Box<List>>,
     canonical: String,
 }
 
@@ -368,7 +369,7 @@ impl Detail {
 
     fn rows_in(&self, language: &str) -> (Vec<Track>, Option<String>) {
         self.shelf
-            .as_ref()
+            .as_deref()
             .map(|s| rows_in(s, language))
             .unwrap_or_default()
     }
@@ -413,13 +414,13 @@ pub(super) fn keep_entries(mut tracks: Vec<Track>, own: bool) -> Vec<Track> {
 
 /// Drops entries already listed, as a next page may restart; by entry, so a
 /// song listed twice keeps both.
-pub(super) fn unseen(seen: &mut HashSet<String>, tracks: Vec<Track>) -> Vec<Track> {
-    let new = |t: &Track| {
+pub(super) fn unseen(seen: &mut HashSet<String>, mut tracks: Vec<Track>) -> Vec<Track> {
+    tracks.retain(|t| {
         t.set_video_id
             .as_ref()
             .is_none_or(|e| seen.insert(e.clone()))
-    };
-    tracks.into_iter().filter(new).collect()
+    });
+    tracks
 }
 
 /// An unknown shape fails rather than ending the list as whole.
@@ -466,7 +467,11 @@ async fn later(
             {
                 fetched += batch.len().max(1);
                 let (rows, before) = (batch.len(), tracks.len());
-                tracks.extend(unseen(seen, batch));
+                tracks.extend(batch.into_iter().filter(|t| {
+                    t.set_video_id
+                        .as_ref()
+                        .is_none_or(|e| seen.insert(e.clone()))
+                }));
                 // Nothing new on a full page means the tokens went round in a loop.
                 if rows > 0 && tracks.len() == before {
                     break;
@@ -660,10 +665,10 @@ pub(super) async fn playlist_tracks(q: &Query, id: &str) -> Result<Vec<Track>> {
 }
 
 /// Extracts `(video_id, playlist_set_video_id)` from minimal masked rows without reading titles.
-fn row_video_id(item: &Item) -> Option<(String, Option<String>)> {
-    if let Some(row) = &item.music_responsive_list_item_renderer {
+fn row_video_id(item: &Item) -> Option<(&str, Option<&str>)> {
+    if let Some(row) = item.music_responsive_list_item_renderer.as_deref() {
         let id = if !row.playlist_item_data.video_id.is_empty() {
-            row.playlist_item_data.video_id.clone()
+            row.playlist_item_data.video_id.as_str()
         } else {
             row.overlay
                 .music_item_thumbnail_overlay_renderer
@@ -671,29 +676,32 @@ fn row_video_id(item: &Item) -> Option<(String, Option<String>)> {
                 .music_play_button_renderer
                 .play_navigation_endpoint
                 .watch_endpoint
-                .as_ref()
-                .map(|w| w.video_id.clone())
+                .as_deref()
+                .map(|w| w.video_id.as_str())
                 .filter(|id| !id.is_empty())?
         };
         let entry = (!row.playlist_item_data.playlist_set_video_id.is_empty())
-            .then(|| row.playlist_item_data.playlist_set_video_id.clone());
+            .then_some(row.playlist_item_data.playlist_set_video_id.as_str());
         return Some((id, entry));
     }
     let id = item
         .music_multi_row_list_item_renderer
-        .as_ref()?
+        .as_deref()?
         .on_tap
         .watch_endpoint
-        .as_ref()?
+        .as_deref()?
         .video_id
-        .clone();
+        .as_str();
     (!id.is_empty()).then_some((id, None))
 }
 
 fn list_video_ids(list: &List) -> (Vec<(String, Option<String>)>, Option<String>) {
     let rows = list
         .items()
-        .filter_map(|item| row_video_id(&item))
+        .filter_map(|item| {
+            let (id, entry) = row_video_id(&item)?;
+            Some((id.to_owned(), entry.map(str::to_owned)))
+        })
         .collect();
     (rows, list.next())
 }
@@ -707,7 +715,7 @@ pub(in crate::api) async fn playlist_video_ids(q: &Query, id: &str) -> Result<Ha
         let detail = Detail::read(&body)?;
         let (first, mut token) = detail
             .shelf
-            .as_ref()
+            .as_deref()
             .map(list_video_ids)
             .unwrap_or_default();
         let mut fetched = first.len();
@@ -745,12 +753,12 @@ pub(in crate::api) async fn playlist_video_ids(q: &Query, id: &str) -> Result<Ha
 
 fn read_album_video_ids(body: &str) -> Result<Vec<String>> {
     let detail = Detail::read(body)?;
-    let Some(shelf) = detail.shelf.as_ref() else {
+    let Some(shelf) = detail.shelf.as_deref() else {
         return Ok(Vec::new());
     };
     Ok(shelf
         .items()
-        .filter_map(|item| row_video_id(&item).map(|(id, _)| id))
+        .filter_map(|item| row_video_id(&item).map(|(id, _)| id.to_owned()))
         .collect())
 }
 
@@ -820,8 +828,8 @@ fn read_album(body: &str, id: &str, language: &str) -> Result<Album> {
     }
     let versions = (detail.carousels.iter())
         .filter(|c| locale::is_other_versions(&c.title()))
-        .flat_map(List::items)
-        .filter_map(|item| item.music_two_row_item_renderer?.card_in(language))
+        .flat_map(|c| c.items())
+        .filter_map(|item| (*item.music_two_row_item_renderer?).card_in(language))
         .collect();
     let description = header.description_text();
     Ok(Album {
@@ -929,17 +937,17 @@ pub(super) async fn album(q: &Query, id: &str) -> Result<Page> {
     Ok(album.page())
 }
 
-fn liked_card(body: &str, language: &str) -> Option<Card> {
+fn liked_card(body: &str) -> Option<Card> {
     let detail = Detail::read(body).ok()?;
-    let shelf = detail.shelf.as_ref()?;
+    let shelf = detail.shelf.as_deref()?;
     let more = shelf.next().is_some();
-    // Counted only where the header's count isn't taken.
+    // Counted only where the header's count isn't taken; works with trimmed `LIKED_MUSIC_CARD`.
     let listed = if more {
         0
     } else {
         shelf
             .items()
-            .filter_map(|item| item.track_in(language))
+            .filter(|item| row_video_id(item).is_some())
             .count()
     };
     let label = tr!("Auto playlist");
@@ -958,11 +966,10 @@ fn liked_card(body: &str, language: &str) -> Option<Card> {
 pub(super) async fn library_playlists_page(q: &Query) -> Result<(Vec<Card>, Option<String>)> {
     let failed = |e: String| format!("could not load your library: {e}");
     let q = signed_in(q).map_err(failed)?.pinned();
-    let lang = q.hl();
     let liked_q = q.clone().field_mask(masks::LIKED_MUSIC_CARD);
     let (saved, liked) = tokio::join!(library::saved_playlists(&q), liked_q.browse("VLLM", None));
     let (saved, next) = saved.map_err(failed)?;
-    let liked = liked.ok().and_then(|body| liked_card(&body, &lang));
+    let liked = liked.ok().and_then(|body| liked_card(&body));
     let listed = liked.is_some();
     let saved = saved.into_iter().filter(|c| {
         // SE (Episodes for Later) is a podcast page, MLCT a list row's shortcut.
@@ -1417,11 +1424,20 @@ mod tests {
     #[test]
     fn makes_a_card_of_liked_music() {
         let liked = vec![row("aaaaaaaaaaa", "One", "E1"), more("N")];
-        let liked = liked_card(&listing(true, runs(&["40 songs"]), "LM", liked), "en").unwrap();
+        let liked = liked_card(&listing(true, runs(&["40 songs"]), "LM", liked)).unwrap();
         assert_eq!(liked.id, "LM");
         assert_eq!(liked.title, "Liked music");
         assert_eq!(liked.subtitle, "Auto playlist \u{2022} 40 songs");
         assert!(liked.thumb.is_some());
+
+        // Trimmed `LIKED_MUSIC_CARD` omits `flexColumns` and still counts playable rows.
+        let slim_rows = vec![
+            json!({"musicResponsiveListItemRenderer": {"playlistItemData": {"videoId": "aaaaaaaaaaa"}}}),
+            json!({"musicResponsiveListItemRenderer": {}}),
+            json!({"musicResponsiveListItemRenderer": {"overlay": {"musicItemThumbnailOverlayRenderer": {"content": {"musicPlayButtonRenderer": {"playNavigationEndpoint": {"watchEndpoint": {"videoId": "bbbbbbbbbbb"}}}}}}}}),
+        ];
+        let slim = liked_card(&listing(true, runs(&[]), "LM", slim_rows)).unwrap();
+        assert_eq!(slim.subtitle, "Auto playlist \u{2022} 2 songs");
     }
 
     #[test]

@@ -23,11 +23,16 @@ pub struct Details {
     pub duration: Option<u32>,
     /// The Lyrics tab's browse ID.
     pub lyrics_id: Option<String>,
+    /// The Related tab's browse ID.
+    pub related_id: Option<String>,
 }
 
 /// `None` when the network call failed, so transient errors aren't cached as empty.
 pub(super) async fn suggestions(q: &Query, query: &str) -> Option<Vec<String>> {
-    let q = q.clone().field_mask(masks::SEARCH_SUGGESTIONS);
+    let q = q
+        .clone()
+        .without_visitor()
+        .field_mask(masks::SEARCH_SUGGESTIONS);
     let asked = q.post("music/get_search_suggestions", json!({ "input": query }));
     asked.await.ok().map(|json| terms(&json))
 }
@@ -50,22 +55,19 @@ fn track_radio_body(id: &str) -> Value {
     })
 }
 
-/// Returns the track's radio, which starts with the song itself, and any harvested Lyrics tab ID.
-pub(super) async fn track_radio(
-    q: &Query,
-    id: &str,
-) -> Result<(Vec<Track>, Option<Option<String>>)> {
+/// Returns the track's radio, which starts with the song itself, and any harvested tab browse IDs.
+pub(super) async fn track_radio(q: &Query, id: &str) -> Result<(Vec<Track>, Option<TabIds>)> {
     let q = q.pinned().field_mask(masks::radio(false));
     let lang = q.hl();
     let id = video_id(id)?;
     let next = ask(&q, track_radio_body(id)).await?;
     let tracks = next.tracks_in(&lang)?;
-    let lyrics_id = tracks
+    let tabs = tracks
         .first()
         .is_some_and(|t| t.id == id)
-        .then(|| next.lyrics_browse_id())
+        .then(|| next.tab_ids())
         .flatten();
-    Ok((tracks, lyrics_id))
+    Ok((tracks, tabs))
 }
 
 /// Lyrics tab browse ID plus track duration from `/next`.
@@ -231,12 +233,6 @@ impl Next {
         Ok(tracks)
     }
 
-    /// `None` when tabs are absent; `Some(None)` when the Lyrics tab is greyed out or missing.
-    fn lyrics_browse_id(&self) -> Option<Option<String>> {
-        self.tabs().next()?;
-        Some(self.tab_id("MUSIC_PAGE_TYPE_TRACK_LYRICS"))
-    }
-
     /// The Lyrics and Related tabs' browse IDs, or `None` when tabs are absent.
     fn tab_ids(&self) -> Option<TabIds> {
         self.tabs().next()?;
@@ -250,7 +246,7 @@ impl Next {
     fn tab_id(&self, page_type: &str) -> Option<String> {
         self.tabs()
             .filter(|t| !t.unselectable)
-            .filter_map(|t| t.endpoint.browse_endpoint.as_ref())
+            .filter_map(|t| t.endpoint.browse_endpoint.as_deref())
             .find(|b| b.page_type() == page_type)
             .map(|b| b.browse_id.clone())
             .filter(|id| !id.is_empty())
@@ -259,10 +255,11 @@ impl Next {
     fn details(&self, id: &str) -> Result<Details> {
         let mut queue = self.queue().ok_or("YouTube sent no song details")?;
         let song = queue.find(|v| v.video_id == id);
-        let lyrics_id = self.lyrics_browse_id().flatten();
+        let (lyrics_id, related_id) = self.tab_ids().unwrap_or((None, None));
         Ok(Details {
             duration: song.and_then(|v| v.length_text.duration()),
             lyrics_id,
+            related_id,
         })
     }
 }
@@ -280,7 +277,7 @@ impl PanelVideo {
         if self.video_id.is_empty() {
             return None;
         }
-        let watch = self.navigation_endpoint.watch_endpoint.as_ref();
+        let watch = self.navigation_endpoint.watch_endpoint.as_deref();
         let (artists, episode) = if watch.is_some_and(Watch::is_episode) {
             let (shows, episode) = episode_in([&self.long_byline_text], language);
             (shows, Some(episode))
@@ -518,6 +515,7 @@ mod tests {
         let details = parse(&next(&items)).details("TjsfgUkT0eg").unwrap();
         assert_eq!(details.duration, Some(176));
         assert_eq!(details.lyrics_id.as_deref(), Some("MPLYt_1"));
+        assert_eq!(details.related_id.as_deref(), Some("MPTRt_1"));
         let other = parse(&next(&items)).details("y6120QOlsfU").unwrap();
         assert_eq!(other.duration, None, "only the song's own length");
     }

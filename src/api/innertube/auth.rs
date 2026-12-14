@@ -863,14 +863,67 @@ fn merge_set_cookies<'s>(
     })
 }
 
+/// The `responseContext` JSON object when it leads the response, else the full body.
+fn response_context(body: &str) -> &str {
+    const KEY: &str = "\"responseContext\":";
+    const HEAD_LIMIT: usize = 64;
+    const MAX_CONTEXT: usize = 32 * 1024;
+    let mut head_end = body.len().min(HEAD_LIMIT);
+    while head_end > 0 && !body.is_char_boundary(head_end) {
+        head_end -= 1;
+    }
+    let Some(key_pos) = body[..head_end].find(KEY) else {
+        return body;
+    };
+    let bytes = body.as_bytes();
+    let mut i = key_pos + KEY.len();
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    if bytes.get(i) != Some(&b'{') {
+        return body;
+    }
+    let start = i;
+    let limit = bytes.len().min(start + MAX_CONTEXT);
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    while i < limit {
+        let b = bytes[i];
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_string = false;
+            }
+        } else {
+            match b {
+                b'"' => in_string = true,
+                b'{' => depth += 1,
+                b'}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return &body[start..=i];
+                    }
+                }
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    body
+}
+
 /// Whether an answer was served signed out, as one to an ended session is.
 pub fn answered_signed_out(body: &str) -> bool {
-    body.contains(r#""key":"logged_in","value":"0""#)
+    response_context(body).contains(r#""key":"logged_in","value":"0""#)
 }
 
 /// Whether an answer was served signed in, so the account's state in it counts.
 pub fn logged_in(body: &str) -> bool {
-    body.contains(r#""key":"logged_in","value":"1""#)
+    response_context(body).contains(r#""key":"logged_in","value":"1""#)
 }
 
 #[cfg(test)]
@@ -889,6 +942,17 @@ mod tests {
         assert!(answered_signed_out(&context("0")) && !logged_in(&context("0")));
         assert!(!answered_signed_out(&context("1")) && logged_in(&context("1")));
         assert!(!answered_signed_out("{}") && !logged_in("{}"));
+
+        // Leading responseContext bounds the scan; escaped braces inside strings don't terminate early.
+        let with_escaped = r#"{"responseContext":{"visitorData":"a\"}\"b","serviceTrackingParams":[{"params":[{"key":"logged_in","value":"1"}]}]},"contents":{"big":"padding"}}"#;
+        assert!(logged_in(with_escaped) && !answered_signed_out(with_escaped));
+
+        // Trailing responseContext falls back to scanning the full body.
+        let trailing = format!(
+            r#"{{"actions":[{{"padding":"{}"}}],"responseContext":{{"serviceTrackingParams":[{{"params":[{{"key":"logged_in","value":"0"}}]}}]}}}}"#,
+            "x".repeat(80)
+        );
+        assert!(answered_signed_out(&trailing) && !logged_in(&trailing));
     }
 
     #[test]

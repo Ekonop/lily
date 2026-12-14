@@ -51,7 +51,7 @@ impl Lyrics {
         let mut reference = None;
         let mut agreeing = Vec::new();
         for (index, donor) in donors.iter().enumerate() {
-            if std::ptr::eq(donor, self) || donor == self {
+            if std::ptr::eq(donor, self) || donor.lines == self.lines {
                 continue;
             }
             let reference = reference.get_or_insert_with(|| matching::Reference::new(self));

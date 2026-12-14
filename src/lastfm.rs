@@ -90,6 +90,11 @@ fn prepare_params(method: &str, mut params: Params, key: &str, secret: &str) -> 
     params
 }
 
+fn contains_error_key(bytes: &[u8]) -> bool {
+    const NEEDLE: &[u8] = b"\"error\"";
+    bytes.windows(NEEDLE.len()).any(|w| w == NEEDLE)
+}
+
 async fn call<T: DeserializeOwned>(method: &str, params: Params) -> Result<T, Error> {
     let (key, secret) = keys().ok_or_else(|| failed("Last.fm isn't available in this build"))?;
     let params = prepare_params(method, params, key, secret);
@@ -106,7 +111,9 @@ async fn call<T: DeserializeOwned>(method: &str, params: Params) -> Result<T, Er
         .map_err(failed)?;
     // Errors come as `{"error": code, "message": ...}`, usually on a 4xx
     // status but not always, so the body is read before the status.
-    if let Ok(failure) = serde_json::from_slice::<Failure>(&bytes) {
+    if contains_error_key(&bytes)
+        && let Ok(failure) = serde_json::from_slice::<Failure>(&bytes)
+    {
         let message = format!("Last.fm error {}: {}", failure.error, failure.message);
         return Err(match failure.error {
             // An invalid or expired token: connecting has to start again.
@@ -479,5 +486,11 @@ mod tests {
                 .tracks
                 .is_empty()
         );
+        assert!(contains_error_key(
+            br#"{"error":9,"message":"Invalid session key"}"#
+        ));
+        assert!(!contains_error_key(
+            br#"{"scrobbles":{"@attr":{"accepted":1}}}"#
+        ));
     }
 }

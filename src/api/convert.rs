@@ -1,8 +1,11 @@
-use std::{borrow::Cow, ptr};
+use std::{borrow::Cow, fmt::Write, ptr};
 
-use windows_sys::Win32::Globalization::{
-    LCMAP_SORTKEY, LCMapStringEx, LINGUISTIC_IGNORECASE, LINGUISTIC_IGNOREDIACRITIC,
-    LOCALE_NAME_INVARIANT, NORM_IGNOREWIDTH, SORT_DIGITSASNUMBERS,
+use windows_sys::Win32::{
+    Foundation::{ERROR_INSUFFICIENT_BUFFER, GetLastError},
+    Globalization::{
+        LCMAP_SORTKEY, LCMapStringEx, LINGUISTIC_IGNORECASE, LINGUISTIC_IGNOREDIACRITIC,
+        LOCALE_NAME_INVARIANT, NORM_IGNOREWIDTH, SORT_DIGITSASNUMBERS,
+    },
 };
 
 use super::{
@@ -126,15 +129,19 @@ pub fn join_artists(artists: &[ArtistRef]) -> String {
 
 /// Of thumbnails given as (width, URL), the smallest at least `edge`
 /// pixels wide, else the largest, sized to `edge`.
-pub fn fit_thumb<'a>(
-    thumbs: impl Iterator<Item = (u32, &'a str)> + Clone,
-    edge: u32,
-) -> Option<String> {
-    let (_, url) = thumbs
-        .clone()
-        .filter(|(width, _)| *width >= edge)
-        .min_by_key(|(width, _)| *width)
-        .or_else(|| thumbs.max_by_key(|(width, _)| *width))?;
+pub fn fit_thumb<'a>(thumbs: impl Iterator<Item = (u32, &'a str)>, edge: u32) -> Option<String> {
+    let mut smallest_ge: Option<(u32, &'a str)> = None;
+    let mut largest: Option<(u32, &'a str)> = None;
+    for (width, url) in thumbs {
+        if width >= edge {
+            if smallest_ge.is_none_or(|(best, _)| width < best) {
+                smallest_ge = Some((width, url));
+            }
+        } else if largest.is_none_or(|(best, _)| width >= best) {
+            largest = Some((width, url));
+        }
+    }
+    let (_, url) = smallest_ge.or(largest)?;
     Some(resize_thumb(url, edge))
 }
 
@@ -148,11 +155,14 @@ pub fn resize_thumb(url: &str, edge: u32) -> String {
     let bytes = suffix.as_bytes();
     if bytes.len() >= 2 && matches!(bytes[0], b'w' | b'h' | b's') && bytes[1].is_ascii_digit() {
         let crop = bytes[0] == b's' || has_crop_flag(suffix);
-        return if crop {
-            format!("{}=w{edge}-h{edge}-c-{FIFE_QUALITY}-rj", &url[..eq])
+        let mut out = String::with_capacity(eq + 28);
+        out.push_str(&url[..eq]);
+        if crop {
+            let _ = write!(out, "=w{edge}-h{edge}-c-{FIFE_QUALITY}-rj");
         } else {
-            format!("{}=w{edge}-h{edge}-{FIFE_QUALITY}-rj", &url[..eq])
-        };
+            let _ = write!(out, "=w{edge}-h{edge}-{FIFE_QUALITY}-rj");
+        }
+        return out;
     }
     url.into_owned()
 }
@@ -227,13 +237,34 @@ impl MapUnit for u16 {}
 /// `text` mapped by Windows with `flags`, for the invariant locale or the
 /// user's; empty should Windows refuse it.
 pub(super) fn map_string<T: MapUnit>(text: &str, flags: u32, invariant: bool) -> Vec<T> {
-    let wide: Vec<u16> = text.encode_utf16().collect();
+    const STACK_IN: usize = 128;
+    const STACK_OUT: usize = 256;
+    if text.is_empty() {
+        return Vec::new();
+    }
+    let mut stack_wide = [0u16; STACK_IN];
+    let mut heap_wide = Vec::new();
+    let mut wide_len = 0usize;
+    for u in text.encode_utf16() {
+        if wide_len < STACK_IN {
+            stack_wide[wide_len] = u;
+            wide_len += 1;
+        } else {
+            if heap_wide.is_empty() {
+                heap_wide.reserve(text.len());
+                heap_wide.extend_from_slice(&stack_wide);
+            }
+            heap_wide.push(u);
+        }
+    }
+    let wide: &[u16] = if heap_wide.is_empty() {
+        &stack_wide[..wide_len]
+    } else {
+        &heap_wide
+    };
     let Ok(len) = i32::try_from(wide.len()) else {
         return Vec::new();
     };
-    if len == 0 {
-        return Vec::new();
-    }
     let locale = if invariant {
         LOCALE_NAME_INVARIANT
     } else {
@@ -262,7 +293,28 @@ pub(super) fn map_string<T: MapUnit>(text: &str, flags: u32, invariant: bool) ->
             )
         }
     };
-    let mut out = vec![T::default(); usize::try_from(map(&mut [])).unwrap_or(0)];
+    if heap_wide.is_empty() {
+        let mut stack_out = [T::default(); STACK_OUT];
+        let written = map(&mut stack_out);
+        if written > 0 {
+            let written = written as usize;
+            return if written <= stack_out.len() {
+                stack_out[..written].to_vec()
+            } else {
+                Vec::new()
+            };
+        }
+        // SAFETY: `GetLastError` reads the calling thread's last-error code set by `LCMapStringEx`.
+        let err = unsafe { GetLastError() };
+        if err != ERROR_INSUFFICIENT_BUFFER {
+            return Vec::new();
+        }
+    }
+    let needed = usize::try_from(map(&mut [])).unwrap_or(0);
+    if needed == 0 {
+        return Vec::new();
+    }
+    let mut out = vec![T::default(); needed];
     let written = usize::try_from(map(&mut out)).unwrap_or(0);
     if written > out.len() {
         return Vec::new();
@@ -362,6 +414,20 @@ mod tests {
         ] {
             assert_eq!(resize_thumb(unchanged, 360), unchanged);
         }
+    }
+
+    #[test]
+    fn sort_key_handles_stack_fast_path_and_long_fallback() {
+        assert!(sort_key("").is_empty());
+        assert!(sort_key("alpha") < sort_key("beta"));
+        // 120 chars overflows the 256-byte sort-key stack buffer, exercising ERROR_INSUFFICIENT_BUFFER.
+        let med_a = format!("{}a", "x".repeat(120));
+        let med_b = format!("{}b", "x".repeat(120));
+        assert!(sort_key(&med_a) < sort_key(&med_b));
+        // > 128 UTF-16 code units exercises the heap UTF-16 input fallback.
+        let long_a = format!("{}a", "y".repeat(160));
+        let long_b = format!("{}b", "y".repeat(160));
+        assert!(sort_key(&long_a) < sort_key(&long_b));
     }
 
     #[test]

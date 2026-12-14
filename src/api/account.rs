@@ -69,6 +69,7 @@ impl Api {
         let json = self
             .user_query()
             .no_session_watch()
+            .field_mask(masks::ACCOUNTS_LIST)
             .post_as(
                 WEB,
                 "account/accounts_list",

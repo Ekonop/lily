@@ -2,6 +2,7 @@
 
 use std::{
     collections::BTreeMap,
+    io::{self, Read, Write},
     path::{Path, PathBuf},
     sync::{
         Mutex, PoisonError,
@@ -10,6 +11,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
+use flate2::{Compression, read::GzDecoder, write::GzEncoder};
 use serde::{Deserialize, Serialize};
 
 use crate::{api, settings};
@@ -19,7 +21,9 @@ const MAX_REMOVED: usize = 256;
 const HIT_TTL_SECS: u64 = 30 * 24 * 60 * 60;
 const MISS_TTL_SECS: u64 = 7 * 24 * 60 * 60;
 const MAX_FUTURE_SKEW_SECS: u64 = 3_600;
+const TOUCH_INTERVAL_SECS: u64 = 3_600;
 const MAX_FILE_BYTES: u64 = 4 << 20;
+const GZIP_MIN_BYTES: usize = 512;
 const PRUNE_EVERY: u64 = 20;
 
 /// Songs dropped lately, by the generation they were dropped at.
@@ -126,24 +130,74 @@ pub fn get(id: &str) -> Option<CachedLyrics> {
     get_in(&dir(), id, unix_now())
 }
 
+enum ReadOutcome {
+    Fresh { entry: CachedLyrics, touch: bool },
+    NotFound,
+    InvalidOrStale,
+}
+
 fn get_in(base: &Path, id: &str, now: u64) -> Option<CachedLyrics> {
     let path = path_in(base, id)?;
-    if let Some(entry) = read_fresh(&path, now) {
-        settings::touch(&path);
-        return Some(entry);
+    match read_fresh(&path, now) {
+        ReadOutcome::Fresh { entry, touch } => {
+            if touch {
+                settings::touch(&path);
+            }
+            return Some(entry);
+        }
+        ReadOutcome::NotFound => return None,
+        ReadOutcome::InvalidOrStale => {}
     }
     if path.is_file() {
         // writes swap files in under io, so a fresh one may have landed since the read
         let _io = GATE.io.lock().unwrap_or_else(PoisonError::into_inner);
-        if read_fresh(&path, now).is_none() {
+        if !matches!(read_fresh(&path, now), ReadOutcome::Fresh { .. }) {
             let _ = std::fs::remove_file(&path);
         }
     }
     None
 }
 
-fn read_fresh(path: &Path, now: u64) -> Option<CachedLyrics> {
-    let entry: CachedLyrics = settings::read_json_within(path, MAX_FILE_BYTES)?;
+fn read_fresh(path: &Path, now: u64) -> ReadOutcome {
+    let file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return ReadOutcome::NotFound,
+        Err(_) => return ReadOutcome::InvalidOrStale,
+    };
+    let Ok(meta) = file.metadata() else {
+        return ReadOutcome::InvalidOrStale;
+    };
+    if meta.len() > MAX_FILE_BYTES {
+        return ReadOutcome::InvalidOrStale;
+    }
+    let touch = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .is_none_or(|d| now.saturating_sub(d.as_secs()) >= TOUCH_INTERVAL_SECS);
+    let mut raw = Vec::with_capacity(meta.len() as usize);
+    if file.take(MAX_FILE_BYTES + 1).read_to_end(&mut raw).is_err()
+        || raw.len() as u64 > MAX_FILE_BYTES
+    {
+        return ReadOutcome::InvalidOrStale;
+    }
+    let mut inflated = Vec::new();
+    let slice = if raw.starts_with(&[0x1F, 0x8B]) {
+        if GzDecoder::new(&raw[..])
+            .take(MAX_FILE_BYTES + 1)
+            .read_to_end(&mut inflated)
+            .is_err()
+            || inflated.len() as u64 > MAX_FILE_BYTES
+        {
+            return ReadOutcome::InvalidOrStale;
+        }
+        inflated.as_slice()
+    } else {
+        raw.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&raw)
+    };
+    let Ok(entry) = serde_json::from_slice::<CachedLyrics>(slice) else {
+        return ReadOutcome::InvalidOrStale;
+    };
     let valid_lines = entry.lyrics.iter().all(api::Lyrics::within_limits);
     let ttl = if entry.lyrics.is_empty() {
         MISS_TTL_SECS
@@ -152,7 +206,11 @@ fn read_fresh(path: &Path, now: u64) -> Option<CachedLyrics> {
     };
     let skew_ok = entry.fetched_at <= now.saturating_add(MAX_FUTURE_SKEW_SECS);
     let fresh = entry.fetched_at > 0 && skew_ok && now.saturating_sub(entry.fetched_at) < ttl;
-    (valid_lines && fresh).then_some(entry)
+    if valid_lines && fresh {
+        ReadOutcome::Fresh { entry, touch }
+    } else {
+        ReadOutcome::InvalidOrStale
+    }
 }
 
 /// Drops `id`'s writes from before now and returns the generation for the
@@ -255,8 +313,21 @@ fn put_unless_removed(
         record,
         lyrics,
     };
-    let Ok(bytes) = serde_json::to_vec(&entry) else {
+    let Ok(json) = serde_json::to_vec(&entry) else {
         return false;
+    };
+    let bytes = if json.len() > GZIP_MIN_BYTES {
+        let mut encoder = GzEncoder::new(Vec::with_capacity(json.len() / 2), Compression::fast());
+        if encoder.write_all(&json).is_ok()
+            && let Ok(compressed) = encoder.finish()
+            && compressed.len() < json.len()
+        {
+            compressed
+        } else {
+            json
+        }
+    } else {
+        json
     };
     if std::fs::create_dir_all(base).is_err() {
         return false;
@@ -744,6 +815,32 @@ mod tests {
         assert!(!dir.join("bbbbbbbbbbb.json").exists());
         assert!(dir.join("ccccccccccc.json").exists());
         assert!(dir.join("ddddddddddd.json").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gzips_large_entries() {
+        let dir = temp_dir("gzip");
+        let gate = Gate::new();
+        let big = vec![api::Lyrics::plain(
+            &"Dancing through the midnight lights\n".repeat(40),
+            "Source: Better Lyrics".into(),
+        )];
+        let now = unix_now();
+        assert!(put_unless_removed(
+            &dir,
+            "gzipsongaaa",
+            &big,
+            false,
+            None,
+            generation(),
+            &gate
+        ));
+        let raw = std::fs::read(dir.join("gzipsongaaa.json")).unwrap();
+        assert!(raw.starts_with(&[0x1F, 0x8B]), "payload > 512 B is gzipped");
+        let loaded = get_in(&dir, "gzipsongaaa", now).unwrap();
+        assert!(!loaded.whole);
+        assert_eq!(loaded.lyrics, big);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

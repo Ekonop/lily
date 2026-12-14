@@ -42,22 +42,30 @@ pub fn with_known_duration(mut track: Track, duration_secs: Option<f64>) -> Trac
 pub struct Lyrics {
     pub lines: Vec<String>,
     /// Each line's start in seconds when synced, else empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub starts: Vec<f64>,
     /// Each line's end where every line has one, else empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ends: Vec<f64>,
     /// Each line's words when sung word by word, else empty; a line may still
     /// have none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub words: Vec<Vec<Word>>,
     /// Each line's translation, `""` where it has none; empty without any.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub translations: Vec<String>,
     /// Each line in Latin letters, likewise.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub romanised: Vec<String>,
     /// A duet's second singer's lines, by index, drawn on the right.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub trailing: Vec<usize>,
     /// Each line's background vocals, sung apart from its words, `""` where
     /// it has none; empty without any.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub background: Vec<String>,
     /// Their words, likewise.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub background_words: Vec<Vec<Word>>,
     /// Where they come from, such as "Source: Musixmatch".
     pub source: String,
@@ -71,12 +79,43 @@ pub struct Lyrics {
 }
 
 // Compact byte slice into a line's text with f32 start/end seconds (zero heap allocs).
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Word {
     pub byte_start: u16,
     pub byte_end: u16,
     pub start: f32,
     pub end: f32,
+}
+
+impl Serialize for Word {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        (self.byte_start, self.byte_end, self.start, self.end).serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for Word {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Repr {
+            Tuple((u16, u16, f32, f32)),
+            Compact(WordStruct),
+        }
+        Ok(match Repr::deserialize(deserializer)? {
+            Repr::Tuple((byte_start, byte_end, start, end)) => Self {
+                byte_start,
+                byte_end,
+                start,
+                end,
+            },
+            Repr::Compact(w) => Self {
+                byte_start: w.byte_start,
+                byte_end: w.byte_end,
+                start: w.start,
+                end: w.end,
+            },
+        })
+    }
 }
 
 impl Word {
@@ -88,9 +127,18 @@ impl Word {
 }
 
 #[derive(Deserialize)]
+struct WordStruct {
+    byte_start: u16,
+    byte_end: u16,
+    start: f32,
+    end: f32,
+}
+
+#[derive(Deserialize)]
 #[serde(untagged)]
 enum WordWire {
-    Compact(Word),
+    Tuple((u16, u16, f32, f32)),
+    Compact(WordStruct),
     Legacy { text: String, start: f64, end: f64 },
 }
 
@@ -124,9 +172,15 @@ fn decode_words(lines: &[String], wire: Vec<Vec<WordWire>>) -> Vec<Vec<Word>> {
             let mut out = Vec::with_capacity(row.len());
             for item in row {
                 let word = match item {
-                    WordWire::Compact(w) => {
-                        let lo = usize::from(w.byte_start);
-                        let hi = usize::from(w.byte_end);
+                    WordWire::Tuple((byte_start, byte_end, start, end))
+                    | WordWire::Compact(WordStruct {
+                        byte_start,
+                        byte_end,
+                        start,
+                        end,
+                    }) => {
+                        let lo = usize::from(byte_start);
+                        let hi = usize::from(byte_end);
                         if lo <= hi
                             && hi <= line.len()
                             && line.is_char_boundary(lo)
@@ -135,7 +189,12 @@ fn decode_words(lines: &[String], wire: Vec<Vec<WordWire>>) -> Vec<Vec<Word>> {
                             if lo == hi {
                                 continue;
                             }
-                            w
+                            Word {
+                                byte_start,
+                                byte_end,
+                                start,
+                                end,
+                            }
                         } else {
                             return Vec::new();
                         }
@@ -814,22 +873,22 @@ where
         .flatten();
     let reference = own.as_ref().map(matching::Reference::new);
     let agree = |lyrics: &Lyrics| checked(lyrics, reference.as_ref());
-    // the hub stopped on word timing, so later sites stay unheard unless it agrees
-    let settled = !found.settled
-        || (found.apple.iter().chain(&found.others))
-            .find(|l| l.is_word_synced())
-            .is_some_and(agree);
+    let mut settled_check: Option<bool> = None;
+    let mut check_hub = |lyrics: &Lyrics| -> bool {
+        let ok = agree(lyrics);
+        if found.settled && settled_check.is_none() && lyrics.is_word_synced() {
+            settled_check = Some(ok);
+        }
+        ok
+    };
     let early_lrc_red_missed = early_lrc_red.is_none();
-    let apple = existing_apple
-        .into_iter()
-        .chain(found.apple)
-        .chain(early_lrc_red.flatten());
-    let mut apple: Vec<_> = apple.filter(agree).collect();
-    let mut others: Vec<_> = existing_others
-        .into_iter()
-        .chain(found.others)
-        .filter(agree)
-        .collect();
+    let mut apple: Vec<_> = existing_apple.into_iter().filter(agree).collect();
+    apple.extend(found.apple.into_iter().filter(&mut check_hub));
+    apple.extend(early_lrc_red.flatten().filter(agree));
+    let mut others: Vec<_> = existing_others.into_iter().filter(agree).collect();
+    others.extend(found.others.into_iter().filter(&mut check_hub));
+    // the hub stopped on word timing, so later sites stay unheard unless it agrees
+    let settled = !found.settled || settled_check.unwrap_or(false);
     let mut agreed = apple.iter().chain(&others);
     let has_synced =
         own.as_ref().is_some_and(Lyrics::is_synced) || agreed.clone().any(Lyrics::is_synced);

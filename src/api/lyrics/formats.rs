@@ -166,8 +166,18 @@ impl<'a> Reader<'a> {
         }
         match node.tag_name().name() {
             "body" => self.in_body = true,
-            "agent" if !self.in_body && attribute(node, "type") == Some("person") => {
-                self.persons.extend(attribute(node, "id"));
+            "agent" if !self.in_body => {
+                let (mut kind, mut id) = (None, None);
+                for attr in node.attributes() {
+                    match attr.name() {
+                        "type" if kind.is_none() => kind = Some(attr.value()),
+                        "id" if id.is_none() => id = Some(attr.value()),
+                        _ => {}
+                    }
+                }
+                if kind == Some("person") {
+                    self.persons.extend(id);
+                }
             }
             name @ ("translation" | "transliteration") if !self.in_body => {
                 let kind = if name == "translation" {
@@ -191,13 +201,31 @@ impl<'a> Reader<'a> {
             }
             "p" if self.in_body => {
                 self.in_line = true;
-                self.begin = time(node, "begin");
-                self.end = time(node, "end");
-                self.key = attribute(node, "key");
-                self.agent = attribute(node, "agent");
+                let (mut begin, mut end, mut key, mut agent) = (None, None, None, None);
+                for attr in node.attributes() {
+                    match attr.name() {
+                        "begin" if begin.is_none() => begin = Some(attr.value()),
+                        "end" if end.is_none() => end = Some(attr.value()),
+                        "key" if key.is_none() => key = Some(attr.value()),
+                        "agent" if agent.is_none() => agent = Some(attr.value()),
+                        _ => {}
+                    }
+                }
+                self.begin = begin.and_then(seconds);
+                self.end = end.and_then(seconds);
+                self.key = key;
+                self.agent = agent;
             }
             "span" if self.in_line => {
-                let role = attribute(node, "role");
+                let (mut role, mut begin, mut end) = (None, None, None);
+                for attr in node.attributes() {
+                    match attr.name() {
+                        "role" if role.is_none() => role = Some(attr.value()),
+                        "begin" if begin.is_none() => begin = Some(attr.value()),
+                        "end" if end.is_none() => end = Some(attr.value()),
+                        _ => {}
+                    }
+                }
                 let kind = match role {
                     Some("x-translation") => Some(TRANSLATION),
                     Some("x-roman") => Some(ROMANISED),
@@ -221,7 +249,7 @@ impl<'a> Reader<'a> {
                     parent.has_child = true;
                 }
                 self.spans.push(Span {
-                    times: time(node, "begin").zip(time(node, "end")),
+                    times: begin.and_then(seconds).zip(end.and_then(seconds)),
                     has_child: false,
                 });
             }
@@ -265,8 +293,7 @@ impl<'a> Reader<'a> {
             return;
         };
         // A leading space belongs after the word before, or nowhere on the first.
-        if self.pending.starts_with(' ') {
-            self.pending.remove(0);
+        let rest = if let Some(rest) = self.pending.strip_prefix(' ') {
             if let Some(last) = self.line_words.last_mut()
                 && !self.line_text.ends_with(' ')
             {
@@ -277,12 +304,14 @@ impl<'a> Reader<'a> {
                     self.line_overflow = true;
                 }
             }
-        }
-        if !self.pending.is_empty() {
+            rest
+        } else {
+            self.pending.as_str()
+        };
+        if !rest.is_empty() {
             let lo = self.line_text.len();
-            self.line_text.push_str(&self.pending);
+            self.line_text.push_str(rest);
             let hi = self.line_text.len();
-            self.pending.clear();
             if let (Ok(byte_start), Ok(byte_end)) = (u16::try_from(lo), u16::try_from(hi)) {
                 self.line_words.push(Word {
                     byte_start,
@@ -294,6 +323,7 @@ impl<'a> Reader<'a> {
                 self.line_overflow = true;
             }
         }
+        self.pending.clear();
     }
 
     fn end_line(&mut self) {
@@ -428,10 +458,6 @@ fn attribute<'a>(node: Node<'a, '_>, name: &str) -> Option<&'a str> {
         .map(|attribute| attribute.value())
 }
 
-fn time(node: Node, name: &str) -> Option<f64> {
-    attribute(node, name).and_then(seconds)
-}
-
 /// Line-synced LRC, sung word by word where enhanced `<mm:ss.xx>` stamps time a line's words.
 pub(super) fn lrc(text: &str, source: &str) -> Option<Lyrics> {
     let mut timed: Vec<(f64, String, Vec<Word>)> = Vec::new();
@@ -489,11 +515,15 @@ pub(super) fn lrc(text: &str, source: &str) -> Option<Lyrics> {
         ..Lyrics::default()
     };
     for (start, line, mut words) in timed {
-        for word in &mut words {
-            word.start = shift(f64::from(word.start)) as f32;
-            word.end = shift(f64::from(word.end)) as f32;
+        if offset != 0.0 {
+            for word in &mut words {
+                word.start = shift(f64::from(word.start)) as f32;
+                word.end = shift(f64::from(word.end)) as f32;
+            }
+            lyrics.starts.push(shift(start));
+        } else {
+            lyrics.starts.push(start);
         }
-        lyrics.starts.push(shift(start));
         lyrics.lines.push(line);
         lyrics.words.push(words);
     }
@@ -646,7 +676,7 @@ pub(super) fn krc_text(content: &str) -> Option<String> {
     for (byte, key) in masked.iter_mut().zip(KRC_KEY.iter().cycle()) {
         *byte ^= key;
     }
-    let mut text = Vec::new();
+    let mut text = Vec::with_capacity(masked.len().saturating_mul(4).min(KRC_LIMIT));
     ZlibDecoder::new(&*masked)
         .take(KRC_LIMIT as u64 + 1)
         .read_to_end(&mut text)
