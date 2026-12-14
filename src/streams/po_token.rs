@@ -6,7 +6,7 @@ use std::{
     cell::{Cell, RefCell},
     collections::HashMap,
     ffi::c_void,
-    fmt,
+    fmt::{self, Write as _},
     io::Read,
     num::NonZeroIsize,
     path::{Path, PathBuf},
@@ -197,33 +197,56 @@ fn single_quoted_literal(text: &str) -> Option<&str> {
     None
 }
 
-/// Unescapes a JS single-quoted string while leaving `\u` for `serde_json`.
+/// Unescapes a JS single-quoted string while leaving `\u` for `serde_json`,
+/// copying unescaped spans in bulk.
 fn unescape(literal: &str) -> Option<String> {
+    let bytes = literal.as_bytes();
     let mut out = String::with_capacity(literal.len());
-    let mut chars = literal.chars();
-    while let Some(c) = chars.next() {
-        if c != '\\' {
-            out.push(c);
+    let mut start = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] != b'\\' {
+            i += 1;
             continue;
         }
-        match chars.next()? {
-            'x' => {
-                let hi = chars
-                    .next()
-                    .and_then(|c| u8::try_from(c).ok())
-                    .and_then(crate::http::hex_val)?;
-                let lo = chars
-                    .next()
-                    .and_then(|c| u8::try_from(c).ok())
-                    .and_then(crate::http::hex_val)?;
-                out.push(char::from((hi << 4) | lo));
-            }
-            'u' => out.push_str("\\u"),
-            'n' => out.push('\n'),
-            't' => out.push('\t'),
-            'r' => out.push('\r'),
-            other => out.push(other),
+        if start < i {
+            out.push_str(&literal[start..i]);
         }
+        i += 1;
+        let esc = *bytes.get(i)?;
+        match esc {
+            b'x' => {
+                let hi = crate::http::hex_val(*bytes.get(i + 1)?)?;
+                let lo = crate::http::hex_val(*bytes.get(i + 2)?)?;
+                out.push(char::from((hi << 4) | lo));
+                i += 3;
+            }
+            b'u' => {
+                out.push_str("\\u");
+                i += 1;
+            }
+            b'n' => {
+                out.push('\n');
+                i += 1;
+            }
+            b't' => {
+                out.push('\t');
+                i += 1;
+            }
+            b'r' => {
+                out.push('\r');
+                i += 1;
+            }
+            _ => {
+                let ch = literal[i..].chars().next()?;
+                out.push(ch);
+                i += ch.len_utf8();
+            }
+        }
+        start = i;
+    }
+    if start < literal.len() {
+        out.push_str(&literal[start..]);
     }
     Some(out)
 }
@@ -290,8 +313,39 @@ fn prune_cached_interpreters(dir: &Path) {
     });
 }
 
-/// Cached Chromium UA reported by the hidden WebView2.
-static WEBVIEW_UA: OnceLock<Arc<str>> = OnceLock::new();
+const UA_CACHE_LIMIT: usize = 512;
+
+fn ua_cache_path(dir: &Path) -> PathBuf {
+    dir.join("ua.txt")
+}
+
+fn read_cached_ua(dir: &Path) -> Option<Arc<str>> {
+    let mut bytes = Vec::new();
+    std::fs::File::open(ua_cache_path(dir))
+        .ok()?
+        .take(UA_CACHE_LIMIT as u64 + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.is_empty() || bytes.len() > UA_CACHE_LIMIT {
+        return None;
+    }
+    let text = std::str::from_utf8(&bytes).ok()?.trim();
+    let valid = !text.is_empty() && text.bytes().all(|b| (0x20..=0x7e).contains(&b));
+    valid.then(|| Arc::from(text))
+}
+
+fn write_cached_ua(dir: &Path, ua: &str) {
+    if ua.is_empty() || ua.len() > UA_CACHE_LIMIT {
+        return;
+    }
+    if std::fs::create_dir_all(dir).is_err() {
+        return;
+    }
+    let _ = crate::settings::write_atomic(&ua_cache_path(dir), ua.as_bytes());
+}
+
+/// Cached Chromium UA reported by the hidden WebView2 (persisted to `potokens/ua.txt`).
+static WEBVIEW_UA: Mutex<Option<Arc<str>>> = Mutex::new(None);
 
 struct HostWindow(NonZeroIsize);
 
@@ -415,13 +469,21 @@ impl BotGuardRuntime {
                 BotGuardError::Vm
             })?;
         let user_agent: Arc<str> = Arc::from(user_agent);
-        let user_agent = match WEBVIEW_UA.get() {
-            Some(known) if known.as_ref() == user_agent.as_ref() => Arc::clone(known),
-            _ => {
-                let _ = WEBVIEW_UA.set(Arc::clone(&user_agent));
-                user_agent
+        let (user_agent, persist_ua) = {
+            let mut slot = WEBVIEW_UA.lock().unwrap_or_else(PoisonError::into_inner);
+            match slot.as_ref() {
+                Some(known) if known.as_ref() == user_agent.as_ref() => (Arc::clone(known), false),
+                _ => {
+                    *slot = Some(Arc::clone(&user_agent));
+                    (user_agent, true)
+                }
             }
         };
+        if persist_ua {
+            let dir = interpreter_cache_dir();
+            let ua = Arc::clone(&user_agent);
+            tokio::task::spawn_blocking(move || write_cached_ua(&dir, &ua));
+        }
         let mut guard = guard;
         guard.armed = false;
         Ok(Self {
@@ -437,18 +499,7 @@ impl BotGuardRuntime {
         self.terminated.load(Ordering::Acquire)
     }
 
-    async fn eval(&self, body: &str) -> Result<String, BotGuardError> {
-        if self.has_terminated() {
-            return Err(BotGuardError::Vm);
-        }
-        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let script = format!(
-            "(async () => {{ try {{ {PRELUDE} const __v = await (async () => {{ {body} }})(); \
-             if (typeof __v !== 'string') throw new Error('expected string result'); \
-             window.ipc.postMessage(JSON.stringify({{ id: {id}, ok: __v }})); }} \
-             catch (e) {{ window.ipc.postMessage(JSON.stringify({{ id: {id}, \
-             err: String(e && e.message ? e.message : e) }})); }} }})();"
-        );
+    async fn eval_raw(&self, id: u64, script: String) -> Result<String, BotGuardError> {
         let (reply_tx, reply_rx) = oneshot::channel();
         self.cmd_tx
             .send(Cmd::Eval {
@@ -468,34 +519,61 @@ impl BotGuardRuntime {
         }
     }
 
+    async fn eval(&self, body: &str) -> Result<String, BotGuardError> {
+        if self.has_terminated() {
+            return Err(BotGuardError::Vm);
+        }
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let mut script = String::with_capacity(body.len() + PRELUDE.len() + 320);
+        push_eval_prefix(&mut script);
+        script.push_str(body);
+        push_eval_suffix(&mut script, id);
+        self.eval_raw(id, script).await
+    }
+
     async fn snapshot(
         &self,
         challenge: &Challenge,
         interpreter: &str,
     ) -> Result<String, BotGuardError> {
-        let config = serde_json::to_string(&challenge.config).map_err(|_| BotGuardError::Page)?;
-        let script = serde_json::to_string(interpreter).map_err(|_| BotGuardError::Page)?;
-        let program = serde_json::to_string(&challenge.program).map_err(|_| BotGuardError::Page)?;
-        let global =
-            serde_json::to_string(&challenge.global_name).map_err(|_| BotGuardError::Page)?;
-        let body = format!(
-            "const config = {config}; const interpreter = {script}; \
-             const program = {program}; const globalName = {global}; \
-             window.yt = {{ config_: JSON.parse(config) }}; \
+        if self.has_terminated() {
+            return Err(BotGuardError::Vm);
+        }
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let cap = PRELUDE.len()
+            + challenge.config.len()
+            + interpreter.len()
+            + (interpreter.len() / 8)
+            + challenge.program.len()
+            + challenge.global_name.len()
+            + 1024;
+        let mut script = String::with_capacity(cap);
+        push_eval_prefix(&mut script);
+        script.push_str("const config = ");
+        push_json_str(&mut script, &challenge.config);
+        script.push_str("; const interpreter = ");
+        push_json_str(&mut script, interpreter);
+        script.push_str("; const program = ");
+        push_json_str(&mut script, &challenge.program);
+        script.push_str("; const globalName = ");
+        push_json_str(&mut script, &challenge.global_name);
+        script.push_str(
+            "; window.yt = { config_: JSON.parse(config) }; \
              new Function(interpreter)(); \
              const vm = window[globalName]; \
              if (typeof vm?.a !== 'function') throw new Error('no VM'); \
              const snapshot = await within(new Promise(started => vm.a(program, started, true, \
-             undefined, () => {{}}, [[], []], undefined, false, \
-             [() => {{}}, () => {{}}, () => {{}}, () => {{}}, () => {{}}])), 10000); \
+             undefined, () => {}, [[], []], undefined, false, \
+             [() => {}, () => {}, () => {}, () => {}, () => {}])), 10000); \
              const signals = []; \
              const response = await within(new Promise(done => \
              snapshot(done, [undefined, undefined, signals, undefined])), 10000); \
              if (typeof response !== 'string' || !response) throw new Error('no response'); \
-             window.lilyBotGuard = {{ signals }}; \
-             return response;"
+             window.lilyBotGuard = { signals }; \
+             return response;",
         );
-        let response = self.eval(&body).await?;
+        push_eval_suffix(&mut script, id);
+        let response = self.eval_raw(id, script).await?;
         (!response.is_empty())
             .then_some(response)
             .ok_or(BotGuardError::Vm)
@@ -536,6 +614,59 @@ impl BotGuardRuntime {
             .then_some(token)
             .ok_or(BotGuardError::Vm)
     }
+}
+
+/// Writes an RFC 8259 JSON-quoted string directly into `out` in bulk spans.
+fn push_json_str(out: &mut String, s: &str) {
+    out.push('"');
+    let bytes = s.as_bytes();
+    let mut start = 0;
+    for (i, &b) in bytes.iter().enumerate() {
+        let esc = match b {
+            b'"' => "\\\"",
+            b'\\' => "\\\\",
+            b'\n' => "\\n",
+            b'\r' => "\\r",
+            b'\t' => "\\t",
+            0x08 => "\\b",
+            0x0c => "\\f",
+            0x00..=0x1f => {
+                if start < i {
+                    out.push_str(&s[start..i]);
+                }
+                let _ = write!(out, "\\u{b:04x}");
+                start = i + 1;
+                continue;
+            }
+            _ => continue,
+        };
+        if start < i {
+            out.push_str(&s[start..i]);
+        }
+        out.push_str(esc);
+        start = i + 1;
+    }
+    if start < s.len() {
+        out.push_str(&s[start..]);
+    }
+    out.push('"');
+}
+
+fn push_eval_prefix(out: &mut String) {
+    out.push_str("(async () => { try { ");
+    out.push_str(PRELUDE);
+    out.push_str(" const __v = await (async () => { ");
+}
+
+fn push_eval_suffix(out: &mut String, id: u64) {
+    let _ = write!(
+        out,
+        " }})(); \
+         if (typeof __v !== 'string') throw new Error('expected string result'); \
+         window.ipc.postMessage(JSON.stringify({{ id: {id}, ok: __v }})); }} \
+         catch (e) {{ window.ipc.postMessage(JSON.stringify({{ id: {id}, \
+         err: String(e && e.message ? e.message : e) }})); }} }})();"
+    );
 }
 
 /// Tears down the WebView2 thread if `start()` is dropped or times out.
@@ -1132,10 +1263,16 @@ struct InFlightBuild {
     seq: u64,
 }
 
+type MintResult = Result<MintedToken, BotGuardError>;
+
 struct State {
     tokens: LruCache<String, (MintedToken, Instant)>,
     minter: Option<Arc<Minter>>,
     building: Option<InFlightBuild>,
+    /// Concurrent `mint_token` callers for the same `video_id` share one WebView2 call;
+    /// the flag marks a cold-start leader, the only kind a cold-start caller may join.
+    minting: HashMap<String, (u64, bool, watch::Receiver<Option<MintResult>>)>,
+    mint_seq: u64,
     failed: Option<(Instant, BotGuardError)>,
     failures: u32,
     closing: Option<tokio::task::JoinHandle<()>>,
@@ -1153,6 +1290,8 @@ impl Default for State {
             tokens: LruCache::new(KEPT),
             minter: None,
             building: None,
+            minting: HashMap::new(),
+            mint_seq: 0,
             failed: None,
             failures: 0,
             closing: None,
@@ -1226,6 +1365,7 @@ impl State {
     fn discard(&mut self, now: Instant) {
         self.generation += 1;
         self.tokens.clear();
+        self.minting.clear();
         if let Some(minter) = &self.minter
             && now.saturating_duration_since(minter.built) < TRIAL
         {
@@ -1247,18 +1387,52 @@ fn cool_off_for(failures: u32) -> Duration {
     (COOL_OFF * (1u32 << shift)).min(MAX_COOL_OFF)
 }
 
+struct IntegrityAnswer(String, u64);
+
+impl<'de> Deserialize<'de> for IntegrityAnswer {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = IntegrityAnswer;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a [token, seconds, ...] JSON array")
+            }
+
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                let token: String = seq
+                    .next_element()?
+                    .ok_or_else(|| serde::de::Error::invalid_length(0, &self))?;
+                let seconds: u64 = seq
+                    .next_element()?
+                    .ok_or_else(|| serde::de::Error::invalid_length(1, &self))?;
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(IntegrityAnswer(token, seconds))
+            }
+        }
+        deserializer.deserialize_seq(V)
+    }
+}
+
 fn parse_integrity(body: &str) -> Result<(String, Duration), BotGuardError> {
-    let answer: serde_json::Value =
+    let IntegrityAnswer(token, seconds) =
         serde_json::from_str(body).map_err(|_| BotGuardError::Refused)?;
-    let token = answer[0]
-        .as_str()
-        .filter(|s| !s.is_empty())
-        .ok_or(BotGuardError::Refused)?;
-    let seconds = answer[1]
-        .as_u64()
-        .filter(|&s| s > 0)
-        .ok_or(BotGuardError::Refused)?;
-    let standard = token.replace('-', "+").replace('_', "/").replace('.', "=");
+    if token.is_empty() || seconds == 0 {
+        return Err(BotGuardError::Refused);
+    }
+    let mut bytes = token.into_bytes();
+    for b in &mut bytes {
+        match *b {
+            b'-' => *b = b'+',
+            b'_' => *b = b'/',
+            b'.' => *b = b'=',
+            _ => {}
+        }
+    }
+    let standard = String::from_utf8(bytes).map_err(|_| BotGuardError::Refused)?;
     Ok((standard, Duration::from_secs(seconds)))
 }
 
@@ -1295,26 +1469,28 @@ async fn fetch_challenge(
 }
 
 /// Validates an interpreter via `run_snapshot` before persisting to disk, evicting broken disk copies.
-async fn validated_snapshot<Fut>(
+/// Spawns the disk write asynchronously off the critical playback path.
+async fn validated_snapshot_bg<Fut>(
     dir: PathBuf,
     interpreter: &Interpreter,
     source: InterpreterSource,
     run_snapshot: Fut,
-) -> Result<String, BotGuardError>
+) -> Result<(String, Option<tokio::task::JoinHandle<()>>), BotGuardError>
 where
     Fut: std::future::Future<Output = Result<String, BotGuardError>>,
 {
     match run_snapshot.await {
         Ok(attestation) => {
-            if source == InterpreterSource::Network {
+            let bg = if source == InterpreterSource::Network {
                 let url = interpreter.url.clone();
                 let script = interpreter.script.clone();
-                let _ = tokio::task::spawn_blocking(move || {
+                Some(tokio::task::spawn_blocking(move || {
                     write_cached_interpreter(&dir, &url, &script);
-                })
-                .await;
-            }
-            Ok(attestation)
+                }))
+            } else {
+                None
+            };
+            Ok((attestation, bg))
         }
         Err(err) => {
             if source == InterpreterSource::Disk {
@@ -1327,6 +1503,23 @@ where
             Err(err)
         }
     }
+}
+
+#[cfg(test)]
+async fn validated_snapshot<Fut>(
+    dir: PathBuf,
+    interpreter: &Interpreter,
+    source: InterpreterSource,
+    run_snapshot: Fut,
+) -> Result<String, BotGuardError>
+where
+    Fut: std::future::Future<Output = Result<String, BotGuardError>>,
+{
+    let (attestation, bg) = validated_snapshot_bg(dir, interpreter, source, run_snapshot).await?;
+    if let Some(handle) = bg {
+        let _ = handle.await;
+    }
+    Ok(attestation)
 }
 
 async fn fetch_integrity_token(
@@ -1347,8 +1540,30 @@ async fn fetch_integrity_token(
 
 async fn build_minter() -> Result<Minter, BotGuardError> {
     let started = Instant::now();
-    let (runtime, fetched) = if let Some(known_ua) = WEBVIEW_UA.get() {
-        let (rt, page) = tokio::join!(BotGuardRuntime::start(), fetch_challenge(known_ua));
+    let dir = interpreter_cache_dir();
+    let cached_ua = WEBVIEW_UA
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
+    let known_ua = match cached_ua {
+        Some(ua) => Some(ua),
+        None => {
+            let ua_dir = dir.clone();
+            let disk = tokio::task::spawn_blocking(move || read_cached_ua(&ua_dir))
+                .await
+                .ok()
+                .flatten();
+            if let Some(ua) = &disk {
+                let mut slot = WEBVIEW_UA.lock().unwrap_or_else(PoisonError::into_inner);
+                if slot.is_none() {
+                    *slot = Some(Arc::clone(ua));
+                }
+            }
+            disk
+        }
+    };
+    let (runtime, fetched) = if let Some(known_ua) = known_ua {
+        let (rt, page) = tokio::join!(BotGuardRuntime::start(), fetch_challenge(&known_ua));
         let runtime = rt?;
         let fetched = if runtime.user_agent.as_ref() == known_ua.as_ref() {
             page?
@@ -1362,8 +1577,7 @@ async fn build_minter() -> Result<Minter, BotGuardError> {
         (runtime, fetched)
     };
     let (challenge, mut interpreter, source) = fetched;
-    let dir = interpreter_cache_dir();
-    let attestation = match validated_snapshot(
+    let attestation = match validated_snapshot_bg(
         dir.clone(),
         &interpreter,
         source,
@@ -1371,7 +1585,7 @@ async fn build_minter() -> Result<Minter, BotGuardError> {
     )
     .await
     {
-        Ok(attestation) => attestation,
+        Ok((attestation, _bg_write)) => attestation,
         Err(_) if source == InterpreterSource::Disk && !runtime.has_terminated() => {
             // Evicted a broken disk copy; retry once with a fresh download.
             let script = crate::http::botguard_script(
@@ -1384,13 +1598,14 @@ async fn build_minter() -> Result<Minter, BotGuardError> {
                 url: challenge.interpreter.clone(),
                 script,
             };
-            validated_snapshot(
+            validated_snapshot_bg(
                 dir,
                 &interpreter,
                 InterpreterSource::Network,
                 runtime.snapshot(&challenge, &interpreter.script),
             )
             .await?
+            .0
         }
         Err(err) => return Err(err),
     };
@@ -1543,21 +1758,109 @@ impl PoTokens {
         video_id: &str,
         cold_start: bool,
     ) -> Result<MintedToken, BotGuardError> {
-        for retrying in [false, true] {
-            if let Some(token) = {
+        struct MintGuard {
+            po: &'static PoTokens,
+            video_id: String,
+            seq: u64,
+            armed: bool,
+        }
+        impl Drop for MintGuard {
+            fn drop(&mut self) {
+                if self.armed {
+                    let mut state = self.po.lock();
+                    if state
+                        .minting
+                        .get(&self.video_id)
+                        .is_some_and(|(s, ..)| *s == self.seq)
+                    {
+                        state.minting.remove(&self.video_id);
+                    }
+                }
+            }
+        }
+
+        loop {
+            enum Action {
+                Cached(MintedToken),
+                NoWarmMinter,
+                Wait(watch::Receiver<Option<MintResult>>),
+                Lead(u64, watch::Sender<Option<MintResult>>),
+            }
+            let action = {
                 let mut state = self.lock();
                 let now = Instant::now();
-                match state.tokens.get(video_id) {
+                let cached = match state.tokens.get(video_id) {
                     Some((token, exp)) if *exp > now => Some(token.clone()),
                     Some(_) => {
                         state.tokens.remove(video_id);
                         None
                     }
                     None => None,
+                };
+                if let Some(token) = cached {
+                    Action::Cached(token)
+                } else if let Some((_, _, rx)) = state
+                    .minting
+                    .get(video_id)
+                    .filter(|(_, leader_cold, _)| can_join_mint(*leader_cold, cold_start))
+                {
+                    Action::Wait(rx.clone())
+                } else if !cold_start
+                    && !state
+                        .minter
+                        .as_ref()
+                        .is_some_and(|m| m.expires > now && !m.runtime.has_terminated())
+                {
+                    Action::NoWarmMinter
+                } else {
+                    state.mint_seq = state.mint_seq.wrapping_add(1);
+                    let seq = state.mint_seq;
+                    let (tx, rx) = watch::channel(None);
+                    state
+                        .minting
+                        .insert(video_id.to_owned(), (seq, cold_start, rx));
+                    Action::Lead(seq, tx)
                 }
-            } {
-                return Ok(token);
+            };
+            match action {
+                Action::Cached(token) => return Ok(token),
+                Action::NoWarmMinter => return Err(BotGuardError::Vm),
+                Action::Wait(mut rx) => loop {
+                    if let Some(res) = rx.borrow().clone() {
+                        return res;
+                    }
+                    if rx.changed().await.is_err() {
+                        break;
+                    }
+                },
+                Action::Lead(seq, tx) => {
+                    let mut guard = MintGuard {
+                        po: self,
+                        video_id: video_id.to_owned(),
+                        seq,
+                        armed: true,
+                    };
+                    let res = self.mint_token_uncached(video_id, cold_start).await;
+                    {
+                        let mut state = self.lock();
+                        if state.minting.get(video_id).is_some_and(|(s, ..)| *s == seq) {
+                            state.minting.remove(video_id);
+                        }
+                    }
+                    guard.armed = false;
+                    let _ = tx.send(Some(res.clone()));
+                    return res;
+                }
             }
+        }
+    }
+
+    async fn mint_token_uncached(
+        &'static self,
+        video_id: &str,
+        cold_start: bool,
+    ) -> Result<MintedToken, BotGuardError> {
+        for retrying in [false, true] {
             let minter = if cold_start {
                 self.live_minter().await?
             } else {
@@ -1630,6 +1933,11 @@ fn should_record_mint_failure(current: bool, cold_start: bool, terminated: bool)
     current && (cold_start || !terminated)
 }
 
+// A warm leader gives up on a dead minter, so a cold caller only joins a cold leader.
+fn can_join_mint(leader_cold: bool, cold_start: bool) -> bool {
+    leader_cold || !cold_start
+}
+
 pub(crate) async fn token(video_id: &str) -> Result<MintedToken, BotGuardError> {
     PoTokens::shared().mint_token(video_id, true).await
 }
@@ -1644,6 +1952,18 @@ pub(crate) fn ready_for(video_id: &str) -> bool {
     SHARED
         .get()
         .is_some_and(|po| po.lock().ready_for(video_id, Instant::now()))
+}
+
+/// Synchronously reads a non-expired cached PO token without waking Tokio or WebView2.
+pub(crate) fn cached_token(video_id: &str) -> Option<String> {
+    let po = SHARED.get()?;
+    let state = po.lock();
+    let now = Instant::now();
+    state
+        .tokens
+        .peek(video_id)
+        .filter(|(_, exp)| *exp > now)
+        .map(|(tok, _)| tok.value.clone())
 }
 
 // Closes the WebView2 minter and aborts any in-flight build while keeping cached tokens.
@@ -1927,6 +2247,13 @@ mod tests {
         assert!(should_record_mint_failure(true, false, false));
         assert!(should_record_mint_failure(true, true, true));
         assert!(!should_record_mint_failure(false, true, false));
+        assert!(can_join_mint(true, true));
+        assert!(can_join_mint(true, false));
+        assert!(can_join_mint(false, false));
+        assert!(
+            !can_join_mint(false, true),
+            "a play never inherits a warm leader's failure"
+        );
 
         let rt = tokio::runtime::Runtime::new().unwrap();
         rt.block_on(async {
@@ -1955,5 +2282,25 @@ mod tests {
             assert!(state.building.is_none());
             assert!(handle2.await.unwrap_err().is_cancelled());
         });
+    }
+
+    #[test]
+    fn ua_disk_cache_round_trips_and_rejects_control_chars() {
+        let dir = std::env::temp_dir().join(format!("lily-potokens-ua-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(read_cached_ua(&dir).is_none());
+        let ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/138.0.0.0";
+        write_cached_ua(&dir, ua);
+        assert_eq!(read_cached_ua(&dir).as_deref(), Some(ua));
+        // Control characters in tampered file are rejected.
+        std::fs::write(ua_cache_path(&dir), "bad\r\nheader").unwrap();
+        assert!(read_cached_ua(&dir).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // `push_json_str` matches `serde_json::to_string` across escapes.
+        let sample = "a\"b\\c\nd\re\tf\x08\x0c\x01ok";
+        let mut built = String::new();
+        push_json_str(&mut built, sample);
+        assert_eq!(built, serde_json::to_string(sample).unwrap());
     }
 }

@@ -7,6 +7,7 @@ mod trim;
 
 use std::{
     borrow::Cow,
+    fmt::Write as _,
     fs::File,
     io::Write,
     sync::{Arc, Mutex, PoisonError},
@@ -118,6 +119,19 @@ pub(crate) fn sapisid(cookie: &str) -> Option<&str> {
     cookie_value(cookie, "SAPISID").or_else(|| cookie_value(cookie, "__Secure-3PAPISID"))
 }
 
+fn format_u64_stack(mut n: u64, buf: &mut [u8; 20]) -> &str {
+    let mut i = buf.len();
+    loop {
+        i -= 1;
+        buf[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    std::str::from_utf8(&buf[i..]).unwrap_or("0")
+}
+
 /// The `Authorization` header YouTube's web player sends: SHA-1 hashes of
 /// the session cookies, the time and the origin.
 pub(crate) fn authorization(cookie: &str, origin: &str, now: u64) -> Option<String> {
@@ -126,15 +140,26 @@ pub(crate) fn authorization(cookie: &str, origin: &str, now: u64) -> Option<Stri
         ("SAPISID1PHASH", cookie_value(cookie, "__Secure-1PAPISID")),
         ("SAPISID3PHASH", cookie_value(cookie, "__Secure-3PAPISID")),
     ];
-    let parts: Vec<String> = schemes
-        .iter()
-        .filter_map(|(scheme, sid)| {
-            let sid = (*sid)?;
-            let digest = Sha1::digest(format!("{now} {sid} {origin}").as_bytes());
-            Some(format!("{scheme} {now}_{digest:x}"))
-        })
-        .collect();
-    (!parts.is_empty()).then(|| parts.join(" "))
+    let mut ts_buf = [0u8; 20];
+    let ts = format_u64_stack(now, &mut ts_buf);
+    let mut out = String::new();
+    for (scheme, sid) in schemes {
+        let Some(sid) = sid else { continue };
+        let mut hasher = Sha1::new();
+        hasher.update(ts.as_bytes());
+        hasher.update(b" ");
+        hasher.update(sid.as_bytes());
+        hasher.update(b" ");
+        hasher.update(origin.as_bytes());
+        let digest = hasher.finalize();
+        if out.is_empty() {
+            out.reserve(schemes.len() * 68);
+        } else {
+            out.push(' ');
+        }
+        let _ = write!(out, "{scheme} {ts}_{digest:x}");
+    }
+    (!out.is_empty()).then_some(out)
 }
 
 fn player_mask(signed_in: bool, keep_tracking: bool, client_name: &str) -> &'static str {
@@ -215,74 +240,134 @@ pub(crate) async fn web_remix_player(
     player_request(&CLIENTS[0], video_id, None, visitor_data, sts, false).await
 }
 
-/// Rewrites a stream URL with its unscrambled `n` and signature.
-pub(crate) fn unscramble(format: &streams::Format, player: &Player) -> Result<String, String> {
-    match (&format.url, &format.signature_cipher) {
-        (Some(url), _) => unscramble_url(url, None, player),
-        (None, Some(cipher)) => {
-            let fields: std::collections::HashMap<String, String> =
-                url::form_urlencoded::parse(cipher.as_bytes())
-                    .into_owned()
-                    .collect();
-            let url = fields.get("url").ok_or("cipher without URL")?;
-            let s = fields.get("s").ok_or("cipher without signature")?;
-            let sp = fields.get("sp").map_or("signature", String::as_str);
-            unscramble_url(url, Some((s, sp)), player)
+type CipherParts<'a> = (Cow<'a, str>, Cow<'a, str>, Cow<'a, str>);
+
+fn parse_cipher(cipher: &str) -> Result<CipherParts<'_>, String> {
+    let (mut url, mut sig, mut sp) = (None, None, None);
+    for (k, v) in url::form_urlencoded::parse(cipher.as_bytes()) {
+        match k.as_ref() {
+            "url" => url = Some(v),
+            "s" => sig = Some(v),
+            "sp" => sp = Some(v),
+            _ => {}
         }
-        (None, None) => Err("format without URL".into()),
     }
+    let url = url.ok_or("cipher without URL")?;
+    let sig = sig.ok_or("cipher without signature")?;
+    let sp = sp.unwrap_or(Cow::Borrowed("signature"));
+    Ok((url, sig, sp))
 }
 
-/// Unscrambles `n` and optional `(sig, param)` without re-encoding other params.
-pub(crate) fn unscramble_url(
-    address: &str,
-    signature: Option<(&str, &str)>,
-    player: &Player,
-) -> Result<String, String> {
-    let _ = url::Url::parse(address).map_err(|e| e.to_string())?;
-    let (without_frag, frag) = match address.split_once('#') {
-        Some((before, f)) => (before, Some(f)),
-        None => (address, None),
-    };
-    let (base, query) = match without_frag.split_once('?') {
-        Some((b, q)) => (b, Some(q)),
-        None => (without_frag, None),
-    };
-    let mut pairs: Vec<Cow<'_, str>> = query
-        .into_iter()
-        .flat_map(|q| q.split('&'))
-        .filter(|p| !p.is_empty())
-        .map(Cow::Borrowed)
-        .collect();
-    let n_pos = pairs.iter().position(|p| p.starts_with("n="));
-    let challenge = n_pos.map(|i| percent_decode(&pairs[i][2..]));
-    if challenge.is_some() || signature.is_some() {
-        let (solved_n, solved_sig) =
-            player.solve_parts(challenge.as_deref(), signature.map(|(s, _)| s))?;
-        if let (Some(i), Some(value)) = (n_pos, solved_n) {
-            pairs[i] = Cow::Owned(format!("n={}", percent_encode(&value)));
+struct PreparedUrl<'a> {
+    base: &'a str,
+    frag: Option<&'a str>,
+    pairs: Vec<Cow<'a, str>>,
+    n_pos: Option<usize>,
+    challenge: Option<String>,
+}
+
+impl<'a> PreparedUrl<'a> {
+    fn parse(address: &'a str) -> Result<Self, String> {
+        if !crate::http::allowed(address) {
+            return Err("unexpected stream host".into());
+        }
+        let (without_frag, frag) = match address.split_once('#') {
+            Some((before, f)) => (before, Some(f)),
+            None => (address, None),
+        };
+        let (base, query) = match without_frag.split_once('?') {
+            Some((b, q)) => (b, Some(q)),
+            None => (without_frag, None),
+        };
+        let pairs: Vec<Cow<'a, str>> = query
+            .into_iter()
+            .flat_map(|q| q.split('&'))
+            .filter(|p| !p.is_empty())
+            .map(Cow::Borrowed)
+            .collect();
+        let n_pos = pairs.iter().position(|p| p.starts_with("n="));
+        let challenge = n_pos.map(|i| percent_decode(&pairs[i][2..]));
+        Ok(Self {
+            base,
+            frag,
+            pairs,
+            n_pos,
+            challenge,
+        })
+    }
+
+    fn finish(
+        mut self,
+        solved_n: Option<String>,
+        signature: Option<(&str, &str)>,
+        solved_sig: Option<String>,
+    ) -> String {
+        if let (Some(i), Some(value)) = (self.n_pos, solved_n) {
+            self.pairs[i] = Cow::Owned(format!("n={}", percent_encode(&value)));
         }
         if let (Some((_, sp)), Some(value)) = (signature, solved_sig) {
-            pairs.push(Cow::Owned(format!(
+            self.pairs.push(Cow::Owned(format!(
                 "{}={}",
                 percent_encode(sp),
                 percent_encode(&value)
             )));
         }
+        let mut out = if self.pairs.is_empty() {
+            self.base.to_owned()
+        } else {
+            let cap = self.base.len()
+                + 1
+                + self.pairs.iter().map(|p| p.len() + 1).sum::<usize>()
+                + self.frag.map_or(0, |f| f.len() + 1);
+            let mut s = String::with_capacity(cap);
+            s.push_str(self.base);
+            s.push('?');
+            for (idx, pair) in self.pairs.iter().enumerate() {
+                if idx > 0 {
+                    s.push('&');
+                }
+                s.push_str(pair);
+            }
+            s
+        };
+        if let Some(f) = self.frag {
+            out.push('#');
+            out.push_str(f);
+        }
+        out
     }
-    let mut out = if pairs.is_empty() {
-        base.to_owned()
+}
+
+/// Rewrites a stream URL with its unscrambled `n` and signature asynchronously.
+pub(crate) async fn unscramble_async(
+    format: &streams::Format,
+    player: &Player,
+) -> Result<String, String> {
+    match (&format.url, &format.signature_cipher) {
+        (Some(url), _) => unscramble_url_async(url, None, player).await,
+        (None, Some(cipher)) => {
+            let (url, s, sp) = parse_cipher(cipher)?;
+            unscramble_url_async(&url, Some((&s, &sp)), player).await
+        }
+        (None, None) => Err("format without URL".into()),
+    }
+}
+
+/// Unscrambles `n` and optional `(sig, param)` asynchronously without re-encoding other params.
+pub(crate) async fn unscramble_url_async(
+    address: &str,
+    signature: Option<(&str, &str)>,
+    player: &Player,
+) -> Result<String, String> {
+    let prepared = PreparedUrl::parse(address)?;
+    let (solved_n, solved_sig) = if prepared.challenge.is_some() || signature.is_some() {
+        player
+            .solve_parts_async(prepared.challenge.as_deref(), signature.map(|(s, _)| s))
+            .await?
     } else {
-        format!("{base}?{}", pairs.join("&"))
+        (None, None)
     };
-    if let Some(f) = frag {
-        out.push('#');
-        out.push_str(f);
-    }
-    if !crate::http::allowed(&out) {
-        return Err("unexpected stream host".into());
-    }
-    Ok(out)
+    Ok(prepared.finish(solved_n, signature, solved_sig))
 }
 
 /// `Err` when signed in without `any_format` and no Premium format plays,
@@ -372,12 +457,8 @@ pub async fn resolve(
             all_lasting = false;
             continue;
         };
-        let solve_player = Arc::clone(player);
-        let solve_format = format.clone();
         let solve_started = Instant::now();
-        let url = tokio::task::spawn_blocking(move || unscramble(&solve_format, &solve_player))
-            .await
-            .map_err(|e| e.to_string())??;
+        let url = unscramble_async(&format, player).await?;
         diag(format!(
             "{video_id}: {} itag {} ({} kbps) of {itags:?}; request {} ms, unscramble {} ms",
             client.name,
@@ -400,6 +481,8 @@ pub async fn resolve(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use crate::http::block_on;
 
     #[test]
     fn the_log_starts_afresh_past_its_limit() {
@@ -503,20 +586,28 @@ mod tests {
             code: Arc::from(trim::trim(trim::TEST_PLAYER).unwrap()),
             checked_at: None,
             iframe_etag: None,
+            code_hash: std::sync::OnceLock::new(),
         };
         let url = "https://rr1.googlevideo.com/videoplayback?sparams=a%2Cb&n=abc&sig0=x%2By%3D";
-        let solved = unscramble_url(url, Some(("x/y", "sig")), &player).unwrap();
+        let solved = block_on(unscramble_url_async(url, Some(("x/y", "sig")), &player)).unwrap();
         assert_eq!(
             solved,
             "https://rr1.googlevideo.com/videoplayback?sparams=a%2Cb&n=cba&sig0=x%2By%3D&sig=y%2Fx"
         );
         // SABR URL unscrambles `n` alone with no signature.
-        let sabr = unscramble_url(url, None, &player).unwrap();
+        let sabr = block_on(unscramble_url_async(url, None, &player)).unwrap();
         assert_eq!(
             sabr,
             "https://rr1.googlevideo.com/videoplayback?sparams=a%2Cb&n=cba&sig0=x%2By%3D"
         );
-        assert!(unscramble_url("https://evil.example/v?n=abc", None, &player).is_err());
+        assert!(
+            block_on(unscramble_url_async(
+                "https://evil.example/v?n=abc",
+                None,
+                &player
+            ))
+            .is_err()
+        );
     }
 
     #[test]

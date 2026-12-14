@@ -146,27 +146,87 @@ fn demote(failed: &mut [Option<Instant>], failing: &[usize], played: usize, now:
     failed[played] = None;
 }
 
+/// Fixed-capacity stack slice of client indices, avoiding heap allocation in `split()`.
+#[derive(Debug, Clone, Copy)]
+struct ClientList {
+    items: [usize; CLIENT_COUNT],
+    len: usize,
+}
+
+impl ClientList {
+    const fn new() -> Self {
+        Self {
+            items: [0; CLIENT_COUNT],
+            len: 0,
+        }
+    }
+
+    fn push(&mut self, index: usize) {
+        if self.len < CLIENT_COUNT {
+            self.items[self.len] = index;
+            self.len += 1;
+        }
+    }
+
+    fn as_slice(&self) -> &[usize] {
+        &self.items[..self.len]
+    }
+}
+
+impl std::ops::Deref for ClientList {
+    type Target = [usize];
+
+    fn deref(&self) -> &Self::Target {
+        self.as_slice()
+    }
+}
+
+#[cfg(test)]
+impl<const N: usize> PartialEq<[usize; N]> for ClientList {
+    fn eq(&self, other: &[usize; N]) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
 /// Indices of the clients not cut off, then those that are, as one may
 /// still resolve a song the others refuse; a download walking on from
 /// refusal to refusal reaches each before coming back to any. Of those not
 /// cut off, ones `failed` lately go after the rest, failed longest ago first.
-fn clients(cut: &[usize], failed: &[Option<Instant>], now: Instant) -> Vec<usize> {
+fn clients(cut: &[usize], failed: &[Option<Instant>], now: Instant) -> [usize; CLIENT_COUNT] {
     let demoted =
         |&i: &usize| failed[i].filter(|&at| now.saturating_duration_since(at) < DEMOTED_FOR);
-    let mut open: Vec<usize> = (0..CLIENTS.len()).filter(|i| !cut.contains(i)).collect();
+    let mut out = [0usize; CLIENT_COUNT];
+    let mut len = 0;
+    for i in 0..CLIENT_COUNT {
+        if !cut.contains(&i) {
+            out[len] = i;
+            len += 1;
+        }
+    }
     // Stable, and `None` first, so the rest keep their order.
-    open.sort_by_key(demoted);
-    open.into_iter().chain(cut.iter().copied()).collect()
+    out[..len].sort_by_key(demoted);
+    for &c in cut {
+        if len < CLIENT_COUNT {
+            out[len] = c;
+            len += 1;
+        }
+    }
+    out
 }
 
 /// Splits `order` into open full-quality clients before the token path, and
 /// lesser or cut-off clients asked after it.
-fn split(order: &[usize], cut: &[usize]) -> (Vec<usize>, Vec<usize>) {
-    let is_later = |&i: &usize| cut.contains(&i) || CLIENTS[i].is_lesser;
-    (
-        order.iter().copied().filter(|i| !is_later(i)).collect(),
-        order.iter().copied().filter(is_later).collect(),
-    )
+fn split(order: &[usize], cut: &[usize]) -> (ClientList, ClientList) {
+    let mut open = ClientList::new();
+    let mut later = ClientList::new();
+    for &i in order {
+        if cut.contains(&i) || CLIENTS[i].is_lesser {
+            later.push(i);
+        } else {
+            open.push(i);
+        }
+    }
+    (open, later)
 }
 
 /// Songs YouTube refused for good lately, failed at once rather than asking
@@ -478,6 +538,12 @@ where
     if order.is_empty() {
         return Err("no clients".into());
     }
+    if order.len() == 1 {
+        return match ask(order[0]).await {
+            Ok(Ok(stream)) => Ok((stream, None)),
+            Ok(Err(err)) | Err(err) => Err(err),
+        };
+    }
     let mut misses: Vec<Option<(FetchError, bool)>> = vec![None; order.len()];
     let mut tasks: JoinSet<Event> = JoinSet::new();
     let mut asked = 0usize;
@@ -622,24 +688,19 @@ async fn resolve_token_inner(
         Some(itag) => same_format(response.audio_formats(), itag, |f| over_sabr || f.has_url()),
         None => best_audio(response.audio_formats(), max_kbps, over_sabr),
     }
-    .ok_or("no playable audio stream")?
-    .clone();
-
-    let token = (&mut token_task.0)
-        .await
-        .map_err(|_| FetchError::from("no playable audio stream"))?
-        .map_err(botguard_error)?;
+    .ok_or("no playable audio stream")?;
 
     if !sabr_only && chosen.has_url() {
-        let solve_player = Arc::clone(&player);
-        let solve_format = chosen.clone();
-        let unscrambled =
-            tokio::task::spawn_blocking(move || premium::unscramble(&solve_format, &solve_player))
-                .await
-                .map_err(|e| e.to_string())?
-                .inspect_err(|_| premium::suspect_player())?;
+        let (unscrambled, token_res) = tokio::join!(
+            premium::unscramble_async(chosen, &player),
+            &mut token_task.0
+        );
+        let token = token_res
+            .map_err(|_| FetchError::from("no playable audio stream"))?
+            .map_err(botguard_error)?;
+        let unscrambled = unscrambled.inspect_err(|_| premium::suspect_player())?;
         let url = add_po_token(&unscrambled, &token.value)?;
-        let mut stream = response.stream(&chosen, url, &token.user_agent, false);
+        let mut stream = response.stream(chosen, url, &token.user_agent, false);
         stream.client = Some(TOKEN_CLIENT);
         return Ok(stream);
     }
@@ -651,19 +712,20 @@ async fn resolve_token_inner(
     if chosen.content_length().is_none_or(|n| n == 0) {
         return Err("no playable audio stream".into());
     }
-    let address = address.to_owned();
-    let solve_player = Arc::clone(&player);
-    let url =
-        tokio::task::spawn_blocking(move || premium::unscramble_url(&address, None, &solve_player))
-            .await
-            .map_err(|e| e.to_string())?
-            .inspect_err(|_| premium::suspect_player())?;
-    let mut stream = response.stream(&chosen, url, &token.user_agent, false);
+    let (url_res, token_res) = tokio::join!(
+        premium::unscramble_url_async(address, None, &player),
+        &mut token_task.0
+    );
+    let token = token_res
+        .map_err(|_| FetchError::from("no playable audio stream"))?
+        .map_err(botguard_error)?;
+    let url = url_res.inspect_err(|_| premium::suspect_player())?;
+    let mut stream = response.stream(chosen, url, &token.user_agent, false);
     stream.client = Some(TOKEN_CLIENT);
     stream.sabr = Some(Box::new(sabr::SabrDetails {
         video_id: video_id.to_owned(),
         last_modified,
-        xtags: chosen.xtags,
+        xtags: chosen.xtags.clone(),
         config,
         duration_ms,
     }));

@@ -1,9 +1,12 @@
 //! YouTube's player response, the parts of it read, and the choice of audio
 //! format from it, which the Premium path shares.
 
-use std::sync::Arc;
+use std::{borrow::Cow, fmt, sync::Arc};
 
-use serde::Deserialize;
+use serde::{
+    Deserialize, Deserializer,
+    de::{self, IgnoredAny, MapAccess, SeqAccess, Visitor},
+};
 
 use super::ResolvedStream;
 use crate::http::FetchError;
@@ -97,9 +100,189 @@ struct PlayabilityStatus {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct StreamingData {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_audio_formats")]
     adaptive_formats: Vec<Format>,
     server_abr_streaming_url: Option<String>,
+}
+
+/// Borrows JSON strings directly from the input buffer whenever unescaped.
+struct BorrowedStr<'de>(Cow<'de, str>);
+
+impl<'de> Deserialize<'de> for BorrowedStr<'de> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = BorrowedStr<'de>;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a string")
+            }
+
+            fn visit_borrowed_str<E: de::Error>(self, v: &'de str) -> Result<Self::Value, E> {
+                Ok(BorrowedStr(Cow::Borrowed(v)))
+            }
+
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(BorrowedStr(Cow::Owned(v.to_owned())))
+            }
+
+            fn visit_string<E: de::Error>(self, v: String) -> Result<Self::Value, E> {
+                Ok(BorrowedStr(Cow::Owned(v)))
+            }
+        }
+        deserializer.deserialize_str(V)
+    }
+}
+
+/// Keeps only `audio/*` MIME types, discarding video MIME strings without allocating.
+struct AudioMime(Option<String>);
+
+impl<'de> Deserialize<'de> for AudioMime {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl Visitor<'_> for V {
+            type Value = AudioMime;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a MIME type string")
+            }
+
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(AudioMime(v.starts_with("audio/").then(|| v.to_owned())))
+            }
+
+            fn visit_string<E: de::Error>(self, v: String) -> Result<Self::Value, E> {
+                Ok(AudioMime(v.starts_with("audio/").then_some(v)))
+            }
+        }
+        deserializer.deserialize_str(V)
+    }
+}
+
+/// Deserializes one `adaptiveFormats` element, dropping non-audio formats without
+/// copying their URLs or remaining fields.
+struct AudioFormatEntry(Option<Format>);
+
+impl<'de> Deserialize<'de> for AudioFormatEntry {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = AudioFormatEntry;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("an adaptiveFormat object")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut skip = false;
+                let mut itag: Option<u32> = None;
+                let mut url: Option<Cow<'de, str>> = None;
+                let mut signature_cipher: Option<Cow<'de, str>> = None;
+                let mut mime_type: Option<String> = None;
+                let mut bitrate: Option<u64> = None;
+                let mut content_length: Option<Cow<'de, str>> = None;
+                let mut approx_duration_ms: Option<Cow<'de, str>> = None;
+                let mut loudness_db: Option<f32> = None;
+                let mut is_drc = false;
+                let mut audio_track: Option<AudioTrack> = None;
+                let mut audio_channels: Option<u32> = None;
+                let mut last_modified: Option<Cow<'de, str>> = None;
+                let mut xtags: Option<Cow<'de, str>> = None;
+
+                while let Some(key) = map.next_key::<BorrowedStr<'de>>()? {
+                    if skip {
+                        let _ = map.next_value::<IgnoredAny>()?;
+                        continue;
+                    }
+                    match key.0.as_ref() {
+                        "itag" => itag = Some(map.next_value()?),
+                        "url" => url = map.next_value::<Option<BorrowedStr<'de>>>()?.map(|s| s.0),
+                        "signatureCipher" => {
+                            signature_cipher =
+                                map.next_value::<Option<BorrowedStr<'de>>>()?.map(|s| s.0);
+                        }
+                        "mimeType" => {
+                            let AudioMime(audio_mime) = map.next_value()?;
+                            if let Some(m) = audio_mime {
+                                mime_type = Some(m);
+                            } else {
+                                skip = true;
+                            }
+                        }
+                        "bitrate" => bitrate = Some(map.next_value()?),
+                        "contentLength" => {
+                            content_length =
+                                map.next_value::<Option<BorrowedStr<'de>>>()?.map(|s| s.0);
+                        }
+                        "approxDurationMs" => {
+                            approx_duration_ms =
+                                map.next_value::<Option<BorrowedStr<'de>>>()?.map(|s| s.0);
+                        }
+                        "loudnessDb" => loudness_db = map.next_value()?,
+                        "isDrc" => is_drc = map.next_value::<Option<bool>>()?.unwrap_or(false),
+                        "audioTrack" => audio_track = map.next_value()?,
+                        "audioChannels" => audio_channels = map.next_value()?,
+                        "lastModified" => {
+                            last_modified =
+                                map.next_value::<Option<BorrowedStr<'de>>>()?.map(|s| s.0);
+                        }
+                        "xtags" => {
+                            xtags = map.next_value::<Option<BorrowedStr<'de>>>()?.map(|s| s.0);
+                        }
+                        _ => {
+                            let _ = map.next_value::<IgnoredAny>()?;
+                        }
+                    }
+                }
+                if skip {
+                    return Ok(AudioFormatEntry(None));
+                }
+                let itag = itag.ok_or_else(|| de::Error::missing_field("itag"))?;
+                let mime_type = mime_type.ok_or_else(|| de::Error::missing_field("mimeType"))?;
+                let bitrate = bitrate.ok_or_else(|| de::Error::missing_field("bitrate"))?;
+                Ok(AudioFormatEntry(Some(Format {
+                    itag,
+                    url: url.map(Cow::into_owned),
+                    signature_cipher: signature_cipher.map(Cow::into_owned),
+                    mime_type,
+                    bitrate,
+                    content_length: content_length.map(Cow::into_owned),
+                    approx_duration_ms: approx_duration_ms.map(Cow::into_owned),
+                    loudness_db,
+                    is_drc,
+                    audio_track,
+                    audio_channels,
+                    last_modified: last_modified.map(Cow::into_owned),
+                    xtags: xtags.map(Cow::into_owned),
+                })))
+            }
+        }
+        deserializer.deserialize_map(V)
+    }
+}
+
+fn deserialize_audio_formats<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<Format>, D::Error> {
+    struct V;
+    impl<'de> Visitor<'de> for V {
+        type Value = Vec<Format>;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("a sequence of adaptiveFormats")
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            let mut formats = Vec::with_capacity(8);
+            while let Some(AudioFormatEntry(entry)) = seq.next_element()? {
+                if let Some(format) = entry {
+                    formats.push(format);
+                }
+            }
+            Ok(formats)
+        }
+    }
+    deserializer.deserialize_seq(V)
 }
 
 #[derive(Deserialize)]
@@ -196,44 +379,71 @@ impl Format {
     /// Tagged `acont=original`, either as text or as the usual base64 protobuf
     /// of key/value pairs.
     fn is_original(&self) -> bool {
-        use crate::proto::{decode_base64url, field_range};
         let Some(xtags) = self.xtags.as_deref() else {
             return false;
         };
-        fn field(bytes: &[u8], n: u64) -> Option<&[u8]> {
-            field_range(bytes, n).map(|r| &bytes[r])
+        if xtags.is_empty() {
+            return false;
         }
-        // Walks the repeated pairs in place rather than collecting them.
-        let tagged = |mut rest: &[u8]| {
-            while let Some(r) = field_range(rest, 1) {
-                let pair = &rest[r.clone()];
-                if field(pair, 1) == Some(b"acont") && field(pair, 2) == Some(b"original") {
-                    return true;
-                }
-                rest = &rest[r.end..];
-            }
-            false
-        };
-        xtags
+        if xtags
             .split([':', ',', ';', '&'])
             .any(|t| t == "acont=original")
-            || decode_base64url(xtags).is_some_and(|bytes| tagged(&bytes))
+        {
+            return true;
+        }
+        // Decodes typical xtags on the stack (0 heap allocs), falling back only for huge tags.
+        let mut stack = [0u8; 256];
+        if let Some(n) = crate::proto::decode_base64url_into(xtags, &mut stack) {
+            return has_original_tag(&stack[..n]);
+        }
+        xtags.len() > 340
+            && crate::proto::decode_base64url(xtags).is_some_and(|bytes| has_original_tag(&bytes))
     }
+}
+
+fn has_original_tag(mut rest: &[u8]) -> bool {
+    use crate::proto::field_range;
+    fn field(bytes: &[u8], n: u64) -> Option<&[u8]> {
+        field_range(bytes, n).map(|r| &bytes[r])
+    }
+    // Walks the repeated pairs in place rather than collecting them.
+    while let Some(r) = field_range(rest, 1) {
+        let pair = &rest[r.clone()];
+        if field(pair, 1) == Some(b"acont") && field(pair, 2) == Some(b"original") {
+            return true;
+        }
+        rest = &rest[r.end..];
+    }
+    false
 }
 
 /// Which formats carry the track to play: the original when a usable one's
 /// tagged, as YouTube sometimes marks an auto-dub default, else the default.
+/// Caches `is_original` in a bitmask so base64/protobuf decoding runs at most once per format.
 fn wanted_track(
     formats: &[Format],
     usable: impl Fn(&Format) -> bool,
-) -> impl Fn(&Format) -> bool + Copy {
-    let original = formats
-        .iter()
-        .any(|f| (f.is_opus() || f.is_aac()) && f.plain() && usable(f) && f.is_original());
-    move |f: &Format| {
+) -> impl Fn(usize, &Format) -> bool + Copy {
+    let mut original_bits = 0u64;
+    let mut any_original = false;
+    for (idx, f) in formats.iter().enumerate() {
+        if f.plain() && usable(f) && f.is_original() {
+            if idx < 64 {
+                original_bits |= 1u64 << idx;
+            }
+            if f.is_opus() || f.is_aac() {
+                any_original = true;
+            }
+        }
+    }
+    move |idx: usize, f: &Format| {
         f.plain()
-            && if original {
-                f.is_original()
+            && if any_original {
+                if idx < 64 {
+                    (original_bits & (1u64 << idx)) != 0
+                } else {
+                    f.is_original()
+                }
             } else {
                 f.is_default_track()
             }
@@ -249,7 +459,9 @@ pub(super) fn same_format(
     let wanted = wanted_track(formats, &usable);
     formats
         .iter()
-        .find(|f| f.itag == itag && usable(f) && wanted(f))
+        .enumerate()
+        .find(|&(idx, f)| f.itag == itag && usable(f) && wanted(idx, f))
+        .map(|(_, f)| f)
 }
 
 impl PlayerResponse {
@@ -440,7 +652,9 @@ pub(crate) fn best_audio_where(
     let candidates = move |codec: fn(&Format) -> bool| {
         formats
             .iter()
-            .filter(move |f| codec(f) && keep(f) && usable(f) && wanted(f))
+            .enumerate()
+            .filter(move |&(idx, f)| codec(f) && keep(f) && usable(f) && wanted(idx, f))
+            .map(|(_, f)| f)
     };
     let pick = |codec: fn(&Format) -> bool| {
         candidates(codec)

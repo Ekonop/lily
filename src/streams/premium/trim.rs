@@ -4,7 +4,7 @@
 //! `X.y("alr", "yes")`. Parsed with oxc, as the solver's own JS parser is far
 //! too slow under QuickJS.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use oxc_allocator::Allocator;
 use oxc_ast::{AstKind, ast::*};
@@ -21,12 +21,80 @@ if (typeof globalThis.self === "undefined") { globalThis.self = globalThis; }
 if (typeof globalThis.window === "undefined") { globalThis.window = globalThis; }
 "#;
 
-// What a top-level statement defines or depends on.
-#[derive(Hash, PartialEq, Eq, Clone, Copy)]
-enum Key<'a> {
-    Top(&'a str),
+// What a top-level statement defines or assigns.
+enum Assigned<'a> {
+    Top(u32),
     // A property of the player's namespace parameter, `g.X`.
     Namespace(&'a str),
+}
+
+// Inline storage for defining statement indices (95%+ of bindings have a single definition).
+#[derive(Default)]
+enum Defs {
+    #[default]
+    Empty,
+    One(usize),
+    Many(Vec<usize>),
+}
+
+impl Defs {
+    fn push(&mut self, index: usize) {
+        match self {
+            Self::Empty => *self = Self::One(index),
+            Self::One(first) => *self = Self::Many(vec![*first, index]),
+            Self::Many(list) => list.push(index),
+        }
+    }
+}
+
+fn intern<'a>(map: &mut HashMap<&'a str, u32>, name: &'a str) -> u32 {
+    let next = map.len() as u32;
+    *map.entry(name).or_insert(next)
+}
+
+fn namespace_property<'a>(namespace: &str, member: &StaticMemberExpression<'a>) -> Option<&'a str> {
+    match &member.object {
+        Expression::Identifier(object) if object.name.as_str() == namespace => {
+            Some(member.property.name.as_str())
+        }
+        _ => None,
+    }
+}
+
+// Resolves the top-level key an assignment defines: `a`, `a` for `a.b.c`, or `g.X`.
+fn assigned<'a>(
+    top_ids: &HashMap<&'a str, u32>,
+    namespace: &str,
+    target: &AssignmentTarget<'a>,
+) -> Option<Assigned<'a>> {
+    let mut object = match target {
+        AssignmentTarget::AssignmentTargetIdentifier(id) => {
+            return top_ids.get(id.name.as_str()).copied().map(Assigned::Top);
+        }
+        AssignmentTarget::StaticMemberExpression(m) => {
+            if let Some(prop) = namespace_property(namespace, m) {
+                return Some(Assigned::Namespace(prop));
+            }
+            &m.object
+        }
+        AssignmentTarget::ComputedMemberExpression(m) => &m.object,
+        _ => return None,
+    };
+    loop {
+        match object {
+            Expression::Identifier(id) => {
+                return top_ids.get(id.name.as_str()).copied().map(Assigned::Top);
+            }
+            Expression::StaticMemberExpression(m) => {
+                if let Some(prop) = namespace_property(namespace, m) {
+                    return Some(Assigned::Namespace(prop));
+                }
+                object = &m.object;
+            }
+            Expression::ComputedMemberExpression(m) => object = &m.object,
+            _ => return None,
+        }
+    }
 }
 
 fn collect_pattern_names<'a, F: FnMut(&'a str)>(pattern: &BindingPattern<'a>, out: &mut F) {
@@ -156,70 +224,44 @@ fn collect_hoisted_vars<'a, F: FnMut(&'a str)>(stmt: &Statement<'a>, out: &mut F
 }
 
 struct Resolver<'a> {
-    top_bindings: HashSet<&'a str>,
+    top_ids: HashMap<&'a str, u32>,
+    ns_ids: HashMap<&'a str, u32>,
     namespace: &'a str,
-}
-
-impl<'a> Resolver<'a> {
-    fn top(&self, name: &'a str) -> Option<&'a str> {
-        self.top_bindings.contains(name).then_some(name)
-    }
-
-    fn namespace_property(&self, member: &StaticMemberExpression<'a>) -> Option<Key<'a>> {
-        match &member.object {
-            Expression::Identifier(object) if object.name.as_str() == self.namespace => {
-                Some(Key::Namespace(member.property.name.as_str()))
-            }
-            _ => None,
-        }
-    }
-
-    // Resolves the top-level key an assignment defines: `a`, `a` for `a.b.c`, or `g.X`.
-    fn assigned(&self, target: &AssignmentTarget<'a>) -> Option<Key<'a>> {
-        let mut object = match target {
-            AssignmentTarget::AssignmentTargetIdentifier(id) => {
-                return self.top(id.name.as_str()).map(Key::Top);
-            }
-            AssignmentTarget::StaticMemberExpression(m) => {
-                if let Some(key) = self.namespace_property(m) {
-                    return Some(key);
-                }
-                &m.object
-            }
-            AssignmentTarget::ComputedMemberExpression(m) => &m.object,
-            _ => return None,
-        };
-        loop {
-            match object {
-                Expression::Identifier(id) => return self.top(id.name.as_str()).map(Key::Top),
-                Expression::StaticMemberExpression(m) => {
-                    if let Some(key) = self.namespace_property(m) {
-                        return Some(key);
-                    }
-                    object = &m.object;
-                }
-                Expression::ComputedMemberExpression(m) => object = &m.object,
-                _ => return None,
-            }
-        }
-    }
+    namespace_id: u32,
 }
 
 struct References<'a, 'r> {
     resolver: &'r Resolver<'a>,
-    found: HashSet<Key<'a>>,
-    shadowed: Vec<&'a str>,
+    found: Vec<u32>,
+    visited_keys: Vec<bool>,
+    shadowed_counts: Vec<u32>,
+    shadow_stack: Vec<u32>,
     fn_marks: Vec<usize>,
 }
 
 impl<'a> References<'a, '_> {
-    fn is_shadowed(&self, name: &str) -> bool {
-        self.shadowed.contains(&name)
+    #[inline]
+    fn mark_key(&mut self, id: u32) {
+        let slot = &mut self.visited_keys[id as usize];
+        if !*slot {
+            *slot = true;
+            self.found.push(id);
+        }
     }
 
-    fn push_shadow(&mut self, name: &'a str) {
-        if self.resolver.top_bindings.contains(name) && !self.is_shadowed(name) {
-            self.shadowed.push(name);
+    #[inline]
+    fn push_shadow(&mut self, name: &str) {
+        if let Some(&id) = self.resolver.top_ids.get(name) {
+            self.shadowed_counts[id as usize] += 1;
+            self.shadow_stack.push(id);
+        }
+    }
+
+    #[inline]
+    fn pop_shadow_to(&mut self, mark: usize) {
+        while self.shadow_stack.len() > mark {
+            let id = self.shadow_stack.pop().unwrap();
+            self.shadowed_counts[id as usize] -= 1;
         }
     }
 
@@ -242,7 +284,7 @@ impl<'a> References<'a, '_> {
 impl<'a> VisitJs<'a> for References<'a, '_> {
     fn enter_node(&mut self, kind: AstKind<'a>) {
         if let AstKind::Function(f) = kind {
-            self.fn_marks.push(self.shadowed.len());
+            self.fn_marks.push(self.shadow_stack.len());
             if f.r#type == FunctionType::FunctionExpression
                 && let Some(id) = &f.id
             {
@@ -256,106 +298,109 @@ impl<'a> VisitJs<'a> for References<'a, '_> {
         if matches!(kind, AstKind::Function(_))
             && let Some(mark) = self.fn_marks.pop()
         {
-            self.shadowed.truncate(mark);
+            self.pop_shadow_to(mark);
         }
     }
 
     fn visit_function_body(&mut self, it: &FunctionBody<'a>) {
-        let mark = self.shadowed.len();
+        let mark = self.shadow_stack.len();
         self.push_var_scope(&it.statements);
         walk_js::walk_function_body(self, it);
-        self.shadowed.truncate(mark);
+        self.pop_shadow_to(mark);
     }
 
     fn visit_arrow_function_expression(&mut self, it: &ArrowFunctionExpression<'a>) {
-        let mark = self.shadowed.len();
+        let mark = self.shadow_stack.len();
         collect_param_names(&it.params, &mut |name| self.push_shadow(name));
         walk_js::walk_arrow_function_expression(self, it);
-        self.shadowed.truncate(mark);
+        self.pop_shadow_to(mark);
     }
 
     fn visit_catch_clause(&mut self, it: &CatchClause<'a>) {
-        let mark = self.shadowed.len();
+        let mark = self.shadow_stack.len();
         if let Some(param) = &it.param {
             collect_pattern_names(&param.pattern, &mut |name| self.push_shadow(name));
         }
         walk_js::walk_catch_clause(self, it);
-        self.shadowed.truncate(mark);
+        self.pop_shadow_to(mark);
     }
 
     fn visit_block_statement(&mut self, it: &BlockStatement<'a>) {
-        let mark = self.shadowed.len();
+        let mark = self.shadow_stack.len();
         collect_direct_lexical(&it.body, &mut |name| self.push_shadow(name));
         walk_js::walk_block_statement(self, it);
-        self.shadowed.truncate(mark);
+        self.pop_shadow_to(mark);
     }
 
     fn visit_for_statement(&mut self, it: &ForStatement<'a>) {
-        let mark = self.shadowed.len();
+        let mark = self.shadow_stack.len();
         if let Some(ForStatementInit::VariableDeclaration(v)) = &it.init
             && v.kind.is_lexical()
         {
             collect_var_decls(v, &mut |name| self.push_shadow(name));
         }
         walk_js::walk_for_statement(self, it);
-        self.shadowed.truncate(mark);
+        self.pop_shadow_to(mark);
     }
 
     fn visit_for_in_statement(&mut self, it: &ForInStatement<'a>) {
-        let mark = self.shadowed.len();
+        let mark = self.shadow_stack.len();
         self.push_for_left_lexical(&it.left);
         walk_js::walk_for_in_statement(self, it);
-        self.shadowed.truncate(mark);
+        self.pop_shadow_to(mark);
     }
 
     fn visit_for_of_statement(&mut self, it: &ForOfStatement<'a>) {
-        let mark = self.shadowed.len();
+        let mark = self.shadow_stack.len();
         self.push_for_left_lexical(&it.left);
         walk_js::walk_for_of_statement(self, it);
-        self.shadowed.truncate(mark);
+        self.pop_shadow_to(mark);
     }
 
     fn visit_switch_statement(&mut self, it: &SwitchStatement<'a>) {
         self.visit_expression(&it.discriminant);
-        let mark = self.shadowed.len();
+        let mark = self.shadow_stack.len();
         for case in &it.cases {
             collect_direct_lexical(&case.consequent, &mut |name| self.push_shadow(name));
         }
         self.visit_switch_cases(&it.cases);
-        self.shadowed.truncate(mark);
+        self.pop_shadow_to(mark);
     }
 
     fn visit_class(&mut self, it: &Class<'a>) {
-        let mark = self.shadowed.len();
+        let mark = self.shadow_stack.len();
         if it.r#type == ClassType::ClassExpression
             && let Some(id) = &it.id
         {
             self.push_shadow(id.name.as_str());
         }
         walk_js::walk_class(self, it);
-        self.shadowed.truncate(mark);
+        self.pop_shadow_to(mark);
     }
 
     fn visit_static_block(&mut self, it: &StaticBlock<'a>) {
-        let mark = self.shadowed.len();
+        let mark = self.shadow_stack.len();
         self.push_var_scope(&it.body);
         walk_js::walk_static_block(self, it);
-        self.shadowed.truncate(mark);
+        self.pop_shadow_to(mark);
     }
 
     fn visit_identifier_reference(&mut self, it: &IdentifierReference<'a>) {
-        let name = it.name.as_str();
-        if !self.is_shadowed(name) && self.resolver.top_bindings.contains(name) {
-            self.found.insert(Key::Top(name));
+        if let Some(&id) = self.resolver.top_ids.get(it.name.as_str())
+            && self.shadowed_counts[id as usize] == 0
+        {
+            self.mark_key(id);
         }
     }
 
     fn visit_static_member_expression(&mut self, it: &StaticMemberExpression<'a>) {
         // `g.X` depends on whatever defines `g.X`, not on all of `g`.
-        if !self.is_shadowed(self.resolver.namespace)
-            && let Some(key) = self.resolver.namespace_property(it)
+        if self.shadowed_counts[self.resolver.namespace_id as usize] == 0
+            && let Some(prop) = namespace_property(self.resolver.namespace, it)
         {
-            self.found.insert(key);
+            if let Some(&id) = self.resolver.ns_ids.get(prop) {
+                self.mark_key(id);
+            }
             return;
         }
         walk_js::walk_static_member_expression(self, it);
@@ -395,7 +440,7 @@ fn text(source: &str, span: Span) -> &str {
 /// Returns a script that, run as `Function("_result", script)(obj)`, sets
 /// `obj.n` and `obj.sig` to functions that unscramble those URL parameters.
 pub fn trim(source: &str) -> Result<String, String> {
-    let allocator = Allocator::with_capacity(source.len().saturating_mul(6).max(1 << 20));
+    let allocator = Allocator::with_capacity(source.len().saturating_mul(3).max(1 << 20));
     let parsed = Parser::new(&allocator, source, SourceType::cjs())
         .with_options(ParseOptions {
             preserve_parens: false,
@@ -427,57 +472,56 @@ pub fn trim(source: &str) -> Result<String, String> {
         .map(|id| id.name.as_str())
         .ok_or_else(layout)?;
 
-    // Collect every binding declared in the player wrapper's own scope.
-    let mut top_bindings = HashSet::with_capacity(body.statements.len());
+    // Assign dense u32 IDs to every binding declared in the player wrapper's own scope.
+    let mut top_ids: HashMap<&str, u32> = HashMap::with_capacity(body.statements.len());
     collect_param_names(&function.params, &mut |name| {
-        top_bindings.insert(name);
+        intern(&mut top_ids, name);
     });
     if let Some(id) = &function.id {
-        top_bindings.insert(id.name.as_str());
+        intern(&mut top_ids, id.name.as_str());
     }
     collect_direct_lexical(&body.statements, &mut |name| {
-        top_bindings.insert(name);
+        intern(&mut top_ids, name);
     });
     for stmt in &body.statements {
         collect_hoisted_vars(stmt, &mut |name| {
-            top_bindings.insert(name);
+            intern(&mut top_ids, name);
         });
     }
-    let resolver = Resolver {
-        top_bindings,
-        namespace,
-    };
+    let num_top = top_ids.len();
+    let namespace_id = top_ids[namespace];
 
     // The first statement is `var window=this;`, which the stubs replace.
     let statements = body.statements.get(1..).unwrap_or_default();
-    let mut defined_by: HashMap<Key<'_>, Vec<usize>> = HashMap::new();
+    let mut ns_ids: HashMap<&str, u32> = HashMap::new();
+    let mut defined_by: Vec<Defs> = (0..num_top).map(|_| Defs::Empty).collect();
     let mut scramblers: Vec<(usize, Span)> = Vec::new();
 
     for (index, statement) in statements.iter().enumerate() {
         match statement {
             Statement::FunctionDeclaration(f) => {
                 if let Some(id) = &f.id {
-                    defined_by
-                        .entry(Key::Top(id.name.as_str()))
-                        .or_default()
-                        .push(index);
+                    if let Some(&key_id) = top_ids.get(id.name.as_str()) {
+                        defined_by[key_id as usize].push(index);
+                    }
                     if is_scrambler(f) {
                         scramblers.push((index, id.span));
                     }
                 }
             }
             Statement::ClassDeclaration(c) => {
-                if let Some(id) = &c.id {
-                    defined_by
-                        .entry(Key::Top(id.name.as_str()))
-                        .or_default()
-                        .push(index);
+                if let Some(id) = &c.id
+                    && let Some(&key_id) = top_ids.get(id.name.as_str())
+                {
+                    defined_by[key_id as usize].push(index);
                 }
             }
             Statement::VariableDeclaration(v) => {
                 for declarator in &v.declarations {
                     collect_pattern_names(&declarator.id, &mut |name| {
-                        defined_by.entry(Key::Top(name)).or_default().push(index);
+                        if let Some(&key_id) = top_ids.get(name) {
+                            defined_by[key_id as usize].push(index);
+                        }
                     });
                     if let Some(id) = declarator.id.get_binding_identifier()
                         && let Some(Expression::FunctionExpression(f)) = &declarator.init
@@ -489,8 +533,17 @@ pub fn trim(source: &str) -> Result<String, String> {
             }
             Statement::ExpressionStatement(e) => {
                 if let Expression::AssignmentExpression(a) = &e.expression {
-                    if let Some(key) = resolver.assigned(&a.left) {
-                        defined_by.entry(key).or_default().push(index);
+                    match assigned(&top_ids, namespace, &a.left) {
+                        Some(Assigned::Top(key_id)) => defined_by[key_id as usize].push(index),
+                        Some(Assigned::Namespace(prop)) => {
+                            let key_id = *ns_ids.entry(prop).or_insert_with(|| {
+                                let id = defined_by.len() as u32;
+                                defined_by.push(Defs::Empty);
+                                id
+                            });
+                            defined_by[key_id as usize].push(index);
+                        }
+                        None => {}
                     }
                     if a.operator == AssignmentOperator::Assign
                         && let Expression::FunctionExpression(f) = &a.right
@@ -507,13 +560,22 @@ pub fn trim(source: &str) -> Result<String, String> {
         return Err("could not find the URL scrambler in the player".into());
     }
 
+    let resolver = Resolver {
+        top_ids,
+        ns_ids,
+        namespace,
+        namespace_id,
+    };
+
     // Walk only statements reachable from the scramblers using one reused visitor.
     let mut keep = vec![false; statements.len()];
     let mut pending: Vec<usize> = scramblers.iter().map(|(i, _)| *i).collect();
     let mut references = References {
         resolver: &resolver,
-        found: HashSet::new(),
-        shadowed: Vec::new(),
+        found: Vec::new(),
+        visited_keys: vec![false; defined_by.len()],
+        shadowed_counts: vec![0u32; num_top],
+        shadow_stack: Vec::new(),
         fn_marks: Vec::new(),
     };
     while let Some(index) = pending.pop() {
@@ -521,14 +583,22 @@ pub fn trim(source: &str) -> Result<String, String> {
             continue;
         }
         references.found.clear();
-        references.shadowed.clear();
-        references.fn_marks.clear();
         references.visit_statement(&statements[index]);
-        debug_assert!(references.shadowed.is_empty() && references.fn_marks.is_empty());
-        for key in &references.found {
-            for &other in defined_by.get(key).into_iter().flatten() {
-                if !keep[other] {
-                    pending.push(other);
+        debug_assert!(references.shadow_stack.is_empty() && references.fn_marks.is_empty());
+        for &key_id in &references.found {
+            match &defined_by[key_id as usize] {
+                Defs::Empty => {}
+                Defs::One(other) => {
+                    if !keep[*other] {
+                        pending.push(*other);
+                    }
+                }
+                Defs::Many(others) => {
+                    for &other in others {
+                        if !keep[other] {
+                            pending.push(other);
+                        }
+                    }
                 }
             }
         }

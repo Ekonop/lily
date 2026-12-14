@@ -154,6 +154,54 @@ fn head_response_ok(
         && content_length.is_some_and(|n| n <= HEAD_LEN as u64)
 }
 
+/// Reads up to `HEAD_LEN` bytes without doubling `Vec` capacity at EOF, then
+/// probes one stack byte to reject oversized responses.
+fn read_head(mut reader: impl Read, content_length: Option<u64>) -> Result<Vec<u8>, String> {
+    let cap = content_length
+        .unwrap_or(HEAD_LEN as u64)
+        .min(HEAD_LEN as u64) as usize;
+    let mut bytes = vec![0u8; cap];
+    let mut filled = 0;
+    while filled < bytes.len() {
+        match reader.read(&mut bytes[filled..]) {
+            Ok(0) => {
+                bytes.truncate(filled);
+                break;
+            }
+            Ok(n) => filled += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    if filled == bytes.len() && filled < HEAD_LEN {
+        let mut extra = [0u8; 8 * 1024];
+        while bytes.len() < HEAD_LEN {
+            let want = (HEAD_LEN - bytes.len()).min(extra.len());
+            match reader.read(&mut extra[..want]) {
+                Ok(0) => break,
+                Ok(n) => bytes.extend_from_slice(&extra[..n]),
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e.to_string()),
+            }
+        }
+    }
+    if bytes.is_empty() {
+        return Err("the answer is not the stream's first bytes".into());
+    }
+    if bytes.len() == HEAD_LEN {
+        let mut probe = [0u8; 1];
+        loop {
+            match reader.read(&mut probe) {
+                Ok(0) => break,
+                Ok(_) => return Err("the answer is not the stream's first bytes".into()),
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e.to_string()),
+            }
+        }
+    }
+    Ok(bytes)
+}
+
 /// A stream's first bytes, from an answer that starts at its first byte.
 /// Blocking, so never call it on Tokio.
 pub(super) fn first_bytes(url: &str, headers: &[(String, String)]) -> Result<Vec<u8>, String> {
@@ -192,18 +240,7 @@ pub(super) fn first_bytes(url: &str, headers: &[(String, String)]) -> Result<Vec
     if !ok {
         return Err("the answer is not the stream's first bytes".into());
     }
-    let cap = content_length
-        .unwrap_or(HEAD_LEN as u64)
-        .min(HEAD_LEN as u64) as usize;
-    let mut bytes = Vec::with_capacity(cap);
-    response
-        .take(HEAD_LEN as u64 + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|e| e.to_string())?;
-    if bytes.is_empty() || bytes.len() > HEAD_LEN {
-        return Err("the answer is not the stream's first bytes".into());
-    }
-    Ok(bytes)
+    read_head(response, content_length)
 }
 
 #[cfg(test)]
@@ -279,5 +316,26 @@ mod tests {
             Some("bytes 0-65535/4171552"),
             Some(HEAD_LEN as u64)
         ));
+    }
+
+    #[test]
+    fn read_head_keeps_exact_64k_capacity_and_rejects_overflow_or_empty() {
+        let full = vec![0xABu8; HEAD_LEN];
+        let got = read_head(std::io::Cursor::new(&full), Some(HEAD_LEN as u64)).unwrap();
+        assert_eq!(got.len(), HEAD_LEN);
+        assert_eq!(got.capacity(), HEAD_LEN, "no 64 KiB -> 128 KiB doubling");
+
+        let no_hint = read_head(std::io::Cursor::new(&full), None).unwrap();
+        assert_eq!(no_hint.len(), HEAD_LEN);
+        assert_eq!(no_hint.capacity(), HEAD_LEN);
+
+        let short = vec![1u8; 1000];
+        let got_short = read_head(std::io::Cursor::new(&short), Some(1000)).unwrap();
+        assert_eq!(got_short.len(), 1000);
+        assert_eq!(got_short.capacity(), 1000);
+
+        let over = vec![0xCDu8; HEAD_LEN + 1];
+        assert!(read_head(std::io::Cursor::new(&over), None).is_err());
+        assert!(read_head(std::io::Cursor::new(&[][..]), Some(0)).is_err());
     }
 }

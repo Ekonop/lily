@@ -15,11 +15,11 @@ use crate::i18n::{tr, tr_noop};
 /// Domains the app talks to, with their subdomains: YouTube's API and
 /// player, the audio streams, and artwork.
 const ALLOWED_DOMAINS: &[&str] = &[
-    "youtube.com",
-    "googlevideo.com",
-    "ytimg.com",
     "googleusercontent.com",
     "ggpht.com",
+    "ytimg.com",
+    "googlevideo.com",
+    "youtube.com",
     // Built-in artwork, such as Liked music's.
     "gstatic.com",
 ];
@@ -48,20 +48,43 @@ fn browsable(url: &Url) -> bool {
 /// HTTPS on an allowed domain. Every URL from YouTube's responses is checked
 /// with this before it is fetched.
 pub fn allowed(url: &str) -> bool {
+    if let Some(rest) = url.strip_prefix("https://") {
+        let authority_end = rest
+            .bytes()
+            .position(|b| matches!(b, b'/' | b'?' | b'#'))
+            .unwrap_or(rest.len());
+        let authority = &rest[..authority_end];
+        if !authority.is_empty()
+            && authority.len() <= 253
+            && !authority.starts_with('.')
+            && !authority.ends_with('.')
+            && !authority.contains("..")
+            && !authority.contains("xn--")
+            && authority
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'.' || b == b'-')
+        {
+            return host_within(authority, ALLOWED_DOMAINS);
+        }
+    }
     Url::parse(url).is_ok_and(|url| within(&url, ALLOWED_DOMAINS))
 }
 
 /// Whether `url` is HTTPS on one of `domains` or a subdomain of one.
 pub fn within(url: &Url, domains: &[&str]) -> bool {
     url.scheme() == "https"
-        && url.host_str().is_some_and(|host| {
-            domains.iter().any(|domain| {
-                host == *domain
-                    || host
-                        .strip_suffix(domain)
-                        .is_some_and(|sub| sub.ends_with('.'))
-            })
-        })
+        && url
+            .host_str()
+            .is_some_and(|host| host_within(host, domains))
+}
+
+fn host_within(host: &str, domains: &[&str]) -> bool {
+    domains.iter().any(|domain| {
+        host == *domain
+            || host
+                .strip_suffix(domain)
+                .is_some_and(|sub| sub.ends_with('.'))
+    })
 }
 
 /// Follows redirects only within `domains`; any other fails the request.
@@ -253,6 +276,7 @@ pub fn pooled(builder: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
 /// Keeps connections to YouTube's hosts open for reuse.
 fn keep_alive(builder: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
     pooled(builder)
+        .http2_adaptive_window(true)
         .http2_keep_alive_interval(KEEP_ALIVE_EVERY)
         .http2_keep_alive_timeout(KEEP_ALIVE_TIMEOUT)
         .http2_keep_alive_while_idle(true)
@@ -307,6 +331,7 @@ pub fn site_client(
     hosts: &'static [&'static str],
 ) -> reqwest::Client {
     proxied(pooled(reqwest::Client::builder()))
+        .http2_adaptive_window(true)
         .user_agent(user_agent)
         .connect_timeout(connect)
         .read_timeout(read)
@@ -784,14 +809,41 @@ pub async fn body(response: reqwest::Response, limit: usize) -> Result<Vec<u8>, 
 }
 
 // `body`, keeping reqwest's offline flag.
-async fn fetch_body(response: reqwest::Response, limit: usize) -> Result<Vec<u8>, FetchError> {
-    let expected = response.content_length().unwrap_or(0).min(limit as u64);
-    let mut bytes = Vec::with_capacity(expected as usize);
-    read_chunks(response, limit, |chunk| {
-        bytes.extend_from_slice(chunk);
-        Ok(())
-    })
-    .await?;
+async fn fetch_body(mut response: reqwest::Response, limit: usize) -> Result<Vec<u8>, FetchError> {
+    let too_large = || FetchError::from(tr_noop!("the answer was far too large"));
+    if response.content_length().is_some_and(|n| n > limit as u64) {
+        return Err(too_large());
+    }
+    let expected = response.content_length().unwrap_or(0).min(limit as u64) as usize;
+    let Some(first) = response.chunk().await? else {
+        return Ok(Vec::new());
+    };
+    if first.len() > limit {
+        return Err(too_large());
+    }
+    let Some(second) = response.chunk().await? else {
+        return Ok(Vec::from(first));
+    };
+    let mut total = first
+        .len()
+        .checked_add(second.len())
+        .filter(|&n| n <= limit)
+        .ok_or_else(too_large)?;
+    let cap = if expected > 0 {
+        expected.max(total)
+    } else {
+        total.max(16 * 1024).min(limit)
+    };
+    let mut bytes = Vec::with_capacity(cap);
+    bytes.extend_from_slice(&first);
+    bytes.extend_from_slice(&second);
+    while let Some(chunk) = response.chunk().await? {
+        total = total
+            .checked_add(chunk.len())
+            .filter(|&n| n <= limit)
+            .ok_or_else(too_large)?;
+        bytes.extend_from_slice(&chunk);
+    }
     Ok(bytes)
 }
 
@@ -879,7 +931,7 @@ pub fn gzip_body(raw: &[u8]) -> Option<Vec<u8>> {
     use std::io::Write;
     let mut enc = flate2::write::GzEncoder::new(
         Vec::with_capacity(raw.len() / 2),
-        flate2::Compression::default(),
+        flate2::Compression::fast(),
     );
     enc.write_all(raw).ok()?;
     let compressed = enc.finish().ok()?;
@@ -980,23 +1032,40 @@ fn runtime_stopped_error() -> reqwest::Error {
     }
 }
 
-// Sync wrapper over an async `reqwest::Response` reading chunks on spawned Tokio tasks.
+#[derive(Debug)]
+enum SyncBody {
+    Ready(reqwest::Response),
+    Streaming(tokio::sync::mpsc::Receiver<io::Result<Option<Bytes>>>),
+    Done,
+    // A body error stays, so a cut-short body never reads as complete on a later read.
+    Failed,
+    Stopped,
+}
+
+// Sync wrapper over an async `reqwest::Response` pipelining chunks from one background Tokio task.
 #[derive(Debug)]
 pub struct SyncResponse {
-    inner: Option<reqwest::Response>,
+    body: SyncBody,
     chunk: Bytes,
 }
 
 impl SyncResponse {
     pub fn new(inner: reqwest::Response) -> Self {
         Self {
-            inner: Some(inner),
+            body: SyncBody::Ready(inner),
             chunk: Bytes::new(),
         }
     }
 
+    fn response(&self) -> Option<&reqwest::Response> {
+        match &self.body {
+            SyncBody::Ready(resp) => Some(resp),
+            _ => None,
+        }
+    }
+
     pub fn status(&self) -> reqwest::StatusCode {
-        self.inner.as_ref().map_or(
+        self.response().map_or(
             reqwest::StatusCode::INTERNAL_SERVER_ERROR,
             reqwest::Response::status,
         )
@@ -1004,21 +1073,19 @@ impl SyncResponse {
 
     pub fn headers(&self) -> &reqwest::header::HeaderMap {
         static EMPTY: OnceLock<reqwest::header::HeaderMap> = OnceLock::new();
-        self.inner.as_ref().map_or_else(
+        self.response().map_or_else(
             || EMPTY.get_or_init(reqwest::header::HeaderMap::new),
             reqwest::Response::headers,
         )
     }
 
     pub fn content_length(&self) -> Option<u64> {
-        self.inner
-            .as_ref()
-            .and_then(reqwest::Response::content_length)
+        self.response().and_then(reqwest::Response::content_length)
     }
 
     pub fn url(&self) -> &Url {
         static EMPTY: OnceLock<Url> = OnceLock::new();
-        self.inner.as_ref().map_or_else(
+        self.response().map_or_else(
             || {
                 EMPTY.get_or_init(|| {
                     Url::parse("http://no.url.provided.local").expect("fallback URL parses")
@@ -1029,17 +1096,17 @@ impl SyncResponse {
     }
 
     pub fn error_for_status(self) -> Result<Self, reqwest::Error> {
-        match self.inner {
-            Some(inner) => inner.error_for_status().map(|inner| Self {
-                inner: Some(inner),
+        match self.body {
+            SyncBody::Ready(inner) => inner.error_for_status().map(|inner| Self {
+                body: SyncBody::Ready(inner),
                 chunk: self.chunk,
             }),
-            None => Err(runtime_stopped_error()),
+            _ => Err(runtime_stopped_error()),
         }
     }
 
     pub fn bytes(mut self) -> Result<Bytes, reqwest::Error> {
-        let Some(inner) = self.inner.take() else {
+        let SyncBody::Ready(inner) = std::mem::replace(&mut self.body, SyncBody::Stopped) else {
             return Err(runtime_stopped_error());
         };
         match run_on_runtime(inner.bytes()) {
@@ -1055,26 +1122,62 @@ impl Read for SyncResponse {
             return Ok(0);
         }
         while self.chunk.is_empty() {
-            let Some(mut resp) = self.inner.take() else {
-                return Err(runtime_stopped());
-            };
-            match run_on_runtime(async move {
-                let res = resp.chunk().await;
-                (resp, res)
-            }) {
-                Ok((resp, Ok(Some(chunk)))) => {
-                    self.inner = Some(resp);
-                    self.chunk = chunk;
-                }
-                Ok((resp, Ok(None))) => {
-                    self.inner = Some(resp);
-                    return Ok(0);
-                }
-                Ok((resp, Err(e))) => {
-                    self.inner = Some(resp);
-                    return Err(io::Error::other(e.without_url()));
-                }
-                Err(_) => return Err(runtime_stopped()),
+            if matches!(self.body, SyncBody::Ready(_)) {
+                let SyncBody::Ready(mut resp) =
+                    std::mem::replace(&mut self.body, SyncBody::Stopped)
+                else {
+                    unreachable!();
+                };
+                let (tx, rx) = tokio::sync::mpsc::channel(4);
+                runtime_handle().spawn(async move {
+                    loop {
+                        let next = tokio::select! {
+                            biased;
+                            () = tx.closed() => break,
+                            res = resp.chunk() => res,
+                        };
+                        match next {
+                            Ok(Some(chunk)) => {
+                                if chunk.is_empty() {
+                                    continue;
+                                }
+                                if tx.send(Ok(Some(chunk))).await.is_err() {
+                                    break;
+                                }
+                            }
+                            Ok(None) => {
+                                let _ = tx.send(Ok(None)).await;
+                                break;
+                            }
+                            Err(e) => {
+                                let _ = tx.send(Err(io::Error::other(e.without_url()))).await;
+                                break;
+                            }
+                        }
+                    }
+                });
+                self.body = SyncBody::Streaming(rx);
+            }
+            match &mut self.body {
+                SyncBody::Streaming(rx) => match rx.blocking_recv() {
+                    Some(Ok(Some(chunk))) => self.chunk = chunk,
+                    Some(Ok(None)) => {
+                        self.body = SyncBody::Done;
+                        return Ok(0);
+                    }
+                    Some(Err(e)) => {
+                        self.body = SyncBody::Failed;
+                        return Err(e);
+                    }
+                    None => {
+                        self.body = SyncBody::Stopped;
+                        return Err(runtime_stopped());
+                    }
+                },
+                SyncBody::Done => return Ok(0),
+                SyncBody::Failed => return Err(io::Error::other("response body failed")),
+                SyncBody::Stopped => return Err(runtime_stopped()),
+                SyncBody::Ready(_) => unreachable!(),
             }
         }
         let n = self.chunk.len().min(buf.len());
@@ -1291,6 +1394,13 @@ mod tests {
         assert!(!allowed("https://accounts.google.com/"));
         assert!(!allowed("file:///C:/Windows/System32/calc.exe"));
         assert!(!allowed("not a url"));
+        // Non-simple URLs fall back to Url::parse and preserve identical semantics.
+        assert!(allowed("https://MUSIC.YOUTUBE.COM/youtubei/v1/browse"));
+        assert!(allowed("https://music.youtube.com:443/youtubei/v1/browse"));
+        assert!(!allowed("https://evil.com\\music.youtube.com/"));
+        assert!(!allowed("https://music.youtube.com@evil.com/"));
+        assert!(!allowed("https://music.youtube.com:80@evil.com/"));
+        assert!(allowed("https://youtube.com"));
     }
 
     #[test]
@@ -1500,10 +1610,15 @@ mod tests {
 
         // `read_to_end` would spin for ever on an `Interrupted` here.
         let mut stopped = SyncResponse {
-            inner: None,
+            body: SyncBody::Stopped,
             chunk: Bytes::new(),
         };
         assert!(stopped.read_to_end(&mut Vec::new()).is_err());
+        let mut failed = SyncResponse {
+            body: SyncBody::Failed,
+            chunk: Bytes::new(),
+        };
+        assert!(failed.read(&mut [0; 4]).is_err() && failed.read(&mut [0; 4]).is_err());
 
         // Fallback runtime drives real timers when called outside Tokio.
         block_on(async {

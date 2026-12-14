@@ -2,14 +2,14 @@
 //! audio URLs on the PO-token path.
 
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, HashSet},
     fmt, io,
     ops::Bound,
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicBool, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use reqwest::header::{ACCEPT, ACCEPT_ENCODING, CONTENT_TYPE, USER_AGENT};
@@ -19,16 +19,16 @@ use url::Url;
 use super::head::{HopError, follow_googlevideo};
 use crate::api::REMIX;
 use crate::proto::{
-    Value as PbValue, decode_base64url, parse_fields, push_bytes_field, push_varint_field,
-    read_varint,
+    Value as PbValue, bytes_field_len, decode_base64url, iter_fields, iter_packed_varints,
+    push_bytes_field, push_varint, push_varint_field, varint_field_len,
 };
 
 /// No part of a song comes near this, so a larger one means a broken answer.
 pub const MAX_PART: usize = 2 << 20;
 /// Cap on boundary-segment remainder bytes carried into the next range call.
-const MAX_BUFFERED: usize = 256 << 10;
-const UMP_SHRINK_CAP: usize = 512 << 10;
-const UMP_KEEP_CAP: usize = 256 << 10;
+const MAX_BUFFERED: usize = 512 << 10;
+/// How long a parked live HTTP/2 SABR stream may stay idle between ranges.
+pub(crate) const ACTIVE_TTL: Duration = Duration::from_secs(12);
 const MAX_SEGMENTS: usize = 4096;
 const LEAD_MS: i64 = 2000;
 const MAX_STALLS: u32 = 3;
@@ -158,78 +158,206 @@ pub fn ump_varint(bytes: &[u8], at: &mut usize) -> Option<usize> {
     Some(value)
 }
 
-/// Reads UMP-framed parts across arbitrary network chunk boundaries.
-#[derive(Default)]
-pub struct UmpReader {
-    buffer: Vec<u8>,
-    start: usize,
+/// Zero-copy streaming UMP parser that yields `part::MEDIA` chunks directly as
+/// slice offsets into the caller's read buffer instead of buffering whole parts.
+struct StreamingUmp {
+    state: UmpState,
+    part_buf: Vec<u8>,
 }
 
-impl UmpReader {
-    pub fn is_at_part_boundary(&self) -> bool {
-        self.start == self.buffer.len()
+enum UmpState {
+    Header {
+        buf: [u8; 10],
+        len: usize,
+    },
+    MediaId {
+        remaining: usize,
+        buf: [u8; 5],
+        len: usize,
+    },
+    MediaData {
+        id: usize,
+        remaining: usize,
+    },
+    Control {
+        kind: usize,
+        remaining: usize,
+    },
+    Skip {
+        remaining: usize,
+    },
+}
+
+enum UmpStep {
+    /// Complete control part payload is held in `StreamingUmp::part_buf()`.
+    Control(usize),
+    /// Media payload bytes live at `input[start..end]`.
+    Media { id: usize, start: usize, end: usize },
+}
+
+fn is_control_part(kind: usize) -> bool {
+    matches!(
+        kind,
+        part::MEDIA_HEADER
+            | part::MEDIA_END
+            | part::NEXT_REQUEST_POLICY
+            | part::REDIRECT
+            | part::ERROR
+            | part::RELOAD_PLAYER
+            | part::CONTEXT_UPDATE
+            | part::CONTEXT_POLICY
+            | part::PROTECTION_STATUS
+    )
+}
+
+impl Default for StreamingUmp {
+    fn default() -> Self {
+        Self {
+            state: UmpState::Header {
+                buf: [0; 10],
+                len: 0,
+            },
+            part_buf: Vec::new(),
+        }
+    }
+}
+
+impl StreamingUmp {
+    fn header_state() -> UmpState {
+        UmpState::Header {
+            buf: [0; 10],
+            len: 0,
+        }
     }
 
-    pub fn append(&mut self, data: &[u8]) {
-        if self.start == self.buffer.len() {
-            self.buffer.clear();
-            self.start = 0;
-            if self.buffer.capacity() > UMP_SHRINK_CAP {
-                self.buffer.shrink_to(UMP_KEEP_CAP.max(data.len()));
+    fn is_at_part_boundary(&self) -> bool {
+        matches!(self.state, UmpState::Header { len: 0, .. })
+    }
+
+    fn part_buf(&self) -> &[u8] {
+        &self.part_buf
+    }
+
+    fn next_step(&mut self, input: &[u8], pos: &mut usize) -> Result<Option<UmpStep>, SabrError> {
+        loop {
+            match &mut self.state {
+                UmpState::Header { buf, len } => {
+                    if *pos >= input.len() {
+                        return Ok(None);
+                    }
+                    buf[*len] = input[*pos];
+                    *len += 1;
+                    *pos += 1;
+                    let mut idx = 0;
+                    let Some(part_type) = ump_varint(&buf[..*len], &mut idx) else {
+                        continue;
+                    };
+                    let Some(size) = ump_varint(&buf[..*len], &mut idx) else {
+                        continue;
+                    };
+                    if size > MAX_PART {
+                        return Err(SabrError::Malformed);
+                    }
+                    if part_type == part::MEDIA {
+                        if size == 0 {
+                            self.state = Self::header_state();
+                        } else {
+                            self.state = UmpState::MediaId {
+                                remaining: size,
+                                buf: [0; 5],
+                                len: 0,
+                            };
+                        }
+                    } else if is_control_part(part_type) {
+                        self.part_buf.clear();
+                        if self.part_buf.capacity() > 16 * 1024 {
+                            self.part_buf.shrink_to(4096);
+                        }
+                        if size == 0 {
+                            self.state = Self::header_state();
+                            return Ok(Some(UmpStep::Control(part_type)));
+                        }
+                        self.state = UmpState::Control {
+                            kind: part_type,
+                            remaining: size,
+                        };
+                    } else if size == 0 {
+                        self.state = Self::header_state();
+                    } else {
+                        self.state = UmpState::Skip { remaining: size };
+                    }
+                }
+                UmpState::MediaId {
+                    remaining,
+                    buf,
+                    len,
+                } => {
+                    if *pos >= input.len() {
+                        return Ok(None);
+                    }
+                    buf[*len] = input[*pos];
+                    *len += 1;
+                    *pos += 1;
+                    *remaining -= 1;
+                    let mut idx = 0;
+                    if let Some(id) = ump_varint(&buf[..*len], &mut idx) {
+                        let rem = *remaining;
+                        if rem == 0 {
+                            self.state = Self::header_state();
+                            return Ok(Some(UmpStep::Media {
+                                id,
+                                start: *pos,
+                                end: *pos,
+                            }));
+                        }
+                        self.state = UmpState::MediaData { id, remaining: rem };
+                    } else if *remaining == 0 {
+                        self.state = Self::header_state();
+                    }
+                }
+                UmpState::MediaData { id, remaining } => {
+                    if *pos >= input.len() {
+                        return Ok(None);
+                    }
+                    let start = *pos;
+                    let take = (*remaining).min(input.len() - start);
+                    let end = start + take;
+                    *pos = end;
+                    *remaining -= take;
+                    let id = *id;
+                    if *remaining == 0 {
+                        self.state = Self::header_state();
+                    }
+                    return Ok(Some(UmpStep::Media { id, start, end }));
+                }
+                UmpState::Control { kind, remaining } => {
+                    if *pos >= input.len() {
+                        return Ok(None);
+                    }
+                    let take = (*remaining).min(input.len() - *pos);
+                    self.part_buf.extend_from_slice(&input[*pos..*pos + take]);
+                    *pos += take;
+                    *remaining -= take;
+                    if *remaining == 0 {
+                        let kind = *kind;
+                        self.state = Self::header_state();
+                        return Ok(Some(UmpStep::Control(kind)));
+                    }
+                }
+                UmpState::Skip { remaining } => {
+                    if *pos >= input.len() {
+                        return Ok(None);
+                    }
+                    let take = (*remaining).min(input.len() - *pos);
+                    *pos += take;
+                    *remaining -= take;
+                    if *remaining == 0 {
+                        self.state = Self::header_state();
+                    }
+                }
             }
-        } else if self.start > 0
-            && (self.start >= self.buffer.len() / 2
-                || self.buffer.len().saturating_add(data.len()) > self.buffer.capacity())
-        {
-            self.buffer.drain(..self.start);
-            self.start = 0;
-        }
-        self.buffer.extend_from_slice(data);
-    }
-
-    pub fn next(&mut self) -> Result<Option<(usize, &[u8])>, SabrError> {
-        let mut index = self.start;
-        let (Some(part_type), Some(size)) = (
-            ump_varint(&self.buffer, &mut index),
-            ump_varint(&self.buffer, &mut index),
-        ) else {
-            return Ok(None);
-        };
-        if size > MAX_PART {
-            return Err(SabrError::Malformed);
-        }
-        if self.buffer.len() - index < size {
-            return Ok(None);
-        }
-        self.start = index + size;
-        Ok(Some((part_type, &self.buffer[index..self.start])))
-    }
-}
-
-fn first_varint(fields: &[(u64, PbValue<'_>)], number: u64) -> Option<u64> {
-    fields.iter().find_map(|(n, v)| match (*n == number, v) {
-        (true, PbValue::Varint(val)) => Some(*val),
-        _ => None,
-    })
-}
-
-fn first_bytes<'a>(fields: &[(u64, PbValue<'a>)], number: u64) -> Option<&'a [u8]> {
-    fields.iter().find_map(|(n, v)| match (*n == number, v) {
-        (true, PbValue::Bytes(val)) => Some(*val),
-        _ => None,
-    })
-}
-
-fn unpack_varints(bytes: &[u8]) -> Vec<u64> {
-    let mut at = 0;
-    let mut values = Vec::new();
-    while at < bytes.len() {
-        match read_varint(bytes, &mut at) {
-            Some(v) => values.push(v),
-            None => break,
         }
     }
-    values
 }
 
 /// Where a SABR segment lies in the file and in song time.
@@ -247,19 +375,32 @@ struct MediaHeader {
 
 impl MediaHeader {
     fn parse(payload: &[u8]) -> Option<Self> {
-        let fields = parse_fields(payload)?;
-        let id = usize::try_from(first_varint(&fields, 1)?).ok()?;
-        let itag = u32::try_from(first_varint(&fields, 3)?).ok()?;
-        let length = i64::try_from(first_varint(&fields, 14)?).ok()?;
-        let is_init = first_varint(&fields, 8) == Some(1);
-        let sequence = first_varint(&fields, 9)
-            .map(i64::try_from)
-            .transpose()
-            .ok()?;
-        let start_raw = first_varint(&fields, 6);
+        let (mut id, mut itag, mut length, mut is_init) = (None, None, None, None);
+        let (mut sequence, mut start_raw, mut start_ms, mut duration_ms) = (None, None, None, None);
+        for entry in iter_fields(payload) {
+            let (field, val) = entry.ok()?;
+            if let PbValue::Varint(v) = val {
+                match field {
+                    1 if id.is_none() => id = Some(v),
+                    3 if itag.is_none() => itag = Some(v),
+                    6 if start_raw.is_none() => start_raw = Some(v),
+                    8 if is_init.is_none() => is_init = Some(v),
+                    9 if sequence.is_none() => sequence = Some(v),
+                    11 if start_ms.is_none() => start_ms = Some(v),
+                    12 if duration_ms.is_none() => duration_ms = Some(v),
+                    14 if length.is_none() => length = Some(v),
+                    _ => {}
+                }
+            }
+        }
+        let id = usize::try_from(id?).ok()?;
+        let itag = u32::try_from(itag?).ok()?;
+        let length = i64::try_from(length?).ok()?;
+        let is_init = is_init == Some(1);
+        let sequence = sequence.map(i64::try_from).transpose().ok()?;
         let start = i64::try_from(start_raw.unwrap_or(0)).ok()?;
-        let start_ms = i64::try_from(first_varint(&fields, 11).unwrap_or(0)).ok()?;
-        let duration_ms = i64::try_from(first_varint(&fields, 12).unwrap_or(0)).ok()?;
+        let start_ms = i64::try_from(start_ms.unwrap_or(0)).ok()?;
+        let duration_ms = i64::try_from(duration_ms.unwrap_or(0)).ok()?;
         let bounded = |v: i64| (0..=MAX_FIELD_VALUE).contains(&v);
         if ![start, length, start_ms, duration_ms, sequence.unwrap_or(0)]
             .into_iter()
@@ -290,6 +431,26 @@ struct Run {
     end_ms: i64,
 }
 
+fn push_len_header(buf: &mut Vec<u8>, field: u64, len: usize) {
+    push_varint(buf, (field << 3) | 2);
+    push_varint(buf, len as u64);
+}
+
+fn encode_format_pb(itag: u32, details: &SabrDetails) -> Vec<u8> {
+    let mut len = varint_field_len(1, u64::from(itag)) + varint_field_len(2, details.last_modified);
+    if let Some(xtags) = &details.xtags {
+        len += bytes_field_len(3, xtags.len());
+    }
+    let mut out = Vec::with_capacity(len);
+    push_varint_field(&mut out, 1, u64::from(itag));
+    push_varint_field(&mut out, 2, details.last_modified);
+    if let Some(xtags) = &details.xtags {
+        push_bytes_field(&mut out, 3, xtags.as_bytes());
+    }
+    debug_assert_eq!(out.len(), len);
+    out
+}
+
 struct SabrRequest<'a> {
     player_ms: i64,
     initialised: bool,
@@ -300,68 +461,116 @@ struct SabrRequest<'a> {
 }
 
 impl SabrRequest<'_> {
+    #[cfg(test)]
     fn encode(&self, itag: u32, details: &SabrDetails) -> Vec<u8> {
-        let mut format = Vec::with_capacity(32);
-        push_varint_field(&mut format, 1, u64::from(itag));
-        push_varint_field(&mut format, 2, details.last_modified);
-        if let Some(xtags) = &details.xtags {
-            push_bytes_field(&mut format, 3, xtags.as_bytes());
-        }
+        let format_pb = encode_format_pb(itag, details);
+        self.encode_with_format(&format_pb, &details.config)
+    }
 
-        let mut scratch = Vec::with_capacity(64);
-        let mut body = Vec::with_capacity(128 + details.config.len());
+    fn encode_with_format(&self, format_pb: &[u8], config: &[u8]) -> Vec<u8> {
+        let player_ms = self.player_ms.max(0) as u64;
+        let state_len = varint_field_len(28, player_ms) + varint_field_len(40, AUDIO_ONLY as u64);
 
-        push_varint_field(&mut scratch, 28, self.player_ms.max(0) as u64);
-        push_varint_field(&mut scratch, 40, AUDIO_ONLY as u64);
-        push_bytes_field(&mut body, 1, &scratch);
-
-        if self.initialised {
-            push_bytes_field(&mut body, 2, &format);
-        }
-        if let Some(run) = self.run {
+        let run_lengths = self.run.map(|run| {
             let start_ms = run.start_ms.max(0) as u64;
             let duration = run.end_ms.saturating_sub(run.start_ms).max(0) as u64;
-            scratch.clear();
-            push_varint_field(&mut scratch, 1, start_ms);
-            push_varint_field(&mut scratch, 2, duration);
-            push_varint_field(&mut scratch, 3, 1000);
+            let first = run.first.max(0) as u64;
+            let last = run.last.max(0) as u64;
+            let time_range_len = varint_field_len(1, start_ms)
+                + varint_field_len(2, duration)
+                + varint_field_len(3, 1000);
+            let buffered_len = bytes_field_len(1, format_pb.len())
+                + varint_field_len(2, start_ms)
+                + varint_field_len(3, duration)
+                + varint_field_len(4, first)
+                + varint_field_len(5, last)
+                + bytes_field_len(6, time_range_len);
+            (
+                start_ms,
+                duration,
+                first,
+                last,
+                time_range_len,
+                buffered_len,
+            )
+        });
 
-            let mut buffered = Vec::with_capacity(format.len() + scratch.len() + 32);
-            push_bytes_field(&mut buffered, 1, &format);
-            push_varint_field(&mut buffered, 2, start_ms);
-            push_varint_field(&mut buffered, 3, duration);
-            push_varint_field(&mut buffered, 4, run.first.max(0) as u64);
-            push_varint_field(&mut buffered, 5, run.last.max(0) as u64);
-            push_bytes_field(&mut buffered, 6, &scratch);
-            push_bytes_field(&mut body, 3, &buffered);
-        }
-        push_bytes_field(&mut body, 5, &details.config);
-        push_bytes_field(&mut body, 16, &format);
-
-        scratch.clear();
-        push_bytes_field(&mut scratch, 1, b"en");
-        push_varint_field(&mut scratch, 16, CLIENT_NAME as u64);
-        push_bytes_field(&mut scratch, 17, REMIX.version().as_bytes());
-
-        let mut context = Vec::with_capacity(scratch.len() + 64);
-        push_bytes_field(&mut context, 1, &scratch);
+        let version = REMIX.version().as_bytes();
+        let client_info_len = bytes_field_len(1, 2)
+            + varint_field_len(16, CLIENT_NAME as u64)
+            + bytes_field_len(17, version.len());
+        let mut ctx_len = bytes_field_len(1, client_info_len);
         if let Some(token) = self.token {
-            push_bytes_field(&mut context, 2, token);
+            ctx_len += bytes_field_len(2, token.len());
         }
         if let Some(cookie) = self.cookie {
-            push_bytes_field(&mut context, 3, cookie);
+            ctx_len += bytes_field_len(3, cookie.len());
         }
         for (&kind, value) in &self.contexts.held {
             if self.contexts.active.contains(&kind) {
-                scratch.clear();
-                push_varint_field(&mut scratch, 1, kind as u64);
-                push_bytes_field(&mut scratch, 2, value);
-                push_bytes_field(&mut context, 5, &scratch);
+                let item_len = varint_field_len(1, kind as u64) + bytes_field_len(2, value.len());
+                ctx_len += bytes_field_len(5, item_len);
             } else {
-                push_varint_field(&mut context, 6, kind as u64);
+                ctx_len += varint_field_len(6, kind as u64);
             }
         }
-        push_bytes_field(&mut body, 19, &context);
+
+        let mut total = bytes_field_len(1, state_len)
+            + bytes_field_len(5, config.len())
+            + bytes_field_len(16, format_pb.len())
+            + bytes_field_len(19, ctx_len);
+        if self.initialised {
+            total += bytes_field_len(2, format_pb.len());
+        }
+        if let Some((_, _, _, _, _, buffered_len)) = run_lengths {
+            total += bytes_field_len(3, buffered_len);
+        }
+
+        let mut body = Vec::with_capacity(total);
+        push_len_header(&mut body, 1, state_len);
+        push_varint_field(&mut body, 28, player_ms);
+        push_varint_field(&mut body, 40, AUDIO_ONLY as u64);
+
+        if self.initialised {
+            push_bytes_field(&mut body, 2, format_pb);
+        }
+        if let Some((start_ms, duration, first, last, time_range_len, buffered_len)) = run_lengths {
+            push_len_header(&mut body, 3, buffered_len);
+            push_bytes_field(&mut body, 1, format_pb);
+            push_varint_field(&mut body, 2, start_ms);
+            push_varint_field(&mut body, 3, duration);
+            push_varint_field(&mut body, 4, first);
+            push_varint_field(&mut body, 5, last);
+            push_len_header(&mut body, 6, time_range_len);
+            push_varint_field(&mut body, 1, start_ms);
+            push_varint_field(&mut body, 2, duration);
+            push_varint_field(&mut body, 3, 1000);
+        }
+        push_bytes_field(&mut body, 5, config);
+        push_bytes_field(&mut body, 16, format_pb);
+
+        push_len_header(&mut body, 19, ctx_len);
+        push_len_header(&mut body, 1, client_info_len);
+        push_bytes_field(&mut body, 1, b"en");
+        push_varint_field(&mut body, 16, CLIENT_NAME as u64);
+        push_bytes_field(&mut body, 17, version);
+        if let Some(token) = self.token {
+            push_bytes_field(&mut body, 2, token);
+        }
+        if let Some(cookie) = self.cookie {
+            push_bytes_field(&mut body, 3, cookie);
+        }
+        for (&kind, value) in &self.contexts.held {
+            if self.contexts.active.contains(&kind) {
+                let item_len = varint_field_len(1, kind as u64) + bytes_field_len(2, value.len());
+                push_len_header(&mut body, 5, item_len);
+                push_varint_field(&mut body, 1, kind as u64);
+                push_bytes_field(&mut body, 2, value);
+            } else {
+                push_varint_field(&mut body, 6, kind as u64);
+            }
+        }
+        debug_assert_eq!(body.len(), total);
         body
     }
 }
@@ -393,27 +602,40 @@ impl SabrContexts {
     }
 
     fn update(&mut self, payload: &[u8]) {
-        let Some(fields) = parse_fields(payload) else {
-            return;
-        };
-        let (Some(kind), Some(value)) = (first_varint(&fields, 1), first_bytes(&fields, 3)) else {
+        let (mut kind, mut value, mut send, mut write_policy) = (None, None, None, None);
+        for entry in iter_fields(payload) {
+            let Ok((field, val)) = entry else {
+                return;
+            };
+            match (field, val) {
+                (1, PbValue::Varint(v)) if kind.is_none() => kind = Some(v),
+                (3, PbValue::Bytes(b)) if value.is_none() => value = Some(b),
+                (4, PbValue::Varint(v)) if send.is_none() => send = Some(v),
+                (5, PbValue::Varint(v)) if write_policy.is_none() => write_policy = Some(v),
+                _ => {}
+            }
+        }
+        let (Some(kind), Some(value)) = (kind, value) else {
             return;
         };
         let key = kind as i64;
         // Write policy 2 keeps an existing value.
-        if first_varint(&fields, 5) != Some(2) || !self.held.contains_key(&key) {
+        if write_policy != Some(2) || !self.held.contains_key(&key) {
             self.held.insert(key, value.to_vec());
         }
-        if first_varint(&fields, 4) == Some(1) {
+        if send == Some(1) {
             self.active.insert(key);
         }
     }
 
     fn apply_policy(&mut self, payload: &[u8]) {
-        let Some(fields) = parse_fields(payload) else {
+        if iter_fields(payload).any(|entry| entry.is_err()) {
             return;
-        };
-        for (number, value) in fields {
+        }
+        for entry in iter_fields(payload) {
+            let Ok((number, value)) = entry else {
+                return;
+            };
             let mut apply = |v: u64| {
                 let kind = v as i64;
                 match number {
@@ -433,7 +655,7 @@ impl SabrContexts {
             match value {
                 PbValue::Varint(v) => apply(v),
                 PbValue::Bytes(packed) => {
-                    for v in unpack_varints(packed) {
+                    for v in iter_packed_varints(packed) {
                         apply(v);
                     }
                 }
@@ -498,9 +720,25 @@ struct Continuation {
     byte_end: i64,
 }
 
+/// Live HTTP/2 SABR response stream parked between consecutive paced ranges so
+/// remaining in-flight segments are drained without opening a new POST.
+struct ActiveStream {
+    stream: Box<dyn io::Read + Send>,
+    ump: StreamingUmp,
+    segments: Vec<(usize, MediaHeader, i64)>,
+    pending_header: Option<MediaHeader>,
+    pending_buf: Vec<u8>,
+    run: Option<Run>,
+    run_byte_end: Option<i64>,
+    next_byte: i64,
+    parked_at: Instant,
+}
+
 struct SessionState {
     url: String,
     details: SabrDetails,
+    /// Pre-encoded `FormatId` protobuf reused across every SABR request.
+    format_pb: Vec<u8>,
     cookie: Option<Vec<u8>>,
     contexts: SabrContexts,
     requests: u64,
@@ -509,6 +747,7 @@ struct SessionState {
     token: Option<Vec<u8>>,
     leftover: Option<Leftover>,
     continuation: Option<Continuation>,
+    active: Option<ActiveStream>,
     /// Bumped per `fetch_range` so a superseded seek cannot clobber newer state.
     delivery_id: u64,
 }
@@ -573,7 +812,9 @@ impl SabrSession {
         tokens: TokenHooks,
         reload: Reload,
     ) -> Self {
-        Self::with_transport(
+        let initial_token = super::po_token::cached_token(&details.video_id)
+            .and_then(|token| decode_base64url(&token));
+        let session = Self::with_transport(
             url,
             itag,
             length,
@@ -582,7 +823,11 @@ impl SabrSession {
             Box::new(live_transport),
             tokens,
             reload,
-        )
+        );
+        if let Some(token) = initial_token {
+            session.lock().token = Some(token);
+        }
+        session
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -597,10 +842,12 @@ impl SabrSession {
         reload: Reload,
     ) -> Self {
         let last_modified = details.last_modified;
+        let format_pb = encode_format_pb(itag, &details);
         Self {
             state: Mutex::new(SessionState {
                 url,
                 details,
+                format_pb,
                 cookie: None,
                 contexts: SabrContexts::default(),
                 requests: 0,
@@ -609,6 +856,7 @@ impl SabrSession {
                 token: None,
                 leftover: None,
                 continuation: None,
+                active: None,
                 delivery_id: 0,
             }),
             itag,
@@ -625,6 +873,7 @@ impl SabrSession {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    #[cfg(test)]
     fn save_continuation(
         &self,
         run: Option<Run>,
@@ -633,18 +882,41 @@ impl SabrSession {
         delivery_id: u64,
         cancel: &Arc<Cancel>,
     ) {
+        self.save_state(run, run_byte_end, leftover, None, delivery_id, cancel);
+    }
+
+    fn save_state(
+        &self,
+        run: Option<Run>,
+        run_byte_end: Option<i64>,
+        leftover: Option<Leftover>,
+        active: Option<ActiveStream>,
+        delivery_id: u64,
+        cancel: &Arc<Cancel>,
+    ) {
         if cancel.is_cancelled() {
             return;
         }
-        let mut state = self.lock();
-        if state.delivery_id != delivery_id {
-            return;
-        }
-        state.leftover = leftover.filter(|l| !l.is_empty());
-        state.continuation = match (run, run_byte_end) {
-            (Some(run), Some(byte_end)) => Some(Continuation { run, byte_end }),
-            _ => None,
+        let replaced_active = {
+            let mut state = self.lock();
+            if state.delivery_id != delivery_id {
+                return;
+            }
+            state.leftover = leftover.filter(|l| !l.is_empty());
+            state.continuation = match (run, run_byte_end) {
+                (Some(run), Some(byte_end)) => Some(Continuation { run, byte_end }),
+                _ => None,
+            };
+            std::mem::replace(&mut state.active, active)
         };
+        drop(replaced_active);
+    }
+
+    /// Lets a parked response go so an idle download holds no stream; the next range then asks
+    /// afresh, as once `ACTIVE_TTL` has passed.
+    pub fn drop_parked(&self) {
+        let parked = self.lock().active.take();
+        drop(parked);
     }
 
     /// Streams `[start, end)` sequentially to `on_bytes` through `buf`, stopping
@@ -688,9 +960,23 @@ impl SabrSession {
         if self.lock().token.is_none() && !self.take_token(cancel) && cancel.is_cancelled() {
             return Ok(());
         }
-        let (mut run, mut run_byte_end) = {
+        let (mut parked, stale_active, mut run, mut run_byte_end) = {
             let mut state = self.lock();
-            if state.delivery_id == my_id
+            let (parked, stale) = if state.delivery_id == my_id {
+                match state.active.take() {
+                    Some(active)
+                        if active.next_byte == at && active.parked_at.elapsed() < ACTIVE_TTL =>
+                    {
+                        (Some(active), None)
+                    }
+                    other => (None, other),
+                }
+            } else {
+                (None, None)
+            };
+            let (run, run_byte_end) = if let Some(active) = &parked {
+                (active.run.clone(), active.run_byte_end)
+            } else if state.delivery_id == my_id
                 && let Some(cont) = state.continuation.as_ref().filter(|c| c.byte_end == at)
             {
                 (Some(cont.run.clone()), Some(cont.byte_end))
@@ -700,53 +986,91 @@ impl SabrSession {
                     state.leftover = None;
                 }
                 (None, None)
-            }
+            };
+            (parked, stale, run, run_byte_end)
         };
+        drop(stale_active);
         let mut player_ms = run.as_ref().map_or_else(|| self.start_ms(at), |r| r.end_ms);
         let (mut stalls, mut restarts, mut rejections, mut reloads) = (0u32, 0u32, 0u32, 0u32);
         while at < end {
             if cancel.is_cancelled() {
                 return Ok(());
             }
-            let (url, body) = {
-                let mut state = self.lock();
-                state.requests += 1;
-                let number = state.requests;
-                let req = SabrRequest {
-                    player_ms,
-                    initialised: state.init_length.is_some_and(|len| at >= len),
-                    run: run.as_ref(),
-                    token: state.token.as_deref(),
-                    cookie: state.cookie.as_deref(),
-                    contexts: &state.contexts,
-                };
-                let body = req.encode(self.itag, &state.details);
-                let url = crate::http::set_raw_query_param(&state.url, "rn", &number.to_string());
-                (url, body)
-            };
             let mut answer = Answer::default();
             let mut stopped = false;
-            match self.read_one(
-                &url,
-                body,
-                &mut at,
-                end,
-                &mut run,
-                &mut run_byte_end,
-                my_id,
-                &mut answer,
-                cancel,
-                buf,
-                &mut |off, slice| {
-                    if !on_bytes(off, slice) {
-                        stopped = true;
-                        return false;
-                    }
-                    true
-                },
-            ) {
+            let resumed = parked.take();
+            let was_resumed = resumed.is_some();
+            let step_result = if let Some(active) = resumed {
+                self.drain_stream(
+                    active.stream,
+                    active.ump,
+                    active.segments,
+                    active.pending_header,
+                    active.pending_buf,
+                    &mut at,
+                    end,
+                    &mut run,
+                    &mut run_byte_end,
+                    my_id,
+                    &mut answer,
+                    cancel,
+                    buf,
+                    &mut |off, slice| {
+                        if !on_bytes(off, slice) {
+                            stopped = true;
+                            return false;
+                        }
+                        true
+                    },
+                )
+            } else {
+                let (url, body) = {
+                    let mut state = self.lock();
+                    state.requests += 1;
+                    let number = state.requests;
+                    let req = SabrRequest {
+                        player_ms,
+                        initialised: state.init_length.is_some_and(|len| at >= len),
+                        run: run.as_ref(),
+                        token: state.token.as_deref(),
+                        cookie: state.cookie.as_deref(),
+                        contexts: &state.contexts,
+                    };
+                    let body = req.encode_with_format(&state.format_pb, &state.details.config);
+                    let url =
+                        crate::http::set_raw_query_param(&state.url, "rn", &number.to_string());
+                    (url, body)
+                };
+                self.read_one(
+                    &url,
+                    body,
+                    &mut at,
+                    end,
+                    &mut run,
+                    &mut run_byte_end,
+                    my_id,
+                    &mut answer,
+                    cancel,
+                    buf,
+                    &mut |off, slice| {
+                        if !on_bytes(off, slice) {
+                            stopped = true;
+                            return false;
+                        }
+                        true
+                    },
+                )
+            };
+            match step_result {
                 Ok(()) => {}
                 Err(SabrError::Cancelled) => return Ok(()),
+                Err(SabrError::Io(_)) if was_resumed && !answer.progressed => {
+                    // Parked H2 stream expired or was reset while idle; open a fresh POST.
+                    if let Some(r) = &run {
+                        player_ms = r.end_ms;
+                    }
+                    continue;
+                }
                 Err(SabrError::Status(403)) if reloads == 0 => answer.reload = true,
                 Err(SabrError::Status(code)) if is_transient_status(code) => {
                     answer.backoff_ms = (1000u64 << stalls.min(4)).min(MAX_BACKOFF_MS);
@@ -755,6 +1079,20 @@ impl SabrSession {
             }
             if stopped || cancel.is_cancelled() || at >= end {
                 return Ok(());
+            }
+            if was_resumed
+                && !answer.progressed
+                && !answer.reload
+                && answer.restart.is_none()
+                && !answer.rejected
+                && !answer.pending
+                && answer.backoff_ms == 0
+            {
+                // Parked H2 stream was already at EOF; seamlessly send the next POST.
+                if let Some(r) = &run {
+                    player_ms = r.end_ms;
+                }
+                continue;
             }
             if answer.reload {
                 reloads += 1;
@@ -768,15 +1106,23 @@ impl SabrSession {
                 };
                 run = None;
                 run_byte_end = None;
-                let mut state = self.lock();
-                state.url = fresh_url;
-                state.details = fresh_details;
-                state.cookie = None;
-                state.contexts = SabrContexts::default();
-                if state.delivery_id == my_id {
-                    state.continuation = None;
-                    state.leftover = None;
-                }
+                let fresh_format = encode_format_pb(self.itag, &fresh_details);
+                let old_active = {
+                    let mut state = self.lock();
+                    state.url = fresh_url;
+                    state.details = fresh_details;
+                    state.format_pb = fresh_format;
+                    state.cookie = None;
+                    state.contexts = SabrContexts::default();
+                    if state.delivery_id == my_id {
+                        state.continuation = None;
+                        state.leftover = None;
+                        state.active.take()
+                    } else {
+                        None
+                    }
+                };
+                drop(old_active);
                 continue;
             }
             if let Some(earlier) = answer.restart {
@@ -787,11 +1133,17 @@ impl SabrSession {
                 player_ms = earlier;
                 run = None;
                 run_byte_end = None;
-                let mut state = self.lock();
-                if state.delivery_id == my_id {
-                    state.continuation = None;
-                    state.leftover = None;
-                }
+                let old_active = {
+                    let mut state = self.lock();
+                    if state.delivery_id == my_id {
+                        state.continuation = None;
+                        state.leftover = None;
+                        state.active.take()
+                    } else {
+                        None
+                    }
+                };
+                drop(old_active);
                 continue;
             }
             if answer.rejected {
@@ -848,65 +1200,107 @@ impl SabrSession {
         buf: &mut [u8],
         on_bytes: &mut impl FnMut(u64, &[u8]) -> bool,
     ) -> Result<(), SabrError> {
-        let (status, mut stream) = (self.transport)(url, &self.user_agent, body)?;
+        let (status, stream) = (self.transport)(url, &self.user_agent, body)?;
         if status != 200 {
             return Err(SabrError::Status(status));
         }
-        let mut reader = UmpReader::default();
-        let mut segments: HashMap<usize, (MediaHeader, i64)> = HashMap::new();
+        self.drain_stream(
+            stream,
+            StreamingUmp::default(),
+            Vec::with_capacity(2),
+            None,
+            Vec::new(),
+            at,
+            end,
+            run,
+            run_byte_end,
+            delivery_id,
+            answer,
+            cancel,
+            buf,
+            on_bytes,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn drain_stream(
+        &self,
+        mut stream: Box<dyn io::Read + Send>,
+        mut ump: StreamingUmp,
+        mut segments: Vec<(usize, MediaHeader, i64)>,
+        pending_header: Option<MediaHeader>,
+        mut pending_buf: Vec<u8>,
+        at: &mut i64,
+        end: i64,
+        run: &mut Option<Run>,
+        run_byte_end: &mut Option<i64>,
+        delivery_id: u64,
+        answer: &mut Answer,
+        cancel: &Arc<Cancel>,
+        buf: &mut [u8],
+        on_bytes: &mut impl FnMut(u64, &[u8]) -> bool,
+    ) -> Result<(), SabrError> {
         let mut leftover: Option<Leftover> = None;
         let mut finishing_id: Option<usize> = None;
+        let mut pending_drained = pending_buf.is_empty();
+
+        if let Some(header) = pending_header {
+            {
+                let mut state = self.lock();
+                if header.is_init {
+                    state.init_length = Some(header.length);
+                } else if header.sequence.is_some() {
+                    state.record_segment(header.start, header.length, header.start_ms);
+                }
+            }
+            if !header.is_init && header.start > *at {
+                answer.restart = Some(self.start_ms(*at));
+                return Ok(());
+            }
+            if let Some(slot) = segments.iter_mut().find(|(id, _, _)| *id == header.id) {
+                slot.1 = header;
+                slot.2 = 0;
+            } else {
+                segments.push((header.id, header, 0));
+            }
+        }
+
         loop {
             if cancel.is_cancelled() {
                 return Err(SabrError::Cancelled);
             }
-            let n = stream.read(buf).map_err(SabrError::Io)?;
-            if n == 0 {
-                break;
-            }
-            reader.append(&buf[..n]);
-            while let Some((part_type, payload)) = reader.next()? {
-                match part_type {
-                    part::MEDIA_HEADER => {
-                        let Some(header) = MediaHeader::parse(payload) else {
+            let (from_pending, n) = if !pending_drained {
+                pending_drained = true;
+                (true, pending_buf.len())
+            } else {
+                if !pending_buf.is_empty() {
+                    pending_buf.clear();
+                }
+                let n = stream.read(buf).map_err(SabrError::Io)?;
+                if n == 0 {
+                    break;
+                }
+                (false, n)
+            };
+            let chunk: &[u8] = if from_pending {
+                &pending_buf[..n]
+            } else {
+                &buf[..n]
+            };
+            let mut pos = 0;
+            while let Some(step) = ump.next_step(chunk, &mut pos)? {
+                match step {
+                    UmpStep::Media {
+                        id,
+                        start,
+                        end: s_end,
+                    } => {
+                        let Some((_, header, received)) =
+                            segments.iter_mut().find(|(seg_id, _, _)| *seg_id == id)
+                        else {
                             continue;
                         };
-                        if header.itag != self.itag {
-                            continue;
-                        }
-                        if *at >= end {
-                            self.save_continuation(
-                                run.clone(),
-                                *run_byte_end,
-                                leftover,
-                                delivery_id,
-                                cancel,
-                            );
-                            return Ok(());
-                        }
-                        {
-                            let mut state = self.lock();
-                            if header.is_init {
-                                state.init_length = Some(header.length);
-                            } else if header.sequence.is_some() {
-                                state.record_segment(header.start, header.length, header.start_ms);
-                            }
-                        }
-                        if !header.is_init && header.start > *at {
-                            answer.restart = Some(self.start_ms(*at));
-                            return Ok(());
-                        }
-                        segments.insert(header.id, (header, 0));
-                    }
-                    part::MEDIA => {
-                        let mut index = 0;
-                        let Some(id) = ump_varint(payload, &mut index) else {
-                            continue;
-                        };
-                        let Some((header, received)) = segments.get_mut(&id) else {
-                            continue;
-                        };
-                        let media = &payload[index..];
+                        let media = &chunk[start..s_end];
                         let media_len =
                             i64::try_from(media.len()).map_err(|_| SabrError::Malformed)?;
                         let position = header
@@ -943,10 +1337,11 @@ impl SabrSession {
                                             cursor: 0,
                                         });
                                         if keep >= MAX_BUFFERED {
-                                            self.save_continuation(
+                                            self.save_state(
                                                 run.clone(),
                                                 *run_byte_end,
                                                 leftover,
+                                                None,
                                                 delivery_id,
                                                 cancel,
                                             );
@@ -961,10 +1356,11 @@ impl SabrSession {
                             if position != expected
                                 || buffered.saturating_add(media.len()) > MAX_BUFFERED
                             {
-                                self.save_continuation(
+                                self.save_state(
                                     run.clone(),
                                     *run_byte_end,
                                     leftover,
+                                    None,
                                     delivery_id,
                                     cancel,
                                 );
@@ -984,87 +1380,214 @@ impl SabrSession {
                             }
                         }
                     }
-                    part::MEDIA_END => {
-                        let mut index = 0;
-                        let Some(id) = ump_varint(payload, &mut index) else {
-                            continue;
-                        };
-                        let Some((header, received)) = segments.remove(&id) else {
-                            continue;
-                        };
-                        if received != header.length {
-                            return Err(SabrError::Malformed);
-                        }
-                        if let Some(seq) = header.sequence {
-                            let finish = header.start_ms.saturating_add(header.duration_ms);
-                            let byte_end = header.start.saturating_add(header.length);
-                            match run {
-                                Some(held) if seq == held.last + 1 => {
-                                    held.last = seq;
-                                    held.end_ms = finish;
-                                    *run_byte_end = Some(byte_end);
-                                    answer.progressed = true;
+                    UmpStep::Control(part_type) => match part_type {
+                        part::MEDIA_HEADER => {
+                            let Some(header) = MediaHeader::parse(ump.part_buf()) else {
+                                continue;
+                            };
+                            if header.itag != self.itag {
+                                continue;
+                            }
+                            if *at >= end {
+                                let next_byte = leftover.as_ref().map_or(end, Leftover::end);
+                                let rem = if pos < chunk.len() {
+                                    chunk[pos..].to_vec()
+                                } else {
+                                    Vec::new()
+                                };
+                                let active = ActiveStream {
+                                    stream,
+                                    ump,
+                                    segments,
+                                    pending_header: Some(header),
+                                    pending_buf: rem,
+                                    run: run.clone(),
+                                    run_byte_end: *run_byte_end,
+                                    next_byte,
+                                    parked_at: Instant::now(),
+                                };
+                                self.save_state(
+                                    run.clone(),
+                                    *run_byte_end,
+                                    leftover,
+                                    Some(active),
+                                    delivery_id,
+                                    cancel,
+                                );
+                                return Ok(());
+                            }
+                            {
+                                let mut state = self.lock();
+                                if header.is_init {
+                                    state.init_length = Some(header.length);
+                                } else if header.sequence.is_some() {
+                                    state.record_segment(
+                                        header.start,
+                                        header.length,
+                                        header.start_ms,
+                                    );
                                 }
-                                Some(held) if seq <= held.last => {}
-                                _ => {
-                                    *run = Some(Run {
-                                        first: seq,
-                                        last: seq,
-                                        start_ms: header.start_ms,
-                                        end_ms: finish,
-                                    });
-                                    *run_byte_end = Some(byte_end);
-                                    answer.progressed = true;
+                            }
+                            if !header.is_init && header.start > *at {
+                                answer.restart = Some(self.start_ms(*at));
+                                return Ok(());
+                            }
+                            if let Some(slot) =
+                                segments.iter_mut().find(|(id, _, _)| *id == header.id)
+                            {
+                                slot.1 = header;
+                                slot.2 = 0;
+                            } else {
+                                segments.push((header.id, header, 0));
+                            }
+                        }
+                        part::MEDIA_END => {
+                            let mut index = 0;
+                            let Some(id) = ump_varint(ump.part_buf(), &mut index) else {
+                                continue;
+                            };
+                            let Some(seg_idx) =
+                                segments.iter().position(|(seg_id, _, _)| *seg_id == id)
+                            else {
+                                continue;
+                            };
+                            let (_, header, received) = segments.swap_remove(seg_idx);
+                            if received != header.length {
+                                return Err(SabrError::Malformed);
+                            }
+                            if let Some(seq) = header.sequence {
+                                let finish = header.start_ms.saturating_add(header.duration_ms);
+                                let byte_end = header.start.saturating_add(header.length);
+                                match run {
+                                    Some(held) if seq == held.last + 1 => {
+                                        held.last = seq;
+                                        held.end_ms = finish;
+                                        *run_byte_end = Some(byte_end);
+                                        answer.progressed = true;
+                                    }
+                                    Some(held) if seq <= held.last => {}
+                                    _ => {
+                                        *run = Some(Run {
+                                            first: seq,
+                                            last: seq,
+                                            start_ms: header.start_ms,
+                                            end_ms: finish,
+                                        });
+                                        *run_byte_end = Some(byte_end);
+                                        answer.progressed = true;
+                                    }
+                                }
+                            }
+                            if *at >= end && (finishing_id.is_none() || finishing_id == Some(id)) {
+                                let next_byte = leftover.as_ref().map_or(end, Leftover::end);
+                                let rem = if pos < chunk.len() {
+                                    chunk[pos..].to_vec()
+                                } else {
+                                    Vec::new()
+                                };
+                                let active = ActiveStream {
+                                    stream,
+                                    ump,
+                                    segments,
+                                    pending_header: None,
+                                    pending_buf: rem,
+                                    run: run.clone(),
+                                    run_byte_end: *run_byte_end,
+                                    next_byte,
+                                    parked_at: Instant::now(),
+                                };
+                                self.save_state(
+                                    run.clone(),
+                                    *run_byte_end,
+                                    leftover,
+                                    Some(active),
+                                    delivery_id,
+                                    cancel,
+                                );
+                                return Ok(());
+                            }
+                        }
+                        part::NEXT_REQUEST_POLICY => {
+                            let (mut backoff, mut cookie, mut valid) = (None, None, true);
+                            for entry in iter_fields(ump.part_buf()) {
+                                match entry {
+                                    Ok((4, PbValue::Varint(v))) if backoff.is_none() => {
+                                        backoff = Some(v);
+                                    }
+                                    Ok((7, PbValue::Bytes(b))) if cookie.is_none() => {
+                                        cookie = Some(b);
+                                    }
+                                    Ok(_) => {}
+                                    Err(()) => {
+                                        valid = false;
+                                        break;
+                                    }
+                                }
+                            }
+                            if valid {
+                                answer.backoff_ms = backoff.unwrap_or(0).min(MAX_BACKOFF_MS);
+                                if let Some(cookie) = cookie {
+                                    self.lock().cookie = Some(cookie.to_vec());
                                 }
                             }
                         }
-                        if *at >= end && (finishing_id.is_none() || finishing_id == Some(id)) {
-                            self.save_continuation(
-                                run.clone(),
-                                *run_byte_end,
-                                leftover,
-                                delivery_id,
-                                cancel,
-                            );
-                            return Ok(());
-                        }
-                    }
-                    part::NEXT_REQUEST_POLICY => {
-                        if let Some(fields) = parse_fields(payload) {
-                            answer.backoff_ms =
-                                first_varint(&fields, 4).unwrap_or(0).min(MAX_BACKOFF_MS);
-                            if let Some(cookie) = first_bytes(&fields, 7) {
-                                self.lock().cookie = Some(cookie.to_vec());
+                        part::PROTECTION_STATUS => {
+                            let (mut status, mut valid) = (None, true);
+                            for entry in iter_fields(ump.part_buf()) {
+                                match entry {
+                                    Ok((1, PbValue::Varint(v))) if status.is_none() => {
+                                        status = Some(v);
+                                    }
+                                    Ok(_) => {}
+                                    Err(()) => {
+                                        valid = false;
+                                        break;
+                                    }
+                                }
                             }
+                            let status = valid.then_some(status).flatten();
+                            answer.pending = status == Some(2);
+                            answer.rejected = status == Some(3);
                         }
-                    }
-                    part::PROTECTION_STATUS => {
-                        let status = parse_fields(payload).and_then(|f| first_varint(&f, 1));
-                        answer.pending = status == Some(2);
-                        answer.rejected = status == Some(3);
-                    }
-                    part::REDIRECT => {
-                        let redirect = parse_fields(payload)
-                            .and_then(|f| first_bytes(&f, 1))
-                            .and_then(|b| std::str::from_utf8(b).ok())
-                            .and_then(|s| Url::parse(s).ok())
-                            .filter(|u| crate::http::within(u, &["googlevideo.com"]))
-                            .ok_or(SabrError::Malformed)?;
-                        self.lock().url = redirect.into();
-                    }
-                    part::CONTEXT_UPDATE => self.lock().contexts.update(payload),
-                    part::CONTEXT_POLICY => self.lock().contexts.apply_policy(payload),
-                    part::RELOAD_PLAYER => answer.reload = true,
-                    part::ERROR => return Err(SabrError::Server),
-                    _ => {}
+                        part::REDIRECT => {
+                            let mut url_bytes = None;
+                            for entry in iter_fields(ump.part_buf()) {
+                                match entry {
+                                    Ok((1, PbValue::Bytes(b))) if url_bytes.is_none() => {
+                                        url_bytes = Some(b);
+                                    }
+                                    Ok(_) => {}
+                                    Err(()) => return Err(SabrError::Malformed),
+                                }
+                            }
+                            let redirect = url_bytes
+                                .and_then(|b| std::str::from_utf8(b).ok())
+                                .and_then(|s| Url::parse(s).ok())
+                                .filter(|u| crate::http::within(u, &["googlevideo.com"]))
+                                .ok_or(SabrError::Malformed)?;
+                            self.lock().url = redirect.into();
+                        }
+                        part::CONTEXT_UPDATE => self.lock().contexts.update(ump.part_buf()),
+                        part::CONTEXT_POLICY => self.lock().contexts.apply_policy(ump.part_buf()),
+                        part::RELOAD_PLAYER => answer.reload = true,
+                        part::ERROR => return Err(SabrError::Server),
+                        _ => {}
+                    },
                 }
             }
         }
         if *at >= end {
-            self.save_continuation(run.clone(), *run_byte_end, leftover, delivery_id, cancel);
+            self.save_state(
+                run.clone(),
+                *run_byte_end,
+                leftover,
+                None,
+                delivery_id,
+                cancel,
+            );
             return Ok(());
         }
-        if !reader.is_at_part_boundary() {
+        if !ump.is_at_part_boundary() {
             return Err(SabrError::Io(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
                 "SABR stream ended mid-part",
@@ -1133,6 +1656,7 @@ fn live_transport(
     if !Url::parse(url).is_ok_and(|url| crate::http::within(&url, &["googlevideo.com"])) {
         return Err(SabrError::Malformed);
     }
+    let body = bytes::Bytes::from(body);
     let request = |url: &str| {
         crate::http::googlevideo_client()
             .post(url)
@@ -1156,8 +1680,22 @@ mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
 
-    use crate::proto::push_varint;
+    use crate::proto::parse_fields;
     use crate::streams::head::googlevideo_hop;
+
+    fn first_varint(fields: &[(u64, PbValue<'_>)], number: u64) -> Option<u64> {
+        fields.iter().find_map(|(n, v)| match (*n == number, v) {
+            (true, PbValue::Varint(val)) => Some(*val),
+            _ => None,
+        })
+    }
+
+    fn first_bytes<'a>(fields: &[(u64, PbValue<'a>)], number: u64) -> Option<&'a [u8]> {
+        fields.iter().find_map(|(n, v)| match (*n == number, v) {
+            (true, PbValue::Bytes(val)) => Some(*val),
+            _ => None,
+        })
+    }
 
     fn write_ump_varint(buf: &mut Vec<u8>, value: usize) {
         if value < 0x80 {
@@ -1184,6 +1722,21 @@ mod tests {
         write_ump_varint(buf, kind);
         write_ump_varint(buf, payload.len());
         buf.extend_from_slice(payload);
+    }
+
+    // Feeds one read buffer to the parser, copying out `(kind, media id, bytes)` per step.
+    fn ump_steps(
+        ump: &mut StreamingUmp,
+        chunk: &[u8],
+    ) -> Result<Vec<(usize, usize, Vec<u8>)>, SabrError> {
+        let (mut steps, mut pos) = (Vec::new(), 0);
+        while let Some(step) = ump.next_step(chunk, &mut pos)? {
+            steps.push(match step {
+                UmpStep::Control(kind) => (kind, 0, ump.part_buf().to_vec()),
+                UmpStep::Media { id, start, end } => (part::MEDIA, id, chunk[start..end].to_vec()),
+            });
+        }
+        Ok(steps)
     }
 
     fn media_header_pb(h: &MediaHeader) -> Vec<u8> {
@@ -1234,27 +1787,44 @@ mod tests {
         }
         let mut wire = Vec::new();
         write_part(&mut wire, 20, b"abc");
-        write_part(&mut wire, 21, b"defgh");
-        let mut reader = UmpReader::default();
-        reader.append(&wire[..4]);
-        assert!(!reader.is_at_part_boundary());
-        assert_eq!(reader.next().unwrap(), None);
-        reader.append(&wire[4..]);
-        assert_eq!(reader.next().unwrap(), Some((20, &b"abc"[..])));
-        assert_eq!(reader.next().unwrap(), Some((21, &b"defgh"[..])));
-        assert_eq!(reader.next().unwrap(), None);
-        assert!(reader.is_at_part_boundary());
-        // Appending after draining clears cleanly without memmoving old bytes.
-        reader.append(&wire[..wire.len()]);
-        assert_eq!(reader.start, 0);
-        assert_eq!(reader.next().unwrap(), Some((20, &b"abc"[..])));
+        // A media part opens with its header id (2) before the bytes.
+        write_part(&mut wire, 21, b"\x02efgh");
+        let mut ump = StreamingUmp::default();
+        assert!(ump_steps(&mut ump, &wire[..4]).unwrap().is_empty());
+        assert!(!ump.is_at_part_boundary());
+        assert_eq!(
+            ump_steps(&mut ump, &wire[4..]).unwrap(),
+            [(20, 0, b"abc".to_vec()), (21, 2, b"efgh".to_vec())]
+        );
+        assert!(ump.is_at_part_boundary());
+        // A fresh read after a finished part starts the next one cleanly.
+        assert_eq!(
+            ump_steps(&mut ump, &wire).unwrap(),
+            [(20, 0, b"abc".to_vec()), (21, 2, b"efgh".to_vec())]
+        );
 
         let mut huge = Vec::new();
         write_ump_varint(&mut huge, 21);
         write_ump_varint(&mut huge, MAX_PART + 1);
-        let mut reader = UmpReader::default();
-        reader.append(&huge);
-        assert!(matches!(reader.next(), Err(SabrError::Malformed)));
+        let mut ump = StreamingUmp::default();
+        assert!(matches!(
+            ump_steps(&mut ump, &huge),
+            Err(SabrError::Malformed)
+        ));
+        // The same header split byte by byte waits for its size, then refuses it.
+        let mut ump = StreamingUmp::default();
+        let (last, head) = huge.split_last().unwrap();
+        for byte in head {
+            assert!(
+                ump_steps(&mut ump, std::slice::from_ref(byte))
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+        assert!(matches!(
+            ump_steps(&mut ump, std::slice::from_ref(last)),
+            Err(SabrError::Malformed)
+        ));
     }
 
     #[test]
@@ -1999,28 +2569,21 @@ mod tests {
     }
 
     #[test]
-    fn ump_reader_compacts_before_growing_and_shrinks_oversized_empty_buffer() {
-        let mut reader = UmpReader {
-            buffer: Vec::with_capacity(64),
-            start: 0,
-        };
-        reader.buffer.extend_from_slice(&[0u8; 56]);
-        reader.start = 24;
-        let ptr = reader.buffer.as_ptr();
-        // Consumed prefix < len/2, but appending 16 bytes would exceed cap=64 without compaction.
-        reader.append(&[1u8; 16]);
-        assert_eq!(reader.start, 0);
-        assert_eq!(reader.buffer.len(), 48);
-        assert_eq!(reader.buffer.capacity(), 64);
-        assert_eq!(reader.buffer.as_ptr(), ptr);
-
-        // Once drained, an oversized buffer shrinks back down toward 256 KiB.
-        let mut huge = UmpReader {
-            buffer: Vec::with_capacity(UMP_SHRINK_CAP + 64 * 1024),
-            start: 0,
-        };
-        huge.append(&[7u8; 16]);
-        assert!(huge.buffer.capacity() <= UMP_SHRINK_CAP);
+    fn ump_control_buffer_shrinks_after_an_oversized_part() {
+        let big = vec![7u8; 20 * 1024];
+        let mut wire = Vec::new();
+        write_part(&mut wire, part::CONTEXT_UPDATE, &big);
+        write_part(&mut wire, part::CONTEXT_UPDATE, b"small");
+        let mut ump = StreamingUmp::default();
+        assert_eq!(
+            ump_steps(&mut ump, &wire).unwrap(),
+            [
+                (part::CONTEXT_UPDATE, 0, big),
+                (part::CONTEXT_UPDATE, 0, b"small".to_vec())
+            ]
+        );
+        // The next control header gives the 20 KiB back instead of holding it while streaming.
+        assert!(ump.part_buf.capacity() <= 16 * 1024);
     }
 
     #[test]
@@ -2211,5 +2774,113 @@ mod tests {
         let state = session.lock();
         assert_eq!(state.leftover.as_ref().unwrap().data, b"CDEFGH");
         assert_eq!(state.continuation.as_ref().unwrap().byte_end, 12);
+    }
+
+    #[test]
+    fn parked_active_stream_drains_subsequent_segments_without_extra_post() {
+        assert_eq!(
+            read_on_after_park(false),
+            (b"EFGHIJKL".to_vec(), 1),
+            "second segment drained from parked H2 stream with zero extra POST"
+        );
+    }
+
+    #[test]
+    fn dropped_parked_stream_is_never_resumed() {
+        assert_eq!(read_on_after_park(true), (b"EFGHIJKL".to_vec(), 2));
+    }
+
+    /// Reads 0..4 of two 6-byte segments, then 4..12, returning the second read and POST count.
+    fn read_on_after_park(drop_parked: bool) -> (Vec<u8>, usize) {
+        let mut wire = Vec::new();
+        write_segment(
+            &mut wire,
+            &MediaHeader {
+                id: 1,
+                itag: 251,
+                is_init: false,
+                sequence: Some(1),
+                start: 0,
+                length: 6,
+                start_ms: 0,
+                duration_ms: 1000,
+            },
+            &[b"ABCDEF"],
+            true,
+        );
+        write_segment(
+            &mut wire,
+            &MediaHeader {
+                id: 2,
+                itag: 251,
+                is_init: false,
+                sequence: Some(2),
+                start: 6,
+                length: 6,
+                start_ms: 1000,
+                duration_ms: 1000,
+            },
+            &[b"GHIJKL"],
+            true,
+        );
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_cb = Arc::clone(&calls);
+        let session = SabrSession::with_transport(
+            "https://rr1.googlevideo.com/videoplayback".into(),
+            251,
+            12,
+            "ua".into(),
+            details(),
+            Box::new(move |_, _, _| {
+                calls_cb.fetch_add(1, Ordering::Relaxed);
+                Ok((200, Box::new(io::Cursor::new(wire.clone()))))
+            }),
+            TokenHooks {
+                token: Box::new(|_, _| Some("AQID".into())),
+                discard: Box::new(|| {}),
+            },
+            Box::new(|_| Err(SabrError::Refused)),
+        );
+        let cancel = Arc::new(Cancel::default());
+        // Tiny 3-byte read buffer forces StreamingUmp across every varint & payload boundary.
+        let mut buf = [0u8; 3];
+        let mut out1 = Vec::new();
+        session
+            .fetch_range(
+                0,
+                4,
+                &cancel,
+                &mut buf,
+                |_, s| {
+                    out1.extend_from_slice(s);
+                    true
+                },
+                |_| true,
+            )
+            .unwrap();
+        assert_eq!(out1, b"ABCD");
+        assert!(
+            session.lock().active.is_some(),
+            "the first read parks its stream"
+        );
+        if drop_parked {
+            session.drop_parked();
+        }
+
+        let mut out2 = Vec::new();
+        session
+            .fetch_range(
+                4,
+                12,
+                &cancel,
+                &mut buf,
+                |_, s| {
+                    out2.extend_from_slice(s);
+                    true
+                },
+                |_| true,
+            )
+            .unwrap();
+        (out2, calls.load(Ordering::Relaxed))
     }
 }

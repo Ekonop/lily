@@ -17,9 +17,13 @@ use std::{
 
 use rquickjs::{Context, Ctx, Function, Object, Runtime, Value};
 use serde::{Deserialize, Serialize};
+use tokio::sync::oneshot;
 
 use super::{WEB_USER_AGENT, diag, trim};
-use crate::http::{ConditionalReply, FetchError};
+use crate::{
+    http::{ConditionalReply, FetchError},
+    lru::LruCache,
+};
 
 const IFRAME_API: &str = "https://www.youtube.com/iframe_api";
 const IFRAME_API_LIMIT: usize = 512 * 1024;
@@ -37,6 +41,7 @@ const LOAD_BACKOFF: Duration = Duration::from_secs(10 * 60);
 const PLAYER_RECHECK: Duration = Duration::from_secs(24 * 60 * 60);
 const MAX_CLOCK_SKEW_SECS: u64 = 60 * 60;
 const UNREADABLE_CAP: usize = 16;
+const N_CACHE_CAP: usize = 64;
 const CHECK_N: &str = "abcdefghijklmnop";
 const CHECK_SIG: &str = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789abcdefghijklmnopqrstuvwxyz";
 
@@ -76,6 +81,8 @@ pub struct Player {
     pub checked_at: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub iframe_etag: Option<String>,
+    #[serde(skip)]
+    pub(super) code_hash: OnceLock<u64>,
 }
 
 fn cache_path() -> PathBuf {
@@ -589,6 +596,7 @@ async fn load_player_fetch(
         code,
         checked_at: Some(super::unix_secs()),
         iframe_etag: iframe_etag.filter(|e| crate::settings::etag_is_valid(e)),
+        code_hash: OnceLock::new(),
     };
     let check = player.clone();
     tokio::task::spawn_blocking(move || check.verify())
@@ -610,9 +618,10 @@ type SolveReply = Result<(Option<String>, Option<String>), String>;
 
 struct Job {
     code: Arc<str>,
+    hash: u64,
     n: Option<String>,
     sig: Option<String>,
-    reply: mpsc::SyncSender<SolveReply>,
+    reply: oneshot::Sender<SolveReply>,
 }
 
 struct Warmed {
@@ -642,6 +651,7 @@ struct Runner {
     idle: Duration,
     limit: Duration,
     tx: Arc<Mutex<Option<mpsc::Sender<SolverMsg>>>>,
+    n_cache: Mutex<LruCache<(u64, String), String>>,
     #[cfg(test)]
     running: Arc<(Mutex<bool>, std::sync::Condvar)>,
 }
@@ -652,12 +662,14 @@ impl Runner {
             idle,
             limit,
             tx: Arc::new(Mutex::new(None)),
+            n_cache: Mutex::new(LruCache::new(N_CACHE_CAP)),
             #[cfg(test)]
             running: Arc::new((Mutex::new(false), std::sync::Condvar::new())),
         }
     }
 
     fn evict(&self) {
+        lock(&self.n_cache).clear();
         let slot = lock(&self.tx);
         if let Some(tx) = slot.as_ref() {
             let _ = tx.send(SolverMsg::Evict);
@@ -675,65 +687,100 @@ impl Runner {
         !*guard
     }
 
-    fn solve(&self, code: Arc<str>, n: Option<&str>, sig: Option<&str>) -> SolveReply {
-        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+    fn enqueue(
+        &self,
+        code: Arc<str>,
+        hash: u64,
+        n: Option<&str>,
+        sig: Option<&str>,
+    ) -> Result<oneshot::Receiver<SolveReply>, String> {
+        let (reply_tx, reply_rx) = oneshot::channel();
         let mut job = Job {
             code,
+            hash,
             n: n.map(str::to_owned),
             sig: sig.map(str::to_owned),
             reply: reply_tx,
         };
-        {
-            let mut slot = lock(&self.tx);
-            if let Some(tx) = slot.as_ref() {
-                match tx.send(SolverMsg::Solve(job)) {
-                    Ok(()) => {
-                        drop(slot);
-                        return reply_rx
-                            .recv()
-                            .unwrap_or_else(|_| Err("solver thread stopped".into()));
-                    }
-                    Err(mpsc::SendError(SolverMsg::Solve(returned))) => {
-                        job = returned;
-                        *slot = None;
-                    }
-                    Err(mpsc::SendError(SolverMsg::Evict)) => unreachable!(),
+        let mut slot = lock(&self.tx);
+        if let Some(tx) = slot.as_ref() {
+            match tx.send(SolverMsg::Solve(job)) {
+                Ok(()) => return Ok(reply_rx),
+                Err(mpsc::SendError(SolverMsg::Solve(returned))) => {
+                    job = returned;
+                    *slot = None;
                 }
+                Err(mpsc::SendError(SolverMsg::Evict)) => unreachable!(),
             }
-            let (tx, rx) = mpsc::channel::<SolverMsg>();
-            let (idle, limit, tx_slot) = (self.idle, self.limit, Arc::clone(&self.tx));
-            #[cfg(test)]
-            let running = {
-                *lock(&self.running.0) = true;
-                Arc::clone(&self.running)
-            };
-            std::thread::Builder::new()
-                .name("quickjs-solver".into())
-                .spawn(move || {
-                    solver_loop(
-                        rx,
-                        tx_slot,
-                        idle,
-                        limit,
-                        #[cfg(test)]
-                        running,
-                    );
-                })
-                .map_err(|e| {
-                    #[cfg(test)]
-                    {
-                        *lock(&self.running.0) = false;
-                        self.running.1.notify_all();
-                    }
-                    format!("solver thread failed to spawn: {e}")
-                })?;
-            tx.send(SolverMsg::Solve(job))
-                .map_err(|_| "solver thread stopped before starting".to_owned())?;
-            *slot = Some(tx);
         }
-        reply_rx
-            .recv()
-            .unwrap_or_else(|_| Err("solver thread stopped".into()))
+        let (tx, rx) = mpsc::channel::<SolverMsg>();
+        let (idle, limit, tx_slot) = (self.idle, self.limit, Arc::clone(&self.tx));
+        #[cfg(test)]
+        let running = {
+            *lock(&self.running.0) = true;
+            Arc::clone(&self.running)
+        };
+        std::thread::Builder::new()
+            .name("quickjs-solver".into())
+            .spawn(move || {
+                solver_loop(
+                    rx,
+                    tx_slot,
+                    idle,
+                    limit,
+                    #[cfg(test)]
+                    running,
+                );
+            })
+            .map_err(|e| {
+                #[cfg(test)]
+                {
+                    *lock(&self.running.0) = false;
+                    self.running.1.notify_all();
+                }
+                format!("solver thread failed to spawn: {e}")
+            })?;
+        tx.send(SolverMsg::Solve(job))
+            .map_err(|_| "solver thread stopped before starting".to_owned())?;
+        *slot = Some(tx);
+        Ok(reply_rx)
+    }
+
+    async fn solve_async(
+        &self,
+        code: Arc<str>,
+        hash: u64,
+        n: Option<&str>,
+        sig: Option<&str>,
+    ) -> SolveReply {
+        if n.is_none() && sig.is_none() {
+            return Ok((None, None));
+        }
+        let cached_n = n.and_then(|v| lock(&self.n_cache).get(&(hash, v.to_owned())).cloned());
+        if let Some(solved_n) = cached_n {
+            if sig.is_none() {
+                return Ok((Some(solved_n), None));
+            }
+            let rx = self.enqueue(code, hash, None, sig)?;
+            let (_, solved_sig) = rx
+                .await
+                .unwrap_or_else(|_| Err("solver thread stopped".into()))?;
+            return Ok((Some(solved_n), solved_sig));
+        }
+        let rx = self.enqueue(code, hash, n, sig)?;
+        let res = rx
+            .await
+            .unwrap_or_else(|_| Err("solver thread stopped".into()))?;
+        if let (Some(n_in), Some(n_out)) = (n, res.0.as_ref()) {
+            lock(&self.n_cache).set((hash, n_in.to_owned()), n_out.clone());
+        }
+        Ok(res)
+    }
+
+    #[cfg(test)]
+    fn solve(&self, code: Arc<str>, n: Option<&str>, sig: Option<&str>) -> SolveReply {
+        let hash = hash_str(&code);
+        crate::http::block_on(self.solve_async(code, hash, n, sig))
     }
 }
 
@@ -785,6 +832,7 @@ fn solver_loop(
                 let answer = solve_warmed(
                     &mut warmed,
                     job.code,
+                    job.hash,
                     job.n.as_deref(),
                     job.sig.as_deref(),
                     limit,
@@ -819,13 +867,14 @@ fn format_js_error(ctx: &Ctx<'_>, e: rquickjs::Error) -> String {
 fn solve_warmed(
     warmed: &mut Option<Warmed>,
     code: Arc<str>,
+    code_hash: u64,
     n: Option<&str>,
     sig: Option<&str>,
     limit: Duration,
 ) -> SolveReply {
-    let same = warmed.as_ref().is_some_and(|w| {
-        Arc::ptr_eq(&w.code, &code) || (w.hash == hash_str(&code) && *w.code == *code)
-    });
+    let same = warmed
+        .as_ref()
+        .is_some_and(|w| Arc::ptr_eq(&w.code, &code) || (w.hash == code_hash && *w.code == *code));
     if !same {
         *warmed = None;
     }
@@ -836,10 +885,9 @@ fn solve_warmed(
             runtime.set_max_stack_size(QUICKJS_STACK);
             runtime.set_memory_limit(QUICKJS_MEMORY);
             let context = Context::full(&runtime).map_err(|e| e.to_string())?;
-            let hash = hash_str(&code);
             let state = warmed.insert(Warmed {
                 code,
-                hash,
+                hash: code_hash,
                 runtime,
                 context,
             });
@@ -848,9 +896,11 @@ fn solve_warmed(
     };
     let answer = {
         let deadline = Instant::now() + limit;
-        state
-            .runtime
-            .set_interrupt_handler(Some(Box::new(move || Instant::now() > deadline)));
+        let mut ticks = 0u32;
+        state.runtime.set_interrupt_handler(Some(Box::new(move || {
+            ticks = ticks.wrapping_add(1);
+            (ticks & 15) == 0 && Instant::now() > deadline
+        })));
         let _disarm = Disarm(&state.runtime);
         let init = if cold {
             let res = state.context.with(|ctx| {
@@ -915,12 +965,17 @@ impl Player {
         evict_player();
     }
 
+    fn hash(&self) -> u64 {
+        *self.code_hash.get_or_init(|| hash_str(&self.code))
+    }
+
     // Checks both unscrambling functions on a one-shot runtime so the global solver stays cold.
     pub(crate) fn verify(&self) -> Result<(), String> {
         let mut local = None;
         let (n, sig) = solve_warmed(
             &mut local,
             Arc::clone(&self.code),
+            self.hash(),
             Some(CHECK_N),
             Some(CHECK_SIG),
             QUICKJS_TIME,
@@ -935,14 +990,16 @@ impl Player {
         Ok(())
     }
 
-    /// Unscrambles `n` and/or `sig` on the warmed QuickJS thread.
-    pub fn solve_parts(&self, n: Option<&str>, sig: Option<&str>) -> SolveReply {
-        runner().solve(Arc::clone(&self.code), n, sig)
+    /// Unscrambles `n` and/or `sig` asynchronously on the warmed QuickJS thread.
+    pub(super) async fn solve_parts_async(&self, n: Option<&str>, sig: Option<&str>) -> SolveReply {
+        runner()
+            .solve_async(Arc::clone(&self.code), self.hash(), n, sig)
+            .await
     }
 
     #[cfg(test)]
     pub fn solve(&self, n: &str, sig: Option<&str>) -> Result<(String, Option<String>), String> {
-        let (solved_n, solved_sig) = self.solve_parts(Some(n), sig)?;
+        let (solved_n, solved_sig) = crate::http::block_on(self.solve_parts_async(Some(n), sig))?;
         Ok((solved_n.unwrap_or_default(), solved_sig))
     }
 }
@@ -972,6 +1029,7 @@ mod tests {
             code: Arc::from(trim::trim(trim::TEST_PLAYER).unwrap()),
             checked_at: Some(1_700_000_000),
             iframe_etag: Some("\"v1\"".into()),
+            code_hash: OnceLock::new(),
         };
         let (n, sig) = player.solve("abc", Some("x/y")).unwrap();
         assert_eq!(n, "cba");
@@ -1177,6 +1235,7 @@ mod tests {
             code: Arc::from(""),
             checked_at: None,
             iframe_etag: None,
+            code_hash: OnceLock::new(),
         }));
         cache.evict();
         assert!(cache.player.try_lock().unwrap().is_none());
@@ -1189,6 +1248,7 @@ mod tests {
             code: Arc::from(""),
             checked_at: Some(checked_at),
             iframe_etag: None,
+            code_hash: OnceLock::new(),
         };
         rt.block_on(async {
             cache.replace_if_loaded(make("test", 10), true).await;
@@ -1318,6 +1378,7 @@ mod tests {
             code: Arc::from(""),
             checked_at: None,
             iframe_etag: Some("\"old\"".into()),
+            code_hash: OnceLock::new(),
         };
 
         // 304 without ETag keeps existing ETag and bumps checked_at.
