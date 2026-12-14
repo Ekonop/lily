@@ -16,7 +16,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::{api, settings};
 
-const MAX_ENTRIES: usize = 500;
+// Entries are gzipped on disk, so keeping more songs avoids thrashing larger libraries.
+const MAX_ENTRIES: usize = 2_000;
 const MAX_REMOVED: usize = 256;
 const HIT_TTL_SECS: u64 = 30 * 24 * 60 * 60;
 const MISS_TTL_SECS: u64 = 7 * 24 * 60 * 60;

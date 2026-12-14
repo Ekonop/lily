@@ -44,6 +44,8 @@ pub(crate) struct Found {
     // Each site's answer is in, lyrics or none, so it isn't asked again;
     // `other_sites` keeps lrc.red's only where searched as lrc.red would.
     pub asked_lrc_red: bool,
+    /// KuGou cleanly answered none; its LRC, had it sent some, could still be bettered by KRC.
+    pub asked_kugou_miss: bool,
     pub asked_lrclib: bool,
     /// Every site answered, or enough to settle the choice, rather than the
     /// answer failing or stalling short of it.
@@ -130,6 +132,8 @@ struct Answer {
     heard: [bool; PROVIDERS.len()],
     /// Sites reported wrong, counted as heard with none so later ones still wait.
     ignored: [bool; PROVIDERS.len()],
+    /// KuGou sent well-formed `results` holding no lyrics.
+    kugou_miss: bool,
 }
 
 impl Answer {
@@ -195,9 +199,14 @@ impl Answer {
             return;
         }
         // Read apart, so an odd `results` is heard with no lyrics; none clears the slot.
-        let results: EventResults = (event.results)
-            .and_then(|raw| serde_json::from_str(raw.get()).ok())
-            .unwrap_or_default();
+        let results: Option<EventResults> =
+            (event.results).and_then(|raw| serde_json::from_str(raw.get()).ok());
+        if PROVIDERS[slot].1 == Source::KuGou {
+            // Only a clean empty answer vouches that asking KuGou directly finds nothing either.
+            self.kugou_miss = (results.as_ref())
+                .is_some_and(|r| r.lyrics.as_deref().is_none_or(|t| t.trim().is_empty()));
+        }
+        let results = results.unwrap_or_default();
         self.slots[slot] = match PROVIDERS[slot].0 {
             "golyrics" => results
                 .lyrics
@@ -248,6 +257,7 @@ impl Answer {
             apple: [golyrics, spicy, binimum].into_iter().flatten().collect(),
             others: [qq, kugou, lrclib].into_iter().flatten().collect(),
             asked_lrc_red,
+            asked_kugou_miss: self.kugou_miss,
             asked_lrclib,
             answered,
             settled: settled && !ended && unheard_active,
@@ -746,6 +756,11 @@ mod tests {
                 .all(|l| l.lines == ["Alpha"] && l.starts == [1.0])
         );
         assert!(found.asked_lrc_red && found.asked_lrclib);
+        assert!(!found.asked_kugou_miss, "KuGou's LRC may still be bettered");
+        let kugou_miss = |results| read_all(&event("kugou", results)).asked_kugou_miss;
+        assert!(kugou_miss(serde_json::json!({})), "a clean miss");
+        assert!(!kugou_miss(Value::Null), "no results isn't one");
+        assert!(!kugou_miss(serde_json::json!("odd")), "nor are odd ones");
         assert_eq!(read_all("<html>busy</html>"), Found::default());
     }
 

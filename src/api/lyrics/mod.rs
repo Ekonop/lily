@@ -750,6 +750,7 @@ struct Sites<OFut, K, L, R, N, H> {
     lrc_red: R,
     netease: N,
     held_since: H,
+    kugou_as_given: bool,
 }
 
 async fn ask_if<F, Fut>(wanted: bool, ask: F) -> Option<Option<Lyrics>>
@@ -819,6 +820,7 @@ where
         lrc_red: || within(LRC_RED_WITHIN, sites::lrc_red(track)),
         netease: || within(Duration::from_secs(4), sites::netease(track)),
         held_since: source_held_since,
+        kugou_as_given: sites::kugou_searches_as_given(track),
     };
     find_song(own, captions, existing, &skip, excluding, sites).await
 }
@@ -858,6 +860,7 @@ where
         lrc_red,
         netease,
         held_since,
+        kugou_as_given,
     } = sites;
     let own_fut = async {
         match existing_own {
@@ -894,36 +897,45 @@ where
         own.as_ref().is_some_and(Lyrics::is_synced) || agreed.clone().any(Lyrics::is_synced);
     // KuGou only runs for missing word timing when YouTube can vouch for it
     let wants_words = own.is_some() && !agreed.any(Lyrics::is_word_synced);
+    // nor when the hub already heard KuGou come up empty for the same search
+    let kugou_missed_in_hub = found.asked_kugou_miss && kugou_as_given;
     // LRCLIB and NetEase only fill in missing line timing
     let wants_lines = !has_synced && !found.asked_lrclib;
     // lrc.red runs in wave 2 if the hub stopped early on disagreeing word timing
     let wants_lrc_red = wants_words && !found.asked_lrc_red;
     let (kugou, lrclib, lrc_red, netease) = tokio::join!(
-        ask_if(wants_words && !skip.contains(&Source::KuGou), kugou),
+        ask_if(
+            wants_words && !kugou_missed_in_hub && !skip.contains(&Source::KuGou),
+            kugou
+        ),
         ask_if(wants_lines && !skip.contains(&Source::Lrclib), lrclib),
         ask_if(wants_lrc_red && !skip.contains(&Source::LrcRed), lrc_red),
         ask_if(!has_synced && !skip.contains(&Source::NetEase), netease),
     );
-    let all_asked_ok = found.answered
-        && settled
-        && !early_lrc_red_missed
-        && kugou.is_some()
-        && lrclib.is_some()
-        && lrc_red.is_some()
-        && netease.is_some();
-    let mut whole = all_asked_ok && excluding.is_empty();
-    let mut provisional = !all_asked_ok
-        && ((!found.answered && held_since(hub::HOST, fetch_start))
-            || ((early_lrc_red_missed || lrc_red.is_none())
-                && held_since(sites::LRC_RED_HOST, fetch_start))
-            || (kugou.is_none()
-                && (held_since(sites::KUGOU_SEARCH_HOST, fetch_start)
-                    || held_since(sites::KUGOU_LYRIC_HOST, fetch_start)))
-            || (lrclib.is_none() && held_since(sites::LRCLIB_HOST, fetch_start))
-            || (netease.is_none() && held_since(sites::NETEASE_HOST, fetch_start)));
+    let (kugou_missed, lrclib_missed, netease_missed) =
+        (kugou.is_none(), lrclib.is_none(), netease.is_none());
+    let lrc_red_missed = early_lrc_red_missed || lrc_red.is_none();
     let (kugou, lrclib, netease) = (kugou.flatten(), lrclib.flatten(), netease.flatten());
     others.extend([kugou, lrclib, netease].into_iter().flatten().filter(agree));
     apple.extend(lrc_red.flatten().filter(agree));
+    let has_synced_after = has_synced || apple.iter().chain(&others).any(Lyrics::is_synced);
+    let held = |host| held_since(host, fetch_start);
+    let kugou_held = || held(sites::KUGOU_SEARCH_HOST) || held(sites::KUGOU_LYRIC_HOST);
+    // Once the hub answered, a site that failed without being on hold is let off, or every replay
+    // would fetch the hub again; lrc.red and the line sites only once synced lyrics are in.
+    let all_asked_ok = found.answered
+        && settled
+        && (!kugou_missed || !kugou_held())
+        && (!lrc_red_missed || (has_synced_after && !held(sites::LRC_RED_HOST)))
+        && (!lrclib_missed || (has_synced_after && !held(sites::LRCLIB_HOST)))
+        && (!netease_missed || (has_synced_after && !held(sites::NETEASE_HOST)));
+    let mut whole = all_asked_ok && excluding.is_empty();
+    let mut provisional = !all_asked_ok
+        && ((!found.answered && held(hub::HOST))
+            || (lrc_red_missed && held(sites::LRC_RED_HOST))
+            || (kugou_missed && kugou_held())
+            || (lrclib_missed && held(sites::LRCLIB_HOST))
+            || (netease_missed && held(sites::NETEASE_HOST)));
     let mut lyrics = chosen(own, apple, others);
     uncensor::uncensor_all(&mut lyrics);
     // Captions only step in once the lyrics sites came up empty; a failed
@@ -2014,6 +2026,7 @@ mod tests {
                 lrc_red: || async { Some(None) },
                 netease: || async move { Some(Some(ne)) },
                 held_since: |_, _| false,
+                kugou_as_given: true,
             },
         )
         .await
@@ -2037,6 +2050,7 @@ mod tests {
                 lrc_red: || async { Some(None) },
                 netease: || async { panic!("netease should not run when synced") },
                 held_since: |_, _| false,
+                kugou_as_given: true,
             },
         )
         .await
@@ -2060,6 +2074,7 @@ mod tests {
                 lrc_red: || async { Some(None) },
                 netease: || async { panic!("excluded netease should not run") },
                 held_since: |_, _| false,
+                kugou_as_given: true,
             },
         )
         .await
@@ -2082,6 +2097,7 @@ mod tests {
                 lrc_red: || async { Some(None) },
                 netease: || async { panic!("cached netease should not run again") },
                 held_since: |_, _| false,
+                kugou_as_given: true,
             },
         )
         .await
@@ -2104,6 +2120,7 @@ mod tests {
                 lrc_red: || async { Some(None) },
                 netease: || async { None },
                 held_since: |_, _| false,
+                kugou_as_given: true,
             },
         )
         .await
@@ -2125,6 +2142,7 @@ mod tests {
                 lrc_red: || async { Some(None) },
                 netease: || async move { Some(Some(netease_wrong_song)) },
                 held_since: |_, _| false,
+                kugou_as_given: true,
             },
         )
         .await
@@ -2178,6 +2196,7 @@ mod tests {
                 lrc_red: || async { panic!("lrc.red should not run with word timing") },
                 netease: || async { panic!("netease should not run when synced") },
                 held_since: |_, _| false,
+                kugou_as_given: true,
             },
         )
         .await
@@ -2247,6 +2266,7 @@ mod tests {
                 lrc_red: || async { Some(None) },
                 netease: || async { Some(None) },
                 held_since: |_, _| false,
+                kugou_as_given: true,
             },
         )
         .await
@@ -2333,6 +2353,7 @@ mod tests {
                 lrc_red: || async { panic!("lrc.red needs YouTube reference") },
                 netease: || async { Some(None) },
                 held_since: |_, _| false,
+                kugou_as_given: true,
             },
         )
         .await
@@ -2355,6 +2376,7 @@ mod tests {
                 lrc_red: || async { Some(None) },
                 netease: || async { Some(None) },
                 held_since: |_, _| false,
+                kugou_as_given: true,
             },
         )
         .await
@@ -2379,6 +2401,7 @@ mod tests {
                 lrc_red: || async { Some(None) },
                 netease: || async move { Some(Some(real_clone)) },
                 held_since: |_, _| false,
+                kugou_as_given: true,
             },
         )
         .await
@@ -2400,6 +2423,7 @@ mod tests {
                 lrc_red: || async { Some(None) },
                 netease: || async { Some(None) },
                 held_since: |_, _| false,
+                kugou_as_given: true,
             },
         )
         .await
@@ -2426,6 +2450,7 @@ mod tests {
                 lrc_red: || async { Some(None) },
                 netease: || async { panic!("netease skipped when synced") },
                 held_since: |_, _| true,
+                kugou_as_given: true,
             },
         )
         .await
@@ -2448,6 +2473,7 @@ mod tests {
                 lrc_red: || async { Some(None) },
                 netease: || async { None },
                 held_since: |host, _| host == sites::NETEASE_HOST,
+                kugou_as_given: true,
             },
         )
         .await
@@ -2470,6 +2496,7 @@ mod tests {
                 lrc_red: || async { Some(None) },
                 netease: || async { None },
                 held_since: |host, _| host == sites::KUGOU_SEARCH_HOST,
+                kugou_as_given: true,
             },
         )
         .await
@@ -2492,6 +2519,7 @@ mod tests {
                 lrc_red: || async { Some(None) },
                 netease: || async { panic!("netease skipped when synced") },
                 held_since: |host, _| host == hub::HOST,
+                kugou_as_given: true,
             },
         )
         .await
@@ -2515,5 +2543,82 @@ mod tests {
         .await
         .unwrap();
         assert!(!found.provisional);
+    }
+
+    #[tokio::test]
+    async fn skips_kugou_after_a_clean_hub_miss_and_lets_off_its_failure_unless_held() {
+        let none = HashSet::new();
+        let synced_own = lyrics(&[1.0, 3.0], false, "Source: YouTube");
+
+        // Clean hub KuGou miss skips direct KuGou when title/artist match what the hub sent.
+        let (existing, skip) = split_existing(Vec::new(), &none);
+        let mut hub_kugou_miss = hub_answered(Vec::new(), Vec::new());
+        hub_kugou_miss.asked_kugou_miss = true;
+        hub_kugou_miss.asked_lrc_red = true;
+        let found = find_song(
+            async { Ok(Some(synced_own.clone())) },
+            || async { panic!("captions should not run") },
+            existing,
+            &skip,
+            &none,
+            Sites {
+                other: async move { (hub_kugou_miss, Some(None)) },
+                kugou: || async { panic!("direct kugou should be skipped after clean hub miss") },
+                lrclib: || async { panic!("lrclib skipped when synced") },
+                lrc_red: || async { panic!("lrc.red already asked by hub") },
+                netease: || async { panic!("netease skipped when synced") },
+                held_since: |_, _| false,
+                kugou_as_given: true,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(found.whole);
+
+        // KuGou timing out after the hub answered keeps `whole`, so replays don't refetch the hub.
+        let (existing, skip) = split_existing(Vec::new(), &none);
+        let found = find_song(
+            async { Ok(Some(synced_own.clone())) },
+            || async { panic!("captions should not run") },
+            existing,
+            &skip,
+            &none,
+            Sites {
+                other: async { (hub_answered(Vec::new(), Vec::new()), Some(None)) },
+                kugou: || async { None },
+                lrclib: || async { panic!("lrclib skipped when synced") },
+                lrc_red: || async { Some(None) },
+                netease: || async { panic!("netease skipped when synced") },
+                held_since: |_, _| false,
+                kugou_as_given: true,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(found.whole);
+        assert!(!found.provisional);
+
+        // but KuGou on hold leaves the answer provisional rather than kept whole
+        let (existing, skip) = split_existing(Vec::new(), &none);
+        let found = find_song(
+            async { Ok(Some(synced_own)) },
+            || async { panic!("captions should not run") },
+            existing,
+            &skip,
+            &none,
+            Sites {
+                other: async { (hub_answered(Vec::new(), Vec::new()), Some(None)) },
+                kugou: || async { None },
+                lrclib: || async { panic!("lrclib skipped when synced") },
+                lrc_red: || async { Some(None) },
+                netease: || async { panic!("netease skipped when synced") },
+                held_since: |host, _| host == sites::KUGOU_LYRIC_HOST,
+                kugou_as_given: true,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(!found.whole);
+        assert!(found.provisional);
     }
 }

@@ -129,10 +129,12 @@ impl App {
         if !(has_song && (translate || romanise)) {
             return;
         }
+        let want_romanise = settings.lyrics_romanisation && !translate_only;
         let lines = Arc::new(shown.lines.clone());
         if translate {
             let (generation, lines) = (made.translation.generation, Arc::clone(&lines));
-            let work = async move { Ok::<_, String>(translate::translate(&lines).await) };
+            let work =
+                async move { Ok::<_, String>(translate::translate(&lines, want_romanise).await) };
             made.translation.task = Some(self.spawn(work, move |app, found| {
                 app.lyrics_translated(generation, found);
             }));

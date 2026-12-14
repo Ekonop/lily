@@ -38,13 +38,13 @@ fn ram_cache() -> &'static Mutex<LruCache<String, Translated>> {
     CACHE.get_or_init(|| Mutex::new(LruCache::new(RAM_CACHE_LIMIT)))
 }
 
-fn ram_get(key: &str, asked: &[&str]) -> Option<Translated> {
+fn ram_get(key: &str) -> Option<Translated> {
     let mut cache = ram_cache().lock().unwrap_or_else(PoisonError::into_inner);
-    cache.get(key).filter(|k| k.covers(asked)).cloned()
+    cache.get(key).cloned()
 }
 
-fn ram_put(key: String, asked: &[&str], found: &Translated) {
-    if !found.covers(asked) {
+fn ram_put(key: String, found: &Translated) {
+    if found.lines.is_empty() {
         return;
     }
     let mut cache = ram_cache().lock().unwrap_or_else(PoisonError::into_inner);
@@ -61,10 +61,6 @@ pub struct Translated {
 }
 
 impl Translated {
-    fn covers(&self, asked: &[&str]) -> bool {
-        asked.iter().all(|line| self.lines.contains_key(*line))
-    }
-
     /// Kept unless it only repeats the line.
     fn take(&mut self, line: &str, translation: &str) {
         let translation = translation.trim();
@@ -77,55 +73,95 @@ impl Translated {
     }
 }
 
-/// `lines`' translations, content-addressed by language and distinct lines so
-/// switching sources or toggling uncensoring reuses cached answers; any line no
-/// service answered is left out.
-pub async fn translate(lines: &[String]) -> Translated {
+/// `lines`' translations, content-addressed by language and distinct trimmed lines so
+/// switching sources or toggling uncensoring reuses cached answers; any partial cache hit
+/// asks only for missing lines so a single failed line never re-sends the whole song.
+pub async fn translate(lines: &[String], want_romanise: bool) -> Translated {
     let asked = asked(lines);
     if asked.is_empty() {
         return Translated::default();
     }
     let target = target();
     let key = cache_key(target, &asked);
-    if let Some(hit) = ram_get(&key, &asked) {
-        return hit;
-    }
     let path = kept_path(&key);
-    if let Some(kept) = kept(&path, &asked).await {
-        ram_put(key, &asked, &kept);
-        return kept;
+    let (mut found, from_ram) = match ram_get(&key) {
+        Some(hit) => (hit, true),
+        None => (kept(&path).await.unwrap_or_default(), false),
+    };
+    let before = found.lines.len();
+    let missing: Vec<&str> = (asked.iter().copied())
+        .filter(|line| !found.lines.contains_key(*line))
+        .collect();
+    if missing.is_empty() {
+        if !from_ram {
+            ram_put(key, &found);
+        }
+        expand_trimmed(lines, &mut found);
+        return found;
     }
-    let mut found = Translated::default();
-    unison(&asked, target, &mut found).await;
-    let missed: Vec<&str> = (asked.iter().copied())
+    unison(&missing, target, &mut found).await;
+    let missed: Vec<&str> = (missing.iter().copied())
         .filter(|line| !found.lines.contains_key(*line))
         .collect();
     for batch in batches(&missed) {
-        if !google_batch(batch, target, &mut found).await && batch.len() > 1 {
+        if !google_batch(batch, target, want_romanise, &mut found).await && batch.len() > 1 {
             // Bisect once on newline drift so one bad line doesn't drop the whole batch.
             let (left, right) = batch.split_at(batch.len() / 2);
-            google_batch(left, target, &mut found).await;
-            google_batch(right, target, &mut found).await;
+            google_batch(left, target, want_romanise, &mut found).await;
+            google_batch(right, target, want_romanise, &mut found).await;
         }
     }
-    ram_put(key, &asked, &found);
-    keep_whole(path, &asked, &found).await;
+    if found.lines.len() > before {
+        ram_put(key, &found);
+        keep_found(path, &found).await;
+    }
+    expand_trimmed(lines, &mut found);
     found
+}
+
+/// Copies trimmed canonical entries back to any raw untrimmed line variant so caller lookups match.
+fn expand_trimmed(lines: &[String], found: &mut Translated) {
+    for raw in lines {
+        let trimmed = raw.trim();
+        if trimmed == raw.as_str() {
+            continue;
+        }
+        if !found.lines.contains_key(raw)
+            && let Some(val) = found.lines.get(trimmed).cloned()
+        {
+            found.lines.insert(raw.clone(), val);
+        }
+        if !found.romanised.contains_key(raw)
+            && let Some(val) = found.romanised.get(trimmed).cloned()
+        {
+            found.romanised.insert(raw.clone(), val);
+        }
+    }
+}
+
+fn google_dt(batch: &[&str], want_romanise: bool) -> &'static [(&'static str, &'static str)] {
+    if want_romanise && batch.iter().any(|l| romanise::online(l)) {
+        &[("dt", "t"), ("dt", "rm")]
+    } else {
+        &[("dt", "t")]
+    }
 }
 
 /// Translates `batch` via Google, returning `false` only when Google's answer
 /// had a different line count than `batch` (newline drift).
-async fn google_batch(batch: &[&str], target: &str, found: &mut Translated) -> bool {
+async fn google_batch(
+    batch: &[&str],
+    target: &str,
+    want_romanise: bool,
+    found: &mut Translated,
+) -> bool {
     let text = batch.join("\n");
-    let needs_rm = batch.iter().any(|l| romanise::online(l));
-    let dt: &[(&str, &str)] = if needs_rm {
-        &[("dt", "t"), ("dt", "rm")]
-    } else {
-        &[("dt", "t")]
-    };
-    // Readings come in the same answer when needed, so romanisation needn't ask again.
+    let dt = google_dt(batch, want_romanise);
+    // Readings come in the same answer only when romanisation is on, so they aren't fetched unused.
     let answer = ask_google(&text, target, dt).await;
-    if needs_rm && let Some(answer) = &answer {
+    if dt.len() > 1
+        && let Some(answer) = &answer
+    {
         take_readings(batch, answer, found);
     }
     let translated = match answer.as_ref().and_then(google_text) {
@@ -139,46 +175,46 @@ async fn google_batch(batch: &[&str], target: &str, found: &mut Translated) -> b
 }
 
 /// Fills in `read`'s blanks for lines in scripts only Google romanises, kept
-/// on disk by content key once whole.
+/// on disk by content key (reusing any partial cached answers).
 pub async fn romanise_online(lines: &[String], read: &mut [String]) {
     let mut seen = HashSet::new();
     let asked: Vec<&str> = (lines.iter().zip(&*read))
         .filter(|(line, read)| read.is_empty() && !is_break(line) && romanise::online(line))
-        .map(|(line, _)| line.as_str())
+        .map(|(line, _)| line.trim())
         .filter(|line| seen.insert(*line))
         .collect();
     if asked.is_empty() {
         return;
     }
     let key = cache_key("romanised", &asked);
-    let found = if let Some(hit) = ram_get(&key, &asked) {
-        hit
-    } else {
-        let path = kept_path(&key);
-        match kept(&path, &asked).await {
-            Some(kept) => {
-                ram_put(key, &asked, &kept);
-                kept
-            }
-            None => {
-                let mut found = Translated::default();
-                let target = target();
-                for batch in batches(&asked) {
-                    if !romanise_batch(batch, target, &mut found).await && batch.len() > 1 {
-                        let (left, right) = batch.split_at(batch.len() / 2);
-                        romanise_batch(left, target, &mut found).await;
-                        romanise_batch(right, target, &mut found).await;
-                    }
-                }
-                ram_put(key, &asked, &found);
-                keep_whole(path, &asked, &found).await;
-                found
+    let path = kept_path(&key);
+    let (mut found, from_ram) = match ram_get(&key) {
+        Some(hit) => (hit, true),
+        None => (kept(&path).await.unwrap_or_default(), false),
+    };
+    let before = found.lines.len();
+    let missing: Vec<&str> = (asked.iter().copied())
+        .filter(|line| !found.lines.contains_key(*line))
+        .collect();
+    if !missing.is_empty() {
+        let target = target();
+        for batch in batches(&missing) {
+            if !romanise_batch(batch, target, &mut found).await && batch.len() > 1 {
+                let (left, right) = batch.split_at(batch.len() / 2);
+                romanise_batch(left, target, &mut found).await;
+                romanise_batch(right, target, &mut found).await;
             }
         }
-    };
+        if found.lines.len() > before {
+            ram_put(key, &found);
+            keep_found(path, &found).await;
+        }
+    } else if !from_ram {
+        ram_put(key, &found);
+    }
     for (read, line) in read.iter_mut().zip(lines) {
         if read.is_empty()
-            && let Some(theirs) = found.romanised.get(line)
+            && let Some(theirs) = found.romanised.get(line.trim())
         {
             theirs.clone_into(read);
         }
@@ -219,24 +255,26 @@ fn kept_path(key: &str) -> PathBuf {
     data_dir().join(format!("{key}.json"))
 }
 
-/// What was kept at `path`, if it answers every line `asked`.
-async fn kept(path: &Path, asked: &[&str]) -> Option<Translated> {
+/// What was kept at `path` (whole or partial, so retries only ask for missing lines).
+async fn kept(path: &Path) -> Option<Translated> {
     let path = path.to_owned();
-    let kept = tokio::task::spawn_blocking(move || {
+    tokio::task::spawn_blocking(move || {
         let kept = settings::read_json_within::<Translated>(&path, MAX_BODY as u64)?;
         settings::touch(&path);
         Some(kept)
-    });
-    kept.await.ok().flatten().filter(|k| k.covers(asked))
+    })
+    .await
+    .ok()
+    .flatten()
 }
 
-/// Keeps `found` at `path` once it answers every line `asked`.
-async fn keep_whole(path: PathBuf, asked: &[&str], found: &Translated) {
-    if !found.covers(asked) {
+/// Keeps `found` at `path` whenever at least one line was answered.
+async fn keep_found(path: PathBuf, found: &Translated) {
+    if found.lines.is_empty() {
         return;
     }
-    let json = serde_json::to_vec(found);
-    let kept = tokio::task::spawn_blocking(move || keep(&path, &json?)).await;
+    let found = found.clone();
+    let kept = tokio::task::spawn_blocking(move || keep(&path, &found)).await;
     if let Ok(Err(e)) = kept {
         log::debug!("could not keep a translation: {e}");
     }
@@ -256,10 +294,10 @@ pub fn data_dir() -> PathBuf {
     settings::data_dir().join("translations")
 }
 
-fn keep(path: &Path, json: &[u8]) -> std::io::Result<()> {
+fn keep(path: &Path, found: &Translated) -> std::io::Result<()> {
     let dir = data_dir();
     std::fs::create_dir_all(&dir)?;
-    settings::write_atomic(path, json)?;
+    settings::try_write_json_gz(path, found)?;
     // The first write of each launch prunes too, so a few songs a session still stay in budget.
     if WRITES
         .fetch_add(1, Ordering::Relaxed)
@@ -278,10 +316,10 @@ fn keep(path: &Path, json: &[u8]) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Each distinct sung line once, in order.
+/// Each distinct trimmed sung line once, in order, so trailing spaces don't duplicate API requests.
 fn asked(lines: &[String]) -> Vec<&str> {
     let mut seen = HashSet::new();
-    (lines.iter().map(String::as_str))
+    (lines.iter().map(|line| line.trim()))
         .filter(|line| !is_break(line) && seen.insert(*line))
         .collect()
 }
@@ -493,10 +531,66 @@ mod tests {
         lines.iter().map(|&l| l.to_owned()).collect()
     }
 
+    fn covers(found: &Translated, asked: &[&str]) -> bool {
+        asked.iter().all(|line| found.lines.contains_key(*line))
+    }
+
     #[test]
     fn asks_each_sung_line_once() {
-        let lines = owned(&["Line one", "", "♪", "Line two", "Line one", "Same here"]);
+        let lines = owned(&[
+            "Line one",
+            "",
+            "♪",
+            "Line two",
+            " Line one ",
+            "Line one\t",
+            "Same here",
+        ]);
         assert_eq!(asked(&lines), ["Line one", "Line two", "Same here"]);
+        let mut found = Translated::default();
+        found.take("Line one", "Ligne un");
+        expand_trimmed(&lines, &mut found);
+        assert_eq!(
+            found.lines.get(" Line one ").map(String::as_str),
+            Some("Ligne un")
+        );
+        assert_eq!(
+            found.lines.get("Line one\t").map(String::as_str),
+            Some("Ligne un")
+        );
+    }
+
+    #[test]
+    fn skips_google_romanisation_param_when_romanisation_is_off() {
+        let arabic = ["مرحبا يا صديقي"];
+        assert_eq!(google_dt(&arabic, false), &[("dt", "t")]);
+        assert_eq!(google_dt(&arabic, true), &[("dt", "t"), ("dt", "rm")]);
+        assert_eq!(google_dt(&["Hello world"], true), &[("dt", "t")]);
+    }
+
+    #[tokio::test]
+    async fn reads_gzipped_and_plain_cached_translations() {
+        let dir = std::env::temp_dir().join(format!("lily-translate-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut big = Translated::default();
+        for i in 0..30 {
+            big.take(
+                &format!("Repeated chorus line number {i} in the original language"),
+                &format!("Translated chorus line number {i} for the listener"),
+            );
+        }
+
+        let gz_path = dir.join("gz.json");
+        settings::try_write_json_gz(&gz_path, &big).unwrap();
+        assert_eq!(kept(&gz_path).await, Some(big.clone()));
+
+        // Uncompressed legacy files still read back cleanly, including partial entries.
+        let plain_path = dir.join("legacy.json");
+        std::fs::write(&plain_path, serde_json::to_vec(&big).unwrap()).unwrap();
+        assert_eq!(kept(&plain_path).await, Some(big));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -521,7 +615,7 @@ mod tests {
         assert_eq!(found.lines["Я иду"], "I'm walking");
         assert_eq!(found.lines["Hello"], "", "already in the language");
         assert_eq!(found.romanised["Я иду"], "YA idu");
-        assert!(!found.covers(&asked));
+        assert!(!covers(&found, &asked));
         let mut none = Translated::default();
         take_unison(&asked[..2], body, &mut none);
         assert_eq!(none, Translated::default(), "another count");
@@ -535,7 +629,7 @@ mod tests {
         let mut found = Translated::default();
         take_google(&batch, &text, &mut found);
         assert_eq!(found.lines["Свет. И ещё."], "A light. And more.");
-        assert!(found.covers(&batch));
+        assert!(covers(&found, &batch));
         let mut short = Translated::default();
         take_google(&batch[..2], &text, &mut short);
         assert!(short.lines.is_empty(), "another count");
@@ -588,12 +682,12 @@ mod tests {
         let asked = asked(&lines);
         unison(&asked, "en", &mut found).await;
         println!("Better Lyrics: {found:?}");
-        assert!(found.covers(&asked));
+        assert!(covers(&found, &asked));
         let mut google_found = Translated::default();
         let answer = ask_google(&asked.join("\n"), "en", &[("dt", "t")]).await;
         let text = google_text(&answer.unwrap()).unwrap();
         take_google(&asked, &text, &mut google_found);
         println!("Google: {google_found:?}");
-        assert!(google_found.covers(&asked));
+        assert!(covers(&google_found, &asked));
     }
 }

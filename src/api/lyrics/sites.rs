@@ -289,6 +289,14 @@ pub(super) fn lrc_red_searches_as_given(track: &Track) -> bool {
     title == track.title && artist == track.artist_names() && simplified(&title, &artist).is_none()
 }
 
+/// Whether direct KuGou searches under the exact title and artist the hub already sent.
+pub(super) fn kugou_searches_as_given(track: &Track) -> bool {
+    let Some(artist) = matching::artist(track) else {
+        return true;
+    };
+    matching::title(&track.title) == track.title && artist == track.artist_names()
+}
+
 /// The names in Simplified, as Chinese songs are filed, should that change
 /// them; never with kana, as Japanese kanji aren't Chinese to simplify.
 fn simplified<'a>(title: &'a str, artist: &'a str) -> Option<(Cow<'a, str>, Cow<'a, str>)> {
@@ -794,7 +802,12 @@ mod tests {
             ),
             LrclibLookup::Miss
         );
-        assert_eq!(KUGOU_PAGE_SIZE, "5");
+        assert!(kugou_searches_as_given(&dummy()));
+        assert!(!kugou_searches_as_given(&track(
+            "Dummy Song (Official Audio)",
+            Some("Dummy Artist"),
+            Some(200)
+        )));
     }
 
     #[test]

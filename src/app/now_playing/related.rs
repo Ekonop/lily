@@ -4,6 +4,7 @@
 use std::rc::Rc;
 
 use slint::{ComponentHandle, Image, Model};
+use tokio::task::AbortHandle;
 
 use super::super::{App, s, window};
 use crate::{
@@ -14,8 +15,8 @@ use crate::{
     settings::Settings,
 };
 
-/// Recent songs' answers, so going back to one asks nothing.
-const CACHE_LIMIT: usize = 8;
+/// Recent songs' answers kept in RAM so revisiting a track asks nothing.
+const CACHE_LIMIT: usize = 64;
 
 /// What the tab shows, for the song it was asked for.
 pub(in crate::app) struct Related {
@@ -24,6 +25,8 @@ pub(in crate::app) struct Related {
     ask: u64,
     rows: Vec<Row>,
     cache: LruCache<Key, Shown>,
+    /// Active remote fetch, aborted on leave or track change so skipped songs aren't downloaded.
+    in_flight: Option<AbortHandle>,
 }
 
 impl Default for Related {
@@ -33,6 +36,15 @@ impl Default for Related {
             ask: 0,
             rows: Vec::new(),
             cache: LruCache::new(CACHE_LIMIT),
+            in_flight: None,
+        }
+    }
+}
+
+impl Related {
+    fn abort_in_flight(&mut self) {
+        if let Some(handle) = self.in_flight.take() {
+            handle.abort();
         }
     }
 }
@@ -115,6 +127,7 @@ impl App {
                 }
                 return;
             }
+            related.abort_in_flight();
             related.for_id.clone_from(&id);
             related.ask += 1;
             match id.map(|id| cache_key(&state.settings, id)) {
@@ -133,7 +146,7 @@ impl App {
         };
         let api = self.api.clone();
         let id = key.2.clone();
-        self.spawn(async move { api.related(&id).await }, move |app, result| {
+        let handle = self.spawn(async move { api.related(&id).await }, move |app, result| {
             // The account before's answer is never kept; a tab still waiting on it asks again.
             if app.state.borrow().account != account {
                 if app.related.borrow().ask == ask {
@@ -150,6 +163,7 @@ impl App {
             if app.related.borrow().ask != ask {
                 return;
             }
+            app.related.borrow_mut().in_flight = None;
             app.ui().global::<ApiGlobal>().set_related_loading(false);
             match shown {
                 Ok((items, rows)) => app.show_related(items, rows),
@@ -162,11 +176,16 @@ impl App {
                 }
             }
         });
+        self.related.borrow_mut().in_flight = Some(handle);
     }
 
     /// Asks again for the playing song's Related tab after a failure.
     pub(in crate::app) fn retry_related(self: &Rc<Self>) {
-        self.related.borrow_mut().for_id = None;
+        {
+            let mut related = self.related.borrow_mut();
+            related.abort_in_flight();
+            related.for_id = None;
+        }
         self.load_related();
     }
 
@@ -177,10 +196,11 @@ impl App {
         self.load_related();
     }
 
-    /// Drops the song left's rows; while open, the tab waits on the new song's.
+    /// Drops the song left's rows and aborts any unlanded fetch so rapid skips waste nothing.
     pub(in crate::app) fn leave_related(&self) {
         {
             let mut related = self.related.borrow_mut();
+            related.abort_in_flight();
             related.for_id = None;
             related.ask += 1;
         }
@@ -286,7 +306,7 @@ mod tests {
     }
 
     #[test]
-    fn cache_answers_per_locale_and_keeps_the_last_eight() {
+    fn cache_answers_per_locale_and_keeps_up_to_cache_limit() {
         let japanese = Settings {
             content_language: Some("ja".into()),
             content_region: Some("JP".into()),
@@ -324,5 +344,18 @@ mod tests {
                 .is_none()
         );
         assert_eq!(related.cache.len(), CACHE_LIMIT);
+    }
+
+    #[tokio::test]
+    async fn leaving_aborts_in_flight_fetch() {
+        let task = tokio::spawn(std::future::pending::<()>());
+        let mut related = Related {
+            in_flight: Some(task.abort_handle()),
+            ..Related::default()
+        };
+
+        related.abort_in_flight();
+        assert!(related.in_flight.is_none());
+        assert!(task.await.unwrap_err().is_cancelled());
     }
 }
