@@ -218,7 +218,7 @@ async fn player_request(
         }
     }
     let failed = format!("{} player request failed", client.name);
-    let text = crate::http::text(request.body(body.to_string()), &failed).await?;
+    let text = crate::http::text(streams::post_json(request, &body), &failed).await?;
     let response = streams::parse_response(&text)?;
     // The stats URLs carry the client's name, which the report sends as WEB_REMIX.
     if keep_tracking

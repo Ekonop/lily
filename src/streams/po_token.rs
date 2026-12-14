@@ -17,13 +17,13 @@ use std::{
         atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
         mpsc,
     },
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use raw_window_handle::{HasWindowHandle, Win32WindowHandle, WindowHandle};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use tokio::sync::{oneshot, watch};
+use tokio::sync::{OnceCell, oneshot, watch};
 use url::Url;
 use windows::core::{GUID, HRESULT, IUnknown, IUnknown_Vtbl, Interface, PCWSTR, PWSTR};
 use windows_sys::Win32::{
@@ -314,9 +314,140 @@ fn prune_cached_interpreters(dir: &Path) {
 }
 
 const UA_CACHE_LIMIT: usize = 512;
+const TOKEN_CACHE_LIMIT: u64 = 128 * 1024;
+const TOKEN_MIN_REMAINING_SECS: u64 = 60;
 
 fn ua_cache_path(dir: &Path) -> PathBuf {
     dir.join("ua.txt")
+}
+
+fn token_cache_path(dir: &Path) -> PathBuf {
+    dir.join("tokens.json")
+}
+
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+#[derive(Serialize, Deserialize)]
+struct SavedToken {
+    video_id: String,
+    value: String,
+    expires_unix: u64,
+}
+
+#[derive(Serialize, Deserialize)]
+struct SavedTokens {
+    user_agent: String,
+    entries: Vec<SavedToken>,
+}
+
+/// Restores non-expired minted PO tokens from disk so restarts skip cold BotGuard
+/// embed HTML + GenerateIT fetches for recently played or queued tracks.
+fn read_cached_tokens(
+    dir: &Path,
+    now: Instant,
+    now_unix: u64,
+) -> Vec<(String, MintedToken, Instant)> {
+    let Some(saved) =
+        crate::settings::read_json_within::<SavedTokens>(&token_cache_path(dir), TOKEN_CACHE_LIMIT)
+    else {
+        return Vec::new();
+    };
+    let ua = saved.user_agent.trim();
+    if ua.is_empty() || ua.len() > UA_CACHE_LIMIT || !ua.bytes().all(|b| (0x20..=0x7e).contains(&b))
+    {
+        return Vec::new();
+    }
+    // Only reuse tokens matching the persisted WebView2 UA so requests stay consistent.
+    if let Some(known) = read_cached_ua(dir)
+        && known.as_ref() != ua
+    {
+        return Vec::new();
+    }
+    let user_agent: Arc<str> = Arc::from(ua);
+    let max_secs = MAX_LIFETIME.as_secs();
+    let mut out = Vec::with_capacity(saved.entries.len().min(KEPT));
+    for entry in saved.entries.into_iter().take(KEPT) {
+        let remaining = entry.expires_unix.saturating_sub(now_unix);
+        if entry.video_id.is_empty()
+            || entry.value.is_empty()
+            || remaining < TOKEN_MIN_REMAINING_SECS
+            || remaining > max_secs
+        {
+            continue;
+        }
+        out.push((
+            entry.video_id,
+            MintedToken {
+                value: entry.value,
+                user_agent: Arc::clone(&user_agent),
+            },
+            now + Duration::from_secs(remaining),
+        ));
+    }
+    out
+}
+
+fn write_cached_tokens(dir: &Path, user_agent: &str, entries: Vec<SavedToken>) -> bool {
+    if user_agent.is_empty() || user_agent.len() > UA_CACHE_LIMIT {
+        return false;
+    }
+    if entries.is_empty() {
+        remove_cached_tokens(dir);
+        return true;
+    }
+    if std::fs::create_dir_all(dir).is_err() {
+        return false;
+    }
+    let saved = SavedTokens {
+        user_agent: user_agent.to_owned(),
+        entries,
+    };
+    crate::settings::save_json(&token_cache_path(dir), &saved, "PO tokens")
+}
+
+fn remove_cached_tokens(dir: &Path) {
+    let _ = std::fs::remove_file(token_cache_path(dir));
+}
+
+/// Serialises off-thread token saves and discards so an older save finishing
+/// late can never resurrect tokens after `discard`.
+struct TokenDisk {
+    written: Mutex<u64>,
+}
+
+impl TokenDisk {
+    fn new() -> Self {
+        Self {
+            written: Mutex::new(0),
+        }
+    }
+
+    fn save(&self, ticket: u64, dir: &Path, user_agent: &str, entries: Vec<SavedToken>) -> bool {
+        let mut written = self.written.lock().unwrap_or_else(PoisonError::into_inner);
+        if ticket <= *written {
+            return false;
+        }
+        if write_cached_tokens(dir, user_agent, entries) {
+            *written = ticket;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn discard(&self, ticket: u64, dir: &Path) {
+        let mut written = self.written.lock().unwrap_or_else(PoisonError::into_inner);
+        if ticket <= *written {
+            return;
+        }
+        remove_cached_tokens(dir);
+        // Always advance past a discard so an older save never writes refused tokens.
+        *written = ticket;
+    }
 }
 
 fn read_cached_ua(dir: &Path) -> Option<Arc<str>> {
@@ -1282,6 +1413,8 @@ struct State {
     generation: u64,
     // Bumped by `evict` and `discard` so cancelled in-flight builds never repopulate the cache.
     evict_seq: u64,
+    /// Orders off-thread saves and discards for `tokens.json`.
+    disk_seq: u64,
 }
 
 impl Default for State {
@@ -1298,6 +1431,7 @@ impl Default for State {
             idle_seq: 0,
             generation: 0,
             evict_seq: 0,
+            disk_seq: 0,
         }
     }
 }
@@ -1631,13 +1765,65 @@ static SHARED: OnceLock<PoTokens> = OnceLock::new();
 
 struct PoTokens {
     state: Mutex<State>,
+    loaded: OnceCell<()>,
+    disk: TokenDisk,
 }
 
 impl PoTokens {
     fn shared() -> &'static Self {
         SHARED.get_or_init(|| Self {
             state: Mutex::new(State::default()),
+            loaded: OnceCell::new(),
+            disk: TokenDisk::new(),
         })
+    }
+
+    /// Loads persisted tokens once off-thread so startup never blocks the UI.
+    async fn ensure_loaded(&'static self) {
+        self.loaded
+            .get_or_init(|| async {
+                let dir = interpreter_cache_dir();
+                let entries = tokio::task::spawn_blocking(move || {
+                    read_cached_tokens(&dir, Instant::now(), unix_now())
+                })
+                .await
+                .unwrap_or_default();
+                let mut state = self.lock();
+                if state.generation == 0 {
+                    let now = Instant::now();
+                    for (video_id, token, expires) in entries {
+                        if state.tokens.peek(&video_id).is_none() {
+                            state.cache_token(&video_id, token, expires, now);
+                        }
+                    }
+                }
+            })
+            .await;
+    }
+
+    fn snapshot_tokens(
+        state: &State,
+        now: Instant,
+        now_unix: u64,
+    ) -> Option<(String, Vec<SavedToken>)> {
+        let mut user_agent: Option<&str> = None;
+        let mut entries = Vec::new();
+        for (video_id, (token, expires)) in state.tokens.iter() {
+            let remaining = expires.saturating_duration_since(now).as_secs();
+            if remaining < TOKEN_MIN_REMAINING_SECS {
+                continue;
+            }
+            let ua = *user_agent.get_or_insert(token.user_agent.as_ref());
+            if token.user_agent.as_ref() != ua {
+                continue;
+            }
+            entries.push(SavedToken {
+                video_id: video_id.clone(),
+                value: token.value.clone(),
+                expires_unix: now_unix.saturating_add(remaining),
+            });
+        }
+        Some((user_agent?.to_owned(), entries))
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
@@ -1883,7 +2069,19 @@ impl PoTokens {
                         user_agent: Arc::clone(&minter.runtime.user_agent),
                     };
                     state.cache_token(video_id, token.clone(), minter.expires, now);
+                    let to_save =
+                        Self::snapshot_tokens(&state, now, unix_now()).map(|(ua, entries)| {
+                            state.disk_seq += 1;
+                            (state.disk_seq, ua, entries)
+                        });
                     self.schedule_idle(&mut state);
+                    drop(state);
+                    if let Some((ticket, ua, entries)) = to_save {
+                        let dir = interpreter_cache_dir();
+                        tokio::task::spawn_blocking(move || {
+                            self.disk.save(ticket, &dir, &ua, entries);
+                        });
+                    }
                     return Ok(token);
                 }
                 Ok(Err(err)) => {
@@ -1939,19 +2137,23 @@ fn can_join_mint(leader_cold: bool, cold_start: bool) -> bool {
 }
 
 pub(crate) async fn token(video_id: &str) -> Result<MintedToken, BotGuardError> {
-    PoTokens::shared().mint_token(video_id, true).await
+    let po = PoTokens::shared();
+    po.ensure_loaded().await;
+    po.mint_token(video_id, true).await
 }
 
 // Mints using only an already-cached token or live minter, never cold-starting WebView2.
 pub(crate) async fn warm_token(video_id: &str) -> Result<MintedToken, BotGuardError> {
-    PoTokens::shared().mint_token(video_id, false).await
+    let po = PoTokens::shared();
+    po.ensure_loaded().await;
+    po.mint_token(video_id, false).await
 }
 
 // True when a cached token or live minter is ready so hover will not cold-start WebView2.
-pub(crate) fn ready_for(video_id: &str) -> bool {
-    SHARED
-        .get()
-        .is_some_and(|po| po.lock().ready_for(video_id, Instant::now()))
+pub(crate) async fn ready_for(video_id: &str) -> bool {
+    let po = PoTokens::shared();
+    po.ensure_loaded().await;
+    po.lock().ready_for(video_id, Instant::now())
 }
 
 /// Synchronously reads a non-expired cached PO token without waking Tokio or WebView2.
@@ -1973,21 +2175,35 @@ pub(crate) fn evict() {
     }
 }
 
-pub(crate) fn available(video_id: Option<&str>) -> Result<(), BotGuardError> {
-    PoTokens::shared()
-        .lock()
-        .available(video_id, Instant::now())
+pub(crate) async fn available(video_id: Option<&str>) -> Result<(), BotGuardError> {
+    let po = PoTokens::shared();
+    po.ensure_loaded().await;
+    po.lock().available(video_id, Instant::now())
 }
 
 pub(crate) fn discard() {
-    PoTokens::shared().lock().discard(Instant::now());
+    let po = PoTokens::shared();
+    let ticket = {
+        let mut state = po.lock();
+        state.discard(Instant::now());
+        state.disk_seq += 1;
+        state.disk_seq
+    };
+    let dir = interpreter_cache_dir();
+    if let Ok(rt) = tokio::runtime::Handle::try_current() {
+        rt.spawn_blocking(move || po.disk.discard(ticket, &dir));
+    } else {
+        po.disk.discard(ticket, &dir);
+    }
     log::info!("PO tokens refused; minting afresh");
 }
 
 pub(crate) fn prepare() {
     if let Ok(rt) = tokio::runtime::Handle::try_current() {
         rt.spawn(async {
-            let _ = PoTokens::shared().live_minter().await;
+            let po = PoTokens::shared();
+            po.ensure_loaded().await;
+            let _ = po.live_minter().await;
         });
     }
 }
@@ -2302,5 +2518,75 @@ mod tests {
         let mut built = String::new();
         push_json_str(&mut built, sample);
         assert_eq!(built, serde_json::to_string(sample).unwrap());
+    }
+
+    #[test]
+    fn persisted_tokens_round_trip_filter_expired_and_reject_mismatched_ua() {
+        let dir = std::env::temp_dir().join(format!("lily-potokens-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/138.0.0.0";
+        write_cached_ua(&dir, ua);
+
+        let now = Instant::now();
+        let now_unix = 1_750_000_000u64;
+        assert!(write_cached_tokens(
+            &dir,
+            ua,
+            vec![
+                SavedToken {
+                    video_id: "freshVideo1".into(),
+                    value: "tok-fresh".into(),
+                    expires_unix: now_unix + 3600,
+                },
+                SavedToken {
+                    video_id: "almostDone1".into(),
+                    value: "tok-stale".into(),
+                    expires_unix: now_unix + 30,
+                },
+                SavedToken {
+                    video_id: "expiredVid1".into(),
+                    value: "tok-old".into(),
+                    expires_unix: now_unix - 10,
+                },
+            ],
+        ));
+
+        let loaded = read_cached_tokens(&dir, now, now_unix);
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].0, "freshVideo1");
+        assert_eq!(loaded[0].1.value, "tok-fresh");
+        assert_eq!(loaded[0].1.user_agent.as_ref(), ua);
+        assert_eq!(
+            loaded[0].2.saturating_duration_since(now),
+            Duration::from_secs(3600)
+        );
+
+        // Changing WebView2 UA invalidates persisted tokens cleanly.
+        write_cached_ua(&dir, "Mozilla/5.0 Chrome/139.0.0.0");
+        assert!(read_cached_tokens(&dir, now, now_unix).is_empty());
+
+        // A late save issued before `discard` never resurrects refused tokens.
+        write_cached_ua(&dir, ua);
+        let disk = TokenDisk::new();
+        let sample = |value: &str| {
+            vec![SavedToken {
+                video_id: "freshVideo1".into(),
+                value: value.into(),
+                expires_unix: now_unix + 3600,
+            }]
+        };
+        assert!(disk.save(2, &dir, ua, sample("tok-v2")));
+        disk.discard(3, &dir);
+        assert!(!token_cache_path(&dir).exists());
+        assert!(!disk.save(1, &dir, ua, sample("tok-stale-v1")));
+        assert!(!token_cache_path(&dir).exists());
+        assert!(disk.save(4, &dir, ua, sample("tok-v4")));
+        let reloaded = read_cached_tokens(&dir, now, now_unix);
+        assert_eq!(reloaded.len(), 1);
+        assert_eq!(reloaded[0].1.value, "tok-v4");
+
+        remove_cached_tokens(&dir);
+        assert!(!token_cache_path(&dir).exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

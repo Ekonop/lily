@@ -4,7 +4,9 @@
 use std::{
     cell::RefCell,
     collections::HashMap,
-    fmt, io,
+    fmt,
+    fs::OpenOptions,
+    io::{self, Seek, SeekFrom},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, PoisonError},
     time::{Duration, SystemTime},
@@ -123,6 +125,120 @@ fn index_path() -> PathBuf {
 fn audio_path_in(base: &Path, id: &str, mime: &str) -> PathBuf {
     let extension = if mime.contains("webm") { "webm" } else { "m4a" };
     base.join(format!("{id}.{extension}"))
+}
+
+fn part_path_in(base: &Path, id: &str) -> PathBuf {
+    base.join(format!("{id}.part"))
+}
+
+fn part_meta_path_in(base: &Path, id: &str) -> PathBuf {
+    base.join(format!("{id}.part.json"))
+}
+
+/// A resume backs off to the block boundary before a part's end, as a power cut
+/// can leave a torn tail.
+const PART_BLOCK: u64 = 1024 * 1024;
+
+/// The format a part was written from; `lmt` changes when YouTube re-encodes it.
+#[derive(Serialize, Deserialize, PartialEq, Eq)]
+struct PartMeta {
+    itag: u32,
+    size: u64,
+    mime: String,
+    lmt: Option<u64>,
+}
+
+fn remove_part(part: &Path, meta: &Path) {
+    let _ = delete(part);
+    let _ = delete(meta);
+}
+
+/// Whether `path` is a part a failed download kept, or its sidecar.
+fn is_part(path: &Path) -> bool {
+    path.to_str()
+        .is_some_and(|p| p.ends_with(".part") || p.ends_with(".part.json"))
+}
+
+/// Opens a part written from the same format to resume from, or starts a fresh one.
+fn open_resumable_part(
+    part: &Path,
+    meta_path: &Path,
+    stream: &ResolvedStream,
+) -> Result<std::fs::File, DownloadError> {
+    let wanted = PartMeta {
+        itag: stream.itag,
+        size: stream.size,
+        mime: stream.mime.clone(),
+        lmt: stream.last_modified(),
+    };
+    let resume_at = if stream.size > 0
+        && settings::read_json_within::<PartMeta>(meta_path, 4 * 1024).as_ref() == Some(&wanted)
+    {
+        std::fs::metadata(part)
+            .ok()
+            .filter(|m| m.is_file() && m.len() < stream.size)
+            .map_or(0, |m| m.len().saturating_sub(1) / PART_BLOCK * PART_BLOCK)
+    } else {
+        0
+    };
+    if resume_at > 0 {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .open(part)
+            .map_err(io_download_error)?;
+        file.set_len(resume_at).map_err(io_download_error)?;
+        file.seek(SeekFrom::Start(resume_at))
+            .map_err(io_download_error)?;
+        return Ok(file);
+    }
+    remove_part(part, meta_path);
+    let file = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(part)
+        .map_err(io_download_error)?;
+    if stream.size > 0 {
+        settings::save_json(meta_path, &wanted, "a partial download");
+    }
+    Ok(file)
+}
+
+/// Downloads `source` into `dest` via a resumable `.part` file on the same volume.
+fn fetch_resumable_in(
+    base: &Path,
+    id: &str,
+    stream: &ResolvedStream,
+    source: Source,
+    refresh: Refresh,
+    cancel: Arc<Cancel>,
+) -> Result<(), DownloadError> {
+    let dest = audio_path_in(base, id, &stream.mime);
+    let part = part_path_in(base, id);
+    let meta = part_meta_path_in(base, id);
+    let mut file = open_resumable_part(&part, &meta, stream)?;
+    let fetched = audio::fetch_to(source, refresh, &mut file, cancel);
+    let written_len = file.metadata().map_or(0, |m| m.len());
+    drop(file);
+    match fetched {
+        Ok(()) => {
+            if let Err(e) = std::fs::rename(&part, &dest) {
+                remove_part(&part, &meta);
+                return Err(io_download_error(e));
+            }
+            let _ = delete(&meta);
+            Ok(())
+        }
+        Err(e) => {
+            let err = DownloadError::from(e);
+            // Only a failure the queue retries by itself keeps its bytes to resume from.
+            let transient = matches!(err, DownloadError::Offline | DownloadError::Other(_));
+            if stream.size == 0 || written_len <= PART_BLOCK || !transient {
+                remove_part(&part, &meta);
+            }
+            Err(err)
+        }
+    }
 }
 
 fn audio_path(id: &str, mime: &str) -> PathBuf {
@@ -308,21 +424,7 @@ impl Saved {
                 .is_ok()
         });
         if !moved {
-            let mut fetch_err = None;
-            let write =
-                |file: &mut std::fs::File| match audio::fetch_to(source, refresh, file, cancel) {
-                    Ok(()) => Ok(()),
-                    Err(e) => {
-                        fetch_err = Some(e);
-                        Err(io::Error::other("download failed"))
-                    }
-                };
-            if let Err(err) = settings::write_atomic_parts(&audio, write) {
-                return Err(match fetch_err {
-                    Some(e) => DownloadError::from(e),
-                    None => io_download_error(err),
-                });
-            }
+            fetch_resumable_in(&base, &track.id, &stream, source, refresh, cancel)?;
         }
         // Without its cover it still plays, with the cover online.
         let cover = commit_cover_in(&base, &track.id, cover_url.as_deref(), cover);
@@ -352,8 +454,15 @@ impl Saved {
 
     pub fn remove_files(&self) {
         let id = &self.track.id;
-        let audio = audio_path(id, &self.stream.mime);
-        for path in [audio, cover_path(id), lyrics_path(id)] {
+        let base = dir();
+        let audio = audio_path_in(&base, id, &self.stream.mime);
+        for path in [
+            audio,
+            cover_path_in(&base, id),
+            lyrics_path(id),
+            part_path_in(&base, id),
+            part_meta_path_in(&base, id),
+        ] {
             remove_file(&path);
         }
     }
@@ -600,8 +709,14 @@ impl Downloads {
         let orphans = sweep_targets(&path.with_extension(""), |id| {
             downloads.songs.contains_key(id)
         });
+        // Nothing downloads before this or resumes across a restart, so parts go.
+        let left = |o: Vec<PathBuf>| {
+            o.iter()
+                .filter(|p| !(is_part(p) && delete(p).is_ok()))
+                .count()
+        };
         downloads.leftovers =
-            orphans.is_ok_and(|o| !o.is_empty()) || !set_aside_indexes(path).is_empty();
+            orphans.is_ok_and(|o| left(o) > 0) || !set_aside_indexes(path).is_empty();
         Ok(downloads)
     }
 
@@ -1011,5 +1126,129 @@ mod tests {
         assert_eq!(found.id, "dQw4w9WgXcQ");
         assert_eq!(found.title, "Offline Hit");
         assert!(downloads.track("other123456").is_none());
+    }
+
+    #[test]
+    fn resumable_part_backs_off_to_block_boundary_checks_lmt_and_cleans_up() {
+        let root = std::env::temp_dir().join(format!("lily-dl-resume-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let id = "dQw4w9WgXcQ";
+        let lmt = 1_700_000_000_000_000u64;
+        let url = format!("https://rr1.googlevideo.com/videoplayback?itag=251&lmt={lmt}");
+        let big_stream = ResolvedStream {
+            url: url.clone(),
+            itag: 251,
+            size: 2 * PART_BLOCK,
+            mime: "audio/webm".into(),
+            ..Default::default()
+        };
+        let part = part_path_in(&root, id);
+        let meta = part_meta_path_in(&root, id);
+
+        // Matching (itag, size, mime, lmt) backs off a partial tail to `PART_BLOCK`.
+        let seed = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&part)
+            .unwrap();
+        seed.set_len(PART_BLOCK + 512).unwrap();
+        drop(seed);
+        settings::save_json(
+            &meta,
+            &PartMeta {
+                itag: 251,
+                size: 2 * PART_BLOCK,
+                mime: "audio/webm".into(),
+                lmt: Some(lmt),
+            },
+            "test part",
+        );
+        let mut resumed = open_resumable_part(&part, &meta, &big_stream).unwrap();
+        assert_eq!(resumed.stream_position().unwrap(), PART_BLOCK);
+        assert_eq!(resumed.metadata().unwrap().len(), PART_BLOCK);
+        drop(resumed);
+
+        // Mismatched lmt wipes stale `.part` and starts at offset 0.
+        let reencoded = ResolvedStream {
+            url: format!(
+                "https://rr1.googlevideo.com/videoplayback?itag=251&lmt={}",
+                lmt + 1
+            ),
+            ..big_stream.clone()
+        };
+        let mut fresh = open_resumable_part(&part, &meta, &reencoded).unwrap();
+        assert_eq!(fresh.stream_position().unwrap(), 0);
+        drop(fresh);
+
+        // Mismatched itag wipes stale `.part` and starts at offset 0.
+        let mut f = open_resumable_part(
+            &part,
+            &meta,
+            &ResolvedStream {
+                itag: 140,
+                mime: "audio/mp4".into(),
+                ..big_stream
+            },
+        )
+        .unwrap();
+        assert_eq!(f.stream_position().unwrap(), 0);
+        drop(f);
+
+        // Full fetch renames `.part` into `.webm` and drops its sidecar.
+        let small_stream = ResolvedStream {
+            url: url.clone(),
+            itag: 251,
+            size: 16,
+            mime: "audio/webm".into(),
+            ..Default::default()
+        };
+        let src = Source {
+            url: url.clone(),
+            size: 16,
+            headers: Vec::new(),
+            head: b"0123456789abcdef".to_vec(),
+            sabr: None,
+        };
+        fetch_resumable_in(
+            &root,
+            id,
+            &small_stream,
+            src,
+            Box::new(|_| Err("no refresh".into())),
+            Arc::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::read(audio_path_in(&root, id, "audio/webm")).unwrap(),
+            b"0123456789abcdef"
+        );
+        assert!(!part.exists() && !meta.exists());
+
+        // Cancelled download leaves no `.part` or sidecar behind.
+        std::fs::write(&part, b"partial").unwrap();
+        let cancel = Arc::new(Cancel::default());
+        cancel.cancel();
+        let err = fetch_resumable_in(
+            &root,
+            id,
+            &small_stream,
+            Source {
+                url,
+                size: 16,
+                headers: Vec::new(),
+                head: Vec::new(),
+                sabr: None,
+            },
+            Box::new(|_| Err("no refresh".into())),
+            cancel,
+        )
+        .unwrap_err();
+        assert_eq!(err, DownloadError::Cancelled);
+        assert!(!part.exists() && !meta.exists());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -1,7 +1,7 @@
 //! Fetches the next stream's first bytes ahead, so its download need not wait
 //! on googlevideo's slow first answer.
 
-use std::io::Read;
+use std::{io::Read, sync::Arc};
 
 use reqwest::{
     StatusCode,
@@ -9,23 +9,31 @@ use reqwest::{
 };
 use url::Url;
 
-use super::ResolvedStream;
+use super::{ResolvedStream, sabr::Cancel};
 use crate::http::{MAX_REDIRECTS, SyncResponse};
 
-/// How much of the next stream `warm` fetches.
-const HEAD_LEN: usize = 64 * 1024;
+/// How much of the next stream `warm` fetches: enough for container headers
+/// and opening frames.
+pub(crate) const HEAD_LEN: usize = 32 * 1024;
 
 /// Pre-fetches the next stream's first bytes to hide googlevideo's cold-start delay.
 /// Blocking, using `googlevideo_client` so the connection stays pooled for download.
 pub fn warm(stream: &ResolvedStream) {
-    if stream.sabr.is_some() || !crate::http::allowed(&stream.url) {
+    if stream.sabr.is_some()
+        || !crate::http::allowed(&stream.url)
+        || Arc::strong_count(&stream.head) <= 1
+    {
         return;
     }
-    match first_bytes(&stream.url, &stream.headers) {
+    let still_wanted = || Arc::strong_count(&stream.head) > 1;
+    match first_bytes_with(&stream.url, &stream.headers, still_wanted) {
         Ok(bytes) if head_fits(bytes.len(), stream.size) => {
             let _ = stream.head.set(bytes);
         }
         Ok(_) => log::debug!("the next stream's first bytes do not fit its length"),
+        Err(e) if Arc::strong_count(&stream.head) <= 1 => {
+            log::debug!("abandoned warm for an evicted stream: {e}");
+        }
         Err(e) => log::debug!("could not warm the next stream: {e}"),
     }
 }
@@ -85,17 +93,25 @@ pub(crate) enum HopError {
 }
 
 /// Sends `request(url)` and follows the redirects `follows` accepts by hand,
-/// so each hop is checked; `range` is put back on every hop when given.
+/// so each hop is checked; `range` is put back on every hop when given, and
+/// `cancel` aborts both in-flight sends and streaming body reads promptly.
 pub(crate) fn follow_googlevideo(
     url: &str,
     request: impl Fn(&str) -> reqwest::RequestBuilder,
     follows: impl Fn(StatusCode) -> bool,
     range: Option<&str>,
+    cancel: Option<&Arc<Cancel>>,
 ) -> Result<SyncResponse, HopError> {
     let mut current = url.to_owned();
     for _ in 0..=MAX_REDIRECTS {
-        let response = crate::http::send_sync(request(&current))
-            .map_err(|e| HopError::Send(e.without_url()))?;
+        if cancel.is_some_and(|c| c.is_cancelled()) {
+            return Err(HopError::Refused("download cancelled".into()));
+        }
+        let response = match cancel {
+            Some(c) => crate::http::send_sync_cancel(request(&current), Arc::clone(c)),
+            None => crate::http::send_sync(request(&current)),
+        }
+        .map_err(|e| HopError::Send(e.without_url()))?;
         if !follows(response.status()) {
             return Ok(response);
         }
@@ -118,6 +134,7 @@ pub(crate) fn send_query_ranged(
     url: &str,
     headers: &[(String, String)],
     range: &str,
+    cancel: Option<&Arc<Cancel>>,
 ) -> Result<SyncResponse, Box<dyn std::error::Error>> {
     let request = |url: &str| {
         let mut request = crate::http::googlevideo_client().get(url);
@@ -128,7 +145,7 @@ pub(crate) fn send_query_ranged(
         }
         request
     };
-    match follow_googlevideo(url, request, |s| s.is_redirection(), Some(range)) {
+    match follow_googlevideo(url, request, |s| s.is_redirection(), Some(range), cancel) {
         Ok(response) => Ok(response
             .error_for_status()
             .map_err(reqwest::Error::without_url)?),
@@ -155,14 +172,22 @@ fn head_response_ok(
 }
 
 /// Reads up to `HEAD_LEN` bytes without doubling `Vec` capacity at EOF, then
-/// probes one stack byte to reject oversized responses.
-fn read_head(mut reader: impl Read, content_length: Option<u64>) -> Result<Vec<u8>, String> {
+/// probes one stack byte to reject oversized responses. Stops early if `still_wanted`
+/// turns false so evicted prefetches don't drain the rest of the body.
+fn read_head(
+    mut reader: impl Read,
+    content_length: Option<u64>,
+    mut still_wanted: impl FnMut() -> bool,
+) -> Result<Vec<u8>, String> {
     let cap = content_length
         .unwrap_or(HEAD_LEN as u64)
         .min(HEAD_LEN as u64) as usize;
     let mut bytes = vec![0u8; cap];
     let mut filled = 0;
     while filled < bytes.len() {
+        if !still_wanted() {
+            return Err("warm cancelled".into());
+        }
         match reader.read(&mut bytes[filled..]) {
             Ok(0) => {
                 bytes.truncate(filled);
@@ -176,6 +201,9 @@ fn read_head(mut reader: impl Read, content_length: Option<u64>) -> Result<Vec<u
     if filled == bytes.len() && filled < HEAD_LEN {
         let mut extra = [0u8; 8 * 1024];
         while bytes.len() < HEAD_LEN {
+            if !still_wanted() {
+                return Err("warm cancelled".into());
+            }
             let want = (HEAD_LEN - bytes.len()).min(extra.len());
             match reader.read(&mut extra[..want]) {
                 Ok(0) => break,
@@ -191,6 +219,9 @@ fn read_head(mut reader: impl Read, content_length: Option<u64>) -> Result<Vec<u
     if bytes.len() == HEAD_LEN {
         let mut probe = [0u8; 1];
         loop {
+            if !still_wanted() {
+                return Err("warm cancelled".into());
+            }
             match reader.read(&mut probe) {
                 Ok(0) => break,
                 Ok(_) => return Err("the answer is not the stream's first bytes".into()),
@@ -204,12 +235,21 @@ fn read_head(mut reader: impl Read, content_length: Option<u64>) -> Result<Vec<u
 
 /// A stream's first bytes, from an answer that starts at its first byte.
 /// Blocking, so never call it on Tokio.
+#[cfg(test)]
 pub(super) fn first_bytes(url: &str, headers: &[(String, String)]) -> Result<Vec<u8>, String> {
+    first_bytes_with(url, headers, || true)
+}
+
+fn first_bytes_with(
+    url: &str,
+    headers: &[(String, String)],
+    still_wanted: impl FnMut() -> bool,
+) -> Result<Vec<u8>, String> {
     let last = HEAD_LEN as u64 - 1;
     let range = format!("0-{last}");
     let (response, query_ranged) = if let Some(ranged) = query_ranged_url(url, 0, last) {
         (
-            send_query_ranged(&ranged, headers, &range).map_err(|e| e.to_string())?,
+            send_query_ranged(&ranged, headers, &range, None).map_err(|e| e.to_string())?,
             true,
         )
     } else {
@@ -240,7 +280,7 @@ pub(super) fn first_bytes(url: &str, headers: &[(String, String)]) -> Result<Vec
     if !ok {
         return Err("the answer is not the stream's first bytes".into());
     }
-    read_head(response, content_length)
+    read_head(response, content_length, still_wanted)
 }
 
 #[cfg(test)]
@@ -264,7 +304,7 @@ mod tests {
         let ranged = query_ranged_url(url, 0, last).unwrap();
         assert_eq!(
             ranged,
-            "https://rr1---sn-abc.googlevideo.com/videoplayback?sparams=a%2Cb&sig=x%2By%3D&range=0-65535"
+            "https://rr1---sn-abc.googlevideo.com/videoplayback?sparams=a%2Cb&sig=x%2By%3D&range=0-32767"
         );
         assert_eq!(
             next_ranged_redirect(
@@ -273,7 +313,7 @@ mod tests {
                 &range
             )
             .unwrap(),
-            "https://rr2.googlevideo.com/videoplayback?sparams=a%2Cb&range=0-65535"
+            "https://rr2.googlevideo.com/videoplayback?sparams=a%2Cb&range=0-32767"
         );
         assert!(
             next_ranged_redirect(&ranged, "https://www.youtube.com/watch", &range).is_err(),
@@ -289,7 +329,7 @@ mod tests {
         assert!(head_response_ok(
             StatusCode::PARTIAL_CONTENT,
             true,
-            Some("bytes 0-65535/4171552"),
+            Some("bytes 0-32767/4171552"),
             Some(HEAD_LEN as u64)
         ));
         assert!(head_response_ok(StatusCode::OK, true, None, None));
@@ -301,7 +341,7 @@ mod tests {
             !head_response_ok(
                 StatusCode::PARTIAL_CONTENT,
                 true,
-                Some("bytes 100-65535/4171552"),
+                Some("bytes 100-32767/4171552"),
                 Some(HEAD_LEN as u64 - 100)
             ),
             "wrong starting offset"
@@ -313,29 +353,49 @@ mod tests {
         assert!(head_response_ok(
             StatusCode::PARTIAL_CONTENT,
             false,
-            Some("bytes 0-65535/4171552"),
+            Some("bytes 0-32767/4171552"),
             Some(HEAD_LEN as u64)
         ));
     }
 
     #[test]
-    fn read_head_keeps_exact_64k_capacity_and_rejects_overflow_or_empty() {
+    fn read_head_keeps_exact_32k_capacity_and_stops_when_abandoned() {
         let full = vec![0xABu8; HEAD_LEN];
-        let got = read_head(std::io::Cursor::new(&full), Some(HEAD_LEN as u64)).unwrap();
+        let got = read_head(std::io::Cursor::new(&full), Some(HEAD_LEN as u64), || true).unwrap();
         assert_eq!(got.len(), HEAD_LEN);
-        assert_eq!(got.capacity(), HEAD_LEN, "no 64 KiB -> 128 KiB doubling");
+        assert_eq!(got.capacity(), HEAD_LEN, "no 32 KiB -> 64 KiB doubling");
 
-        let no_hint = read_head(std::io::Cursor::new(&full), None).unwrap();
+        let no_hint = read_head(std::io::Cursor::new(&full), None, || true).unwrap();
         assert_eq!(no_hint.len(), HEAD_LEN);
         assert_eq!(no_hint.capacity(), HEAD_LEN);
 
         let short = vec![1u8; 1000];
-        let got_short = read_head(std::io::Cursor::new(&short), Some(1000)).unwrap();
+        let got_short = read_head(std::io::Cursor::new(&short), Some(1000), || true).unwrap();
         assert_eq!(got_short.len(), 1000);
         assert_eq!(got_short.capacity(), 1000);
 
         let over = vec![0xCDu8; HEAD_LEN + 1];
-        assert!(read_head(std::io::Cursor::new(&over), None).is_err());
-        assert!(read_head(std::io::Cursor::new(&[][..]), Some(0)).is_err());
+        assert!(read_head(std::io::Cursor::new(&over), None, || true).is_err());
+        assert!(read_head(std::io::Cursor::new(&[][..]), Some(0), || true).is_err());
+        assert!(
+            read_head(std::io::Cursor::new(&full), Some(HEAD_LEN as u64), || {
+                false
+            })
+            .is_err(),
+            "abandoned warm stops before reading"
+        );
+
+        // Pre-cancelled range request exits immediately without touching the network.
+        let cancelled = Arc::new(Cancel::default());
+        cancelled.cancel();
+        assert!(
+            send_query_ranged(
+                "https://rr1.googlevideo.com/videoplayback?range=0-32767",
+                &[],
+                "0-32767",
+                Some(&cancelled)
+            )
+            .is_err()
+        );
     }
 }

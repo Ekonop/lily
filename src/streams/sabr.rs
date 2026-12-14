@@ -65,7 +65,7 @@ pub struct SabrDetails {
 }
 
 /// Shared cancellation signal bridging `Download::cancel()` into async SABR hooks.
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub struct Cancel {
     flag: AtomicBool,
     notify: Notify,
@@ -773,8 +773,16 @@ struct Answer {
 }
 
 /// One blocking SABR transport call: returns status + readable response stream.
+#[cfg(test)]
 pub(crate) type Transport = Box<
     dyn Fn(&str, &str, Vec<u8>) -> Result<(u16, Box<dyn io::Read + Send>), SabrError> + Send + Sync,
+>;
+
+/// Internal cancel-aware SABR transport so live POSTs abort straight away on skip.
+type CancelTransport = Box<
+    dyn Fn(&str, &str, Vec<u8>, &Arc<Cancel>) -> Result<(u16, Box<dyn io::Read + Send>), SabrError>
+        + Send
+        + Sync,
 >;
 
 /// Reloads a lapsed SABR address for the same encode.
@@ -797,7 +805,7 @@ pub struct SabrSession {
     pub last_modified: u64,
     length: i64,
     user_agent: String,
-    transport: Transport,
+    transport: CancelTransport,
     tokens: TokenHooks,
     reload: Reload,
 }
@@ -814,7 +822,7 @@ impl SabrSession {
     ) -> Self {
         let initial_token = super::po_token::cached_token(&details.video_id)
             .and_then(|token| decode_base64url(&token));
-        let session = Self::with_transport(
+        let session = Self::with_cancel_transport(
             url,
             itag,
             length,
@@ -830,6 +838,7 @@ impl SabrSession {
         session
     }
 
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn with_transport(
         url: String,
@@ -838,6 +847,29 @@ impl SabrSession {
         user_agent: String,
         details: SabrDetails,
         transport: Transport,
+        tokens: TokenHooks,
+        reload: Reload,
+    ) -> Self {
+        Self::with_cancel_transport(
+            url,
+            itag,
+            length,
+            user_agent,
+            details,
+            Box::new(move |url, ua, body, _cancel| transport(url, ua, body)),
+            tokens,
+            reload,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn with_cancel_transport(
+        url: String,
+        itag: u32,
+        length: u64,
+        user_agent: String,
+        details: SabrDetails,
+        transport: CancelTransport,
         tokens: TokenHooks,
         reload: Reload,
     ) -> Self {
@@ -1200,7 +1232,7 @@ impl SabrSession {
         buf: &mut [u8],
         on_bytes: &mut impl FnMut(u64, &[u8]) -> bool,
     ) -> Result<(), SabrError> {
-        let (status, stream) = (self.transport)(url, &self.user_agent, body)?;
+        let (status, stream) = (self.transport)(url, &self.user_agent, body, cancel)?;
         if status != 200 {
             return Err(SabrError::Status(status));
         }
@@ -1276,7 +1308,11 @@ impl SabrSession {
                 if !pending_buf.is_empty() {
                     pending_buf.clear();
                 }
-                let n = stream.read(buf).map_err(SabrError::Io)?;
+                let n = match stream.read(buf) {
+                    Ok(n) => n,
+                    Err(_) if cancel.is_cancelled() => return Err(SabrError::Cancelled),
+                    Err(e) => return Err(SabrError::Io(e)),
+                };
                 if n == 0 {
                     break;
                 }
@@ -1652,7 +1688,11 @@ fn live_transport(
     url: &str,
     user_agent: &str,
     body: Vec<u8>,
+    cancel: &Arc<Cancel>,
 ) -> Result<(u16, Box<dyn io::Read + Send>), SabrError> {
+    if cancel.is_cancelled() {
+        return Err(SabrError::Cancelled);
+    }
     if !Url::parse(url).is_ok_and(|url| crate::http::within(&url, &["googlevideo.com"])) {
         return Err(SabrError::Malformed);
     }
@@ -1668,8 +1708,9 @@ fn live_transport(
     };
     // Only POST-preserving redirects.
     let follows = |s: reqwest::StatusCode| matches!(s.as_u16(), 307 | 308);
-    match follow_googlevideo(url, request, follows, None) {
+    match follow_googlevideo(url, request, follows, None, Some(cancel)) {
         Ok(response) => Ok((response.status().as_u16(), Box::new(response))),
+        Err(_) if cancel.is_cancelled() => Err(SabrError::Cancelled),
         Err(HopError::Send(e)) => Err(SabrError::Io(io::Error::other(e.to_string()))),
         Err(HopError::Refused(_)) => Err(SabrError::Malformed),
     }

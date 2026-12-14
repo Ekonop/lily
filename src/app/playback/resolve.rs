@@ -5,9 +5,11 @@ use std::{
     collections::HashMap,
     future::Future,
     rc::Rc,
-    sync::{Arc, Mutex, PoisonError},
+    sync::{Arc, Mutex, OnceLock, PoisonError},
     time::Instant,
 };
+
+use tokio::sync::watch;
 
 use super::premium_state::{
     PREMIUM_NO, PREMIUM_YES, PremiumShared, premium_dry_run, premium_player,
@@ -243,11 +245,130 @@ struct Resolver {
     upload: bool,
 }
 
+/// Coalesces identical in-flight `/player` resolves (e.g. clicking Next while
+/// `resolve_ahead` is still running) so we never fire duplicate `/player` POSTs.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct InFlightKey {
+    video_id: String,
+    /// `settings::Quality` has no `Hash` derive, so map its variants to a tag.
+    quality: u8,
+    want_premium: bool,
+    keep_tracking: bool,
+    guess: bool,
+    video: bool,
+    upload: bool,
+    account_epoch: u64,
+}
+
+fn quality_tag(quality: Quality) -> u8 {
+    match quality {
+        Quality::Low => 0,
+        Quality::Normal => 1,
+        Quality::High => 2,
+    }
+}
+
+type CoalescedOutcome = Result<(ResolvedStream, bool), FetchError>;
+
+#[derive(Default)]
+struct ResolveFlights {
+    seq: u64,
+    active: HashMap<InFlightKey, (u64, watch::Receiver<Option<CoalescedOutcome>>)>,
+}
+
+static RESOLVE_FLIGHTS: OnceLock<Mutex<ResolveFlights>> = OnceLock::new();
+
+fn resolve_flights() -> &'static Mutex<ResolveFlights> {
+    RESOLVE_FLIGHTS.get_or_init(|| Mutex::new(ResolveFlights::default()))
+}
+
+async fn coalesce_resolve<F, Fut>(
+    flights: &Mutex<ResolveFlights>,
+    key: InFlightKey,
+    mut work: F,
+) -> CoalescedOutcome
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = CoalescedOutcome>,
+{
+    struct FlightGuard<'a> {
+        flights: &'a Mutex<ResolveFlights>,
+        key: InFlightKey,
+        seq: u64,
+    }
+    impl Drop for FlightGuard<'_> {
+        fn drop(&mut self) {
+            let mut map = self.flights.lock().unwrap_or_else(PoisonError::into_inner);
+            if map
+                .active
+                .get(&self.key)
+                .is_some_and(|(s, _)| *s == self.seq)
+            {
+                map.active.remove(&self.key);
+            }
+        }
+    }
+
+    loop {
+        let action = {
+            let mut map = flights.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some((_, rx)) = map.active.get(&key) {
+                Err(rx.clone())
+            } else {
+                map.seq = map.seq.wrapping_add(1);
+                let seq = map.seq;
+                let (tx, rx) = watch::channel(None);
+                map.active.insert(key.clone(), (seq, rx));
+                Ok((seq, tx))
+            }
+        };
+        match action {
+            Err(mut rx) => loop {
+                if let Some(res) = rx.borrow().clone() {
+                    return res;
+                }
+                // Leader was aborted before answering; loop around and take over cleanly.
+                if rx.changed().await.is_err() {
+                    break;
+                }
+            },
+            Ok((seq, tx)) => {
+                let guard = FlightGuard {
+                    flights,
+                    key: key.clone(),
+                    seq,
+                };
+                let res = work().await;
+                drop(guard);
+                let _ = tx.send(Some(res.clone()));
+                return res;
+            }
+        }
+    }
+}
+
 impl Resolver {
     /// Premium when the account has it, else the free stream; with whether the
     /// Premium path settled it, as a copy kept otherwise is asked for again.
     /// A song refused lately fails at once.
     async fn resolve(&self) -> Result<(ResolvedStream, bool), FetchError> {
+        if self.reopening {
+            return self.resolve_uncached().await;
+        }
+        let key = InFlightKey {
+            video_id: self.video_id.clone(),
+            quality: quality_tag(self.quality),
+            want_premium: self.want_premium,
+            keep_tracking: self.reports_play && !self.guess && self.api.signs_in_as_primary(),
+            guess: self.guess,
+            video: self.video,
+            upload: self.upload,
+            account_epoch: self.premium.epoch(),
+        };
+        coalesce_resolve(resolve_flights(), key, || self.resolve_uncached()).await
+    }
+
+    async fn resolve_uncached(&self) -> Result<(ResolvedStream, bool), FetchError> {
         let Self {
             api,
             premium,
@@ -1007,5 +1128,116 @@ mod tests {
         assert!(!should_keep_stream(false, 30.1));
         assert!(!should_keep_stream(false, 1200.0));
         assert!(!should_keep_stream(true, 0.0));
+    }
+
+    #[test]
+    fn coalesces_concurrent_identical_resolves_and_recovers_on_leader_abort() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let flights = Arc::new(Mutex::new(ResolveFlights::default()));
+            let calls = Arc::new(AtomicUsize::new(0));
+            let gate = Arc::new(tokio::sync::Notify::new());
+            let started = Arc::new(tokio::sync::Notify::new());
+            let key = InFlightKey {
+                video_id: "dQw4w9WgXcQ".into(),
+                quality: quality_tag(Quality::High),
+                want_premium: false,
+                keep_tracking: false,
+                guess: false,
+                video: false,
+                upload: false,
+                account_epoch: 0,
+            };
+
+            let (f1, c1, g1, s1, k1) = (
+                Arc::clone(&flights),
+                Arc::clone(&calls),
+                Arc::clone(&gate),
+                Arc::clone(&started),
+                key.clone(),
+            );
+            let t1 = tokio::spawn(async move {
+                coalesce_resolve(&f1, k1, || {
+                    let (c, g, s) = (Arc::clone(&c1), Arc::clone(&g1), Arc::clone(&s1));
+                    async move {
+                        c.fetch_add(1, Ordering::SeqCst);
+                        s.notify_one();
+                        g.notified().await;
+                        Ok((
+                            ResolvedStream {
+                                url: "https://rr1.googlevideo.com/v?itag=251".into(),
+                                itag: 251,
+                                ..Default::default()
+                            },
+                            false,
+                        ))
+                    }
+                })
+                .await
+            });
+            started.notified().await;
+
+            let (f2, c2, k2) = (Arc::clone(&flights), Arc::clone(&calls), key.clone());
+            let t2 = tokio::spawn(async move {
+                coalesce_resolve(&f2, k2, || {
+                    let c = Arc::clone(&c2);
+                    async move {
+                        c.fetch_add(1, Ordering::SeqCst);
+                        Err(FetchError::from("follower should not execute"))
+                    }
+                })
+                .await
+            });
+            // Single-threaded runtime runs `t2` right into its watch wait before returning here.
+            tokio::task::yield_now().await;
+            gate.notify_one();
+
+            let (r1, r2) = tokio::join!(t1, t2);
+            assert_eq!(r1.unwrap().unwrap().0.itag, 251);
+            assert_eq!(r2.unwrap().unwrap().0.itag, 251);
+            assert_eq!(
+                calls.load(Ordering::SeqCst),
+                1,
+                "concurrent resolves share one /player request"
+            );
+
+            // Aborting the leader lets a waiting follower take over cleanly.
+            let started2 = Arc::new(tokio::sync::Notify::new());
+            let (f3, s3, k3) = (Arc::clone(&flights), Arc::clone(&started2), key.clone());
+            let leader = tokio::spawn(async move {
+                coalesce_resolve(&f3, k3, || {
+                    let s = Arc::clone(&s3);
+                    async move {
+                        s.notify_one();
+                        std::future::pending::<CoalescedOutcome>().await
+                    }
+                })
+                .await
+            });
+            started2.notified().await;
+
+            let (f4, k4) = (Arc::clone(&flights), key);
+            let follower = tokio::spawn(async move {
+                coalesce_resolve(&f4, k4, || async {
+                    Ok((
+                        ResolvedStream {
+                            itag: 140,
+                            ..Default::default()
+                        },
+                        true,
+                    ))
+                })
+                .await
+            });
+            tokio::task::yield_now().await;
+            leader.abort();
+            let (stream, settled) = follower.await.unwrap().unwrap();
+            assert_eq!(stream.itag, 140);
+            assert!(settled);
+        });
     }
 }

@@ -21,7 +21,7 @@ use tokio::task::JoinSet;
 #[cfg(test)]
 pub(crate) use head::next_ranged_redirect;
 pub use head::warm;
-pub(crate) use head::{query_ranged_url, send_query_ranged};
+pub(crate) use head::{HEAD_LEN, query_ranged_url, send_query_ranged};
 pub(crate) use response::{Format, PlayerResponse, best_audio, best_audio_where, parse_response};
 use response::{parse, same_format};
 
@@ -364,6 +364,19 @@ impl ResolvedStream {
     pub fn serving_client(&self) -> Option<&'static str> {
         self.client.or(self.web_client)
     }
+
+    /// Last-modified timestamp from SABR metadata or the URL's `lmt` query parameter.
+    pub fn last_modified(&self) -> Option<u64> {
+        if let Some(sabr) = &self.sabr {
+            return Some(sabr.last_modified);
+        }
+        let (_, query) = self.url.split_once('?')?;
+        let query = query.split('#').next().unwrap_or(query);
+        query
+            .split('&')
+            .find_map(|pair| pair.strip_prefix("lmt="))
+            .and_then(|v| v.parse().ok())
+    }
 }
 
 /// With `itag`, that format only, so a download can carry on from another
@@ -401,7 +414,7 @@ async fn resolve_inner(
         let order = clients(&cut, &*failed, now);
         split(&order, &cut)
     };
-    let can_token = cold_botguard || po_token::ready_for(video_id);
+    let can_token = cold_botguard || po_token::ready_for(video_id).await;
     let token_first = can_token
         && lock(&TOKEN_FIRST_SINCE)
             .is_some_and(|since| now.saturating_duration_since(since) < DEMOTED_FOR);
@@ -667,10 +680,12 @@ async fn resolve_token_inner(
     sabr_only: bool,
     cold_botguard: bool,
 ) -> Result<ResolvedStream, FetchError> {
-    if !cold_botguard && !po_token::ready_for(video_id) {
+    if !cold_botguard && !po_token::ready_for(video_id).await {
         return Err(FetchError::from("no playable audio stream"));
     }
-    po_token::available(Some(video_id)).map_err(botguard_error)?;
+    po_token::available(Some(video_id))
+        .await
+        .map_err(botguard_error)?;
     // Mint in the background so a fast player error returns without waiting 30 s.
     let token_id = video_id.to_owned();
     let mut token_task = AbortOnDrop(tokio::spawn(async move {
@@ -769,14 +784,31 @@ fn plain_player_request(
     visitor_data: &str,
     field_mask: &str,
 ) -> reqwest::RequestBuilder {
-    player_post(
-        client.origin,
-        client.user_agent,
-        (client.id, client.version),
-        visitor_data,
-        field_mask,
+    let body = player_body(client, video_id, visitor_data);
+    post_json(
+        player_post(
+            client.origin,
+            client.user_agent,
+            (client.id, client.version),
+            visitor_data,
+            field_mask,
+        ),
+        &body,
     )
-    .body(player_body(client, video_id, visitor_data).to_string())
+}
+
+/// Serialises a `/player` JSON body, gzip-compressing it when doing so saves wire bytes.
+pub(crate) fn post_json(
+    request: reqwest::RequestBuilder,
+    body: &serde_json::Value,
+) -> reqwest::RequestBuilder {
+    let raw = body.to_string();
+    match crate::http::gzip_body(raw.as_bytes()) {
+        Some(gz) => request
+            .header(reqwest::header::CONTENT_ENCODING, "gzip")
+            .body(gz),
+        None => request.body(raw),
+    }
 }
 
 /// Signed out, so the caption list never depends on the account.
@@ -1151,6 +1183,39 @@ mod tests {
         assert_eq!(body["racyCheckOk"].as_bool(), Some(true));
         assert_eq!(body["context"]["client"]["clientName"], "VISIONOS");
         assert_eq!(body["context"]["client"]["visitorData"], "visitor_tok");
+    }
+
+    #[test]
+    fn post_json_gzips_large_bodies_and_round_trips() {
+        let payload = serde_json::json!({
+            "videoId": "dQw4w9WgXcQ",
+            "context": {
+                "client": {
+                    "clientName": "WEB_REMIX",
+                    "visitorData": "visitor_token_".repeat(32),
+                }
+            },
+            "playbackContext": {
+                "contentPlaybackContext": {
+                    "signatureTimestamp": 20000,
+                }
+            }
+        });
+        let raw = payload.to_string();
+        let req = post_json(
+            crate::http::client().post("https://music.youtube.com/youtubei/v1/player"),
+            &payload,
+        )
+        .build()
+        .unwrap();
+        assert_eq!(req.headers().get("content-encoding").unwrap(), "gzip");
+        let bytes = req.body().and_then(reqwest::Body::as_bytes).unwrap();
+        assert!(bytes.len() < raw.len());
+        let mut plain = String::new();
+        std::io::Read::read_to_string(&mut flate2::read::GzDecoder::new(bytes), &mut plain)
+            .unwrap();
+        let decoded: serde_json::Value = serde_json::from_str(&plain).unwrap();
+        assert_eq!(decoded, payload);
     }
 
     #[test]

@@ -3,7 +3,7 @@
 
 use std::{
     fs::{File, OpenOptions},
-    io::{self, BufWriter, Read, Write},
+    io::{self, BufWriter, Read, Seek, Write},
     os::windows::fs::{FileExt, OpenOptionsExt},
     path::Path,
     sync::{
@@ -17,7 +17,8 @@ use std::{
 use reqwest::StatusCode;
 
 use super::{
-    CHUNK, Download, DownloadState, KEEP_AHEAD, Keep, Refresh, Source, blocks::State, range_end,
+    CHUNK, Download, DownloadState, FILE_CHUNK, KEEP_AHEAD, Keep, Refresh, Source, blocks::State,
+    range_end,
 };
 use crate::streams::{
     query_ranged_url,
@@ -158,13 +159,22 @@ impl<'a> Sink<'a> {
                             .unwrap_or_else(PoisonError::into_inner);
                         continue;
                     };
-                    // A parked SABR response is useless past its TTL, so a long wait lets it go.
+                    if state.pacing.paused {
+                        // Drop a parked SABR stream straight away on pause so TCP/H2 stops buffering.
+                        drop(state);
+                        session.drop_parked();
+                        sabr = None;
+                        state = dl.lock();
+                        continue;
+                    }
+                    // A parked SABR response is useless past its TTL, so a long wait or pause lets it go.
+                    let idle_playing = |s: &mut DownloadState| !s.pacing.paused && idle(s);
                     let (guard, waited) = dl
                         .changed
-                        .wait_timeout_while(state, ACTIVE_TTL, idle)
+                        .wait_timeout_while(state, ACTIVE_TTL, idle_playing)
                         .unwrap_or_else(PoisonError::into_inner);
                     state = guard;
-                    if waited.timed_out() {
+                    if waited.timed_out() || state.pacing.paused {
                         drop(state);
                         session.drop_parked();
                         sabr = None;
@@ -390,7 +400,8 @@ impl<'a> Sink<'a> {
     }
 }
 
-// streams a whole download sequentially into file without buffering blocks in RAM
+// streams a whole download sequentially into file without buffering blocks in RAM;
+// resumes automatically from the file's current cursor when callers reopen a `.part` file
 pub(super) fn fetch_to(
     mut source: Source,
     refresh: Refresh,
@@ -401,12 +412,18 @@ pub(super) fn fetch_to(
         return Err(FetchFileError::Cancelled);
     }
     check_host(&source.url).map_err(FetchFileError::Other)?;
+    let existing = file.stream_position().map_err(FetchFileError::Io)?;
     let mut writer = BufWriter::with_capacity(FILE_WRITE_BUF, file);
     let head = std::mem::take(&mut source.head);
-    let mut at = 0u64;
+    let mut at = existing;
     if !head.is_empty() && source.size > 0 && head.len() as u64 <= source.size {
-        writer.write_all(&head).map_err(FetchFileError::Io)?;
-        at = head.len() as u64;
+        let head_len = head.len() as u64;
+        if existing < head_len {
+            writer
+                .write_all(&head[existing as usize..])
+                .map_err(FetchFileError::Io)?;
+            at = head_len;
+        }
     }
     let total = source.size;
     let mut sink = Sink::File {
@@ -422,8 +439,14 @@ pub(super) fn fetch_to(
     if sink.is_cancelled() {
         return Err(FetchFileError::Cancelled);
     }
-    fetched?;
-    sink.flush().map_err(FetchFileError::Io)
+    match fetched {
+        Ok(()) => sink.flush().map_err(FetchFileError::Io),
+        Err(e) => {
+            // Flush whatever landed so a transient drop preserves partial bytes for resume.
+            let _ = sink.flush();
+            Err(e)
+        }
+    }
 }
 
 fn drive_download(
@@ -468,13 +491,13 @@ fn drive_download(
                 if let Some(e) = sink.take_write_err() {
                     return Err(FetchFileError::Io(e));
                 }
+                if sink.is_cancelled() {
+                    return Ok(());
+                }
                 if used_redirect {
                     redirected_url = None;
-                    if !sink.is_cancelled() {
-                        log::debug!("redirected stream host failed, retrying original URL: {e}");
-                        continue;
-                    }
-                    return Ok(());
+                    log::debug!("redirected stream host failed, retrying original URL: {e}");
+                    continue;
                 }
                 e
             }
@@ -554,12 +577,17 @@ fn fetch_into(
     if let Some(sabr) = &source.sabr {
         return fetch_sabr_into(sink, sabr, offset, total, buf);
     }
+    let cancel = sink.cancel_token();
     let active_url = redirected_url.as_deref().unwrap_or(&source.url);
     let mut end = u64::MAX;
     let mut range_param = None;
     let mut ranged_url = None;
     if total > 0 {
-        end = range_end(offset, total, paced, allowed);
+        end = if sink.memory_download().is_none() {
+            file_range_end(offset, total)
+        } else {
+            range_end(offset, total, paced, allowed)
+        };
         let last = end - 1;
         if let Some(url) = query_ranged_url(active_url, offset, last) {
             range_param = Some(format!("{offset}-{last}"));
@@ -568,7 +596,7 @@ fn fetch_into(
     }
     let query_ranged = ranged_url.is_some();
     let mut response = if let (Some(url), Some(range)) = (ranged_url, range_param) {
-        send_query_ranged(&url, &source.headers, &range)?
+        send_query_ranged(&url, &source.headers, &range, Some(&cancel))?
     } else {
         let mut request = crate::http::blocking_client().get(active_url);
         for (name, value) in &source.headers {
@@ -578,7 +606,7 @@ fn fetch_into(
             let last = end - 1;
             request = request.header(reqwest::header::RANGE, format!("bytes={offset}-{last}"));
         }
-        crate::http::send_sync(request)
+        crate::http::send_sync_cancel(request, Arc::clone(&cancel))
             .and_then(crate::http::SyncResponse::error_for_status)
             .map_err(reqwest::Error::without_url)?
     };
@@ -1187,6 +1215,11 @@ fn second_host(url: &str) -> Option<String> {
     }
     let next = format!("rr{server}---{name}.googlevideo.com");
     (next != host).then(|| format!("https://{next}{tail}"))
+}
+
+/// Exclusive end of one range of a download to disk, within one aligned `FILE_CHUNK`.
+fn file_range_end(offset: u64, total: u64) -> u64 {
+    ((offset / FILE_CHUNK + 1) * FILE_CHUNK).min(total)
 }
 
 fn query_param<'a>(url: &'a str, name: &str) -> Option<&'a str> {
@@ -2043,6 +2076,33 @@ mod tests {
         download.reader().read_to_end(&mut read_back).unwrap();
         assert_eq!(read_back, bytes);
         drop(download);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn file_range_end_uses_4m_chunks_and_fetch_to_resumes_from_cursor() {
+        assert_eq!(file_range_end(0, 10 * MB), 4 * MB);
+        assert_eq!(file_range_end(4 * MB, 10 * MB), 8 * MB);
+        assert_eq!(file_range_end(8 * MB, 10 * MB), 10 * MB);
+        assert_eq!(file_range_end(512 * 1024, 10 * MB), 4 * MB);
+
+        let dir = scratch("resume-cursor");
+        let path = dir.join("song.part");
+        std::fs::write(&path, b"01234567").unwrap();
+        let mut file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        file.seek(io::SeekFrom::End(0)).unwrap();
+        // Head carries bytes 0..12; resuming at cursor 8 writes only the remaining 8..12.
+        let src = Source {
+            head: b"0123456789ab".to_vec(),
+            ..source(URL, 12)
+        };
+        fetch_to(src, refresh_to(URL, 12), &mut file, Arc::default()).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"0123456789ab");
+        drop(file);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

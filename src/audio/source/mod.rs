@@ -26,7 +26,10 @@ use super::Keep;
 /// googlevideo throttles large single requests, so the file is fetched in
 /// ranges no bigger than this, each within one aligned block.
 const CHUNK: u64 = 1024 * 1024;
-const HEAD_LEN: u64 = 64 * 1024;
+/// Downloads to disk want the whole file, so they take fewer, larger ranges,
+/// still well under the size googlevideo throttles.
+pub(super) const FILE_CHUNK: u64 = 4 * CHUNK;
+const HEAD_LEN: u64 = crate::streams::HEAD_LEN as u64;
 const INITIAL_RANGE_LEN: u64 = 256 * 1024;
 const SECOND_RANGE_LEN: u64 = 512 * 1024;
 const START_THRESHOLD: u64 = 256 * 1024;
@@ -158,7 +161,7 @@ impl DownloadState {
 }
 
 /// Exclusive end of one HTTP range starting at `start`: ramps `256 KiB -> 512 KiB -> 1 MiB`
-/// when paced (or `64 KiB -> 512 KiB` when warmed and unpaused), or aligned 1 MiB blocks when unpaced.
+/// when paced (head -> 512 KiB when warmed and unpaused), or aligned 1 MiB blocks when unpaced.
 pub(super) fn range_end(start: u64, total: u64, paced: bool, allowed: u64) -> u64 {
     if total == 0 {
         return u64::MAX;
@@ -737,7 +740,7 @@ mod tests {
         assert_eq!(
             range_end(HEAD_LEN, 4 * MB, true, SECOND_RANGE_LEN),
             SECOND_RANGE_LEN,
-            "unpaused warmed stream fetches 64..512 KiB in one range"
+            "unpaused warmed stream fetches head..512 KiB in one range"
         );
         assert_eq!(
             range_end(INITIAL_RANGE_LEN, 4 * MB, true, SECOND_RANGE_LEN),

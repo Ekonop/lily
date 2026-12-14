@@ -11,7 +11,7 @@ use std::{
 use slint::Timer;
 use tokio::task::AbortHandle;
 
-use crate::app::App;
+use crate::{app::App, audio_cache::AudioCache};
 
 /// The pointer rests this long on a row before its song is resolved.
 const GUESS_AFTER: Duration = Duration::from_millis(800);
@@ -104,14 +104,19 @@ impl App {
         let Some(track) = self.section_track(section, index) else {
             return;
         };
+        // Skip tracks already held locally or in the audio cache before spending a quota slot.
+        if track.is_local()
+            || track.video
+            || self.has_own_flac(&track)
+            || AudioCache::default().is_ready_complete(&track.id)
+        {
+            return;
+        }
         let generation = {
             let state = &mut *self.state.borrow_mut();
             let playback = &mut state.playback;
-            // Never one playing, held or on its way, local or downloaded, nor
-            // a video whose song version would play instead.
-            if track.is_local()
-                || track.video
-                || state.downloads.contains(&track.id)
+            // Never one playing, held or on its way, or downloaded.
+            if state.downloads.contains(&track.id)
                 || state.queue.current().is_some_and(|t| t.id == track.id)
                 || playback.has_prefetched(&track.id)
                 || playback.prefetching.contains(&track.id)

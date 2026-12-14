@@ -3,7 +3,7 @@
 
 use std::{
     io::{self, Read},
-    sync::{Mutex, MutexGuard, OnceLock, PoisonError},
+    sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError},
     time::{Duration, Instant},
 };
 
@@ -26,9 +26,11 @@ const ALLOWED_DOMAINS: &[&str] = &[
 pub(crate) const MAX_REDIRECTS: usize = 10;
 // Drop idle sockets after 75s so unused connections don't linger forever.
 const POOL_IDLE: Duration = Duration::from_secs(75);
+// Outlasts a typical track, so the next song's requests skip a fresh TLS handshake.
+const YOUTUBE_POOL_IDLE: Duration = Duration::from_secs(240);
 const POOL_MAX_IDLE: usize = 2;
-const KEEP_ALIVE_EVERY: Duration = Duration::from_secs(30);
-const KEEP_ALIVE_TIMEOUT: Duration = Duration::from_secs(10);
+// Idle pooled media sockets only need probing now and then.
+const TCP_KEEP_ALIVE_EVERY: Duration = Duration::from_secs(60);
 
 pub fn open_in_browser(url: &Url) {
     if !browsable(url) {
@@ -273,13 +275,12 @@ pub fn pooled(builder: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
         .pool_max_idle_per_host(POOL_MAX_IDLE)
 }
 
-/// Keeps connections to YouTube's hosts open for reuse.
+/// Keeps connections to YouTube's hosts open longer for reuse.
+/// Idle ones get reqwest's TCP keep-alive only, never HTTP/2 pings.
 fn keep_alive(builder: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
     pooled(builder)
+        .pool_idle_timeout(YOUTUBE_POOL_IDLE)
         .http2_adaptive_window(true)
-        .http2_keep_alive_interval(KEEP_ALIVE_EVERY)
-        .http2_keep_alive_timeout(KEEP_ALIVE_TIMEOUT)
-        .http2_keep_alive_while_idle(true)
 }
 
 pub fn client() -> &'static reqwest::Client {
@@ -931,7 +932,7 @@ pub fn gzip_body(raw: &[u8]) -> Option<Vec<u8>> {
     use std::io::Write;
     let mut enc = flate2::write::GzEncoder::new(
         Vec::with_capacity(raw.len() / 2),
-        flate2::Compression::fast(),
+        flate2::Compression::default(),
     );
     enc.write_all(raw).ok()?;
     let compressed = enc.finish().ok()?;
@@ -1000,11 +1001,16 @@ fn runtime_stopped() -> io::Error {
     io::Error::new(io::ErrorKind::BrokenPipe, "HTTP runtime stopped")
 }
 
-// Makes a status-less reqwest error without touching Tokio when the runtime stops mid-call.
-fn runtime_stopped_error() -> reqwest::Error {
-    struct StoppedBody(bool);
+// Also never `Interrupted`, so cancelled sync reads bail out immediately.
+fn request_cancelled() -> io::Error {
+    io::Error::new(io::ErrorKind::ConnectionAborted, "request cancelled")
+}
 
-    impl http_body::Body for StoppedBody {
+// Makes a status-less reqwest error without touching Tokio when stopped or cancelled.
+fn io_reqwest_error(err: io::Error) -> reqwest::Error {
+    struct ErrorBody(Option<io::Error>);
+
+    impl http_body::Body for ErrorBody {
         type Data = Bytes;
         type Error = io::Error;
 
@@ -1012,24 +1018,30 @@ fn runtime_stopped_error() -> reqwest::Error {
             mut self: std::pin::Pin<&mut Self>,
             _cx: &mut std::task::Context<'_>,
         ) -> std::task::Poll<Option<Result<http_body::Frame<Bytes>, io::Error>>> {
-            if self.0 {
-                self.0 = false;
-                std::task::Poll::Ready(Some(Err(runtime_stopped())))
-            } else {
-                std::task::Poll::Ready(None)
+            match self.0.take() {
+                Some(err) => std::task::Poll::Ready(Some(Err(err))),
+                None => std::task::Poll::Ready(None),
             }
         }
     }
 
-    let resp = reqwest::Response::from(::http::Response::new(reqwest::Body::wrap(StoppedBody(
-        true,
+    let resp = reqwest::Response::from(::http::Response::new(reqwest::Body::wrap(ErrorBody(
+        Some(err),
     ))));
     let mut fut = std::pin::pin!(resp.bytes());
     let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
     match fut.as_mut().poll(&mut cx) {
         std::task::Poll::Ready(Err(err)) => err,
-        _ => unreachable!("StoppedBody fails on its first poll"),
+        _ => unreachable!("ErrorBody fails on its first poll"),
     }
+}
+
+fn runtime_stopped_error() -> reqwest::Error {
+    io_reqwest_error(runtime_stopped())
+}
+
+fn request_cancelled_error() -> reqwest::Error {
+    io_reqwest_error(request_cancelled())
 }
 
 #[derive(Debug)]
@@ -1042,11 +1054,20 @@ enum SyncBody {
     Stopped,
 }
 
+// Resolves once `cancel` fires, or never without one.
+async fn cancel_fired(cancel: Option<&crate::streams::sabr::Cancel>) {
+    match cancel {
+        Some(cancel) => cancel.cancelled().await,
+        None => std::future::pending().await,
+    }
+}
+
 // Sync wrapper over an async `reqwest::Response` pipelining chunks from one background Tokio task.
 #[derive(Debug)]
 pub struct SyncResponse {
     body: SyncBody,
     chunk: Bytes,
+    cancel: Option<Arc<crate::streams::sabr::Cancel>>,
 }
 
 impl SyncResponse {
@@ -1054,7 +1075,14 @@ impl SyncResponse {
         Self {
             body: SyncBody::Ready(inner),
             chunk: Bytes::new(),
+            cancel: None,
         }
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.cancel
+            .as_ref()
+            .is_some_and(|cancel| cancel.is_cancelled())
     }
 
     fn response(&self) -> Option<&reqwest::Response> {
@@ -1100,16 +1128,27 @@ impl SyncResponse {
             SyncBody::Ready(inner) => inner.error_for_status().map(|inner| Self {
                 body: SyncBody::Ready(inner),
                 chunk: self.chunk,
+                cancel: self.cancel,
             }),
             _ => Err(runtime_stopped_error()),
         }
     }
 
     pub fn bytes(mut self) -> Result<Bytes, reqwest::Error> {
+        if self.is_cancelled() {
+            return Err(request_cancelled_error());
+        }
         let SyncBody::Ready(inner) = std::mem::replace(&mut self.body, SyncBody::Stopped) else {
             return Err(runtime_stopped_error());
         };
-        match run_on_runtime(inner.bytes()) {
+        let cancel = self.cancel.take();
+        match run_on_runtime(async move {
+            tokio::select! {
+                biased;
+                () = cancel_fired(cancel.as_deref()) => Err(request_cancelled_error()),
+                res = inner.bytes() => res,
+            }
+        }) {
             Ok(res) => res,
             Err(_) => Err(runtime_stopped_error()),
         }
@@ -1121,6 +1160,11 @@ impl Read for SyncResponse {
         if buf.is_empty() {
             return Ok(0);
         }
+        if self.is_cancelled() {
+            self.body = SyncBody::Failed;
+            self.chunk = Bytes::new();
+            return Err(request_cancelled());
+        }
         while self.chunk.is_empty() {
             if matches!(self.body, SyncBody::Ready(_)) {
                 let SyncBody::Ready(mut resp) =
@@ -1128,11 +1172,16 @@ impl Read for SyncResponse {
                 else {
                     unreachable!();
                 };
+                let cancel = self.cancel.clone();
                 let (tx, rx) = tokio::sync::mpsc::channel(4);
                 runtime_handle().spawn(async move {
                     loop {
                         let next = tokio::select! {
                             biased;
+                            () = cancel_fired(cancel.as_deref()) => {
+                                let _ = tx.send(Err(request_cancelled())).await;
+                                break;
+                            }
                             () = tx.closed() => break,
                             res = resp.chunk() => res,
                         };
@@ -1199,10 +1248,36 @@ pub fn send_sync(req: reqwest::RequestBuilder) -> Result<SyncResponse, reqwest::
     }
 }
 
+/// Sends a request on the shared Tokio runtime, aborting both the send and any subsequent
+/// `SyncResponse` body reads promptly once `cancel` fires.
+pub fn send_sync_cancel(
+    req: reqwest::RequestBuilder,
+    cancel: Arc<crate::streams::sabr::Cancel>,
+) -> Result<SyncResponse, reqwest::Error> {
+    if cancel.is_cancelled() {
+        return Err(request_cancelled_error());
+    }
+    let cancel_send = Arc::clone(&cancel);
+    match run_on_runtime(async move {
+        tokio::select! {
+            biased;
+            () = cancel_send.cancelled() => Err(request_cancelled_error()),
+            res = req.send() => res,
+        }
+    }) {
+        Ok(res) => res.map(|resp| SyncResponse {
+            body: SyncBody::Ready(resp),
+            chunk: Bytes::new(),
+            cancel: Some(cancel),
+        }),
+        Err(_) => Err(runtime_stopped_error()),
+    }
+}
+
 // Shared base builder for audio download and upload clients with TCP keepalive.
 fn stream_client_builder(connect_timeout: Duration) -> reqwest::ClientBuilder {
     proxied(pooled(reqwest::Client::builder()))
-        .tcp_keepalive(KEEP_ALIVE_EVERY)
+        .tcp_keepalive(TCP_KEEP_ALIVE_EVERY)
         .connect_timeout(connect_timeout)
 }
 
@@ -1612,11 +1687,13 @@ mod tests {
         let mut stopped = SyncResponse {
             body: SyncBody::Stopped,
             chunk: Bytes::new(),
+            cancel: None,
         };
         assert!(stopped.read_to_end(&mut Vec::new()).is_err());
         let mut failed = SyncResponse {
             body: SyncBody::Failed,
             chunk: Bytes::new(),
+            cancel: None,
         };
         assert!(failed.read(&mut [0; 4]).is_err() && failed.read(&mut [0; 4]).is_err());
 
@@ -1624,5 +1701,159 @@ mod tests {
         block_on(async {
             tokio::time::sleep(Duration::from_millis(1)).await;
         });
+    }
+
+    /// Reads one request's head from a test TCP stream.
+    async fn read_http_head(stream: &mut tokio::net::TcpStream) -> String {
+        use tokio::io::AsyncReadExt;
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 2048];
+        while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+            let n = stream.read(&mut tmp).await.unwrap();
+            assert!(n > 0, "unexpected EOF reading request headers");
+            buf.extend_from_slice(&tmp[..n]);
+        }
+        String::from_utf8(buf).unwrap()
+    }
+
+    #[test]
+    fn gzip_body_compresses_long_posts_only() {
+        assert!(gzip_body(b"too short").is_none());
+        let payload = format!(
+            r#"{{"context":{{"client":{{"clientName":"WEB_REMIX","hl":"en"}}}},"continuation":"{}"}}"#,
+            "4qmFsgI9EhhGRW11c2lj".repeat(32)
+        );
+        let compressed = gzip_body(payload.as_bytes()).expect("long InnerTube JSON compresses");
+        let mut unpacked = String::new();
+        flate2::read::GzDecoder::new(compressed.as_slice())
+            .read_to_string(&mut unpacked)
+            .unwrap();
+        assert_eq!(unpacked, payload);
+    }
+
+    #[tokio::test]
+    async fn conditional_get_sends_the_etag_and_reads_304_as_not_modified() {
+        let body = "x".repeat(4096);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let body_clone = body.clone();
+        let server = tokio::spawn(async move {
+            use tokio::io::AsyncWriteExt;
+            for _ in 0..2 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let head = read_http_head(&mut sock).await;
+                let has_tag = head
+                    .lines()
+                    .any(|l| l.eq_ignore_ascii_case("if-none-match: \"v1\""));
+                let resp = if has_tag {
+                    b"HTTP/1.1 304 Not Modified\r\nETag: \"v1\"\r\nConnection: close\r\n\r\n"
+                        .to_vec()
+                } else {
+                    format!(
+                        "HTTP/1.1 200 OK\r\nETag: \"v1\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body_clone.len(),
+                        body_clone
+                    )
+                    .into_bytes()
+                };
+                sock.write_all(&resp).await.unwrap();
+            }
+        });
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let url = format!("http://{addr}/item");
+        let first = conditional_get(client.get(&url), None, 64 * 1024)
+            .await
+            .unwrap();
+        let etag = match first {
+            ConditionalReply::Modified { bytes, etag } => {
+                assert_eq!(bytes, body.as_bytes());
+                etag.expect("etag returned")
+            }
+            ConditionalReply::NotModified { .. } => panic!("unexpected 304 without etag"),
+        };
+        let second = conditional_get(client.get(&url), Some(&etag), 64 * 1024)
+            .await
+            .unwrap();
+        assert!(matches!(second, ConditionalReply::NotModified { .. }));
+        server.await.unwrap();
+    }
+
+    #[test]
+    fn send_sync_cancel_aborts_inflight_send_and_streaming_read() {
+        use crate::streams::sabr::Cancel;
+
+        // Pre-cancelled token fails immediately without touching the network.
+        let pre = Arc::new(Cancel::default());
+        pre.cancel();
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let err = send_sync_cancel(client.get("http://127.0.0.1:1/never"), pre).unwrap_err();
+        assert_eq!(err.status(), None);
+
+        // Cancel while the server holds response headers aborts send_sync_cancel promptly.
+        let (addr_tx, addr_rx) = std::sync::mpsc::channel();
+        let rt_handle = runtime_handle();
+        let hold_server = rt_handle.spawn(async move {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            addr_tx.send(listener.local_addr().unwrap()).unwrap();
+            let (mut sock, _) = listener.accept().await.unwrap();
+            read_http_head(&mut sock).await;
+            // Hold the connection open without sending headers until client cancels.
+            tokio::time::sleep(Duration::from_secs(10)).await;
+        });
+        let addr = addr_rx.recv().unwrap();
+        let cancel_send = Arc::new(Cancel::default());
+        let trigger = Arc::clone(&cancel_send);
+        rt_handle.spawn(async move {
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            trigger.cancel();
+        });
+        let started = Instant::now();
+        let res = send_sync_cancel(client.get(format!("http://{addr}/hang")), cancel_send);
+        assert!(res.is_err());
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "in-flight send must abort promptly on cancel"
+        );
+        hold_server.abort();
+
+        // Cancel mid-stream aborts SyncResponse::read() promptly.
+        let (addr_tx, addr_rx) = std::sync::mpsc::channel();
+        let stream_server = rt_handle.spawn(async move {
+            use tokio::io::AsyncWriteExt;
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            addr_tx.send(listener.local_addr().unwrap()).unwrap();
+            let (mut sock, _) = listener.accept().await.unwrap();
+            read_http_head(&mut sock).await;
+            sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1024\r\n\r\nabcd")
+                .await
+                .unwrap();
+            let _ = sock.flush().await;
+            tokio::time::sleep(Duration::from_secs(10)).await;
+        });
+        let addr = addr_rx.recv().unwrap();
+        let cancel_body = Arc::new(Cancel::default());
+        let mut resp = send_sync_cancel(
+            client.get(format!("http://{addr}/slow")),
+            Arc::clone(&cancel_body),
+        )
+        .unwrap();
+        let mut first = [0u8; 4];
+        assert_eq!(resp.read(&mut first).unwrap(), 4);
+        assert_eq!(&first, b"abcd");
+
+        let trigger = Arc::clone(&cancel_body);
+        rt_handle.spawn(async move {
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            trigger.cancel();
+        });
+        let started = Instant::now();
+        let err = resp.read(&mut [0u8; 64]).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::ConnectionAborted);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "mid-stream read must abort promptly on cancel"
+        );
+        stream_server.abort();
     }
 }
