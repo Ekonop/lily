@@ -7,22 +7,17 @@ mod lyric_video;
 pub(super) mod lyrics;
 pub(super) mod mini;
 pub(super) mod motion;
+pub(super) mod queue_model;
 pub(super) mod queue_panel;
 pub(super) mod related;
 pub(super) mod replays;
 
 use std::{path::PathBuf, rc::Rc, time::Instant};
 
-use slint::{ComponentHandle, Image, Model};
+use slint::{ComponentHandle, Image};
 
 use super::{App, playback::DeferredStart, s};
-use crate::{
-    Api as ApiGlobal, AppWindow, QueueItem,
-    api::{self, Track},
-    downloads::Downloads,
-    images, presence,
-    streams::ResolvedStream,
-};
+use crate::{Api as ApiGlobal, AppWindow, api::Track, images, presence, streams::ResolvedStream};
 
 /// The player-bar badge text. Premium formats show YouTube's nominal 256
 /// kbps; others show the stream's bitrate.
@@ -67,44 +62,6 @@ fn next_owed_rating(
     } else {
         (None, true)
     }
-}
-
-// Builds a queue row, skipping cached thumbnails while the queue panel is closed.
-fn queue_item_with_art(
-    track: &Track,
-    downloads: &Downloads,
-    current: bool,
-    recommended: bool,
-    selected: bool,
-    with_art: bool,
-) -> QueueItem {
-    QueueItem {
-        id: s(&track.id),
-        title: s(&track.title),
-        artists: s(track.artist_names()),
-        duration: s(track.duration.map(api::format_duration).unwrap_or_default()),
-        art: if with_art {
-            images::cached_or_empty(track.thumb.as_deref(), images::ROW)
-        } else {
-            Image::default()
-        },
-        current,
-        recommended,
-        selected,
-        local: track.is_local(),
-        downloaded: downloads.contains(&track.id),
-        rating: track.rating.index(),
-    }
-}
-
-/// The unselected queue row for `track`, deferring thumbnail attachment until the row is shown.
-pub(super) fn queue_item(
-    track: &Track,
-    downloads: &Downloads,
-    current: bool,
-    recommended: bool,
-) -> QueueItem {
-    queue_item_with_art(track, downloads, current, recommended, false, false)
 }
 
 impl App {
@@ -696,43 +653,19 @@ impl App {
         let previous = ui.get_queue_current();
         ui.set_queue_current(current);
         ui.set_queue_queued_end(queued_end as i32);
-        if self.queue_shown.get() == Some(revision) {
-            // Same entries: only the highlight moves.
-            for (index, is_current) in [(previous, false), (current, true)] {
-                if let Ok(i) = usize::try_from(index)
-                    && let Some(mut item) = self.queue_model.row_data(i)
-                    && item.current != is_current
-                {
-                    item.current = is_current;
-                    self.queue_model.set_row_data(i, item);
+        if self.queue_shown.replace(Some(revision)) == Some(revision) {
+            if previous != current {
+                for i in [previous, current] {
+                    if let Ok(row) = usize::try_from(i) {
+                        self.queue_model.changed(row);
+                    }
                 }
             }
             return;
         }
-        self.queue_shown.set(Some(revision));
-
-        let with_art = ui.get_queue_shown() && !self.art_hidden.get();
-        let items: Vec<QueueItem> = {
-            let state = self.state.borrow();
-            state
-                .queue
-                .entries()
-                .enumerate()
-                .map(|(i, (t, recommended))| {
-                    queue_item_with_art(
-                        t,
-                        &state.downloads,
-                        i as i32 == current,
-                        recommended,
-                        false,
-                        with_art,
-                    )
-                })
-                .collect()
-        };
-        self.queue_model.set_vec(items);
-        self.queue_art.reset();
         self.forget_selection();
+        self.queue_art.reset();
+        self.queue_model.reset(self.state.borrow().queue.len());
     }
 
     /// Shows the queue entries at `rows`, whose tracks were replaced in
@@ -743,68 +676,35 @@ impl App {
             self.refresh_queue();
             return;
         }
-        let ui = self.ui();
-        let current = ui.get_queue_current();
-        let with_art = ui.get_queue_shown() && !self.art_hidden.get();
-        let state = self.state.borrow();
-        for &i in rows {
-            let Some(track) = state.queue.get(i) else {
-                continue;
-            };
-            let selected = self
-                .queue_model
-                .row_data(i)
-                .is_some_and(|item| item.selected);
-            let item = queue_item_with_art(
-                track,
-                &state.downloads,
-                i as i32 == current,
-                state.queue.is_recommended(i),
-                selected,
-                with_art,
-            );
-            self.queue_model.set_row_data(i, item);
+        for &row in rows {
+            self.queue_model.replaced(row);
         }
     }
 
     /// Loads the artwork of queue row `index`, asked for by the row once on screen.
     pub(super) fn load_queue_art(self: &Rc<Self>, index: usize) {
-        let (Some(item), Some(url)) = (
-            self.queue_model.row_data(index),
-            self.state
-                .borrow()
-                .queue
-                .get(index)
-                .and_then(|t| t.thumb.clone()),
-        ) else {
+        let Some(url) = self
+            .state
+            .borrow()
+            .queue
+            .get(index)
+            .and_then(|t| t.thumb.clone())
+        else {
             return;
         };
-        let id = item.id;
         self.load_row_image(
-            Some(url),
+            Some(url.clone()),
             index,
             |app| &app.queue_art,
             move |app| {
-                app.queue_model
-                    .row_data(index)
-                    .is_some_and(|item| item.id == id && item.art.size().width == 0)
+                app.state
+                    .borrow()
+                    .queue
+                    .get(index)
+                    .is_some_and(|track| track.thumb.as_ref() == Some(&url))
             },
-            move |app, image| {
-                if let Some(mut item) = app.queue_model.row_data(index) {
-                    item.art = image;
-                    app.queue_model.set_row_data(index, item);
-                }
-            },
-            |app, row| {
-                if let Some(mut item) = app
-                    .queue_model
-                    .row_data(row)
-                    .filter(|item| item.art.size().width > 0)
-                {
-                    item.art = Image::default();
-                    app.queue_model.set_row_data(row, item);
-                }
-            },
+            move |app, image| app.queue_model.set_art(index, image),
+            |app, row| app.queue_model.release_art(row),
         );
     }
 }

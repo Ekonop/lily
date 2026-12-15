@@ -4581,7 +4581,7 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         assert!(
             wav.len() > 1024 * 1024,
-            "stream must exceed 1 MiB upcoming cap"
+            "stream must extend past the 1 MiB head supplied for offline analysis"
         );
 
         for (transition, skip_silence) in

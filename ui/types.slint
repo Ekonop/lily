@@ -97,7 +97,6 @@ export struct QueueItem {
     /// Picked with Ctrl- or Shift-click.
     selected: bool,
     local: bool,
-    downloaded: bool,
     /// As its list rated it, like `TrackItem`'s.
     rating: int,
 }
@@ -174,6 +173,9 @@ export global Api {
     callback pin-label(kind: string, id: string) -> string;
     /// Downloads a song in the queue, or removes its download.
     callback download(id: string, remove: bool);
+    /// Only the queue row's menu needs this, including while it stays open.
+    pure callback is-downloaded(id: string, revision: int) -> bool;
+    in property <int> downloads-revision;
     callback header-action(action: string);
     /// Shows the page through the filter at `index` in `page-filters`.
     callback pick-filter(index: int);

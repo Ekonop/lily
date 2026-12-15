@@ -630,6 +630,10 @@ impl App {
         ));
         on!(api.on_card_download, |app, kind, id| app
             .download_card(&kind, id.to_string()));
+        on!(api.on_is_downloaded, |app, id, _revision| app
+            .state
+            .try_borrow()
+            .is_ok_and(|s| s.downloads.contains(&id)));
         on!(api.on_download, |app, id, remove| app
             .download_queued(&id, remove));
         on!(api.on_header_action, |app, action| app

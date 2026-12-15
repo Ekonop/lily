@@ -180,6 +180,8 @@ cargo build --release  # target/release/lily.exe
 cargo test
 ```
 
+See the [offline performance checks](docs/performance.md) for a single-core benchmark run and instructions for reusing a test build.
+
 Every release is built by [GitHub Actions](.github/workflows/release.yml), never on anyone's computer. To check a download (0.1.13 or later) came from there, run `gh attestation verify <exe> --repo Visxoz/lily`.
 
 </details>

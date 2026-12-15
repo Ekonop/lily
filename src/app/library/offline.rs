@@ -1287,14 +1287,7 @@ impl App {
         let ui = self.ui();
         let api = ui.global::<ApiGlobal>();
         api.set_playing_downloaded(state.downloads.contains(&api.get_playing_id()));
-        for i in 0..self.queue_model.row_count() {
-            if let Some(mut item) = self.queue_model.row_data(i) {
-                let downloaded = state.downloads.contains(&item.id);
-                if std::mem::replace(&mut item.downloaded, downloaded) != downloaded {
-                    self.queue_model.set_row_data(i, item);
-                }
-            }
-        }
+        api.set_downloads_revision(api.get_downloads_revision().wrapping_add(1));
         if !ui.get_page_loading()
             && ui.get_page_error().is_empty()
             && state.page.header.is_some()

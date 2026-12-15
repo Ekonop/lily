@@ -6,7 +6,7 @@ use slint::{ComponentHandle, Model};
 
 use crate::Drag;
 use crate::api::Track;
-use crate::app::{App, State, now_playing::queue_item, undo::Edit};
+use crate::app::{App, State, undo::Edit};
 use crate::i18n::{self, tr, trn};
 use crate::queue::Taken;
 
@@ -21,6 +21,10 @@ pub(in crate::app) struct Selection {
 }
 
 impl Selection {
+    pub(super) fn contains(&self, row: usize) -> bool {
+        self.rows.contains(&row)
+    }
+
     fn shift_inserted(&mut self, at: usize) {
         if let Some(anchor) = self.anchor.as_mut()
             && *anchor >= at
@@ -66,19 +70,17 @@ impl App {
     }
 
     fn select(&self, row: usize, on: bool) {
-        let Some(mut item) = self.queue_model.row_data(row) else {
-            return;
-        };
-        if item.selected == on {
+        if row >= self.queue_model.row_count() {
             return;
         }
-        item.selected = on;
-        self.queue_model.set_row_data(row, item);
-        let mut selection = self.selection.borrow_mut();
-        if on {
-            selection.rows.insert(row);
+        let changed = if on {
+            self.selection.borrow_mut().rows.insert(row)
         } else {
-            selection.rows.remove(&row);
+            self.selection.borrow_mut().rows.remove(&row)
+        };
+        // Slint can synchronously read the new row during notification.
+        if changed {
+            self.queue_model.changed(row);
         }
     }
 
@@ -88,21 +90,23 @@ impl App {
     }
 
     pub(in crate::app) fn clear_selection(&self) {
+        self.with_selection_cleared(|| {});
+    }
+
+    // The queue already contains the edit. Clear flags before Slint can read
+    // the new rows, but only notify old selected indices once the model agrees.
+    fn with_selection_cleared(&self, edit: impl FnOnce()) {
         let rows = {
             let mut selection = self.selection.borrow_mut();
             selection.anchor = None;
-            if selection.rows.is_empty() {
-                return;
-            }
             std::mem::take(&mut selection.rows)
         };
+        edit();
+        if rows.is_empty() {
+            return;
+        }
         for row in rows {
-            if let Some(mut item) = self.queue_model.row_data(row)
-                && item.selected
-            {
-                item.selected = false;
-                self.queue_model.set_row_data(row, item);
-            }
+            self.queue_model.changed(row);
         }
         self.show_selection();
     }
@@ -126,20 +130,13 @@ impl App {
     }
 
     pub(in crate::app) fn queue_move(self: &Rc<Self>, from: usize, to: usize) {
-        let recommended = {
-            let mut state = self.state.borrow_mut();
-            if !state.queue.move_to(from, to) {
-                return;
-            }
-            // Landing in the queued run makes a pick the user's own.
-            state.queue.is_recommended(to)
-        };
-        self.clear_selection();
-        if let Some(mut item) = self.queue_model.row_data(from) {
-            item.recommended = recommended;
-            self.queue_model.remove(from);
-            self.queue_model.insert(to, item);
+        if !self.state.borrow_mut().queue.move_to(from, to) {
+            return;
         }
+        self.with_selection_cleared(|| {
+            self.queue_model.removed(from);
+            self.queue_model.inserted(to, 1);
+        });
         self.queue_edited();
     }
 
@@ -153,14 +150,15 @@ impl App {
         if removed.is_empty() {
             return;
         }
-        self.clear_selection();
         // Each removal moves every row after it, so many are rebuilt at once.
         if removed.len() > REBUILD_PAST {
             self.refresh_queue();
         } else {
-            for row in removed.indices().rev() {
-                self.queue_model.remove(row);
-            }
+            self.with_selection_cleared(|| {
+                for row in removed.indices().rev() {
+                    self.queue_model.removed(row);
+                }
+            });
         }
         if undo {
             let message = trn!(
@@ -175,7 +173,7 @@ impl App {
     }
 
     pub(in crate::app) fn queue_play_next(self: &Rc<Self>, mut rows: Vec<usize>) {
-        let (current, recommended) = {
+        let current = {
             let mut state = self.state.borrow_mut();
             let Some(current) = state.queue.current_index() else {
                 return;
@@ -187,41 +185,27 @@ impl App {
             if !state.queue.play_next_many(rows.iter().copied()) {
                 return;
             }
-            let current = state.queue.current_index().unwrap_or(current);
-            // Queued now, so any of Smart Shuffle's picks are the user's own.
-            let recommended: Vec<bool> = (current + 1..current + 1 + rows.len())
-                .map(|row| state.queue.is_recommended(row))
-                .collect();
-            (current, recommended)
+            state.queue.current_index().unwrap_or(current)
         };
-        self.clear_selection();
-        // Already next, only their flags changed.
         if rows
             .iter()
             .copied()
             .eq(current + 1..current + 1 + rows.len())
         {
-            for (row, recommended) in rows.into_iter().zip(recommended) {
-                if let Some(mut item) = self.queue_model.row_data(row)
-                    && item.recommended != recommended
-                {
-                    item.recommended = recommended;
-                    self.queue_model.set_row_data(row, item);
-                }
+            // Already next, only their recommendation flags changed.
+            self.clear_selection();
+            for row in rows {
+                self.queue_model.changed(row);
             }
+        } else if rows.len() > REBUILD_PAST {
+            self.refresh_queue();
         } else {
-            let items: Vec<_> = rows
-                .iter()
-                .filter_map(|&row| self.queue_model.row_data(row))
-                .collect();
-            for &row in rows.iter().rev() {
-                self.queue_model.remove(row);
-            }
-            for (offset, (mut item, recommended)) in items.into_iter().zip(recommended).enumerate()
-            {
-                item.recommended = recommended;
-                self.queue_model.insert(current + 1 + offset, item);
-            }
+            self.with_selection_cleared(|| {
+                for &row in rows.iter().rev() {
+                    self.queue_model.removed(row);
+                }
+                self.queue_model.inserted(current + 1, rows.len());
+            });
         }
         self.queue_edited();
     }
@@ -236,6 +220,8 @@ impl App {
         self.refresh_queue();
         if let Some(cleared) = cleared {
             self.offer_undo(tr!("Queue cleared").into(), Edit::Queue(cleared));
+        } else {
+            self.clear_selection();
         }
         self.queue_edited();
     }
@@ -257,16 +243,12 @@ impl App {
     }
 
     pub(in crate::app) fn queue_inserted(self: &Rc<Self>, index: usize) {
-        let item = {
-            let state = self.state.borrow();
-            let Some(track) = state.queue.get(index) else {
-                return;
-            };
-            let current = state.queue.current_index() == Some(index);
-            queue_item(track, &state.downloads, current, false)
-        };
-        self.clear_selection();
-        self.queue_model.insert(index, item);
+        let len = self.state.borrow().queue.len();
+        if index >= len || self.queue_model.row_count() + 1 != len {
+            self.refresh_queue();
+        } else {
+            self.with_selection_cleared(|| self.queue_model.inserted(index, 1));
+        }
         self.queue_edited();
     }
 
@@ -286,18 +268,13 @@ impl App {
             self.refresh_queue();
             return;
         }
-        let mut selection = self.selection.borrow_mut();
         let ui = self.ui();
         let mut dragged = ui.global::<Drag>().get_from();
         {
             let state = self.state.borrow();
             for &i in rows {
-                let Some(track) = state.queue.get(i) else {
-                    continue;
-                };
-                let item = queue_item(track, &state.downloads, false, true);
-                self.queue_model.insert(i, item);
-                selection.shift_inserted(i);
+                self.selection.borrow_mut().shift_inserted(i);
+                self.queue_model.inserted(i, 1);
                 if dragged >= i as i32 {
                     dragged += 1;
                 }
@@ -305,13 +282,11 @@ impl App {
             self.queue_shown.set(Some(state.queue.revision()));
             ui.set_queue_queued_end(state.queue.queued_end() as i32);
         }
-        drop(selection);
         ui.global::<Drag>().set_from(dragged);
     }
 
     /// After rows changed in place, so the model is at the queue's revision.
     fn queue_edited(self: &Rc<Self>) {
-        self.clear_selection();
         let (revision, current, queued_end) = {
             let state = self.state.borrow();
             (

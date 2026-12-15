@@ -4,7 +4,10 @@ use std::{
     cell::Cell,
     collections::HashMap,
     rc::Rc,
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 use crate::{
@@ -57,6 +60,22 @@ impl RowQuery {
                 .latin
                 .as_ref()
                 .is_some_and(|latin| latin.iter().all(|word| Self::starts_word(word, key)))
+    }
+
+    /// Extending every word can only remove matches. A new or changed Latin
+    /// reading can introduce hits even when the original script was extended.
+    fn narrows(&self, previous: &Self) -> bool {
+        fn extends(new: &[String], old: &[String]) -> bool {
+            new.len() >= old.len() && new.iter().zip(old).all(|(a, b)| a.starts_with(b.as_str()))
+        }
+
+        extends(&self.words, &previous.words)
+            && self.latin.as_ref().is_none_or(|latin| {
+                previous
+                    .latin
+                    .as_ref()
+                    .is_some_and(|old| extends(latin, old))
+            })
     }
 
     fn starts_word(word: &str, key: &str) -> bool {
@@ -145,145 +164,134 @@ impl App {
     }
 }
 
-/// Contiguous folded keys for the last completed `inputs` snapshot so consecutive
-/// keystrokes on the same page scan flat slices with zero HashMap lookups or rebuilds.
-#[derive(Default)]
-struct FlatSearchCache {
-    valid: bool,
-    section_lens: Vec<usize>,
-    raw: Vec<String>,
-    keys: Vec<String>,
+/// Share the page's immutable row texts and the lookup table's folded keys.
+/// A keystroke on the same page usually compares one pointer per section.
+struct SearchSection {
+    texts: Arc<[String]>,
+    keys: Vec<Arc<str>>,
+    matches: Option<Vec<usize>>,
 }
 
-impl FlatSearchCache {
-    fn matches_inputs<S: AsRef<[String]>>(&self, inputs: &[S]) -> bool {
-        if !self.valid || self.section_lens.len() != inputs.len() {
-            return false;
-        }
-        let mut offset = 0;
-        for (section, &len) in inputs.iter().zip(&self.section_lens) {
-            let slice = section.as_ref();
-            if slice.len() != len || self.raw[offset..offset + len] != *slice {
-                return false;
-            }
-            offset += len;
-        }
-        true
-    }
-}
-
-/// Folded keys by row text, so a new batch only folds its new rows.
 #[derive(Default)]
 pub struct RowSearchCache {
-    keys: HashMap<String, String>,
-    flat: FlatSearchCache,
+    keys: HashMap<String, Arc<str>>,
+    sections: Vec<SearchSection>,
+    previous: Option<RowQuery>,
 }
 
 impl RowSearchCache {
     pub fn clear(&mut self) {
-        self.keys = HashMap::new();
-        self.flat = FlatSearchCache::default();
+        *self = Self::default();
+    }
+
+    fn matches_inputs(&self, inputs: &[Arc<[String]>]) -> bool {
+        self.sections.len() == inputs.len()
+            && self.sections.iter().zip(inputs).all(|(section, texts)| {
+                Arc::ptr_eq(&section.texts, texts) || section.texts.as_ref() == texts.as_ref()
+            })
+    }
+
+    /// Keep folds across continuation batches and cancelled searches, discarding
+    /// rows no longer on the page once a new snapshot is complete.
+    fn rebuild(
+        &mut self,
+        inputs: &[Arc<[String]>],
+        generation: &AtomicU64,
+        expected_gen: u64,
+    ) -> Option<()> {
+        let mut kept: HashMap<String, Arc<str>> =
+            HashMap::with_capacity(inputs.iter().map(|rows| rows.len()).sum());
+        let mut sections = Vec::with_capacity(inputs.len());
+        let mut checked = 0usize;
+        for texts in inputs {
+            let mut keys = Vec::with_capacity(texts.len());
+            for text in texts.iter() {
+                if checked.is_multiple_of(CANCEL_STRIDE)
+                    && generation.load(Ordering::Acquire) != expected_gen
+                {
+                    self.keys.extend(kept);
+                    return None;
+                }
+                checked += 1;
+                if let Some(key) = kept.get(text) {
+                    keys.push(Arc::clone(key));
+                } else {
+                    let (raw, key) = self
+                        .keys
+                        .remove_entry(text)
+                        .unwrap_or_else(|| (text.clone(), Arc::from(RowQuery::key(text))));
+                    keys.push(Arc::clone(&key));
+                    kept.insert(raw, key);
+                }
+            }
+            sections.push(SearchSection {
+                texts: Arc::clone(texts),
+                keys,
+                matches: None,
+            });
+        }
+        self.keys = kept;
+        self.sections = sections;
+        self.previous = None;
+        Some(())
     }
 }
 
 /// Each section's matching rows, or `None` once `generation` moves on.
-pub fn filter_sections<S: AsRef<[String]>>(
+pub fn filter_sections(
     cache: &mut RowSearchCache,
     query: &RowQuery,
-    inputs: &[S],
+    inputs: &[Arc<[String]>],
     generation: &AtomicU64,
     expected_gen: u64,
 ) -> Option<Vec<Vec<usize>>> {
     if generation.load(Ordering::Acquire) != expected_gen {
         return None;
     }
-
-    // Fast path: when inputs match the cached snapshot, scan flat folded keys
-    // without allocating, hashing, or rebuilding `cache.keys`.
-    if cache.flat.matches_inputs(inputs) {
-        let mut out = Vec::with_capacity(cache.flat.section_lens.len());
-        let mut offset = 0usize;
-        let mut checked = 0usize;
-        for &len in &cache.flat.section_lens {
-            let mut matched = Vec::new();
-            for (index, key) in cache.flat.keys[offset..offset + len].iter().enumerate() {
-                if checked > 0
-                    && checked.is_multiple_of(CANCEL_STRIDE)
-                    && generation.load(Ordering::Acquire) != expected_gen
-                {
-                    return None;
-                }
-                checked += 1;
-                if query.matches(key) {
-                    matched.push(index);
-                }
-            }
-            offset += len;
-            out.push(matched);
-        }
-        if generation.load(Ordering::Acquire) != expected_gen {
-            return None;
-        }
-        return Some(out);
+    if !cache.matches_inputs(inputs) {
+        cache.rebuild(inputs, generation, expected_gen)?;
     }
-
-    let total_rows: usize = inputs.iter().map(|s| s.as_ref().len()).sum();
-    let mut kept = HashMap::with_capacity(total_rows);
-    let mut flat_raw = Vec::with_capacity(total_rows);
-    let mut flat_keys = Vec::with_capacity(total_rows);
-    let mut section_lens = Vec::with_capacity(inputs.len());
+    let narrow = cache
+        .previous
+        .as_ref()
+        .is_some_and(|old| query.narrows(old));
     let mut out = Vec::with_capacity(inputs.len());
     let mut checked = 0usize;
-    for section in inputs {
-        let slice = section.as_ref();
-        section_lens.push(slice.len());
+    for section in &cache.sections {
         let mut matched = Vec::new();
-        for (index, text) in slice.iter().enumerate() {
-            if checked > 0
-                && checked.is_multiple_of(CANCEL_STRIDE)
+        let candidates = section.matches.as_ref().filter(|_| narrow);
+        let count = candidates.map_or(section.keys.len(), Vec::len);
+        for slot in 0..count {
+            if checked.is_multiple_of(CANCEL_STRIDE)
                 && generation.load(Ordering::Acquire) != expected_gen
             {
-                cache.keys.extend(kept);
-                cache.flat.valid = false;
                 return None;
             }
             checked += 1;
-            let hit = if let Some(key) = kept.get(text.as_str()) {
-                flat_raw.push(text.clone());
-                flat_keys.push(key.clone());
-                query.matches(key)
-            } else if let Some((owned, key)) = cache.keys.remove_entry(text.as_str()) {
-                let hit = query.matches(&key);
-                flat_raw.push(text.clone());
-                flat_keys.push(key.clone());
-                kept.insert(owned, key);
-                hit
-            } else {
-                let key = RowQuery::key(text);
-                let hit = query.matches(&key);
-                flat_raw.push(text.clone());
-                flat_keys.push(key.clone());
-                kept.insert(text.to_owned(), key);
-                hit
-            };
-            if hit {
+            let index = candidates.map_or(slot, |indices| indices[slot]);
+            if query.matches(&section.keys[index]) {
                 matched.push(index);
             }
         }
         out.push(matched);
     }
     if generation.load(Ordering::Acquire) != expected_gen {
-        cache.keys.extend(kept);
-        cache.flat.valid = false;
         return None;
     }
-    cache.keys = kept;
-    cache.flat = FlatSearchCache {
-        valid: true,
-        section_lens,
-        raw: flat_raw,
-        keys: flat_keys,
-    };
+    // Commit only complete results. A cancelled scan must never narrow the next one.
+    for (section, matches) in cache.sections.iter_mut().zip(&out) {
+        // A broad query hardly saves any checks. Keep only sparse candidate
+        // lists, so a one-letter search needn't duplicate a whole playlist.
+        if matches.len() <= section.keys.len() / 2 {
+            section
+                .matches
+                .get_or_insert_with(Vec::new)
+                .clone_from(matches);
+        } else {
+            section.matches = None;
+        }
+    }
+    cache.previous = Some(query.clone());
     Some(out)
 }
 
@@ -353,6 +361,129 @@ mod tests {
     }
 
     #[test]
+    fn typing_backspacing_and_changed_readings_agree_with_full_scans() {
+        let generation = AtomicU64::new(2);
+        let mut cache = RowSearchCache::default();
+        let inputs: [Arc<[String]>; 2] = [
+            Arc::from(["Night Drive".into(), "Day Drive".into(), "Knight".into()]),
+            Arc::from(["Raindrop".into(), "Ado".into(), "Zemfira".into()]),
+        ];
+        let check = |cache: &mut RowSearchCache, query: RowQuery| {
+            let expected: Vec<_> = inputs
+                .iter()
+                .map(|rows| filter_indices(&keys_for(rows), Some(&query)))
+                .collect();
+            assert_eq!(
+                filter_sections(cache, &query, &inputs, &generation, 2),
+                Some(expected)
+            );
+        };
+        for text in [
+            "n",
+            "ni",
+            "nig",
+            "night",
+            "night dr",
+            "night dry",
+            "night",
+            "d",
+            "day",
+        ] {
+            check(&mut cache, RowQuery::new(text).unwrap());
+        }
+        assert_eq!(cache.sections[0].matches.as_deref(), Some([1].as_slice()));
+        check(&mut cache, RowQuery::new("i").unwrap());
+        assert!(cache.sections[0].matches.is_none(), "all rows match");
+        check(&mut cache, RowQuery::new("day").unwrap());
+        assert!(Arc::ptr_eq(&inputs[0], &cache.sections[0].texts));
+        assert!(Arc::ptr_eq(
+            &cache.keys["Night Drive"],
+            &cache.sections[0].keys[0]
+        ));
+
+        // Synthetic readings avoid depending on the installed ICU transliterator.
+        let reading = |word: &str, latin: &str| RowQuery {
+            words: vec![word.into()],
+            latin: Some(vec![latin.into()]),
+        };
+        check(&mut cache, reading("daya", "a"));
+        check(&mut cache, reading("dayab", "ad"));
+        check(&mut cache, reading("dayabc", "zem"));
+        let old = cache.previous.clone();
+        let stale = RowQuery::new("missing").unwrap();
+        assert!(filter_sections(&mut cache, &stale, &inputs, &generation, 1).is_none());
+        assert_eq!(cache.previous, old);
+        check(&mut cache, reading("dayabcd", "zemf"));
+    }
+
+    #[test]
+    fn narrowing_requires_every_old_word_and_latin_prefix() {
+        let query = |q| RowQuery::new(q).unwrap();
+        assert!(query("night drive").narrows(&query("night dr")));
+        assert!(!query("night").narrows(&query("night dr")));
+        assert!(!query("night star").narrows(&query("night dr")));
+        let mut extended = query("night drive");
+        extended.latin = Some(vec!["drive".into()]);
+        assert!(!extended.narrows(&query("night dr")));
+        let mut old = query("night dr");
+        old.latin = Some(vec!["dr".into()]);
+        assert!(extended.narrows(&old));
+        old.latin = Some(vec!["ri".into()]);
+        assert!(!extended.narrows(&old), "Latin matches have to start words");
+    }
+
+    #[test]
+    #[ignore = "manual timing of a warm page find as the query grows"]
+    fn benchmark_find_keystrokes() {
+        use std::{hint::black_box, time::Instant};
+
+        let inputs: [Arc<[String]>; 1] = [(0..5_000)
+            .map(|i| {
+                let name = match i % 100 {
+                    0 => "Sunday Rain",
+                    1..=3 => "Sunset",
+                    4..=14 => "Summer",
+                    _ => "Evening",
+                };
+                format!("{name} {i}\nArtist {}\nCollection {}", i % 192, i % 600)
+            })
+            .collect()];
+        let queries =
+            ["s", "su", "sun", "sund", "sunda", "sunday"].map(|s| RowQuery::new(s).unwrap());
+        let generation = AtomicU64::new(1);
+        let mut cache = RowSearchCache::default();
+        let raw = inputs[0].to_vec();
+        let keys = keys_for(&raw);
+        // The former warm path compared all raw strings and searched every
+        // folded key. Leave cancellation checks out of this baseline.
+        let full = |q| {
+            assert_eq!(black_box(raw.as_slice()), inputs[0].as_ref());
+            vec![filter_indices(&keys, Some(q))]
+        };
+        let mut incremental = |q| filter_sections(&mut cache, q, &inputs, &generation, 1).unwrap();
+        for q in &queries {
+            assert_eq!(full(q), incremental(q));
+        }
+        let mut trials = [[0u128; 9]; 2];
+        for trial in 0..9 {
+            for mode in [trial % 2, 1 - trial % 2] {
+                let start = Instant::now();
+                for q in &queries {
+                    black_box(if mode == 0 { full(q) } else { incremental(q) });
+                }
+                trials[mode][trial] = start.elapsed().as_nanos();
+            }
+        }
+        for samples in &mut trials {
+            samples.sort_unstable();
+        }
+        eprintln!(
+            "5,000 rows, six keystrokes, median ns: full {}, incremental {}",
+            trials[0][4], trials[1][4]
+        );
+    }
+
+    #[test]
     fn cache_reuses_keys_prunes_removed_rows_and_clears() {
         let generation = AtomicU64::new(1);
         let mut cache = RowSearchCache::default();
@@ -362,7 +493,7 @@ mod tests {
         let other = "Outro\nLake\n".to_owned();
         let later = "Glass\nLake\n".to_owned();
 
-        let before = vec![vec![first.clone(), other.clone()]];
+        let before: [Arc<[String]>; 1] = [Arc::from([first.clone(), other.clone()])];
         assert_eq!(
             filter_sections(&mut cache, &query, &before, &generation, 1),
             Some(vec![vec![0]])
@@ -370,7 +501,7 @@ mod tests {
         assert_eq!(cache.keys.len(), 2);
 
         // append a new batch and confirm both existing and new matches show up
-        let after = vec![vec![first.clone(), other.clone(), later.clone()]];
+        let after: [Arc<[String]>; 1] = [Arc::from([first.clone(), other.clone(), later.clone()])];
         assert_eq!(
             filter_sections(&mut cache, &query, &after, &generation, 1),
             Some(vec![vec![0, 2]])
@@ -378,7 +509,7 @@ mod tests {
         assert_eq!(cache.keys.len(), 3);
 
         // duplicate row texts inside one section both match without extra entries
-        let dupes = vec![vec![first.clone(), first.clone()]];
+        let dupes: [Arc<[String]>; 1] = [Arc::from([first.clone(), first.clone()])];
         assert_eq!(
             filter_sections(&mut cache, &query, &dupes, &generation, 1),
             Some(vec![vec![0, 1]])
@@ -388,7 +519,7 @@ mod tests {
         // plant a sentinel value to prove cached keys are reused rather than recomputed
         cache
             .keys
-            .insert(first.clone(), "sentinel_cached_key".to_owned());
+            .insert(first.clone(), Arc::from("sentinel_cached_key"));
         let sentinel = RowQuery::new("sentinel_cached_key").unwrap();
         assert_eq!(
             filter_sections(&mut cache, &sentinel, &before, &generation, 1),
@@ -396,7 +527,7 @@ mod tests {
         );
 
         // removing a row prunes its stale key on the next finished search
-        let pruned = vec![vec![other.clone()]];
+        let pruned: [Arc<[String]>; 1] = [Arc::from([other.clone()])];
         let miss = RowQuery::new("zzz").unwrap();
         assert_eq!(
             filter_sections(&mut cache, &miss, &pruned, &generation, 1),
@@ -413,14 +544,15 @@ mod tests {
     #[test]
     fn filter_sections_cancels_on_stale_generation_and_handles_large_batches() {
         let mut cache = RowSearchCache::default();
-        cache
-            .keys
-            .insert("Keep\nMe\n".to_owned(), RowQuery::key("Keep\nMe\n"));
+        cache.keys.insert(
+            "Keep\nMe\n".to_owned(),
+            Arc::from(RowQuery::key("Keep\nMe\n")),
+        );
 
         // mismatched generation returns None immediately and preserves existing keys
         let stale_gen = AtomicU64::new(2);
         let query = RowQuery::new("target").unwrap();
-        let small = vec![vec!["Target\nArtist\n".to_owned()]];
+        let small: [Arc<[String]>; 1] = [Arc::from(["Target\nArtist\n".to_owned()])];
         assert_eq!(
             filter_sections(&mut cache, &query, &small, &stale_gen, 1),
             None
@@ -447,7 +579,7 @@ mod tests {
                 }
             })
             .collect();
-        let large = vec![section_a, section_b];
+        let large: [Arc<[String]>; 2] = [Arc::from(section_a), Arc::from(section_b)];
         assert_eq!(
             filter_sections(&mut cache, &query, &large, &live_gen, 5),
             Some(vec![vec![0, 70], vec![65]])

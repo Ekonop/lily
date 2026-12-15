@@ -787,8 +787,8 @@ impl Download {
         let path = keep.path;
         let mut wrote = false;
         let mut write = |file: &mut File| {
-            // Allocated here, so no copy under the lock waits on the heap.
-            let mut block = Vec::with_capacity(CHUNK as usize);
+            // Only spilled data needs a scratch buffer, allocated off-lock.
+            let mut scratch = Vec::new();
             let total_blocks = {
                 let state = self.lock();
                 if state.cancelled {
@@ -797,33 +797,35 @@ impl Download {
                 state.total.div_ceil(CHUNK) as usize
             };
             for b in 0..total_blocks {
-                let spill_read = {
-                    let state = self.lock();
-                    // Emptied, so what is left would be cut short.
-                    if state.cancelled {
-                        return Err(io::Error::other("download cancelled"));
-                    }
-                    if state.is_spilled(b) {
-                        let spill = state
-                            .spill
-                            .clone()
-                            .ok_or_else(|| io::Error::other("spill file missing"))?;
-                        Some((spill, state.block_size(b)))
-                    } else {
-                        match state.blocks.get(b) {
-                            Some(held) => {
-                                block.clone_from(held);
-                                None
-                            }
-                            None => break,
-                        }
-                    }
-                };
-                if let Some((spill, len)) = spill_read {
-                    block.resize(len, 0);
-                    read_exact_at(&spill, &mut block, b as u64 * CHUNK)?;
+                let state = self.lock();
+                if state.cancelled {
+                    return Err(io::Error::other("download cancelled"));
                 }
-                file.write_all(&block)?;
+                let len = state.block_size(b);
+                if state.is_spilled(b) {
+                    let spill = state
+                        .spill
+                        .clone()
+                        .ok_or_else(|| io::Error::other("spill file missing"))?;
+                    drop(state);
+                    scratch.resize(len.min(FILE_WRITE_BUF), 0);
+                    let mut at = 0;
+                    while at < len {
+                        let n = (len - at).min(scratch.len());
+                        read_exact_at(&spill, &mut scratch[..n], b as u64 * CHUNK + at as u64)?;
+                        file.write_all(&scratch[..n])?;
+                        at += n;
+                    }
+                } else {
+                    let block = state
+                        .blocks
+                        .get(b)
+                        .filter(|bytes| bytes.len() == len)
+                        .cloned()
+                        .ok_or_else(|| io::Error::other("incomplete audio block"))?;
+                    drop(state);
+                    file.write_all(&block)?;
+                }
             }
             wrote = true;
             Ok(())

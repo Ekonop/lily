@@ -44,8 +44,11 @@ impl<T: Clone + Spread> Queue<T> {
 
     pub fn mark_recommended(&mut self, indices: impl IntoIterator<Item = usize>) {
         for index in indices {
-            if let Some(entry) = self.entries.get_mut(index) {
+            if let Some(entry) = self.entries.get_mut(index)
+                && !entry.recommended
+            {
                 entry.recommended = true;
+                self.content_changes += 1;
             }
         }
     }
@@ -55,8 +58,10 @@ impl<T: Clone + Spread> Queue<T> {
         for index in indices {
             if Some(index) != self.current
                 && let Some(entry) = self.entries.get_mut(index)
+                && !entry.queued
             {
                 entry.queued = true;
+                self.content_changes += 1;
             }
         }
     }
@@ -341,6 +346,7 @@ impl<T: Clone + Spread> Queue<T> {
             if matches(&entry.item) {
                 entry.item = item.clone();
                 replaced.push(index);
+                self.content_changes += 1;
             }
         }
         replaced

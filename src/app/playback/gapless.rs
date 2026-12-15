@@ -459,12 +459,11 @@ impl App {
                         (transition, sung, item_id)
                     };
                     app.player.queue_next_cached(
-                        app.stream_spec(&next_id, stream.clone(), 0.0, item_id),
+                        app.stream_spec(&next_id, &mut stream, 0.0, item_id),
                         transition,
                         sung,
                         automix_key(&next_id, &stream),
                     );
-                    stream.head = Default::default();
                     let playback = &mut app.state.borrow_mut().playback;
                     playback.queued = Some((next_id, stream, resolved_at));
                     playback.queued_item_id = Some(item_id);

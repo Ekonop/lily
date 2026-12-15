@@ -514,7 +514,6 @@ impl App {
                 versions,
             )
         };
-        let session_ticket = settings::SESSION_SAVES.ticket();
         let history_ticket = settings::HISTORY_SAVES.ticket();
         let picks_ticket = settings::LYRICS_PICKS_SAVES.ticket();
         let episodes_ticket = settings::EPISODES_SAVES.ticket();
@@ -524,7 +523,7 @@ impl App {
             // DPAPI and disk writes block, so off the two async workers.
             api.save_session();
             if let Some(session) = session {
-                session.save(session_ticket);
+                session.save();
             }
             let history = history
                 .and_then(|(history, revision)| history.save(history_ticket).then_some(revision));
@@ -568,7 +567,7 @@ impl App {
         self.keep_place();
         self.player.stop();
         if let Some(session) = session {
-            session.save(settings::SESSION_SAVES.ticket());
+            session.save();
         }
         let mut state = self.state.borrow_mut();
         if let Some((history, revision)) = state.history.unsaved()
@@ -710,36 +709,13 @@ impl App {
         }
     }
 
-    /// A long queue is cut to the part around the current track before copying.
-    fn session(&self) -> Option<settings::Session> {
+    fn session(&self) -> Option<settings::SessionSave> {
         let state = self.state.borrow();
-        let index = state.queue.current_index()?;
-        let position = self.position();
-        let window = settings::Session::window(state.queue.len(), index);
-        Some(settings::Session {
-            queue: state
-                .queue
-                .items()
-                .skip(window.start)
-                .take(window.len())
-                .cloned()
-                .collect(),
-            index: index - window.start,
-            position,
-            duration: state.playback.duration,
-            recommended: state
-                .queue
-                .recommended()
-                .filter(|i| window.contains(i))
-                .map(|i| i - window.start)
-                .collect(),
-            queued: state
-                .queue
-                .queued()
-                .filter(|i| window.contains(i))
-                .map(|i| i - window.start)
-                .collect(),
-        })
+        self.session_cache.borrow_mut().capture(
+            &state.queue,
+            self.position(),
+            state.playback.duration,
+        )
     }
 
     pub(super) fn restore_session(self: &Rc<Self>) {

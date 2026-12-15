@@ -1,14 +1,15 @@
 //! The bytes held, by 1 MB block, and which range the download fetches next,
 //! so a long stream can keep only the blocks around the read position.
 
-use super::{CHUNK, KEEP_AHEAD, KEEP_BEHIND};
+use std::sync::Arc;
 
-const SMALL_RESERVE: usize = 256 * 1024;
+use super::{CHUNK, INITIAL_RANGE_LEN, KEEP_AHEAD, KEEP_BEHIND, SECOND_RANGE_LEN};
 
 #[derive(Default)]
 pub(super) struct State {
-    /// The stream by `CHUNK`, each block held from its start.
-    pub(super) blocks: Vec<Vec<u8>>,
+    /// Shared only when complete, so the cache can write one block off-lock
+    /// while readers still play it and cancellation can free all the others.
+    pub(super) blocks: Vec<Arc<Vec<u8>>>,
     /// Complete blocks spilled to the temporary spill file and freed from `blocks`.
     pub(super) spilled: Vec<bool>,
     /// Block currently being written to the spill file off-lock.
@@ -52,7 +53,7 @@ impl State {
         if self.is_spilled(block) || self.spilling == Some(block) {
             self.block_size(block)
         } else {
-            self.blocks.get(block).map_or(0, Vec::len)
+            self.blocks.get(block).map_or(0, |bytes| bytes.len())
         }
     }
 
@@ -87,7 +88,7 @@ impl State {
     }
 
     /// Detaches a window's blocks away from the read position so callers can free them outside the lock.
-    pub(super) fn take_evicted(&mut self) -> Vec<Vec<u8>> {
+    pub(super) fn take_evicted(&mut self) -> Vec<Arc<Vec<u8>>> {
         let mut freed = Vec::new();
         if !self.window {
             return freed;
@@ -124,21 +125,25 @@ impl State {
                 continue;
             }
             if self.blocks.len() <= b {
-                self.blocks.resize_with(b + 1, Vec::new);
+                self.blocks.resize(b + 1, Arc::default());
             }
-            let block = &mut self.blocks[b];
+            let block = Arc::make_mut(&mut self.blocks[b]);
             debug_assert_eq!(at, b as u64 * CHUNK + block.len() as u64);
             let n = bytes.len().min(CHUNK as usize - block.len());
             let new_len = block.len() + n;
-            // Let block 0 grow lazily up to 256 KiB so small heads and pauses don't grab 1 MiB.
-            if b > 0 || new_len > SMALL_RESERVE || size <= SMALL_RESERVE {
+            // Reserve no more than the next possible pause or queue boundary.
+            if b > 0 || new_len > SECOND_RANGE_LEN as usize || size <= INITIAL_RANGE_LEN as usize {
                 block.reserve_exact(size.saturating_sub(block.len()));
             } else if new_len > block.capacity() {
-                let cap = if block.is_empty() {
-                    new_len
+                let boundary = if new_len <= INITIAL_RANGE_LEN as usize {
+                    INITIAL_RANGE_LEN
                 } else {
-                    (block.capacity() * 2).clamp(new_len, SMALL_RESERVE)
+                    SECOND_RANGE_LEN
                 };
+                let cap = (block.capacity() * 2)
+                    .min(boundary as usize)
+                    .min(size)
+                    .max(new_len);
                 block.reserve_exact(cap - block.len());
             }
             block.extend_from_slice(&bytes[..n]);
@@ -221,7 +226,11 @@ mod tests {
         state.pos = 5 * MB;
         state.evict();
         assert!(
-            state.blocks.iter().skip(5 + KEEP_AHEAD).all(Vec::is_empty),
+            state
+                .blocks
+                .iter()
+                .skip(5 + KEEP_AHEAD)
+                .all(|b| b.is_empty()),
             "dropped ahead too"
         );
         assert_eq!(
@@ -256,7 +265,11 @@ mod tests {
         assert_eq!(state.blocks[0].capacity(), 64 * 1024);
         state.put(64 * 1024, &[2; 192 * 1024]);
         assert_eq!(state.blocks[0].capacity(), 256 * 1024);
-        state.put(256 * 1024, &[3; 64 * 1024]);
+        for at in (256 * 1024..512 * 1024).step_by(64 * 1024) {
+            state.put(at, &[3; 64 * 1024]);
+        }
+        assert_eq!(state.blocks[0].capacity(), 512 * 1024);
+        state.put(512 * 1024, &[4; 64 * 1024]);
         assert_eq!(state.blocks[0].capacity(), MB as usize);
     }
 }

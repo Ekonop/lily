@@ -354,12 +354,7 @@ impl App {
             self.hide_sidebar_art();
             if !ui.get_queue_shown() {
                 self.queue_art.reset();
-                for i in 0..self.queue_model.row_count() {
-                    if let Some(mut item) = self.queue_model.row_data(i).filter(|q| has(&q.art)) {
-                        item.art = Image::default();
-                        self.queue_model.set_row_data(i, item);
-                    }
-                }
+                self.queue_model.clear_art();
             }
             if !ui.get_related_shown() {
                 self.related_art.reset();

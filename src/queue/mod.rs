@@ -73,6 +73,8 @@ pub struct Queue<T> {
     rng: u64,
     /// Bumped whenever entries are added, removed or reordered.
     revision: u64,
+    /// Changes to saved items or flags that deliberately leave Undo valid.
+    content_changes: u64,
 }
 
 impl<T: Clone + Spread> Default for Queue<T> {
@@ -98,11 +100,17 @@ impl<T: Clone + Spread> Queue<T> {
             next_uid: 0,
             rng: seed | 1,
             revision: 0,
+            content_changes: 0,
         }
     }
 
     pub fn revision(&self) -> u64 {
         self.revision
+    }
+
+    /// Includes changes to tracks in place, but not the playback cursor.
+    pub fn session_revision(&self) -> u64 {
+        self.revision + self.content_changes
     }
 
     fn entry(&mut self, item: T) -> Entry<T> {
@@ -194,6 +202,7 @@ impl<T: Clone + Spread> Queue<T> {
         self.entries.get(index).is_some_and(|e| e.recommended)
     }
 
+    #[cfg(test)]
     pub fn recommended(&self) -> impl Iterator<Item = usize> {
         self.entries
             .iter()
@@ -214,11 +223,11 @@ impl<T: Clone + Spread> Queue<T> {
                 .count()
     }
 
-    #[cfg(test)]
     pub fn is_queued(&self, index: usize) -> bool {
         self.entries.get(index).is_some_and(|e| e.queued)
     }
 
+    #[cfg(test)]
     pub fn queued(&self) -> impl Iterator<Item = usize> {
         self.entries
             .iter()
@@ -266,7 +275,9 @@ impl<T: Clone + Spread> Queue<T> {
     /// Heard now, so no longer queued or carried into a new list.
     fn play(&mut self, index: usize) -> Option<&T> {
         self.current = Some(index);
-        self.entries[index].queued = false;
+        if std::mem::take(&mut self.entries[index].queued) {
+            self.content_changes += 1;
+        }
         self.current()
     }
 

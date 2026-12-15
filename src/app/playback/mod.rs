@@ -567,7 +567,7 @@ impl App {
             item_id
         };
         self.player.load_cached(
-            self.stream_spec(id, stream.clone(), start_at, item_id),
+            self.stream_spec(id, &mut stream, start_at, item_id),
             cache_key,
         );
         // A load drops the engine's loop, so a reload of the same song sets it again.
@@ -575,7 +575,6 @@ impl App {
             let ui = self.ui();
             self.set_loop(ui.get_loop_start(), ui.get_loop_end());
         }
-        stream.head = Default::default();
         self.show_stream(&stream);
         (self.state.borrow_mut().playback).set_playing(id.to_owned(), stream, resolved_at);
         self.refresh_stats();
@@ -1270,7 +1269,7 @@ impl App {
     /// Fetches a prefetched stream's first bytes on Tokio's blocking pool,
     /// as the download's blocking client must never run on its workers.
     pub(super) fn warm_stream(&self, stream: &ResolvedStream) {
-        if stream.file.is_some() || self.skips_prefetch() {
+        if !stream.needs_head() || self.skips_prefetch() {
             return;
         }
         let stream = stream.clone();

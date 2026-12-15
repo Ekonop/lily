@@ -144,6 +144,7 @@ export component QueueRow inherits Rectangle {
     property <string> song-block-label;
     property <string> song-listened-label;
     property <string> pin-label;
+    property <bool> downloaded: Api.is-downloaded(root.item.id, Api.downloads-revision);
     // An edit may hand this row another song, which an open menu isn't about.
     property <string> item-id: root.item.id;
     changed item-id => { menu.close(); }
@@ -178,9 +179,9 @@ export component QueueRow inherits Rectangle {
         }
 
         if !root.many && !root.item.local: MenuEntry {
-            text: root.item.downloaded ? @tr("Remove download") : @tr("Download");
-            icon: root.item.downloaded ? Icons.delete : Icons.download;
-            activated => { Api.download(root.item.id, root.item.downloaded); }
+            text: root.downloaded ? @tr("Remove download") : @tr("Download");
+            icon: root.downloaded ? Icons.delete : Icons.download;
+            activated => { Api.download(root.item.id, root.downloaded); }
         }
 
         if !root.many && root.song-listened-label != "": MenuEntry {

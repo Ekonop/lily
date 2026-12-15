@@ -74,7 +74,7 @@ pub use replay::{
     Milestones, Plays, Replay, ReplayArtist, Summary, local_offset_at, oldest_kept_date,
 };
 pub use searches::Searches;
-pub use session::Session;
+pub use session::{Session, SessionCache, SessionSave};
 pub use song_versions::SongVersionsCache;
 pub use versions::Versions;
 

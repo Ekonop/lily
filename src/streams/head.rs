@@ -16,10 +16,18 @@ use crate::http::{MAX_REDIRECTS, SyncResponse};
 /// and opening frames.
 pub(crate) const HEAD_LEN: usize = 32 * 1024;
 
+impl ResolvedStream {
+    /// A stream of unknown length always starts at zero. Its first range would
+    /// be discarded by `head_fits`, only to be fetched again on play.
+    pub(crate) fn needs_head(&self) -> bool {
+        self.size > 0 && self.file.is_none() && self.sabr.is_none() && self.head.get().is_none()
+    }
+}
+
 /// Pre-fetches the next stream's first bytes to hide googlevideo's cold-start delay.
 /// Blocking, using `googlevideo_client` so the connection stays pooled for download.
 pub fn warm(stream: &ResolvedStream) {
-    if stream.sabr.is_some()
+    if !stream.needs_head()
         || !crate::http::allowed(&stream.url)
         || Arc::strong_count(&stream.head) <= 1
     {
@@ -286,6 +294,20 @@ fn first_bytes_with(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn never_requests_a_head_we_cannot_use_or_already_have() {
+        let mut stream = ResolvedStream::default();
+        assert!(!stream.needs_head());
+        stream.size = 1_048_576;
+        assert!(stream.needs_head());
+        stream.file = Some("track.webm".into());
+        assert!(!stream.needs_head());
+        stream.file = None;
+        let copy = stream.clone();
+        stream.head.set(vec![0; HEAD_LEN]).unwrap();
+        assert!(!copy.needs_head());
+    }
 
     #[test]
     fn keeps_only_a_whole_first_range() {

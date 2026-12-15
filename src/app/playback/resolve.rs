@@ -142,6 +142,14 @@ fn download_error(error: FetchError) -> DownloadError {
     DownloadError::Other(error.message)
 }
 
+// The UI remembers the stream for replays, but only the opening needs the
+// warmed bytes. Release that extra reference before constructing the source.
+fn opening_stream(remembered: &mut ResolvedStream) -> ResolvedStream {
+    let stream = remembered.clone();
+    remembered.head = Arc::default();
+    stream
+}
+
 fn source(stream: ResolvedStream, rt: &tokio::runtime::Handle, api: &Api) -> Source {
     let sabr = stream.sabr.map(|details| {
         let user_agent = stream
@@ -217,7 +225,9 @@ fn source(stream: ResolvedStream, rt: &tokio::runtime::Handle, api: &Api) -> Sou
         url: stream.url,
         size: stream.size,
         headers: stream.headers,
-        head: stream.head.get().cloned().unwrap_or_default(),
+        head: Arc::unwrap_or_clone(stream.head)
+            .into_inner()
+            .unwrap_or_default(),
         sabr,
     }
 }
@@ -859,10 +869,11 @@ impl App {
     pub(in crate::app) fn stream_spec(
         &self,
         video_id: &str,
-        mut stream: ResolvedStream,
+        remembered: &mut ResolvedStream,
         start_at: f64,
         item_id: u64,
     ) -> StreamSpec {
+        let mut stream = opening_stream(remembered);
         let file = stream.file.take();
         // Before the opening takes the mime, which the copy kept is filed with.
         let keep = should_keep_stream(file.is_some(), start_at)
@@ -943,6 +954,30 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn handoff_moves_a_warmed_head_unless_another_consumer_needs_it() {
+        let api = signed_out_resolver("test", false).api;
+        let rt = tokio::runtime::Handle::current();
+        for shared in [false, true] {
+            let mut stream = ResolvedStream {
+                size: 1_000_000,
+                ..Default::default()
+            };
+            let bytes = vec![9; streams::HEAD_LEN];
+            let ptr = bytes.as_ptr();
+            stream.head.set(bytes).unwrap();
+            let other = shared.then(|| stream.clone());
+            let opened = source(opening_stream(&mut stream), &rt, &api);
+            assert!(stream.head.get().is_none());
+            assert_eq!(opened.head.len(), streams::HEAD_LEN);
+            if let Some(other) = other {
+                assert_eq!(other.head.get().unwrap(), &opened.head);
+            } else {
+                assert_eq!(ptr, opened.head.as_ptr());
+            }
+        }
+    }
 
     #[test]
     fn a_stream_resolved_ahead_must_match_the_quality_now() {

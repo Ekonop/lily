@@ -47,6 +47,12 @@ fn wrap_inc(i: usize, len: usize) -> usize {
     if next == len { 0 } else { next }
 }
 
+/// Bitwise AND lets the compiler check a whole block in parallel. The ordered
+/// comparison also rejects NaNs and infinities for the sanitising slow path.
+fn below_ceiling(samples: &[f32]) -> bool {
+    samples.iter().fold(true, |ok, s| ok & (s.abs() <= CEILING))
+}
+
 impl Limiter {
     /// Sizes it for a device opening, before its callback runs, and clears it.
     pub(super) fn prepare(&mut self, rate: u32, channels: usize) {
@@ -125,25 +131,15 @@ impl Limiter {
         let samples = &mut samples[..whole];
         let frames = whole / channels;
         let held = window - 1;
-        let idle = self.since_peak >= window;
-        if idle {
-            let max_abs = samples.iter().fold(0f32, |m, &s| {
-                if s.is_finite() {
-                    m.max(s.abs())
-                } else {
-                    f32::INFINITY
-                }
-            });
-            if max_abs <= CEILING {
-                // Nothing to turn down: only the delay runs.
-                self.low_len = 0;
-                self.since_sound = match samples.iter().rposition(|&s| s != 0.0) {
-                    Some(last) => frames - 1 - last / channels,
-                    None => self.since_sound.saturating_add(frames),
-                };
-                self.delay_block(samples, channels, held, frames);
-                return;
-            }
+        if self.since_peak >= window && below_ceiling(samples) {
+            // Nothing to turn down: only the delay runs.
+            self.low_len = 0;
+            self.since_sound = match samples.iter().rposition(|&s| s != 0.0) {
+                Some(last) => frames - 1 - last / channels,
+                None => self.since_sound.saturating_add(frames),
+            };
+            self.delay_block(samples, channels, held, frames);
+            return;
         }
         if channels == 2 {
             for frame in samples.as_chunks_mut::<2>().0 {
@@ -191,7 +187,6 @@ impl Limiter {
         } else {
             self.since_sound.saturating_add(1)
         };
-        let want = if peak > CEILING { CEILING / peak } else { 1.0 };
         let mask = self.low_mask;
         // Fallen out of the window, making room for this frame's.
         if self.low_len > 0
@@ -200,18 +195,27 @@ impl Limiter {
             self.low_head = (self.low_head + 1) & mask;
             self.low_len -= 1;
         }
-        // A newer, lower want makes any higher one before it irrelevant.
-        while self.low_len > 0 {
-            let back = (self.low_head + self.low_len - 1) & mask;
-            if self.lows[back].1 < want {
-                break;
+        // Only peaks constrain the gain. During release the window is
+        // typically empty for tens of thousands of frames.
+        if peak > CEILING {
+            let want = CEILING / peak;
+            // A newer, lower want makes any higher one before it irrelevant.
+            while self.low_len > 0 {
+                let back = (self.low_head + self.low_len - 1) & mask;
+                if self.lows[back].1 < want {
+                    break;
+                }
+                self.low_len -= 1;
             }
-            self.low_len -= 1;
+            self.lows[(self.low_head + self.low_len) & mask] = (self.frame, want);
+            self.low_len += 1;
         }
-        self.lows[(self.low_head + self.low_len) & mask] = (self.frame, want);
-        self.low_len += 1;
         self.frame = self.frame.wrapping_add(1);
-        let low = self.lows[self.low_head].1;
+        let low = if self.low_len == 0 {
+            1.0
+        } else {
+            self.lows[self.low_head].1
+        };
         // Down at once to the window's lowest, back up over `RELEASE_SECS`.
         self.release = (self.release + (RELEASE_TO - self.release) * self.coef)
             .min(1.0)
@@ -287,6 +291,52 @@ mod tests {
         let mut limiter = Limiter::default();
         limiter.prepare(RATE, channels);
         limiter
+    }
+
+    #[test]
+    fn bulk_peak_check_rejects_every_non_finite_or_over_limit_lane() {
+        let mut samples = [-CEILING; 97];
+        assert!(below_ceiling(&samples));
+        for bits in [
+            CEILING.to_bits() + 1,
+            f32::INFINITY.to_bits(),
+            f32::NAN.to_bits(),
+            0x7f80_0001, // signalling NaN
+        ] {
+            for i in 0..samples.len() {
+                for sign in [0, 1 << 31] {
+                    samples[i] = f32::from_bits(bits | sign);
+                    assert!(!below_ceiling(&samples));
+                }
+                samples[i] = CEILING;
+            }
+        }
+    }
+
+    #[test]
+    fn only_peaks_occupy_the_window_and_expire_even_across_counter_wrap() {
+        let mut limiter = limiter(2);
+        limiter.frame = u32::MAX - 10;
+        let window = limiter.gains.len();
+        let mut peaks = vec![0.0f32; window];
+        let mut release = 1.0;
+        for i in 0..window * 8 {
+            let peak = match i {
+                0 => 4.0,
+                10 => 1.3,
+                15 => 2.0,
+                200..=400 => 4.0 - (i - 200) as f32 * 0.01,
+                _ => 0.5,
+            };
+            limiter.step_gain(peak, window);
+            peaks[i % window] = peak;
+            let max = peaks.iter().copied().fold(0.0f32, f32::max);
+            release = (release + (RELEASE_TO - release) * limiter.coef)
+                .min(1.0)
+                .min(CEILING / max);
+            assert_eq!(limiter.release, release);
+            assert_eq!(limiter.low_len == 0, max <= CEILING);
+        }
     }
 
     #[test]
@@ -427,5 +477,43 @@ mod tests {
         let mut flush = vec![0.0; held * 2];
         limiter.process(&mut flush, RATE, 2);
         assert!(flush.iter().all(|s| s.is_finite() && s.abs() <= 1.0));
+    }
+}
+
+#[cfg(test)]
+mod benchmark {
+    use super::Limiter;
+    use std::{hint::black_box, time::Instant};
+
+    #[test]
+    #[ignore = "manual timing of the 48 kHz device callback in an optimised build"]
+    fn limiter_callbacks() {
+        const BLOCKS: usize = 3_000;
+        let mut music = [0.0f32; 960];
+        for (i, sample) in music.iter_mut().enumerate() {
+            *sample = (i as f32 * 0.3).sin() * 0.75;
+        }
+        for peaks in [false, true] {
+            let mut elapsed = [0u128; 5];
+            for trial in &mut elapsed {
+                let mut limiter = Limiter::default();
+                limiter.prepare(48_000, 2);
+                let start = Instant::now();
+                for i in 0..BLOCKS {
+                    let mut block = *black_box(&music);
+                    if peaks && i % 30 == 0 {
+                        block[500] = 1.5;
+                    }
+                    limiter.process(&mut block, 48_000, 2);
+                    black_box(&block);
+                }
+                *trial = start.elapsed().as_nanos();
+            }
+            elapsed.sort_unstable();
+            eprintln!(
+                "limiter, peaks={peaks}, median {:.1} ns / 480 stereo frames",
+                elapsed[2] as f64 / BLOCKS as f64
+            );
+        }
     }
 }

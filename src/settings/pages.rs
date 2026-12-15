@@ -57,15 +57,15 @@ struct SaveOpts<'a> {
 }
 
 impl Kept {
-    fn from_page(page: Page, opts: &SaveOpts<'_>) -> Self {
+    fn from_page(mut page: Page, opts: &SaveOpts<'_>) -> Self {
         let mut header = page.header;
         let entry_ids = if let Some(h) = header.as_mut().filter(|h| h.editable) {
             // Own playlists stay editable on disk, while library save flags never apply to them.
             h.saved = None;
             h.save_id = None;
-            let ids = match page.sections.first() {
+            let ids = match page.sections.first_mut() {
                 Some(Section::Tracks { tracks, .. }) => {
-                    tracks.iter().map(|t| t.set_video_id.clone()).collect()
+                    tracks.iter_mut().map(|t| t.set_video_id.take()).collect()
                 }
                 _ => Vec::new(),
             };
@@ -448,10 +448,28 @@ fn adjust_pages_bytes(add: u64, sub: u64) -> u64 {
     }
 }
 
+// Stop compressing an oversized playlist as soon as it can't be kept.
+struct PageBytes(Vec<u8>);
+
+impl std::io::Write for PageBytes {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        if bytes.len() > LARGEST - self.0.len() {
+            return Err(std::io::Error::other("page too large"));
+        }
+        self.0.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 fn encode_kept(page: Page, opts: &SaveOpts<'_>) -> Option<Vec<u8>> {
-    let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
-    serde_json::to_writer(&mut enc, &Kept::from_page(page, opts)).ok()?;
-    enc.finish().ok()
+    let kept = Kept::from_page(page, opts);
+    super::files::gzip_json(PageBytes(Vec::new()), &kept)
+        .ok()
+        .map(|bytes| bytes.0)
 }
 
 fn load_in(
@@ -518,9 +536,12 @@ fn save_in(dir: &Path, route: &Route, page: Option<Page>, ticket: u64, opts: Sav
     let Some(name) = file_name(route) else {
         return;
     };
+    // A newer copy may already be queued before this worker even starts.
+    // Check again under ORDER after compressing, as saves can race.
+    let current = lock(&ASKED).get(&name).is_some_and(|&(t, _)| t == ticket);
     let bytes = page
-        .and_then(|page| encode_kept(page, &opts))
-        .filter(|bytes| bytes.len() <= LARGEST);
+        .filter(|_| current)
+        .and_then(|page| encode_kept(page, &opts));
     let mut order = lock(&ORDER);
     if ticket <= order.dropped {
         return;
@@ -721,6 +742,61 @@ mod tests {
 
     fn title(dir: &Path, route: &Route) -> Option<String> {
         Some(load_in(dir, route, "en", None)?.0.header?.title)
+    }
+
+    #[test]
+    fn compressed_pages_stop_at_the_disk_limit() {
+        use std::io::Write;
+
+        let mut output = PageBytes(vec![0; LARGEST - 1]);
+        output.write_all(&[1]).unwrap();
+        assert!(output.write_all(&[2]).is_err());
+        assert_eq!(output.0.len(), LARGEST);
+    }
+
+    #[test]
+    #[ignore = "offline playlist compression benchmark"]
+    fn benchmark_playlist_saves() {
+        use std::io::Read;
+        use std::time::Instant;
+
+        let mut playlist = page("Playlist", 0);
+        let Section::Tracks { tracks, .. } = &mut playlist.sections[0] else {
+            unreachable!()
+        };
+        *tracks = super::super::session::sample_playlist(1000);
+        let kept = Kept::from_page(playlist, &opts(1_000));
+        let mut old = [Duration::ZERO; 5];
+        let mut new = old;
+        let mut sizes = (0, 0);
+        let inflate = |bytes: &[u8]| {
+            let mut plain = Vec::new();
+            flate2::read::GzDecoder::new(bytes)
+                .read_to_end(&mut plain)
+                .unwrap();
+            plain
+        };
+        for (before, after) in old.iter_mut().zip(&mut new) {
+            let start = Instant::now();
+            let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+            serde_json::to_writer(&mut enc, &kept).unwrap();
+            let original = enc.finish().unwrap();
+            *before = start.elapsed();
+
+            let start = Instant::now();
+            let encoded = super::super::files::gzip_json(PageBytes(Vec::new()), &kept)
+                .unwrap()
+                .0;
+            *after = start.elapsed();
+            sizes = (original.len(), encoded.len());
+            assert_eq!(inflate(&original), inflate(&encoded));
+        }
+        old.sort_unstable();
+        new.sort_unstable();
+        eprintln!(
+            "1,000-track playlist, median of 5 gzip encodes: {:?} -> {:?}, bytes {} -> {}",
+            old[2], new[2], sizes.0, sizes.1
+        );
     }
 
     #[test]

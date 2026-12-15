@@ -160,6 +160,8 @@ struct Cache {
     budget: usize,
     large_count: usize,
     large_bytes: usize,
+    /// Lower bound on the last use of any large entry, valid while `large_count > 0`.
+    oldest_large: Instant,
 }
 
 impl Default for Cache {
@@ -172,6 +174,7 @@ impl Default for Cache {
             budget: CACHE_BUDGET,
             large_count: 0,
             large_bytes: 0,
+            oldest_large: Instant::now(),
         }
     }
 }
@@ -251,6 +254,9 @@ impl Cache {
         let bytes = image_bytes(&image);
         self.bytes += bytes;
         if bytes >= LARGE {
+            if self.large_count == 0 {
+                self.oldest_large = now;
+            }
             self.large_count += 1;
             self.large_bytes += bytes;
         }
@@ -266,10 +272,21 @@ impl Cache {
                 self.large_bytes = self.large_bytes.saturating_sub(old.bytes);
             }
         }
-        // Evict stale large art on insert so one-off covers don't pin RAM forever,
-        // skipping the O(N) scan entirely while only small thumbnails are cached.
-        if self.large_count > 0 {
-            self.evict(|e| e.bytes >= LARGE && now.duration_since(e.used) > LARGE_UNUSED_FOR);
+        // A single fresh cover can coexist with hundreds of thumbnail inserts.
+        // Hits and removals can only move the first possible expiry later.
+        if self.large_count > 0 && now.duration_since(self.oldest_large) > LARGE_UNUSED_FOR {
+            let mut oldest = now;
+            self.evict(|e| {
+                if e.bytes < LARGE {
+                    return false;
+                }
+                if now.duration_since(e.used) > LARGE_UNUSED_FOR {
+                    return true;
+                }
+                oldest = oldest.min(e.used);
+                false
+            });
+            self.oldest_large = oldest;
         }
         self.shrink();
     }
@@ -370,7 +387,7 @@ impl Cache {
     }
 
     /// Drops every image `stale` picks, with its accent and backdrop.
-    fn evict(&mut self, stale: impl Fn(&Cached) -> bool) {
+    fn evict(&mut self, mut stale: impl FnMut(&Cached) -> bool) {
         let Self {
             images,
             accents,
@@ -430,17 +447,40 @@ struct Downloaded {
 
 // Closing the channel without publishing a result wakes waiters on failure or abort.
 type InFlightPayload = Option<Arc<Downloaded>>;
-type InFlightEntry = (u64, u32, watch::Receiver<InFlightPayload>);
+type InFlightEntry = (u32, watch::Receiver<InFlightPayload>);
+type Flights = HashMap<Arc<str>, Vec<InFlightEntry>>;
 
-fn in_flight() -> &'static Mutex<HashMap<String, InFlightEntry>> {
-    static IN_FLIGHT: OnceLock<Mutex<HashMap<String, InFlightEntry>>> = OnceLock::new();
+// A download can start and finish between a disk miss and a claim. Use
+// bounded counters so unrelated writes rarely force another disk probe.
+fn finished_writes(key: &str) -> &'static AtomicU64 {
+    use std::hash::{DefaultHasher, Hasher};
+    static COUNTERS: [AtomicU64; 256] = [const { AtomicU64::new(0) }; 256];
+    let mut hash = DefaultHasher::new();
+    hash.write(key.as_bytes());
+    &COUNTERS[hash.finish() as usize % COUNTERS.len()]
+}
+
+fn in_flight() -> &'static Mutex<Flights> {
+    static IN_FLIGHT: OnceLock<Mutex<Flights>> = OnceLock::new();
     IN_FLIGHT.get_or_init(Default::default)
 }
 
-/// Removes `key` from `in_flight` and wakes waiters even if the download task aborts.
+fn subscribe(map: &Flights, key: &str, tier: u32) -> Option<watch::Receiver<InFlightPayload>> {
+    map.get(key)?
+        .iter()
+        .find(|(size, _)| *size >= tier)
+        .map(|(_, rx)| rx.clone())
+}
+
+fn subscribe_in_flight(key: &str, tier: u32) -> Option<watch::Receiver<InFlightPayload>> {
+    let map = in_flight().lock().unwrap_or_else(PoisonError::into_inner);
+    subscribe(&map, key, tier)
+}
+
+/// Remove only our tier. A larger request can finish before a smaller one.
 struct InFlightGuard {
-    key: String,
-    id: u64,
+    key: Arc<str>,
+    tier: u32,
     tx: watch::Sender<InFlightPayload>,
 }
 
@@ -458,8 +498,8 @@ impl InFlightGuard {
         // Aborting the async prefetch cannot stop a running disk write. Keep
         // the claim and its sender alive until the blocking job itself exits.
         let _ = tokio::task::spawn_blocking(move || {
-            let _guard = self;
             write(&image);
+            finished_writes(&self.key).fetch_add(1, Ordering::Release);
         })
         .await;
     }
@@ -468,8 +508,11 @@ impl InFlightGuard {
 impl Drop for InFlightGuard {
     fn drop(&mut self) {
         let mut map = in_flight().lock().unwrap_or_else(PoisonError::into_inner);
-        if map.get(&self.key).is_some_and(|(id, _, _)| *id == self.id) {
-            map.remove(&self.key);
+        if let Some(entries) = map.get_mut(&self.key) {
+            entries.retain(|(tier, _)| *tier != self.tier);
+            if entries.is_empty() {
+                map.remove(&self.key);
+            }
         }
     }
 }
@@ -481,21 +524,14 @@ enum Claim {
 
 /// Join an equal or larger download and decode its shared bytes, or claim the larger tier.
 fn claim_in_flight(key: &str, tier: u32) -> Claim {
-    static NEXT_ID: AtomicU64 = AtomicU64::new(1);
     let mut map = in_flight().lock().unwrap_or_else(PoisonError::into_inner);
-    if let Some((_, existing_tier, rx)) = map.get(key)
-        && *existing_tier >= tier
-    {
-        return Claim::Wait(rx.clone());
+    if let Some(rx) = subscribe(&map, key, tier) {
+        return Claim::Wait(rx);
     }
-    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
     let (tx, rx) = watch::channel(None);
-    map.insert(key.to_owned(), (id, tier, rx));
-    Claim::Owned(InFlightGuard {
-        key: key.to_owned(),
-        id,
-        tx,
-    })
+    let key = Arc::<str>::from(key);
+    map.entry(key.clone()).or_default().push((tier, rx));
+    Claim::Owned(InFlightGuard { key, tier, tx })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -693,7 +729,10 @@ fn fife_webp(jpeg_url: &str) -> Option<String> {
 }
 
 fn ytimg_variant(url: &str) -> Option<(&str, &str)> {
-    let rest = url.strip_prefix("https://i.ytimg.com/vi/")?;
+    let rest = url
+        .strip_prefix("https:")
+        .unwrap_or(url)
+        .strip_prefix("//i.ytimg.com/vi/")?;
     // Leave signed `?sqp=...&rs=...` URLs intact so we never break HMAC signatures or crops.
     if rest.contains(['?', '#']) {
         return None;
@@ -716,10 +755,14 @@ fn ytimg_variant(url: &str) -> Option<(&str, &str)> {
     Some((id, name))
 }
 
+fn ytimg_uses_smaller_variant(name: &str, target: u32) -> bool {
+    // `mqdefault.webp` is 320x180 (180 px square after crop), so keep it to <= 96 px tiers.
+    target <= 96 && matches!(name, "hqdefault" | "sddefault" | "maxresdefault")
+}
+
 fn ytimg_webp_url(url: &str, target: u32) -> Option<String> {
     let (id, name) = ytimg_variant(url)?;
-    // `mqdefault.webp` is 320x180 (180 px square after crop), so keep it to <= 96 px tiers.
-    let chosen = if target <= 96 && matches!(name, "hqdefault" | "sddefault" | "maxresdefault") {
+    let chosen = if ytimg_uses_smaller_variant(name, target) {
         "mqdefault"
     } else {
         name
@@ -905,12 +948,19 @@ fn key_for(url: &str, edge: u32, pixels: u32) -> String {
 fn flight_key_and_tier(url: &str, canon: String, edge: u32, pixels: u32) -> (String, u32) {
     if edge == BANNER {
         let (w, h) = banner_size(pixels);
-        (format!("banner:{w}x{h}:{canon}"), h)
-    } else if !is_fife_rewritable(url) && ytimg_variant(url).is_none() {
-        (canon, u32::MAX)
-    } else {
-        (canon, crate::api::snap_artwork_tier(pixels))
+        return (format!("banner:{w}x{h}:{canon}"), h);
     }
+    // Share the bytes by source resolution. A video card and full player
+    // usually fetch the very same WebP even when the card asks first.
+    let tier = crate::api::snap_artwork_tier(pixels);
+    let serves = if is_fife_rewritable(url) {
+        tier
+    } else if ytimg_variant(url).is_some_and(|(_, name)| ytimg_uses_smaller_variant(name, tier)) {
+        96
+    } else {
+        u32::MAX
+    };
+    (canon, serves)
 }
 
 /// Larger canonical square tiers above `tier`, smallest first.
@@ -1200,12 +1250,7 @@ pub fn prefetch(rt: &Handle, url: &str, edge: u32) -> Option<AbortHandle> {
         return None;
     }
     let (flight_key, flight_tier) = flight_key_and_tier(url, canon, edge, pixels);
-    if in_flight()
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .get(&flight_key)
-        .is_some_and(|(_, existing_tier, _)| *existing_tier >= flight_tier)
-    {
+    if subscribe_in_flight(&flight_key, flight_tier).is_some() {
         return None;
     }
     let raw_url = url.to_owned();
@@ -1214,31 +1259,38 @@ pub fn prefetch(rt: &Handle, url: &str, edge: u32) -> Option<AbortHandle> {
         let Ok(_prefetch_permit) = Arc::clone(prefetch_permits()).acquire_owned().await else {
             return;
         };
-        let check_disk = move || {
-            let hit = disk_has_tier(
-                disk_dir(),
-                &raw_url,
-                &req_url,
-                fallback_url.as_deref(),
-                edge,
-                tier,
-            );
-            (!hit).then_some((req_url, fallback_url))
+        // Neither an indexed hit nor a cold filesystem probe needs a visible
+        // card slot. Repeat the probe if a writer finished while we queued.
+        let mut urls = (raw_url, req_url, fallback_url);
+        let writes = finished_writes(&flight_key);
+        let (_other_permit, guard) = loop {
+            let before = writes.load(Ordering::Acquire);
+            let check_disk = move || {
+                let (raw, primary, fallback) = &urls;
+                let hit = disk_has_tier(disk_dir(), raw, primary, fallback.as_deref(), edge, tier);
+                (!hit).then_some(urls)
+            };
+            let missing = if is_index_ready(disk_dir()) {
+                check_disk()
+            } else {
+                tokio::task::spawn_blocking(check_disk).await.ok().flatten()
+            };
+            let Some(missing) = missing else { return };
+            urls = missing;
+            let Ok(permit) = Arc::clone(permits(CARD)).acquire_owned().await else {
+                return;
+            };
+            if skip_failed(&urls.1, urls.2.as_deref()) {
+                return;
+            }
+            let Claim::Owned(guard) = claim_in_flight(&flight_key, flight_tier) else {
+                return;
+            };
+            if before == writes.load(Ordering::Acquire) {
+                break (permit, guard);
+            }
         };
-        let missing = if is_index_ready(disk_dir()) {
-            check_disk()
-        } else {
-            tokio::task::spawn_blocking(check_disk).await.ok().flatten()
-        };
-        let Some((req_url, fallback_url)) = missing else {
-            return;
-        };
-        let Ok(_other_permit) = Arc::clone(permits(CARD)).acquire_owned().await else {
-            return;
-        };
-        let Claim::Owned(guard) = claim_in_flight(&flight_key, flight_tier) else {
-            return;
-        };
+        let (_, req_url, fallback_url) = urls;
         // Keep prefetch cheap. Only a visible consumer needs to decode the pixels.
         download_checked(
             guard,
@@ -1415,21 +1467,42 @@ async fn decode_download(image: Arc<Downloaded>, target: u32, edge: u32) -> Opti
 
 /// A cancelled prefetch releases its claim before waking us. Reclaim or join
 /// the next owner, even if another waiter got there first.
-async fn shared_artwork<'a, Get>(
-    key: &str,
-    tier: u32,
+async fn shared_artwork<'a, Get, DiskRead>(
+    (key, tier): (&str, u32),
     primary: &'a str,
     fallback: Option<&'a str>,
     target: u32,
     edge: u32,
+    mut disk: impl FnMut() -> DiskRead,
     get: impl Fn(&'a str) -> Get,
 ) -> Option<Decoded>
 where
     Get: Future<Output = Result<Vec<u8>, DownloadError>>,
+    DiskRead: Future<Output = Option<Decoded>>,
 {
+    // Keep an existing publisher's bytes across a racing disk miss, without
+    // registering a download for a warm hit or a request on cooldown.
+    let writes = finished_writes(key);
+    let before = writes.load(Ordering::Acquire);
+    let mut subscribed = subscribe_in_flight(key, tier);
+    if let Some(decoded) = disk().await {
+        return Some(decoded);
+    }
     loop {
-        match claim_in_flight(key, tier) {
+        let claim = if let Some(rx) = subscribed.take() {
+            Claim::Wait(rx)
+        } else if skip_failed(primary, fallback) {
+            return None;
+        } else {
+            claim_in_flight(key, tier)
+        };
+        match claim {
             Claim::Owned(guard) => {
+                if before != writes.load(Ordering::Acquire)
+                    && let Some(decoded) = disk().await
+                {
+                    return Some(decoded);
+                }
                 return download_checked(guard, primary, fallback, get, |image| {
                     decode_download(image, target, edge)
                 })
@@ -1454,9 +1527,6 @@ where
                         disk::discard_broken(disk_dir(), hash, &image.bytes);
                     })
                     .await;
-                }
-                if skip_failed(primary, fallback) {
-                    return None;
                 }
             }
         }
@@ -1501,29 +1571,23 @@ async fn fetch(
         flight_key_and_tier(&url, cache_canonical_key(&url), edge, pixels);
     rt.spawn(async move {
         let _permit = permit;
-        if let Some(decoded) = read_disk_tier_bounded(
-            disk_dir(),
-            url,
-            req_url.clone(),
-            fallback_url.clone(),
-            edge,
-            target,
-        )
-        .await
-        {
-            return Some(decoded);
-        }
-        // Network cooldowns must never hide a usable cached variant.
-        if skip_failed(&req_url, fallback_url.as_deref()) {
-            return None;
-        }
+        let disk = || {
+            read_disk_tier_bounded(
+                disk_dir(),
+                url.clone(),
+                req_url.clone(),
+                fallback_url.clone(),
+                edge,
+                target,
+            )
+        };
         shared_artwork(
-            &flight_key,
-            flight_tier,
+            (&flight_key, flight_tier),
             &req_url,
             fallback_url.as_deref(),
             target,
             edge,
+            disk,
             download,
         )
         .await
@@ -1608,6 +1672,77 @@ mod tests {
         assert!(cache.images.contains_key("kept cover"));
         assert!(cache.images.contains_key("row"), "small images stay");
         assert_eq!(cache.bytes, (256 * 256 + 48 * 48 + 64 * 64) * 4);
+    }
+
+    #[test]
+    fn large_expiry_follows_the_oldest_surviving_cover() {
+        let mut cache = Cache::default();
+        let start = Instant::now();
+        let at = |s| start + Duration::from_secs(s);
+        cache.insert("album".into(), blank(256), start);
+        cache.insert("artist".into(), blank(256), at(10));
+        cache.used("album", at(20));
+        let row = blank(64);
+        cache.insert("a".into(), row.clone(), at(60));
+        assert_eq!(cache.oldest_large, start, "no scan before expiry");
+        cache.insert("b".into(), row.clone(), at(61));
+        assert_eq!(cache.oldest_large, at(10), "a hit refreshed the album");
+        cache.insert("c".into(), row.clone(), at(71));
+        assert_eq!(cache.oldest_large, at(20));
+        assert!(!cache.images.contains_key("artist"));
+        assert!(cache.images.contains_key("album"));
+        cache.insert("d".into(), row, at(81));
+        assert_eq!(cache.large_count, 0);
+        assert_eq!(cache.bytes, 4 * 64 * 64 * 4);
+        cache.insert("new".into(), blank(256), at(200));
+        assert_eq!(cache.oldest_large, at(200));
+    }
+
+    #[test]
+    #[ignore = "times the UI cache separately from network, disk and image decoding"]
+    fn benchmark_artwork_scroll() {
+        let cover = blank(640);
+        let row = blank(64);
+        let keys: Vec<_> = (0..400)
+            .map(|i| format!("64:https://lh3.googleusercontent.com/artwork-{i}"))
+            .collect();
+        let replay = |legacy: bool| {
+            let mut cache = Cache::default();
+            let start = Instant::now();
+            cache.insert("cover".into(), cover.clone(), start);
+            let timer = Instant::now();
+            for (i, key) in keys.iter().enumerate() {
+                let now = start + Duration::from_millis(i as u64 * 100);
+                cache.insert(key.clone(), row.clone(), now);
+                if legacy {
+                    // Replay the previous per-insert scan on the same fresh set.
+                    cache.evict(|e| {
+                        e.bytes >= LARGE && now.duration_since(e.used) > LARGE_UNUSED_FOR
+                    });
+                }
+            }
+            let elapsed = timer.elapsed();
+            assert_eq!(cache.images.len(), 401);
+            assert_eq!(cache.bytes, (640 * 640 + 400 * 64 * 64) * 4);
+            elapsed
+        };
+        let mut before = [Duration::ZERO; 9];
+        let mut after = before;
+        for i in 0..before.len() {
+            if i % 2 == 0 {
+                before[i] = replay(true);
+                after[i] = replay(false);
+            } else {
+                after[i] = replay(false);
+                before[i] = replay(true);
+            }
+        }
+        before.sort_unstable();
+        after.sort_unstable();
+        eprintln!(
+            "400 row inserts with one 640px cover, median of 9: {:?} -> {:?}",
+            before[4], after[4]
+        );
     }
 
     #[test]
@@ -2050,6 +2185,121 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn larger_hits_cooldowns_and_cancellations_leave_the_row_download_attached() {
+        let key = "https://lh3.googleusercontent.com/row-still-downloading";
+        let primary = format!("{key}=w640-h640-l80-rw");
+        let Claim::Owned(row) = claim_in_flight(key, 64) else {
+            panic!()
+        };
+        for hit in [true, false] {
+            if !hit {
+                record_failed(&primary, DownloadError::Transient);
+            }
+            let result = shared_artwork(
+                (key, 640),
+                &primary,
+                None,
+                640,
+                COVER,
+                || {
+                    assert!(subscribe_in_flight(key, 640).is_none());
+                    std::future::ready(hit.then(|| (Pixels::new(1, 1), None, None)))
+                },
+                |_| std::future::ready(Err(DownloadError::Transient)),
+            )
+            .await;
+            assert_eq!(result.is_some(), hit);
+            assert!(subscribe_in_flight(key, 64).is_some());
+            assert!(subscribe_in_flight(key, 640).is_none());
+        }
+        clear_failed_for(key);
+        let Claim::Owned(cover) = claim_in_flight(key, 640) else {
+            panic!()
+        };
+        drop(cover);
+        let waiting = subscribe_in_flight(key, 64).unwrap();
+        row.finish(Arc::new(Downloaded {
+            url: key.into(),
+            bytes: vec![1],
+        }));
+        assert!(waiting.borrow().is_some());
+    }
+
+    #[tokio::test]
+    async fn rechecks_a_miss_when_the_entire_download_raced_the_disk_read() {
+        let key = "https://lh3.googleusercontent.com/racing-write";
+        let reads = Cell::new(0);
+        let disk = || async {
+            reads.set(reads.get() + 1);
+            if reads.get() == 1 {
+                let Claim::Owned(owner) = claim_in_flight(key, 192) else {
+                    panic!()
+                };
+                let image = Arc::new(Downloaded {
+                    url: key.into(),
+                    bytes: vec![1],
+                });
+                owner.publish_and_save(image, |_| {}).await;
+                None
+            } else {
+                Some((Pixels::new(1, 1), None, None))
+            }
+        };
+        let result = shared_artwork((key, 192), key, None, 192, CARD, disk, |_| {
+            std::future::ready(Err(DownloadError::Transient))
+        })
+        .await;
+        assert!(result.is_some());
+        assert_eq!(reads.get(), 2);
+    }
+
+    #[tokio::test]
+    async fn video_cover_reuses_card_download_that_finished_during_a_disk_miss() {
+        let url = "https://i.ytimg.com/vi/shared-card/hqdefault.jpg";
+        let flight = |edge| flight_key_and_tier(url, cache_canonical_key(url), edge, edge);
+        let (key, tier) = flight(CARD);
+        let Claim::Owned(guard) = claim_in_flight(&key, tier) else {
+            panic!()
+        };
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgb8(16, 16)
+            .write_to(&mut png, image::ImageFormat::Png)
+            .unwrap();
+        let (primary, fallback) = request_urls(url, COVER, COVER);
+        assert_eq!(primary, request_url(url, CARD, CARD));
+        let image = Arc::new(Downloaded {
+            url: primary.clone(),
+            bytes: png.into_inner(),
+        });
+        let mut writer = Some(guard);
+        let miss = || {
+            writer.take().unwrap().finish(image.clone());
+            std::future::ready(None)
+        };
+        let (cover_key, cover_tier) = flight(COVER);
+        let (pixels, ..) = shared_artwork(
+            (&cover_key, cover_tier),
+            &primary,
+            fallback.as_deref(),
+            TOP_TIER,
+            COVER,
+            miss,
+            |_| std::future::ready(Err(DownloadError::Transient)),
+        )
+        .await
+        .expect("no second transfer even after the card's writer has gone");
+        assert_eq!((pixels.width(), pixels.height()), (16, 16));
+        assert_eq!(flight(ROW), flight(TOP));
+        assert!(flight(ROW).1 < cover_tier, "mqdefault cannot serve covers");
+        let fife = "https://lh3.googleusercontent.com/sized=w120-h120-l80-rj";
+        let sized = |edge| flight_key_and_tier(fife, cache_canonical_key(fife), edge, edge);
+        assert!(
+            sized(CARD).1 < sized(COVER).1,
+            "FIFE is resized on the wire"
+        );
+    }
+
+    #[tokio::test]
     async fn cancelled_prefetch_keeps_claim_until_blocking_write_finishes() {
         let key = "https://lh3.googleusercontent.com/blocked-write";
         let Claim::Owned(guard) = claim_in_flight(key, 192) else {
@@ -2092,10 +2342,18 @@ mod tests {
             panic!()
         };
         let calls = Cell::new(0);
-        let request = shared_artwork(key, 64, key, None, 64, ROW, |_| {
-            calls.set(calls.get() + 1);
-            std::future::ready(Err(DownloadError::Transient))
-        });
+        let request = shared_artwork(
+            (key, 64),
+            key,
+            None,
+            64,
+            ROW,
+            || std::future::ready(None),
+            |_| {
+                calls.set(calls.get() + 1);
+                std::future::ready(Err(DownloadError::Transient))
+            },
+        );
         tokio::pin!(request);
         // Another prefetch takes the slot before the original waiter can reclaim it.
         let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
@@ -2133,11 +2391,19 @@ mod tests {
             bytes,
         }));
         let calls = Cell::new(0);
-        let request = shared_artwork(key, 192, primary, Some(jpeg), 192, CARD, |url| {
-            assert_eq!(url, jpeg);
-            calls.set(calls.get() + 1);
-            std::future::ready(Err(DownloadError::Transient))
-        });
+        let request = shared_artwork(
+            (key, 192),
+            primary,
+            Some(jpeg),
+            192,
+            CARD,
+            || std::future::ready(None),
+            |url| {
+                assert_eq!(url, jpeg);
+                calls.set(calls.get() + 1);
+                std::future::ready(Err(DownloadError::Transient))
+            },
+        );
         let (result, ()) = tokio::join!(biased; request, async { drop(guard) });
         assert!(result.is_none());
         assert_eq!(calls.get(), 1);

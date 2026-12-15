@@ -318,15 +318,38 @@ pub(crate) fn read_json_within<T: DeserializeOwned>(path: &Path, max: u64) -> Op
     try_read_json_within(path, max).ok()
 }
 
+// Serde writes one punctuation mark, name or string fragment at a time.
+// Batch those calls before deflate, without building a second copy of the JSON.
+pub(super) fn gzip_json<W: Write, T: Serialize + ?Sized>(out: W, value: &T) -> io::Result<W> {
+    let encoder = flate2::write::GzEncoder::new(out, flate2::Compression::fast());
+    let mut input = BufWriter::new(encoder);
+    serde_json::to_writer(&mut input, value).map_err(io::Error::other)?;
+    // into_inner drains the buffer without asking deflate for a sync flush.
+    input.into_inner().map_err(|e| e.into_error())?.finish()
+}
+
 // Writes compact gzip-compressed JSON atomically via a buffered temp file.
 pub(crate) fn try_write_json_gz<T: Serialize + ?Sized>(path: &Path, value: &T) -> io::Result<()> {
-    write_atomic_parts(path, |file| {
-        let mut encoder =
-            flate2::write::GzEncoder::new(BufWriter::new(file), flate2::Compression::fast());
-        serde_json::to_writer(&mut encoder, value).map_err(io::Error::other)?;
-        let mut writer = encoder.finish()?;
-        writer.flush()
-    })
+    write_atomic_parts(path, |file| gzip_json(BufWriter::new(file), value)?.flush())
+}
+
+/// History and session snapshots contain many repeated field names and artwork
+/// hosts. Keep small lists plain and use the existing transparent gzip reader
+/// for larger ones. Position-only updates never pass through the compressor.
+pub(super) fn save_track_list(
+    path: &Path,
+    value: &impl Serialize,
+    tracks: usize,
+    what: &str,
+) -> bool {
+    if tracks < 32 {
+        return save_json(path, value, what);
+    }
+    let written = try_write_json_gz(path, value);
+    if let Err(e) = &written {
+        log::warn!("could not save {what}: {e}");
+    }
+    written.is_ok()
 }
 
 pub(super) fn try_write_json<T: Serialize + ?Sized>(

@@ -35,7 +35,9 @@ const SECOND_RANGE_LEN: u64 = 512 * 1024;
 const START_THRESHOLD: u64 = 256 * 1024;
 const PLAY_CUSHION: u64 = 1_536 * 1024;
 const PAUSE_CUSHION: u64 = 256 * 1024;
-const UPCOMING_LIMIT: u64 = CHUNK;
+// Queue only as much as a fresh start. Decoding a long Automix intro can
+// still ask for the next range through the demand floor.
+const UPCOMING_LIMIT: u64 = SECOND_RANGE_LEN;
 // Non-kept streams over 4 MiB use a sliding window; kept streams allow up to 64 MiB before handoff.
 const WINDOW_FROM: u64 = 4 * CHUNK;
 const KEPT_WINDOW_FROM: u64 = 64 * CHUNK;
@@ -282,7 +284,12 @@ impl Download {
         state.pacing = pacing;
         // `run` carries on after the bytes held. Taken, as the source is kept
         // for refreshes all song long.
-        state.put(0, &std::mem::take(&mut source.head));
+        let head = std::mem::take(&mut source.head);
+        if !head.is_empty() && head.len() <= CHUNK as usize {
+            state.blocks.push(Arc::new(head));
+        } else {
+            state.put(0, &head);
+        }
         let download = Arc::new(download);
         let worker = Arc::clone(&download);
         thread::Builder::new()
@@ -308,7 +315,7 @@ impl Download {
         )
     }
 
-    /// Starts a paced download for a queued next track, capped at 1 MiB (256 KiB
+    /// Starts a paced download for a queued next track, capped at 512 KiB (256 KiB
     /// while paused) until promoted.
     pub fn start_upcoming(
         source: Source,
@@ -339,7 +346,7 @@ impl Download {
         }
     }
 
-    /// Lifts the upcoming 1 MiB cap and applies `paused` once a queued track becomes active.
+    /// Lifts the upcoming cap and applies `paused` once a queued track becomes active.
     pub fn promote_from_upcoming(&self, paused: bool) {
         let mut state = self.lock();
         if state.pacing.upcoming_cap.take().is_some() || state.pacing.paused != paused {
@@ -774,11 +781,67 @@ mod tests {
     }
 
     #[test]
-    fn upcoming_cap_holds_at_1m_until_promoted_and_demand_overrides_both() {
+    #[ignore = "offline range replay using only file lengths"]
+    fn benchmark_upcoming_ranges() {
+        let sizes: Vec<u64> = match std::env::var_os("LILY_BENCH_AUDIO") {
+            Some(dir) => std::fs::read_dir(dir)
+                .unwrap()
+                .flatten()
+                .filter(|entry| entry.path().extension().is_some_and(|e| e == "audio"))
+                .filter_map(|entry| entry.metadata().ok())
+                .filter(|meta| meta.is_file() && meta.len() > 0)
+                .map(|meta| meta.len())
+                .collect(),
+            None => vec![HEAD_LEN / 2, 350_000, 800_000, 4 * MB, 8 * MB],
+        };
+        // Start from an already warmed head and discard before promotion.
+        // Decoder demand is deliberately absent. No network or audio reads.
+        let replay = |cap| {
+            let mut bytes = 0;
+            let mut requests = 0;
+            for &size in &sizes {
+                let state = paced_state(size, false, Some(cap));
+                let mut pos = HEAD_LEN.min(size);
+                while pos < size && !state.should_wait(pos) {
+                    pos = range_end(pos, size, true, state.allowed_end());
+                    requests += 1;
+                }
+                bytes += pos;
+            }
+            (bytes, requests)
+        };
+        let (old, before) = replay(CHUNK);
+        let (new, after) = replay(UPCOMING_LIMIT);
+        assert!(new <= old && after <= before);
+        eprintln!(
+            "{} warmed direct streams, bytes including heads {old} -> {new}, additional ranges {before} -> {after}",
+            sizes.len()
+        );
+    }
+
+    #[test]
+    fn upcoming_cap_holds_at_512k_until_promoted_and_demand_overrides_both() {
         let mut state = paced_state(4 * MB, false, Some(UPCOMING_LIMIT));
-        assert_eq!(state.allowed_end(), UPCOMING_LIMIT);
-        assert!(!state.should_wait(512 * 1024));
-        assert!(state.should_wait(UPCOMING_LIMIT));
+        state.put(0, &[0; HEAD_LEN as usize]);
+        let mut ranges = 0;
+        while let Some(start) = state.next_range().filter(|&off| !state.should_wait(off)) {
+            let end = range_end(start, state.total, true, state.allowed_end());
+            let mut at = start;
+            while at < end {
+                let n = (end - at).min(64 * 1024);
+                state.put(at, &[0; 64 * 1024][..n as usize]);
+                at += n;
+            }
+            ranges += 1;
+        }
+        assert_eq!(ranges, 1, "one range after a warm head");
+        assert_eq!(state.run_end(0), 512 * 1024);
+        assert_eq!(state.blocks[0].capacity(), 512 * 1024);
+
+        // Automix's intro scan can cross the cap, even before promotion.
+        state.pacing.needed_byte = UPCOMING_LIMIT + 1;
+        assert!(!state.should_wait(UPCOMING_LIMIT));
+        state.pacing.needed_byte = 0;
 
         state.pacing.paused = true;
         assert_eq!(state.allowed_end(), PAUSE_CUSHION);

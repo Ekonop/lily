@@ -39,8 +39,8 @@ use slint::{ComponentHandle, ModelRc, SharedString, Timer, TimerMode, VecModel};
 use tokio::{runtime::Handle, task::AbortHandle};
 
 use crate::{
-    AccentChoice, Api as ApiGlobal, AppWindow, CardItem, ChapterItem, MiniPlayer, QueueItem,
-    RelatedItem, RowItem, SettingsExtras,
+    AccentChoice, Api as ApiGlobal, AppWindow, CardItem, ChapterItem, MiniPlayer, RelatedItem,
+    RowItem, SettingsExtras,
     api::{self, Api, Page, Route},
     audio::{AutomixAnalyses, AutomixStore, Player, PlayerEvent, eq},
     beat_model,
@@ -155,7 +155,7 @@ pub struct App {
     // cached folded and transliterated row keys for the open page
     row_search: Arc<Mutex<browse::row_search::RowSearchCache>>,
     library: Rc<VecModel<CardItem>>,
-    queue_model: Rc<VecModel<QueueItem>>,
+    queue_model: Rc<now_playing::queue_model::QueueModel>,
     eq_gains: Rc<VecModel<f32>>,
     /// Queue revision the queue model shows.
     queue_shown: Cell<Option<u64>>,
@@ -233,6 +233,7 @@ pub struct App {
     stream_resolve: Cell<Option<AbortHandle>>,
     guess: playback::ahead::Guess,
     persist_timer: Timer,
+    session_cache: RefCell<settings::SessionCache>,
     /// Saves Replay's plays a while after the first since the last save.
     replay_timer: Timer,
     /// Retries scrobbles a service could not take.
@@ -489,7 +490,7 @@ impl App {
         let initial_volume = (settings.volume, settings.muted);
         let edit_api = RefCell::new(api.pinned());
 
-        let app = Rc::new(Self {
+        let app = Rc::new_cyclic(|weak| Self {
             ui: ui.as_weak(),
             rt,
             api,
@@ -529,7 +530,7 @@ impl App {
             find_generation: Arc::new(AtomicU64::new(0)),
             row_search: Arc::default(),
             library: Rc::new(VecModel::default()),
-            queue_model: Rc::new(VecModel::default()),
+            queue_model: Rc::new(now_playing::queue_model::QueueModel::for_app(weak.clone())),
             eq_gains: Rc::new(VecModel::from(vec![0.0; eq::BANDS.len()])),
             queue_shown: Cell::new(None),
             selection: RefCell::default(),
@@ -578,6 +579,7 @@ impl App {
             stream_resolve: Cell::new(None),
             guess: Default::default(),
             persist_timer: Timer::default(),
+            session_cache: RefCell::default(),
             replay_timer: Timer::default(),
             scrobble_timer: Timer::default(),
             scrobble_now_playing_timer: Timer::default(),
