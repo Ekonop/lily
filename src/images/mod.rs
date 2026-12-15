@@ -20,6 +20,8 @@ use tokio::{
     task::AbortHandle,
 };
 
+use crate::api::is_fife_rewritable;
+
 mod colour;
 mod disk;
 
@@ -419,8 +421,15 @@ pub(crate) async fn acquire_decode_slot() -> Option<OwnedSemaphorePermit> {
     Arc::clone(decode_permits()).acquire_owned().await.ok()
 }
 
-/// `None` while still downloading, `Some(Some(bytes))` on success, `Some(None)` on failure/abort.
-type InFlightPayload = Option<Option<Arc<Vec<u8>>>>;
+// Keep the actual variant alongside its bytes. A smaller tier may be waiting on a
+// larger one, or the prefetch may already have fallen back to JPEG.
+struct Downloaded {
+    url: String,
+    bytes: Vec<u8>,
+}
+
+// Closing the channel without publishing a result wakes waiters on failure or abort.
+type InFlightPayload = Option<Arc<Downloaded>>;
 type InFlightEntry = (u64, u32, watch::Receiver<InFlightPayload>);
 
 fn in_flight() -> &'static Mutex<HashMap<String, InFlightEntry>> {
@@ -436,27 +445,32 @@ struct InFlightGuard {
 }
 
 impl InFlightGuard {
-    fn finish(&self, bytes: Option<Arc<Vec<u8>>>) {
-        let _ = self.tx.send(Some(bytes));
+    fn finish(&self, image: Arc<Downloaded>) {
+        let _ = self.tx.send(Some(image));
+    }
+
+    async fn publish_and_save(
+        self,
+        image: Arc<Downloaded>,
+        write: impl FnOnce(&Downloaded) + Send + 'static,
+    ) {
+        self.finish(Arc::clone(&image));
+        // Aborting the async prefetch cannot stop a running disk write. Keep
+        // the claim and its sender alive until the blocking job itself exits.
+        let _ = tokio::task::spawn_blocking(move || {
+            let _guard = self;
+            write(&image);
+        })
+        .await;
     }
 }
 
 impl Drop for InFlightGuard {
     fn drop(&mut self) {
-        {
-            let mut map = in_flight().lock().unwrap_or_else(PoisonError::into_inner);
-            if map.get(&self.key).is_some_and(|(id, _, _)| *id == self.id) {
-                map.remove(&self.key);
-            }
+        let mut map = in_flight().lock().unwrap_or_else(PoisonError::into_inner);
+        if map.get(&self.key).is_some_and(|(id, _, _)| *id == self.id) {
+            map.remove(&self.key);
         }
-        let _ = self.tx.send_if_modified(|state| {
-            if state.is_none() {
-                *state = Some(None);
-                true
-            } else {
-                false
-            }
-        });
     }
 }
 
@@ -465,9 +479,7 @@ enum Claim {
     Wait(watch::Receiver<InFlightPayload>),
 }
 
-/// Coalesces concurrent downloads for `key`: if an equal or larger tier is already in flight,
-/// returns `Claim::Wait` so waiters decode directly from its RAM bytes; otherwise claims or
-/// upgrades the slot for `tier`.
+/// Join an equal or larger download and decode its shared bytes, or claim the larger tier.
 fn claim_in_flight(key: &str, tier: u32) -> Claim {
     static NEXT_ID: AtomicU64 = AtomicU64::new(1);
     let mut map = in_flight().lock().unwrap_or_else(PoisonError::into_inner);
@@ -505,19 +517,19 @@ fn classify_http_error(status: reqwest::StatusCode) -> DownloadError {
     }
 }
 
-fn failed_cache() -> &'static Mutex<HashMap<String, (Instant, bool)>> {
-    static FAILED: OnceLock<Mutex<HashMap<String, (Instant, bool)>>> = OnceLock::new();
+fn failed_cache() -> &'static Mutex<HashMap<String, (Instant, DownloadError)>> {
+    static FAILED: OnceLock<Mutex<HashMap<String, (Instant, DownloadError)>>> = OnceLock::new();
     FAILED.get_or_init(Default::default)
 }
 
-/// Returns `Some(allow_fallback)` when `req_url` is within its negative-cache TTL.
-fn failure_state(req_url: &str) -> Option<bool> {
+/// Only retain failures until the affected variant can be tried again.
+fn failure_state(req_url: &str) -> Option<(Instant, DownloadError)> {
     let now = Instant::now();
     let mut map = failed_cache()
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
     match map.get(req_url) {
-        Some(&(until, allow_fallback)) if now < until => Some(allow_fallback),
+        Some(&entry) if now < entry.0 => Some(entry),
         Some(_) => {
             map.remove(req_url);
             None
@@ -532,7 +544,6 @@ fn record_failed(req_url: &str, err: DownloadError) {
         DownloadError::Transient => FAILED_TRANSIENT_TTL,
         DownloadError::Fallback | DownloadError::Permanent => FAILED_PERMANENT_TTL,
     };
-    let allow_fallback = err == DownloadError::Fallback;
     let mut map = failed_cache()
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
@@ -547,7 +558,7 @@ fn record_failed(req_url: &str, err: DownloadError) {
             map.remove(&oldest);
         }
     }
-    map.insert(req_url.to_owned(), (now + ttl, allow_fallback));
+    map.insert(req_url.to_owned(), (now + ttl, err));
 }
 
 fn clear_failed_for(canon: &str) {
@@ -675,20 +686,13 @@ fn cached_file_raw(url: &str) -> Option<PathBuf> {
     cached_file_in(disk_dir(), url)
 }
 
-/// True when `api::resize_thumb` recognises and rewrites `raw_url` as a Google FIFE URL.
-fn is_fife_rewritable(raw_url: &str) -> bool {
-    crate::api::resize_thumb(raw_url, 64) != crate::api::resize_thumb(raw_url, 96)
-}
-
 /// Rewrites a Google FIFE `-l80-rj` JPEG URL to WebP (`-l80-rw`).
 fn fife_webp(jpeg_url: &str) -> Option<String> {
     let stem = jpeg_url.strip_suffix("-l80-rj")?;
     Some(format!("{stem}-l80-rw"))
 }
 
-/// Rewrites unsigned `i.ytimg.com/vi/<id>/<variant>.jpg` URLs to `/vi_webp/` WebP,
-/// stepping oversized variants down to clean 16:9 `mqdefault.webp` (320x180) for small tiers.
-fn ytimg_webp_url(url: &str, target: u32) -> Option<String> {
+fn ytimg_variant(url: &str) -> Option<(&str, &str)> {
     let rest = url.strip_prefix("https://i.ytimg.com/vi/")?;
     // Leave signed `?sqp=...&rs=...` URLs intact so we never break HMAC signatures or crops.
     if rest.contains(['?', '#']) {
@@ -709,6 +713,11 @@ fn ytimg_webp_url(url: &str, target: u32) -> Option<String> {
     ) {
         return None;
     }
+    Some((id, name))
+}
+
+fn ytimg_webp_url(url: &str, target: u32) -> Option<String> {
+    let (id, name) = ytimg_variant(url)?;
     // `mqdefault.webp` is 320x180 (180 px square after crop), so keep it to <= 96 px tiers.
     let chosen = if target <= 96 && matches!(name, "hqdefault" | "sddefault" | "maxresdefault") {
         "mqdefault"
@@ -761,7 +770,10 @@ fn strip_ytimg_rs(url: &str) -> Cow<'_, str> {
 
 fn cache_canonical_key(url: &str) -> String {
     let canon = crate::api::canonical_key(url);
-    strip_ytimg_rs(&canon).into_owned()
+    match strip_ytimg_rs(&canon) {
+        Cow::Borrowed(_) => canon,
+        Cow::Owned(stripped) => stripped,
+    }
 }
 
 fn disk_cache_key(url: &str) -> Cow<'_, str> {
@@ -771,9 +783,7 @@ fn disk_cache_key(url: &str) -> Cow<'_, str> {
 /// Primary (WebP when supported) and optional JPEG fallback URLs for a square tier.
 fn tier_urls(raw_url: &str, tier: u32) -> (String, Option<String>) {
     let jpeg = crate::api::resize_thumb(raw_url, tier);
-    if let Some(webp) = fife_webp(&jpeg) {
-        (webp, Some(jpeg))
-    } else if let Some(webp) = ytimg_webp_url(&jpeg, tier) {
+    if let Some(webp) = fife_webp(&jpeg).or_else(|| ytimg_webp_url(&jpeg, tier)) {
         (webp, Some(jpeg))
     } else {
         (jpeg, None)
@@ -892,12 +902,11 @@ fn key_for(url: &str, edge: u32, pixels: u32) -> String {
     }
 }
 
-fn flight_key_and_tier(url: &str, edge: u32, pixels: u32) -> (String, u32) {
-    let canon = cache_canonical_key(url);
+fn flight_key_and_tier(url: &str, canon: String, edge: u32, pixels: u32) -> (String, u32) {
     if edge == BANNER {
         let (w, h) = banner_size(pixels);
         (format!("banner:{w}x{h}:{canon}"), h)
-    } else if !is_fife_rewritable(url) && ytimg_webp_url(url, 64).is_none() {
+    } else if !is_fife_rewritable(url) && ytimg_variant(url).is_none() {
         (canon, u32::MAX)
     } else {
         (canon, crate::api::snap_artwork_tier(pixels))
@@ -944,17 +953,57 @@ pub(crate) fn target_pixels(edge: u32) -> u32 {
     }
 }
 
-fn skip_failed(req_url: &str, fallback_url: Option<&str>) -> bool {
+fn blocking_failure(req_url: &str, fallback_url: Option<&str>) -> Option<(Instant, DownloadError)> {
     match failure_state(req_url) {
-        None => false,
-        Some(false) => true,
-        Some(true) => fallback_url.is_none_or(|fb| failure_state(fb).is_some()),
+        Some(failure @ (_, DownloadError::Fallback)) => match fallback_url {
+            Some(fb) => failure_state(fb),
+            None => Some(failure),
+        },
+        other => other,
     }
 }
 
-/// Fetches `url` at `edge` logical pixels, on the UI thread. Requests for an
-/// image already on its way share it; one no longer `wanted` by anyone is
-/// skipped when its turn comes, as a page's art is once the page is left.
+fn skip_failed(req_url: &str, fallback_url: Option<&str>) -> bool {
+    blocking_failure(req_url, fallback_url).is_some()
+}
+
+/// A stationary shelf will not ask again. Retry once after a transient failure,
+/// releasing the fetch/decode permits while waiting for the negative cache to expire.
+pub(crate) async fn load_lazy(
+    rt: &Handle,
+    url: &str,
+    edge: u32,
+    wanted: impl Fn() -> bool,
+    arm_retry: impl FnOnce() -> Option<oneshot::Receiver<()>>,
+) -> Option<Image> {
+    if let Some(image) = load(rt, url, edge, &wanted).await {
+        return Some(image);
+    }
+    if !wanted() {
+        return None;
+    }
+    let (primary, fallback) = request_urls(url, edge, physical(edge));
+    let (until, DownloadError::Transient) = blocking_failure(&primary, fallback.as_deref())? else {
+        return None;
+    };
+    let cancelled = arm_retry()?;
+    // Slint polls this future on the UI thread, outside the Tokio runtime.
+    let delay = {
+        let _runtime = rt.enter();
+        tokio::time::sleep_until(until.into())
+    };
+    tokio::select! {
+        biased;
+        _ = cancelled => return None,
+        _ = delay => {}
+    }
+    if !wanted() {
+        return None;
+    }
+    load(rt, url, edge, wanted).await
+}
+
+/// Share pending downloads on the UI thread and skip queued work once nobody wants it.
 pub async fn load(
     rt: &Handle,
     url: &str,
@@ -1082,36 +1131,37 @@ async fn fill_look(rt: &Handle, key: &str, edge: u32, image: &Image) {
     }
 }
 
-/// True when `req_url`, its JPEG fallback, or any larger canonical square tier already sits on disk.
-fn disk_has_tier(
-    dir: &Path,
+/// Probe exact variants first, then larger square tiers. Stop as soon as a
+/// match is found so a normal hit builds no extra URLs.
+fn find_disk_variant<T>(
     raw_url: &str,
-    req_url: &str,
-    fallback_url: Option<&str>,
-    tier: u32,
-) -> bool {
-    let present = |candidate: &str| {
-        let key = disk_cache_key(candidate);
-        has_in_index(dir, &key).unwrap_or_else(|| dir.join(disk_name(&key)).is_file())
-    };
-    if present(req_url) || fallback_url.is_some_and(present) {
-        return true;
+    primary: &str,
+    fallback: Option<&str>,
+    edge: u32,
+    target: u32,
+    mut probe: impl FnMut(&str) -> Option<T>,
+) -> Option<T> {
+    if let Some(hit) = probe(primary).or_else(|| fallback.and_then(&mut probe)) {
+        return Some(hit);
+    }
+    if edge == BANNER {
+        return None;
     }
     if !is_fife_rewritable(raw_url) {
-        // Reuse a cached full-resolution `i.ytimg.com` WebP for smaller tiers instead of fetching mqdefault.
         return ytimg_webp_url(raw_url, TOP_TIER)
-            .is_some_and(|larger| larger != req_url && present(&larger));
+            .filter(|larger| larger != primary)
+            .and_then(|larger| probe(&larger));
     }
-    for larger in larger_tiers(tier) {
-        let (larger_webp, larger_jpeg) = tier_urls(raw_url, larger);
-        if present(&larger_webp) || larger_jpeg.as_deref().is_some_and(present) {
-            return true;
+    for tier in larger_tiers(target) {
+        let (webp, jpeg) = tier_urls(raw_url, tier);
+        if let Some(hit) = probe(&webp).or_else(|| jpeg.as_deref().and_then(&mut probe)) {
+            return Some(hit);
         }
     }
-    false
+    None
 }
 
-fn disk_has_tier_for_edge(
+fn disk_has_tier(
     dir: &Path,
     raw_url: &str,
     req_url: &str,
@@ -1119,14 +1169,13 @@ fn disk_has_tier_for_edge(
     edge: u32,
     target: u32,
 ) -> bool {
-    if edge == BANNER {
-        let present = |candidate: &str| {
-            let key = disk_cache_key(candidate);
-            has_in_index(dir, &key).unwrap_or_else(|| dir.join(disk_name(&key)).is_file())
-        };
-        return present(req_url) || fallback_url.is_some_and(present);
-    }
-    disk_has_tier(dir, raw_url, req_url, fallback_url, target)
+    find_disk_variant(raw_url, req_url, fallback_url, edge, target, |candidate| {
+        let key = disk_cache_key(candidate);
+        has_in_index(dir, &key)
+            .unwrap_or_else(|| dir.join(disk_name(&key)).is_file())
+            .then_some(())
+    })
+    .is_some()
 }
 
 /// Warms `url` at logical square `edge` into the disk cache using the prefetch lane,
@@ -1150,7 +1199,7 @@ pub fn prefetch(rt: &Handle, url: &str, edge: u32) -> Option<AbortHandle> {
     if !crate::http::allowed(&req_url) || skip_failed(&req_url, fallback_url.as_deref()) {
         return None;
     }
-    let (flight_key, flight_tier) = flight_key_and_tier(url, edge, pixels);
+    let (flight_key, flight_tier) = flight_key_and_tier(url, canon, edge, pixels);
     if in_flight()
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
@@ -1165,151 +1214,60 @@ pub fn prefetch(rt: &Handle, url: &str, edge: u32) -> Option<AbortHandle> {
         let Ok(_prefetch_permit) = Arc::clone(prefetch_permits()).acquire_owned().await else {
             return;
         };
-        let on_disk = if is_index_ready(disk_dir()) {
-            disk_has_tier(
+        let check_disk = move || {
+            let hit = disk_has_tier(
                 disk_dir(),
                 &raw_url,
                 &req_url,
                 fallback_url.as_deref(),
+                edge,
                 tier,
-            )
-        } else {
-            tokio::task::spawn_blocking({
-                let raw_url = raw_url.clone();
-                let req_url = req_url.clone();
-                let fallback_url = fallback_url.clone();
-                move || {
-                    disk_has_tier(
-                        disk_dir(),
-                        &raw_url,
-                        &req_url,
-                        fallback_url.as_deref(),
-                        tier,
-                    )
-                }
-            })
-            .await
-            .unwrap_or(false)
+            );
+            (!hit).then_some((req_url, fallback_url))
         };
-        if on_disk {
+        let missing = if is_index_ready(disk_dir()) {
+            check_disk()
+        } else {
+            tokio::task::spawn_blocking(check_disk).await.ok().flatten()
+        };
+        let Some((req_url, fallback_url)) = missing else {
             return;
-        }
+        };
         let Ok(_other_permit) = Arc::clone(permits(CARD)).acquire_owned().await else {
             return;
         };
         let Claim::Owned(guard) = claim_in_flight(&flight_key, flight_tier) else {
             return;
         };
-        let Some((used_url, bytes)) =
-            download_with_fallback(&req_url, fallback_url.as_deref()).await
-        else {
-            return;
-        };
-        let bytes = Arc::new(bytes);
-        // Header check + disk save run off-thread without taking a decode slot so
-        // background prefetch never stalls visible artwork decodes.
-        let valid = tokio::task::spawn_blocking({
-            let bytes = Arc::clone(&bytes);
-            move || valid_image_dimensions(&bytes).is_some()
-        })
-        .await
-        .unwrap_or(false);
-        if valid {
-            guard.finish(Some(Arc::clone(&bytes)));
-            let _ = tokio::task::spawn_blocking(move || {
-                save(disk_dir(), &disk_cache_key(&used_url), &bytes);
-            })
-            .await;
-            return;
-        }
-        let used_primary = used_url == req_url;
-        record_failed(
-            &used_url,
-            if used_primary {
-                DownloadError::Fallback
-            } else {
-                DownloadError::Permanent
+        // Keep prefetch cheap. Only a visible consumer needs to decode the pixels.
+        download_checked(
+            guard,
+            &req_url,
+            fallback_url.as_deref(),
+            download,
+            |image| async move {
+                tokio::task::spawn_blocking(move || valid_image_dimensions(&image.bytes))
+                    .await
+                    .ok()
+                    .flatten()
             },
-        );
-        if used_primary
-            && let Some(fb) = fallback_url.as_deref()
-            && failure_state(fb).is_none()
-            && crate::http::allowed(fb)
-        {
-            match download(fb).await {
-                Ok(fb_bytes) => {
-                    let fb_bytes = Arc::new(fb_bytes);
-                    let fb_url = fb.to_owned();
-                    let _ = tokio::task::spawn_blocking(move || {
-                        if valid_image_dimensions(&fb_bytes).is_some() {
-                            guard.finish(Some(Arc::clone(&fb_bytes)));
-                            save(disk_dir(), &disk_cache_key(&fb_url), &fb_bytes);
-                        } else {
-                            record_failed(&fb_url, DownloadError::Permanent);
-                            guard.finish(None);
-                        }
-                    })
-                    .await;
-                    return;
-                }
-                Err(err) => record_failed(fb, err),
-            }
-        }
-        guard.finish(None);
+        )
+        .await;
     });
     Some(task.abort_handle())
 }
 
-// Reads raw cached bytes for `req_url`, its JPEG fallback, or a larger canonical square tier.
-fn read_disk_tier_bytes(
-    dir: &Path,
-    raw_url: &str,
-    req_url: &str,
-    fallback_url: Option<&str>,
-    edge: u32,
-    target: u32,
-) -> Option<Vec<u8>> {
-    if let Some(bytes) = read_disk(dir, &disk_cache_key(req_url)) {
-        return Some(bytes);
-    }
-    if let Some(fb) = fallback_url
-        && let Some(bytes) = read_disk(dir, &disk_cache_key(fb))
-    {
-        return Some(bytes);
-    }
-    if edge == BANNER {
-        return None;
-    }
-    if !is_fife_rewritable(raw_url) {
-        return ytimg_webp_url(raw_url, TOP_TIER)
-            .filter(|larger| larger != req_url)
-            .and_then(|larger| read_disk(dir, &larger));
-    }
-    for larger in larger_tiers(target) {
-        let (larger_webp, larger_jpeg) = tier_urls(raw_url, larger);
-        if let Some(bytes) = read_disk(dir, &larger_webp) {
-            return Some(bytes);
-        }
-        if let Some(fb) = larger_jpeg.as_deref()
-            && let Some(bytes) = read_disk(dir, fb)
-        {
-            return Some(bytes);
-        }
-    }
-    None
-}
-
 async fn read_disk_tier_bounded(
+    dir: impl AsRef<Path> + Clone + Send + 'static,
     url: String,
     req_url: String,
     fallback_url: Option<String>,
     edge: u32,
     target: u32,
 ) -> Option<Decoded> {
-    // When DiskIndex is ready, skip the blocking-pool hop entirely on cache miss.
-    if is_index_ready(disk_dir())
-        && !disk_has_tier_for_edge(
-            disk_dir(),
+    if is_index_ready(dir.as_ref())
+        && !disk_has_tier(
+            dir.as_ref(),
             &url,
             &req_url,
             fallback_url.as_deref(),
@@ -1319,26 +1277,51 @@ async fn read_disk_tier_bounded(
     {
         return None;
     }
-    // Probe disk cache before grabbing a decode slot so misses never stall real decodes.
-    let bytes = tokio::task::spawn_blocking(move || {
-        read_disk_tier_bytes(
-            disk_dir(),
+
+    // Resume after a corrupt hit even when Windows won't let us delete it.
+    // Keep the cursor and URLs on the worker, and only take a decode slot on a hit.
+    let cache = dir.clone();
+    let mut cursor = 0;
+    let mut read_next = move || {
+        let mut index = 0;
+        find_disk_variant(
             &url,
             &req_url,
             fallback_url.as_deref(),
             edge,
             target,
+            |candidate| {
+                index += 1;
+                if index <= cursor {
+                    return None;
+                }
+                cursor = index;
+                disk::read_entry(cache.as_ref(), &disk_cache_key(candidate))
+            },
         )
-    })
-    .await
-    .ok()??;
-    let slot = acquire_decode_slot().await?;
-    tokio::task::spawn_blocking(move || {
-        let _slot = slot;
-        decode(&bytes, target, edge)
-    })
-    .await
-    .ok()?
+    };
+    loop {
+        let (entry, resume) = tokio::task::spawn_blocking(move || (read_next(), read_next))
+            .await
+            .ok()?;
+        let (bytes, hash) = entry?;
+        let slot = acquire_decode_slot().await?;
+        let cache = dir.clone();
+        let decoded = tokio::task::spawn_blocking(move || {
+            let decoded = decode(&bytes, target, edge);
+            drop(slot);
+            if decoded.is_none() {
+                disk::discard_broken(cache.as_ref(), hash, &bytes);
+            }
+            decoded
+        })
+        .await
+        .ok()?;
+        if decoded.is_some() {
+            return decoded;
+        }
+        read_next = resume;
+    }
 }
 
 /// The artwork at `req_url`, capped so a misbehaving host can't balloon memory.
@@ -1352,44 +1335,130 @@ async fn download(req_url: &str) -> Result<Vec<u8>, DownloadError> {
         .timeout(Duration::from_secs(20))
         .send()
         .await
-        .map_err(|_| DownloadError::Transient)?;
+        .map_err(|err| {
+            log::debug!(
+                "artwork request failed (timeout={}, connect={})",
+                err.is_timeout(),
+                err.is_connect()
+            );
+            DownloadError::Transient
+        })?;
     let status = response.status();
     if !status.is_success() {
+        log::debug!("artwork request returned HTTP {status}");
         return Err(classify_http_error(status));
     }
-    crate::http::body(response, LIMIT)
-        .await
-        .map_err(|_| DownloadError::Transient)
+    crate::http::body(response, LIMIT).await.map_err(|_| {
+        log::debug!("could not read artwork response body");
+        DownloadError::Transient
+    })
 }
 
-/// Tries `req_url` (WebP) first, falling back to `fallback_url` (JPEG) only on
-/// format or missing-variant HTTP statuses so timeouts never double-download.
-async fn download_with_fallback(
-    req_url: &str,
-    fallback_url: Option<&str>,
-) -> Option<(String, Vec<u8>)> {
-    match failure_state(req_url) {
-        None => match download(req_url).await {
-            Ok(bytes) => return Some((req_url.to_owned(), bytes)),
-            Err(err) => {
-                record_failed(req_url, err);
-                if err != DownloadError::Fallback {
+/// Both prefetch and visible requests try at most one JPEG, only when the primary
+/// variant is missing or invalid. The check runs off the UI thread in either case.
+async fn download_checked<'a, T, Get, Check>(
+    guard: InFlightGuard,
+    primary: &'a str,
+    fallback: Option<&'a str>,
+    get: impl Fn(&'a str) -> Get,
+    check: impl Fn(Arc<Downloaded>) -> Check,
+) -> Option<T>
+where
+    Get: Future<Output = Result<Vec<u8>, DownloadError>>,
+    Check: Future<Output = Option<T>>,
+{
+    for url in std::iter::once(primary).chain(fallback) {
+        if url != primary && !crate::http::allowed(url) {
+            return None;
+        }
+        if let Some((_, error)) = failure_state(url) {
+            if error == DownloadError::Fallback {
+                continue;
+            }
+            return None;
+        }
+        let error = match get(url).await {
+            Ok(bytes) => {
+                let image = Arc::new(Downloaded {
+                    url: url.to_owned(),
+                    bytes,
+                });
+                if let Some(result) = check(Arc::clone(&image)).await {
+                    guard
+                        .publish_and_save(image, |image| {
+                            save(disk_dir(), &disk_cache_key(&image.url), &image.bytes);
+                        })
+                        .await;
+                    return Some(result);
+                }
+                DownloadError::Fallback
+            }
+            Err(error) => error,
+        };
+        record_failed(url, error);
+        if error != DownloadError::Fallback {
+            break;
+        }
+    }
+    None
+}
+
+async fn decode_download(image: Arc<Downloaded>, target: u32, edge: u32) -> Option<Decoded> {
+    let slot = acquire_decode_slot().await?;
+    tokio::task::spawn_blocking(move || {
+        let _slot = slot;
+        decode(&image.bytes, target, edge)
+    })
+    .await
+    .ok()?
+}
+
+/// A cancelled prefetch releases its claim before waking us. Reclaim or join
+/// the next owner, even if another waiter got there first.
+async fn shared_artwork<'a, Get>(
+    key: &str,
+    tier: u32,
+    primary: &'a str,
+    fallback: Option<&'a str>,
+    target: u32,
+    edge: u32,
+    get: impl Fn(&'a str) -> Get,
+) -> Option<Decoded>
+where
+    Get: Future<Output = Result<Vec<u8>, DownloadError>>,
+{
+    loop {
+        match claim_in_flight(key, tier) {
+            Claim::Owned(guard) => {
+                return download_checked(guard, primary, fallback, get, |image| {
+                    decode_download(image, target, edge)
+                })
+                .await;
+            }
+            Claim::Wait(mut rx) => {
+                let shared = rx
+                    .wait_for(Option::is_some)
+                    .await
+                    .ok()
+                    .and_then(|v| v.clone());
+                if let Some(image) = shared {
+                    if let Some(decoded) = decode_download(Arc::clone(&image), target, edge).await {
+                        return Some(decoded);
+                    }
+                    // A header can be valid even when the compressed pixels are corrupt.
+                    // Wait for the writer to release this claim before requesting the fallback.
+                    record_failed(&image.url, DownloadError::Fallback);
+                    let _ = rx.changed().await;
+                    let _ = tokio::task::spawn_blocking(move || {
+                        let hash = disk::disk_hash(&disk_cache_key(&image.url));
+                        disk::discard_broken(disk_dir(), hash, &image.bytes);
+                    })
+                    .await;
+                }
+                if skip_failed(primary, fallback) {
                     return None;
                 }
             }
-        },
-        Some(false) => return None,
-        Some(true) => {}
-    }
-    let fb = fallback_url?;
-    if failure_state(fb).is_some() || !crate::http::allowed(fb) {
-        return None;
-    }
-    match download(fb).await {
-        Ok(bytes) => Some((fb.to_owned(), bytes)),
-        Err(err) => {
-            record_failed(fb, err);
-            None
         }
     }
 }
@@ -1428,14 +1497,13 @@ async fn fetch(
         log::debug!("skipped artwork from a host YouTube does not use");
         return None;
     }
-    if skip_failed(&req_url, fallback_url.as_deref()) {
-        return None;
-    }
-    let (flight_key, flight_tier) = flight_key_and_tier(&url, edge, pixels);
+    let (flight_key, flight_tier) =
+        flight_key_and_tier(&url, cache_canonical_key(&url), edge, pixels);
     rt.spawn(async move {
         let _permit = permit;
         if let Some(decoded) = read_disk_tier_bounded(
-            url.clone(),
+            disk_dir(),
+            url,
             req_url.clone(),
             fallback_url.clone(),
             edge,
@@ -1445,121 +1513,20 @@ async fn fetch(
         {
             return Some(decoded);
         }
-        // Coalesce with any concurrent download of an equal or larger tier (prefetch or load)
-        // and decode directly from its shared RAM bytes with zero disk re-read.
-        let guard = match claim_in_flight(&flight_key, flight_tier) {
-            Claim::Owned(guard) => guard,
-            Claim::Wait(mut rx) => {
-                let _ = rx.wait_for(Option::is_some).await;
-                let bytes = rx.borrow().clone().flatten();
-                if let Some(bytes) = bytes {
-                    let slot = acquire_decode_slot().await?;
-                    return tokio::task::spawn_blocking(move || {
-                        let _slot = slot;
-                        decode(&bytes, target, edge)
-                    })
-                    .await
-                    .ok()?;
-                }
-                if let Some(decoded) = read_disk_tier_bounded(
-                    url.clone(),
-                    req_url.clone(),
-                    fallback_url.clone(),
-                    edge,
-                    target,
-                )
-                .await
-                {
-                    return Some(decoded);
-                }
-                if skip_failed(&req_url, fallback_url.as_deref()) {
-                    return None;
-                }
-                match claim_in_flight(&flight_key, flight_tier) {
-                    Claim::Owned(guard) => guard,
-                    Claim::Wait(mut rx2) => {
-                        let _ = rx2.wait_for(Option::is_some).await;
-                        let bytes = rx2.borrow().clone().flatten()?;
-                        let slot = acquire_decode_slot().await?;
-                        return tokio::task::spawn_blocking(move || {
-                            let _slot = slot;
-                            decode(&bytes, target, edge)
-                        })
-                        .await
-                        .ok()?;
-                    }
-                }
-            }
-        };
-        let (used_url, raw_bytes) =
-            download_with_fallback(&req_url, fallback_url.as_deref()).await?;
-        let bytes = Arc::new(raw_bytes);
-        let slot = acquire_decode_slot().await?;
-        // Release the decode slot right after decoding so disk save and prune never hold it.
-        let decoded = tokio::task::spawn_blocking({
-            let bytes = Arc::clone(&bytes);
-            move || {
-                let _slot = slot;
-                decode(&bytes, target, edge)
-            }
-        })
+        // Network cooldowns must never hide a usable cached variant.
+        if skip_failed(&req_url, fallback_url.as_deref()) {
+            return None;
+        }
+        shared_artwork(
+            &flight_key,
+            flight_tier,
+            &req_url,
+            fallback_url.as_deref(),
+            target,
+            edge,
+            download,
+        )
         .await
-        .ok()
-        .flatten();
-        if let Some(decoded) = decoded {
-            // Broadcast verified bytes in RAM to coalesced waiters before writing to disk.
-            guard.finish(Some(Arc::clone(&bytes)));
-            let _ = tokio::task::spawn_blocking(move || {
-                save(disk_dir(), &disk_cache_key(&used_url), &bytes);
-            })
-            .await;
-            return Some(decoded);
-        }
-        let used_primary = used_url == req_url;
-        record_failed(
-            &used_url,
-            if used_primary {
-                DownloadError::Fallback
-            } else {
-                DownloadError::Permanent
-            },
-        );
-        // If WebP returned undecodable bytes, fall back once to JPEG before giving up.
-        if used_primary
-            && let Some(fb) = fallback_url.as_deref()
-            && failure_state(fb).is_none()
-            && crate::http::allowed(fb)
-        {
-            match download(fb).await {
-                Ok(fb_bytes) => {
-                    let fb_bytes = Arc::new(fb_bytes);
-                    let slot = acquire_decode_slot().await?;
-                    let fb_decoded = tokio::task::spawn_blocking({
-                        let fb_bytes = Arc::clone(&fb_bytes);
-                        move || {
-                            let _slot = slot;
-                            decode(&fb_bytes, target, edge)
-                        }
-                    })
-                    .await
-                    .ok()
-                    .flatten();
-                    if let Some(fb_decoded) = fb_decoded {
-                        guard.finish(Some(Arc::clone(&fb_bytes)));
-                        let fb_url = fb.to_owned();
-                        let _ = tokio::task::spawn_blocking(move || {
-                            save(disk_dir(), &disk_cache_key(&fb_url), &fb_bytes);
-                        })
-                        .await;
-                        return Some(fb_decoded);
-                    }
-                    record_failed(fb, DownloadError::Permanent);
-                }
-                Err(err) => record_failed(fb, err),
-            }
-        }
-        guard.finish(None);
-        None
     })
     .await
     .ok()?
@@ -1811,13 +1778,13 @@ mod tests {
         let (url_640, _) = tier_urls(url, crate::api::PLAYER_TIER);
         let (url_64, fb_64) = tier_urls(url, crate::api::SMALL_TIER);
         save(&dir, &url_640, &png.into_inner());
-        let bytes = read_disk_tier_bytes(
-            &dir,
+        let bytes = find_disk_variant(
             url,
             &url_64,
             fb_64.as_deref(),
             ROW,
             crate::api::SMALL_TIER,
+            |key| read_disk(&dir, key),
         )
         .expect("reads the larger 640 tier bytes from disk");
         let (buf, ..) = decode(&bytes, crate::api::SMALL_TIER, ROW)
@@ -1908,6 +1875,7 @@ mod tests {
             disk_url,
             &url_card,
             fb_card.as_deref(),
+            CARD,
             CARD_TIER
         ));
         // Legacy JPEG on disk still satisfies WebP tier lookups cleanly.
@@ -1917,6 +1885,7 @@ mod tests {
             disk_url,
             &url_card,
             fb_card.as_deref(),
+            CARD,
             CARD_TIER
         ));
         assert!(disk_has_tier(
@@ -1924,6 +1893,7 @@ mod tests {
             disk_url,
             &url_small,
             fb_small.as_deref(),
+            ROW,
             SMALL_TIER
         ));
         assert!(!disk_has_tier(
@@ -1931,6 +1901,7 @@ mod tests {
             disk_url,
             &url_player,
             fb_player.as_deref(),
+            PLAYER,
             PLAYER_TIER
         ));
         let _ = std::fs::remove_dir_all(&dir);
@@ -2063,9 +2034,12 @@ mod tests {
         let Claim::Wait(rx) = claim_in_flight(key, 64) else {
             panic!("smaller tier should wait on larger in-flight tier");
         };
-        let payload = Arc::new(vec![1u8, 2, 3, 4]);
-        guard.finish(Some(Arc::clone(&payload)));
-        assert_eq!(rx.borrow().clone().flatten().as_deref(), Some(&*payload));
+        let payload = Arc::new(Downloaded {
+            url: key.to_owned(),
+            bytes: vec![1, 2, 3, 4],
+        });
+        guard.finish(Arc::clone(&payload));
+        assert!(Arc::ptr_eq(rx.borrow().as_ref().unwrap(), &payload));
         drop(guard);
         assert!(
             !in_flight()
@@ -2073,6 +2047,177 @@ mod tests {
                 .unwrap_or_else(PoisonError::into_inner)
                 .contains_key(key)
         );
+    }
+
+    #[tokio::test]
+    async fn cancelled_prefetch_keeps_claim_until_blocking_write_finishes() {
+        let key = "https://lh3.googleusercontent.com/blocked-write";
+        let Claim::Owned(guard) = claim_in_flight(key, 192) else {
+            panic!()
+        };
+        let Claim::Wait(mut rx) = claim_in_flight(key, 64) else {
+            panic!()
+        };
+        let (started, writing) = oneshot::channel();
+        let (release, blocked) = std::sync::mpsc::channel();
+        let image = Arc::new(Downloaded {
+            url: key.into(),
+            bytes: vec![1],
+        });
+        let prefetch = tokio::spawn(guard.publish_and_save(image, move |_| {
+            started.send(()).unwrap();
+            blocked.recv_timeout(Duration::from_secs(5)).unwrap();
+        }));
+        writing.await.unwrap();
+        assert!(rx.borrow_and_update().is_some());
+        prefetch.abort();
+        assert!(prefetch.await.unwrap_err().is_cancelled());
+        assert!(!rx.has_changed().unwrap());
+        assert!(matches!(claim_in_flight(key, 192), Claim::Wait(_)));
+
+        release.send(()).unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_secs(5), rx.changed())
+                .await
+                .unwrap()
+                .is_err()
+        );
+        assert!(matches!(claim_in_flight(key, 192), Claim::Owned(_)));
+    }
+
+    #[tokio::test]
+    async fn visible_art_reclaims_after_two_cancelled_prefetches() {
+        let key = "https://lh3.googleusercontent.com/cancel-twice";
+        let Claim::Owned(first) = claim_in_flight(key, 192) else {
+            panic!()
+        };
+        let calls = Cell::new(0);
+        let request = shared_artwork(key, 64, key, None, 64, ROW, |_| {
+            calls.set(calls.get() + 1);
+            std::future::ready(Err(DownloadError::Transient))
+        });
+        tokio::pin!(request);
+        // Another prefetch takes the slot before the original waiter can reclaim it.
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(request.as_mut().poll(&mut cx).is_pending());
+        drop(first);
+        let Claim::Owned(second) = claim_in_flight(key, 192) else {
+            panic!()
+        };
+        assert!(request.as_mut().poll(&mut cx).is_pending());
+        drop(second);
+        assert!(request.await.is_none());
+        assert_eq!(calls.get(), 1);
+        clear_failed_for(key);
+    }
+
+    #[tokio::test]
+    async fn broken_prefetch_pixels_request_only_the_jpeg() {
+        let key = "https://lh3.googleusercontent.com/bad-prefetch";
+        let primary = "https://lh3.googleusercontent.com/bad-prefetch=w192-h192-l80-rw";
+        let jpeg = "https://lh3.googleusercontent.com/bad-prefetch=w192-h192-l80-rj";
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgb8(4, 4)
+            .write_to(&mut png, image::ImageFormat::Png)
+            .unwrap();
+        let mut bytes = png.into_inner();
+        let data = bytes.windows(4).position(|w| w == b"IDAT").unwrap() + 4;
+        bytes[data] ^= 0xff;
+        assert_eq!(valid_image_dimensions(&bytes), Some((4, 4)));
+        assert!(decode(&bytes, 192, CARD).is_none());
+        let Claim::Owned(guard) = claim_in_flight(key, 192) else {
+            panic!()
+        };
+        guard.finish(Arc::new(Downloaded {
+            url: primary.into(),
+            bytes,
+        }));
+        let calls = Cell::new(0);
+        let request = shared_artwork(key, 192, primary, Some(jpeg), 192, CARD, |url| {
+            assert_eq!(url, jpeg);
+            calls.set(calls.get() + 1);
+            std::future::ready(Err(DownloadError::Transient))
+        });
+        let (result, ()) = tokio::join!(biased; request, async { drop(guard) });
+        assert!(result.is_none());
+        assert_eq!(calls.get(), 1);
+        assert!(matches!(
+            blocking_failure(primary, Some(jpeg)),
+            Some((_, DownloadError::Transient))
+        ));
+        clear_failed_for(key);
+    }
+
+    #[tokio::test]
+    async fn broken_prefetch_does_not_shadow_a_cached_jpeg() {
+        let dir = std::env::temp_dir().join(format!("lily-broken-art-{}", std::process::id()));
+        let url = "https://lh3.googleusercontent.com/broken-disk=w192-h192-l80-rj";
+        let (webp, jpeg) = tier_urls(url, 192);
+        let mut buffer = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgb8(8, 8)
+            .write_to(&mut buffer, image::ImageFormat::Jpeg)
+            .unwrap();
+        save(&dir, &webp, b"broken");
+        save(&dir, jpeg.as_deref().unwrap(), buffer.get_ref());
+        let (pixels, ..) =
+            read_disk_tier_bounded(dir.clone(), url.into(), webp.clone(), jpeg, CARD, 192)
+                .await
+                .expect("the first lookup should decode the cached JPEG offline");
+        assert_eq!((pixels.width(), pixels.height()), (8, 8));
+        assert!(read_disk(&dir, &webp).is_none());
+        save(&dir, &webp, b"replacement");
+        disk::discard_broken(&dir, disk::disk_hash(&webp), b"broken");
+        assert_eq!(
+            read_disk(&dir, &webp).as_deref(),
+            Some(b"replacement".as_slice())
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stationary_shelf_retries_transient_failure_and_rechecks_visibility() {
+        let url = "https://lh3.googleusercontent.com/lazy-retry=w192-h192-l80-rj";
+        let primary = request_url(url, CARD, physical(CARD));
+        let key = key_for(url, CARD, physical(CARD));
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_time()
+            .build()
+            .unwrap();
+        for visible in [false, true] {
+            // Join an existing request to exercise the failure without any network I/O.
+            PENDING.with_borrow_mut(|p| p.insert(key.clone(), Vec::new()));
+            let showing = Cell::new(true);
+            let (cancel, cancelled) = oneshot::channel();
+            let mut request = std::pin::pin!(load_lazy(
+                rt.handle(),
+                url,
+                CARD,
+                || showing.get(),
+                || {
+                    showing.set(visible);
+                    CACHE.with_borrow_mut(|c| c.insert(key.clone(), blank(4), Instant::now()));
+                    Some(cancelled)
+                }
+            ));
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            assert!(request.as_mut().poll(&mut cx).is_pending());
+            let waiters = PENDING.with_borrow_mut(|p| p.remove(&key).unwrap());
+            waiters.into_iter().next().unwrap().send(None).unwrap();
+            let until = Instant::now() + Duration::from_millis(20);
+            failed_cache()
+                .lock()
+                .unwrap()
+                .insert(primary.clone(), (until, DownloadError::Transient));
+            // Construct and poll the delay outside Tokio, as Slint does.
+            assert!(Handle::try_current().is_err());
+            assert!(request.as_mut().poll(&mut cx).is_pending());
+            let result = rt.block_on(request);
+            assert_eq!(result.is_some(), visible);
+            assert!(Instant::now() >= until);
+            drop(cancel);
+            evict(url);
+        }
     }
 
     #[test]
@@ -2123,16 +2268,17 @@ mod tests {
             hq,
             &row_url,
             row_fb.as_deref(),
+            ROW,
             crate::api::SMALL_TIER
         ));
         assert_eq!(
-            read_disk_tier_bytes(
-                &dir,
+            find_disk_variant(
                 hq,
                 &row_url,
                 row_fb.as_deref(),
                 ROW,
-                crate::api::SMALL_TIER
+                crate::api::SMALL_TIER,
+                |key| read_disk(&dir, key),
             )
             .as_deref(),
             Some(b"hq-webp".as_slice())

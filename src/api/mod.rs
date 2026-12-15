@@ -18,6 +18,7 @@ mod upload_file;
 use lyrics::matching::Recording;
 use std::sync::{Arc, Mutex, PoisonError};
 
+pub(crate) use convert::is_fife_rewritable;
 pub use convert::{
     ARTWORK_TIERS, CARD_THUMB, album_artist, canonical_key, cropped, resize_thumb,
     snap_artwork_tier, sort_by_artist, sort_key,

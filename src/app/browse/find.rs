@@ -150,6 +150,13 @@ fn has_searchable_items(state: &State) -> bool {
     false
 }
 
+/// Home updates the header for every batch. While Find stays unavailable
+/// there is no search to cancel or cache to clear.
+pub(super) fn availability_update(state: &State, was_available: bool) -> Option<bool> {
+    let available = has_searchable_items(state);
+    (available || was_available).then_some(available)
+}
+
 /// Signed out, Library's own playlists show bare titles, so only those are searched.
 fn local_playlist_cards(ctx: &FindContext<'_>, title: &str) -> bool {
     *ctx.route == Route::Library && !ctx.signed_in && is_local_playlists(title)
@@ -429,8 +436,13 @@ fn build_find_rows(
 impl App {
     /// Offers page find where the route has rows to search, running an active query again.
     pub(in crate::app) fn offer_find(self: &Rc<Self>) {
-        let available = has_searchable_items(&self.state.borrow());
-        self.ui().global::<PageFind>().set_available(available);
+        let ui = self.ui();
+        let find = ui.global::<PageFind>();
+        let Some(available) = availability_update(&self.state.borrow(), find.get_available())
+        else {
+            return;
+        };
+        find.set_available(available);
         if available {
             let active = self.find_query.borrow().clone();
             if !active.trim().is_empty() {

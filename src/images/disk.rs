@@ -67,7 +67,7 @@ pub fn disk_dir() -> &'static Path {
     DIR.get_or_init(|| crate::settings::data_dir().join("artwork"))
 }
 
-fn disk_hash(url: &str) -> [u8; 20] {
+pub(super) fn disk_hash(url: &str) -> [u8; 20] {
     Sha1::digest(url.as_bytes()).into()
 }
 
@@ -123,6 +123,11 @@ pub(super) fn has_in_index(dir: &Path, url: &str) -> Option<bool> {
 }
 
 pub(super) fn read(dir: &Path, url: &str) -> Option<Vec<u8>> {
+    read_entry(dir, url).map(|(bytes, _)| bytes)
+}
+
+/// Keep the hash of the variant that was actually read for invalidation after decoding.
+pub(super) fn read_entry(dir: &Path, url: &str) -> Option<(Vec<u8>, [u8; 20])> {
     let is_default = dir == disk_dir();
     let hash = disk_hash(url);
     if is_default {
@@ -132,6 +137,8 @@ pub(super) fn read(dir: &Path, url: &str) -> Option<Vec<u8>> {
         }
     }
     let path = dir.join(hash_to_name(&hash));
+    // A stale read or miss must not overwrite the index update from a concurrent save.
+    let _entry = entry_lock(&hash);
     match std::fs::read(&path) {
         Ok(bytes) => {
             if is_default {
@@ -162,17 +169,42 @@ pub(super) fn read(dir: &Path, url: &str) -> Option<Vec<u8>> {
                     crate::settings::touch(&path);
                 }
             }
-            Some(bytes)
+            Some((bytes, hash))
         }
         Err(e) => {
             if is_default && e.kind() == io::ErrorKind::NotFound {
-                let mut idx = index().lock().unwrap_or_else(PoisonError::into_inner);
-                if let Some((old_len, _)) = idx.entries.remove(&hash) {
-                    idx.total_bytes = idx.total_bytes.saturating_sub(old_len);
-                }
+                forget_entry(&hash);
             }
             None
         }
+    }
+}
+
+// Serialise file and index changes for each entry without growing a lock map.
+fn entry_lock(hash: &[u8; 20]) -> std::sync::MutexGuard<'static, ()> {
+    static LOCKS: [Mutex<()>; 64] = [const { Mutex::new(()) }; 64];
+    LOCKS[usize::from(hash[0]) % LOCKS.len()]
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+}
+
+fn forget_entry(hash: &[u8; 20]) {
+    let mut idx = index().lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some((old_len, _)) = idx.entries.remove(hash) {
+        idx.total_bytes = idx.total_bytes.saturating_sub(old_len);
+    }
+}
+
+/// A prefetch checks only the header. Discard broken pixels so they cannot
+/// shadow a good JPEG, checking for a replacement before removing the file.
+pub(super) fn discard_broken(dir: &Path, hash: [u8; 20], broken: &[u8]) {
+    let path = dir.join(hash_to_name(&hash));
+    let _entry = entry_lock(&hash);
+    if std::fs::read(&path).is_ok_and(|bytes| bytes == broken)
+        && std::fs::remove_file(path).is_ok()
+        && dir == disk_dir()
+    {
+        forget_entry(&hash);
     }
 }
 
@@ -231,6 +263,7 @@ pub(super) fn save(dir: &Path, url: &str, bytes: &[u8]) {
     let hash = disk_hash(url);
     let path = dir.join(hash_to_name(&hash));
 
+    let entry = entry_lock(&hash);
     let need_dir = if is_default {
         !index()
             .lock()
@@ -275,6 +308,7 @@ pub(super) fn save(dir: &Path, url: &str, bytes: &[u8]) {
         }
         idx.total_bytes = idx.total_bytes.saturating_add(len);
     }
+    drop(entry);
     if WRITTEN.fetch_add(bytes.len() as u64, Ordering::Relaxed) >= PRUNE_EVERY
         && let Some(_guard) = try_begin_prune()
     {

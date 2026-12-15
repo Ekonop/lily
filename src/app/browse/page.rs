@@ -3,7 +3,6 @@ use std::{
     cmp::Reverse,
     collections::{HashMap, HashSet, VecDeque},
     rc::Rc,
-    sync::atomic::Ordering,
     time::{Duration, Instant},
 };
 
@@ -151,58 +150,81 @@ fn remap_row_index(row: usize, start: usize, old: usize, new: usize) -> Option<u
     }
 }
 
+enum LazySlot {
+    Loading {
+        ticket: u64,
+        // Allocate a channel only for a sleeping retry. Dropping the slot cancels it.
+        cancel_retry: Option<tokio::sync::oneshot::Sender<()>>,
+    },
+    Loaded,
+}
+
+struct LazyEntry {
+    index: usize,
+    ticket: u64,
+    id: SharedString,
+    url: String,
+}
+
+type LazyRow = HashMap<usize, LazySlot>;
+
+fn loaded_indices(row: LazyRow) -> impl Iterator<Item = usize> {
+    row.into_iter()
+        .filter_map(|(i, slot)| matches!(slot, LazySlot::Loaded).then_some(i))
+}
+
 #[derive(Default)]
 struct LazyArtState {
-    populated: HashMap<usize, HashSet<usize>>,
-    requested: HashMap<usize, HashSet<usize>>,
+    // Appending Home shelves can close Find without replacing any displayed rows.
+    generation: u64,
+    next_ticket: u64,
+    rows: HashMap<usize, LazyRow>,
     order: VecDeque<usize>,
 }
 
 impl LazyArtState {
-    fn clear_all(&mut self) {
-        self.populated.clear();
-        self.requested.clear();
+    fn clear_all(&mut self) -> HashMap<usize, LazyRow> {
+        self.generation += 1;
         self.order.clear();
+        std::mem::take(&mut self.rows)
     }
 
     fn clear_requested_all(&mut self) {
-        self.requested.clear();
+        self.rows.retain(|_, slots| {
+            slots.retain(|_, slot| matches!(slot, LazySlot::Loaded));
+            !slots.is_empty()
+        });
     }
 
     fn clear_row_tracking(&mut self, row: usize) {
-        self.populated.remove(&row);
-        self.requested.remove(&row);
+        self.rows.remove(&row);
     }
 
     fn has_row(&self, row: usize) -> bool {
-        self.populated.contains_key(&row) || self.requested.contains_key(&row)
+        self.rows.contains_key(&row)
     }
 
     fn drop_row(&mut self, row: usize) -> Vec<usize> {
-        self.requested.remove(&row);
         self.order.retain(|&r| r != row);
-        self.populated.remove(&row).into_iter().flatten().collect()
+        self.rows
+            .remove(&row)
+            .into_iter()
+            .flat_map(loaded_indices)
+            .collect()
     }
 
     fn prune_row(&mut self, row: usize, keeps: &std::ops::Range<usize>, len: usize) -> Vec<usize> {
-        if let Some(req) = self.requested.get_mut(&row) {
-            req.retain(|&i| i < len && keeps.contains(&i));
-            if req.is_empty() {
-                self.requested.remove(&row);
-            }
-        }
         let mut cleared = Vec::new();
-        if let Some(pop) = self.populated.get_mut(&row) {
-            pop.retain(|&i| {
-                if i < len && keeps.contains(&i) {
-                    true
-                } else {
+        if let Some(slots) = self.rows.get_mut(&row) {
+            slots.retain(|&i, slot| {
+                let keep = i < len && keeps.contains(&i);
+                if !keep && matches!(slot, LazySlot::Loaded) {
                     cleared.push(i);
-                    false
                 }
+                keep
             });
-            if pop.is_empty() {
-                self.populated.remove(&row);
+            if slots.is_empty() {
+                self.rows.remove(&row);
             }
         }
         cleared
@@ -221,45 +243,186 @@ impl LazyArtState {
             let Some(pos) = self.order.iter().position(|&old| old != row && !keep(old)) else {
                 break;
             };
-            let Some(old) = self.order.remove(pos) else {
-                break;
-            };
-            self.requested.remove(&old);
-            let indices = self.populated.remove(&old).into_iter().flatten().collect();
-            evicted.push((old, indices));
+            let old = self.order[pos];
+            evicted.push((old, self.drop_row(old)));
         }
         evicted
     }
 
-    fn mark_requested(&mut self, row: usize, index: usize) -> bool {
-        self.requested.entry(row).or_default().insert(index)
+    fn requests(
+        &mut self,
+        row: usize,
+        visible: std::ops::Range<usize>,
+        mut lookup: impl FnMut(usize) -> Option<(SharedString, String)>,
+    ) -> Vec<LazyEntry> {
+        let slots = self.rows.entry(row).or_default();
+        let mut wanted = Vec::new();
+        for index in visible {
+            let std::collections::hash_map::Entry::Vacant(slot) = slots.entry(index) else {
+                continue;
+            };
+            let Some((id, url)) = lookup(index) else {
+                continue;
+            };
+            self.next_ticket += 1;
+            let ticket = self.next_ticket;
+            slot.insert(LazySlot::Loading {
+                ticket,
+                cancel_retry: None,
+            });
+            wanted.push(LazyEntry {
+                index,
+                ticket,
+                id,
+                url,
+            });
+        }
+        if slots.is_empty() {
+            self.rows.remove(&row);
+        }
+        wanted
+    }
+
+    fn shelf_requests(
+        &mut self,
+        state: &State,
+        row: usize,
+        item: &RowItem,
+        visible: std::ops::Range<usize>,
+    ) -> Option<(u32, Vec<LazyEntry>)> {
+        let section = usize::try_from(item.section)
+            .ok()
+            .and_then(|s| state.page.sections.get(s));
+        let mut index = None;
+        if item.kind == RowKind::Songs {
+            let Section::Tracks { tracks, .. } = section? else {
+                return None;
+            };
+            let wanted = self.requests(row, visible, |i| {
+                let track = item
+                    .tracks
+                    .row_data(i)
+                    .filter(|t| t.art.size().width == 0)?;
+                let source = item_by_id(
+                    tracks,
+                    i,
+                    &track.id,
+                    |t| t.id.as_str(),
+                    |_| true,
+                    &mut index,
+                )?;
+                Some((track.id, source.thumb.clone()?))
+            });
+            return Some((images::ROW, wanted));
+        }
+
+        let card_at = |i| item.cards.row_data(i).filter(|c| c.art.size().width == 0);
+        if item.section == LOCAL_PLAYLISTS {
+            let playlists = state.local_library.playlists();
+            let wanted = self.requests(row, visible, |i| {
+                let card = card_at(i)?;
+                let source = item_by_id(
+                    playlists,
+                    i,
+                    &card.id,
+                    |p| p.id.as_str(),
+                    |_| true,
+                    &mut index,
+                )?;
+                Some((card.id, local_playlist_thumb(source)?))
+            });
+            return Some((
+                row_card_edge(item.kind, item.compact_grid, &CardLayout::Grid),
+                wanted,
+            ));
+        }
+
+        let pinned;
+        let (cards, edge) = if item.section == PINNED {
+            pinned = visible_pinned_cards(state);
+            (pinned.as_slice(), images::CARD)
+        } else {
+            let Section::Cards { cards, layout, .. } = section? else {
+                return None;
+            };
+            (
+                cards.as_slice(),
+                row_card_edge(item.kind, item.compact_grid, layout),
+            )
+        };
+        let wanted = self.requests(row, visible, |i| {
+            let card = card_at(i)?;
+            let source = item_by_id(
+                cards,
+                i,
+                &card.id,
+                |c| c.id.as_str(),
+                |c| {
+                    c.kind.as_str() == card.kind.as_str()
+                        || (item.section != PINNED && card.kind == "local-playlist")
+                },
+                &mut index,
+            )?;
+            Some((card.id, source.thumb.clone()?))
+        });
+        Some((edge, wanted))
+    }
+
+    fn current(&self, row: usize, index: usize, ticket: u64) -> bool {
+        matches!(self.rows.get(&row).and_then(|slots| slots.get(&index)),
+            Some(LazySlot::Loading { ticket: active, .. }) if *active == ticket)
+    }
+
+    fn arm_retry(
+        &mut self,
+        row: usize,
+        index: usize,
+        ticket: u64,
+    ) -> Option<tokio::sync::oneshot::Receiver<()>> {
+        let LazySlot::Loading {
+            ticket: active,
+            cancel_retry,
+        } = self.rows.get_mut(&row)?.get_mut(&index)?
+        else {
+            return None;
+        };
+        if *active != ticket {
+            return None;
+        }
+        let (cancel, cancelled) = tokio::sync::oneshot::channel();
+        *cancel_retry = Some(cancel);
+        Some(cancelled)
     }
 
     fn clear_requested(&mut self, row: usize, index: usize) {
-        if let Some(req) = self.requested.get_mut(&row) {
-            req.remove(&index);
-            if req.is_empty() {
-                self.requested.remove(&row);
+        if let Some(slots) = self.rows.get_mut(&row) {
+            slots.remove(&index);
+            if slots.is_empty() {
+                self.rows.remove(&row);
             }
         }
     }
 
     fn mark_populated(&mut self, row: usize, index: usize) {
-        self.populated.entry(row).or_default().insert(index);
+        self.rows
+            .entry(row)
+            .or_default()
+            .insert(index, LazySlot::Loaded);
     }
 
     fn remap_rows(&mut self, start: usize, old: usize, new: usize) {
         let shift = |row: usize| remap_row_index(row, start, old, new);
-        self.populated = self
-            .populated
+        self.rows = self
+            .rows
             .drain()
-            .filter_map(|(row, set)| Some((shift(row)?, set)))
-            .collect();
-        // Drop pending requests on shifted rows since their closures hold the old index.
-        self.requested = self
-            .requested
-            .drain()
-            .filter_map(|(row, set)| (row < start).then_some((row, set)))
+            .filter_map(|(row, mut slots)| {
+                let moved = shift(row)?;
+                // Pending callbacks still point to the old row number.
+                if moved != row {
+                    slots.retain(|_, slot| matches!(slot, LazySlot::Loaded));
+                }
+                (!slots.is_empty()).then_some((moved, slots))
+            })
             .collect();
         self.order = self.order.drain(..).filter_map(shift).collect();
     }
@@ -284,16 +447,41 @@ fn max_lazy_rows(view_h: f32) -> usize {
     ((view_h * 1.5 / 240.0).ceil() as usize).clamp(4, 12)
 }
 
-fn clear_row_indices(item: &RowItem, indices: &[usize]) {
+fn set_lazy_art(item: &RowItem, i: usize, id: &SharedString, image: Image) -> bool {
     if item.kind == RowKind::Songs {
-        for &i in indices {
+        let Some(mut track) = item
+            .tracks
+            .row_data(i)
+            .filter(|t| t.id == *id && t.art.size().width == 0)
+        else {
+            return false;
+        };
+        track.art = image;
+        item.tracks.set_row_data(i, track);
+    } else {
+        let Some(mut card) = item
+            .cards
+            .row_data(i)
+            .filter(|c| c.id == *id && c.art.size().width == 0)
+        else {
+            return false;
+        };
+        card.art = image;
+        item.cards.set_row_data(i, card);
+    }
+    true
+}
+
+fn clear_row_indices(item: &RowItem, indices: impl IntoIterator<Item = usize>) {
+    if item.kind == RowKind::Songs {
+        for i in indices {
             if let Some(mut track) = item.tracks.row_data(i).filter(|t| t.art.size().width > 0) {
                 track.art = Image::default();
                 item.tracks.set_row_data(i, track);
             }
         }
     } else {
-        for &i in indices {
+        for i in indices {
             if let Some(mut card) = item.cards.row_data(i).filter(|c| c.art.size().width > 0) {
                 card.art = Image::default();
                 item.cards.set_row_data(i, card);
@@ -326,9 +514,7 @@ const RESEEK_AFTER: Duration = Duration::from_millis(60);
 /// A model's items' artwork URLs, in its order, at an edge.
 type ModelArt<T> = (ModelRc<T>, Vec<Option<String>>, u32);
 
-/// Whether the page shown is still the one loaded as `generation`, so art
-/// for a page left behind is neither downloaded nor put in its rows, and the
-/// window is shown, as hidden it holds none.
+/// Skip artwork work once the page changes or the window is hidden.
 fn on_page(generation: u64) -> impl Fn(&Rc<App>) -> bool + Copy {
     move |app| app.state.borrow().page_generation == generation && !app.art_hidden.get()
 }
@@ -1048,8 +1234,7 @@ pub(super) fn hides_listened_on(route: &Route, settings: &crate::settings::Setti
     matches!(route, Route::Podcast(_)) && settings.hides_listened
 }
 
-// shortcut: these three tell sections apart by translated title; swap for a section kind once
-// `Section` carries one, as a language change while the page is held breaks the match.
+// These sections use translated titles until Section carries a kind.
 /// Downloads' section of songs that failed to download.
 pub(super) fn is_failed_downloads(route: &Route, title: &str) -> bool {
     *route == Route::Downloads && title == tr!("Couldn't download")
@@ -1603,6 +1788,22 @@ impl Built {
             shelves: route.is_home(),
             ..Default::default()
         }
+    }
+
+    fn appended_sections(route: &Route, state: &State, page: &Rc<Page>, shown: usize) -> Self {
+        let mut built = Self::new(route);
+        let stub = Transformed {
+            page: Rc::clone(page),
+            can_sort_oldest: false,
+            podcasts_new_episodes: None,
+            explore_empty_note: None,
+            podcast_all_listened: false,
+        };
+        for (index, section) in page.sections.iter().enumerate().skip(shown) {
+            let meta = title_meta_for(route, state, &stub, index, section);
+            built.section(index, section, meta, state);
+        }
+        built
     }
 
     fn section(&mut self, section_index: usize, section: &Section, meta: TitleMeta, state: &State) {
@@ -2729,18 +2930,9 @@ impl App {
     /// Before the rows shown are swapped, so no bitmap stays tracked for a row that went.
     pub(super) fn reset_row_art_state(&self) {
         let rows = self.displayed_rows();
-        let populated = LAZY_ART.with_borrow_mut(|lazy| {
-            let drained: Vec<(usize, Vec<usize>)> = lazy
-                .populated
-                .drain()
-                .map(|(r, set)| (r, set.into_iter().collect()))
-                .collect();
-            lazy.clear_all();
-            drained
-        });
-        for (row, indices) in populated {
+        for (row, slots) in LAZY_ART.with_borrow_mut(LazyArtState::clear_all) {
             if let Some(item) = rows.row_data(row) {
-                clear_row_indices(&item, &indices);
+                clear_row_indices(&item, loaded_indices(slots));
             }
         }
         self.row_art.reset();
@@ -2801,7 +2993,13 @@ impl App {
         );
     }
 
-    // Handles viewport updates for lazy grids, carousels, card lists, song shelves, and sidebar rows.
+    fn grid_generation(&self) -> (u64, u64) {
+        (
+            self.state.borrow().page_generation,
+            LAZY_ART.with_borrow(|lazy| lazy.generation),
+        )
+    }
+
     pub(in crate::app) fn on_grid_lines(self: &Rc<Self>, row: i32, first: i32, end: i32) {
         if row == SIDEBAR_ROW {
             if let Ok(index) = usize::try_from(first) {
@@ -2815,13 +3013,10 @@ impl App {
             if !had && !LAZY_ART.with_borrow(|lazy| lazy.has_row(row)) {
                 return;
             }
-            let generation = self.state.borrow().page_generation;
-            let find_gen = self.find_generation.load(Ordering::Acquire);
+            let generation = self.grid_generation();
             let app = Rc::clone(self);
             slint::Timer::single_shot(Duration::ZERO, move || {
-                if app.state.borrow().page_generation != generation
-                    || app.find_generation.load(Ordering::Acquire) != find_gen
-                {
+                if app.grid_generation() != generation {
                     return;
                 }
                 if !app.grid_lines.borrow().contains_key(&row) {
@@ -2836,13 +3031,10 @@ impl App {
             return;
         }
         // Said during Slint's layout pass, so the model is changed once it ends.
-        let generation = self.state.borrow().page_generation;
-        let find_gen = self.find_generation.load(Ordering::Acquire);
+        let generation = self.grid_generation();
         let app = Rc::clone(self);
         slint::Timer::single_shot(Duration::ZERO, move || {
-            if app.state.borrow().page_generation != generation
-                || app.find_generation.load(Ordering::Acquire) != find_gen
-            {
+            if app.grid_generation() != generation {
                 return;
             }
             app.load_grid(row);
@@ -2855,7 +3047,7 @@ impl App {
         if !cleared.is_empty()
             && let Some(item) = self.displayed_rows().row_data(row)
         {
-            clear_row_indices(&item, &cleared);
+            clear_row_indices(&item, cleared);
         }
     }
 
@@ -2866,48 +3058,64 @@ impl App {
         }
     }
 
-    // Loads lazy artwork items for `row`, clearing `requested` if any fetch fails or drops.
-    fn load_lazy_entries(
-        self: &Rc<Self>,
-        row: usize,
-        generation: u64,
-        find_gen: u64,
-        edge: u32,
-        wanted: Vec<(usize, SharedString, String)>,
-        apply: impl Fn(&Rc<Self>, usize, &SharedString, Image) -> bool + Clone + 'static,
-    ) {
-        for (i, id, url) in wanted {
-            let still = move |app: &Rc<Self>| {
-                on_page(generation)(app)
-                    && app.find_generation.load(Ordering::Acquire) == find_gen
+    fn load_lazy_entries(self: &Rc<Self>, row: usize, edge: u32, wanted: Vec<LazyEntry>) {
+        let generation = self.state.borrow().page_generation;
+        for LazyEntry {
+            index: i,
+            ticket,
+            id,
+            url,
+        } in wanted
+        {
+            // Tickets are never reused, even across row resets on the same page.
+            let current = move |app: &Rc<Self>| {
+                app.state.borrow().page_generation == generation
+                    && LAZY_ART.with_borrow(|lazy| lazy.current(row, i, ticket))
+            };
+            let in_range = move |app: &Rc<Self>| {
+                !app.art_hidden.get()
                     && app
                         .grid_lines
                         .borrow()
                         .get(&row)
                         .is_some_and(|&(first, end)| grid_keeps(first, end).contains(&i))
             };
-            let apply = apply.clone();
-            self.load_image_or(
-                Some(url),
-                edge,
-                still,
-                move |app, image| {
-                    if still(app) && apply(app, i, &id, image) {
-                        LAZY_ART.with_borrow_mut(|lazy| lazy.mark_populated(row, i));
-                    } else if app.state.borrow().page_generation == generation
-                        && app.find_generation.load(Ordering::Acquire) == find_gen
-                    {
-                        LAZY_ART.with_borrow_mut(|lazy| lazy.clear_requested(row, i));
-                    }
-                },
-                move |app| {
-                    if app.state.borrow().page_generation == generation
-                        && app.find_generation.load(Ordering::Acquire) == find_gen
-                    {
-                        LAZY_ART.with_borrow_mut(|lazy| lazy.clear_requested(row, i));
-                    }
-                },
-            );
+            let finish = move |app: &Rc<Self>, image: Option<Image>| {
+                if !current(app) {
+                    return;
+                }
+                if let Some(image) = image
+                    && in_range(app)
+                    && let Some(item) = app.displayed_rows().row_data(row)
+                    && set_lazy_art(&item, i, &id, image)
+                {
+                    LAZY_ART.with_borrow_mut(|lazy| lazy.mark_populated(row, i));
+                } else {
+                    LAZY_ART.with_borrow_mut(|lazy| lazy.clear_requested(row, i));
+                }
+            };
+            if let Some(image) = images::cached(&url, edge) {
+                finish(self, Some(image));
+                continue;
+            }
+            let weak = Rc::downgrade(self);
+            let rt = self.rt.clone();
+            let _ = slint::spawn_local(async move {
+                let image = images::load_lazy(
+                    &rt,
+                    &url,
+                    edge,
+                    || {
+                        weak.upgrade()
+                            .is_some_and(|app| current(&app) && in_range(&app))
+                    },
+                    || LAZY_ART.with_borrow_mut(|lazy| lazy.arm_retry(row, i, ticket)),
+                )
+                .await;
+                if let Some(app) = weak.upgrade() {
+                    finish(&app, image);
+                }
+            });
         }
     }
 
@@ -2923,7 +3131,6 @@ impl App {
         let Some(item) = rows_model.row_data(row).filter(|r| r.lazy_art) else {
             return;
         };
-        let find_gen = self.find_generation.load(Ordering::Acquire);
         let keeps = grid_keeps(first, end);
         let is_songs = item.kind == RowKind::Songs;
         let count = if is_songs {
@@ -2932,7 +3139,7 @@ impl App {
             item.cards.row_count()
         };
         let stale = LAZY_ART.with_borrow_mut(|lazy| lazy.prune_row(row, &keeps, count));
-        clear_row_indices(&item, &stale);
+        clear_row_indices(&item, stale);
         if keeps.is_empty() {
             self.grid_lines.borrow_mut().remove(&row);
             self.clear_lazy_row(row);
@@ -2958,173 +3165,16 @@ impl App {
             }
             for (old_row, indices) in evicted {
                 if let Some(old_item) = rows_model.row_data(old_row) {
-                    clear_row_indices(&old_item, &indices);
+                    clear_row_indices(&old_item, indices);
                 }
             }
         }
-        let visible_end = end.min(count);
-        if is_songs {
-            let tracks = item.tracks;
-            let (generation, wanted) = {
-                let state = self.state.borrow();
-                let Some(Section::Tracks { tracks: page, .. }) = usize::try_from(item.section)
-                    .ok()
-                    .and_then(|s| state.page.sections.get(s))
-                else {
-                    return;
-                };
-                let mut index = None;
-                let wanted: Vec<_> = LAZY_ART.with_borrow_mut(|lazy| {
-                    (first..visible_end)
-                        .filter_map(|i| {
-                            let track = tracks.row_data(i).filter(|t| t.art.size().width == 0)?;
-                            let url = item_by_id(
-                                page,
-                                i,
-                                &track.id,
-                                |t| t.id.as_str(),
-                                |_| true,
-                                &mut index,
-                            )
-                            .and_then(|t| t.thumb.clone())?;
-                            lazy.mark_requested(row, i).then_some((i, track.id, url))
-                        })
-                        .collect()
-                });
-                (state.page_generation, wanted)
-            };
-            self.load_lazy_entries(
-                row,
-                generation,
-                find_gen,
-                images::ROW,
-                wanted,
-                move |app, i, id, image| {
-                    if app
-                        .displayed_rows()
-                        .row_data(row)
-                        .is_some_and(|r| r.tracks == tracks)
-                        && let Some(mut track) = tracks
-                            .row_data(i)
-                            .filter(|t| t.id == *id && t.art.size().width == 0)
-                    {
-                        track.art = image;
-                        tracks.set_row_data(i, track);
-                        true
-                    } else {
-                        false
-                    }
-                },
-            );
-            return;
+        let requests = LAZY_ART.with_borrow_mut(|lazy| {
+            lazy.shelf_requests(&self.state.borrow(), row, &item, first..end.min(count))
+        });
+        if let Some((edge, wanted)) = requests {
+            self.load_lazy_entries(row, edge, wanted);
         }
-        let cards = item.cards;
-        let (generation, edge, wanted) = {
-            let state = self.state.borrow();
-            let (edge, wanted) = if item.section == PINNED {
-                let pinned = visible_pinned_cards(&state);
-                let mut index = None;
-                let wanted = LAZY_ART.with_borrow_mut(|lazy| {
-                    (first..visible_end)
-                        .filter_map(|i| {
-                            let card = cards.row_data(i).filter(|c| c.art.size().width == 0)?;
-                            let url = item_by_id(
-                                &pinned,
-                                i,
-                                &card.id,
-                                |c| c.id.as_str(),
-                                |c| c.kind.as_str() == card.kind.as_str(),
-                                &mut index,
-                            )
-                            .and_then(|c| c.thumb.clone())?;
-                            lazy.mark_requested(row, i).then_some((i, card.id, url))
-                        })
-                        .collect()
-                });
-                (images::CARD, wanted)
-            } else if item.section == LOCAL_PLAYLISTS {
-                let playlists = state.local_library.playlists();
-                let mut index = None;
-                let wanted = LAZY_ART.with_borrow_mut(|lazy| {
-                    (first..visible_end)
-                        .filter_map(|i| {
-                            let card = cards.row_data(i).filter(|c| c.art.size().width == 0)?;
-                            let url = item_by_id(
-                                playlists,
-                                i,
-                                &card.id,
-                                |p| p.id.as_str(),
-                                |_| true,
-                                &mut index,
-                            )
-                            .and_then(local_playlist_thumb)?;
-                            lazy.mark_requested(row, i).then_some((i, card.id, url))
-                        })
-                        .collect()
-                });
-                (
-                    row_card_edge(item.kind, item.compact_grid, &CardLayout::Grid),
-                    wanted,
-                )
-            } else {
-                let Some(Section::Cards {
-                    cards: page,
-                    layout,
-                    ..
-                }) = usize::try_from(item.section)
-                    .ok()
-                    .and_then(|s| state.page.sections.get(s))
-                else {
-                    return;
-                };
-                let mut index = None;
-                let wanted = LAZY_ART.with_borrow_mut(|lazy| {
-                    (first..visible_end)
-                        .filter_map(|i| {
-                            let card = cards.row_data(i).filter(|c| c.art.size().width == 0)?;
-                            let url = item_by_id(
-                                page,
-                                i,
-                                &card.id,
-                                |c| c.id.as_str(),
-                                |c| {
-                                    c.kind.as_str() == card.kind.as_str()
-                                        || card.kind == "local-playlist"
-                                },
-                                &mut index,
-                            )
-                            .and_then(|c| c.thumb.clone())?;
-                            lazy.mark_requested(row, i).then_some((i, card.id, url))
-                        })
-                        .collect()
-                });
-                (row_card_edge(item.kind, item.compact_grid, layout), wanted)
-            };
-            (state.page_generation, edge, wanted)
-        };
-        self.load_lazy_entries(
-            row,
-            generation,
-            find_gen,
-            edge,
-            wanted,
-            move |app, i, id, image| {
-                if app
-                    .displayed_rows()
-                    .row_data(row)
-                    .is_some_and(|r| r.cards == cards)
-                    && let Some(mut card) = cards
-                        .row_data(i)
-                        .filter(|c| c.id == *id && c.art.size().width == 0)
-                {
-                    card.art = image;
-                    cards.set_row_data(i, card);
-                    true
-                } else {
-                    false
-                }
-            },
-        );
     }
 
     // Gently pre-warms Home shelves' visible covers before scrolling so first scroll stays smooth.
@@ -3365,9 +3415,7 @@ impl App {
         );
     }
 
-    /// The cached Home, unlike the page on screen, has Listen again as YouTube
-    /// sent it. After a failed request it is neither cached nor saved, so the
-    /// next visit asks again.
+    /// Cache the original Listen again order and leave failed requests uncached for the next visit.
     fn complete_home(self: &Rc<Self>, page: &Page, shown: usize, whole: bool) {
         let saved = {
             let mut state = self.state.borrow_mut();
@@ -3398,10 +3446,7 @@ impl App {
         generation: u64,
         whole: bool,
     ) {
-        // Once a Library page or a locally-sorted Podcast/Playlist finishes loading,
-        // redrawing in place applies whole-list sorting, oldest-first ordering and the letter HUD.
-        // Unsorted playlists append the final batch in place and update header/edit flags without
-        // rebuilding rows or wiping decoded thumbnails.
+        // Whole-list sorting needs a redraw. Unsorted playlists can append without losing artwork.
         let redraw_when_whole = raw_page.more.is_none() && {
             let state = self.state.borrow();
             let shown_tracks = match state.page.sections.first() {
@@ -3500,24 +3545,8 @@ impl App {
         }
 
         if page.sections.len() > shown_sections {
-            let mut built = Built::new(&route);
-            {
-                let state = self.state.borrow();
-                let stub = Transformed {
-                    page: Rc::clone(&page),
-                    can_sort_oldest: false,
-                    podcasts_new_episodes: None,
-                    explore_empty_note: None,
-                    podcast_all_listened: false,
-                };
-                for (section_index, section) in
-                    page.sections.iter().enumerate().skip(shown_sections)
-                {
-                    let meta = title_meta_for(&route, &state, &stub, section_index, section);
-                    built.section(section_index, section, meta, &state);
-                }
-            }
-            let Built { rows, card_art, .. } = built;
+            let Built { rows, card_art, .. } =
+                Built::appended_sections(&route, &self.state.borrow(), &page, shown_sections);
             added.extend(rows.iter().map(|r| (r.cards.clone(), 0)));
             self.rows().extend(rows);
             self.load_art(card_art, generation);
@@ -3703,6 +3732,14 @@ mod tests {
     use super::*;
     use crate::api::Episode;
 
+    impl LazyArtState {
+        fn mark_requested(&mut self, row: usize, index: usize) -> Option<u64> {
+            self.requests(row, index..index + 1, |_| Some(Default::default()))
+                .pop()
+                .map(|entry| entry.ticket)
+        }
+    }
+
     #[test]
     fn greets_by_hour() {
         assert_eq!(greeting_for(4), "Good morning");
@@ -3723,13 +3760,110 @@ mod tests {
     }
 
     #[test]
+    fn pending_shelf_art_survives_appends_but_not_a_model_reset() {
+        use crate::app::browse::find::availability_update;
+        let mut state = State::new(
+            Default::default(),
+            crate::queue::Queue::with_seed(1),
+            Default::default(),
+        );
+        state.signed_in = true;
+        let mut page = Rc::new(Page::default());
+        Rc::make_mut(&mut page).sections.push(Section::Cards {
+            title: "Listen again".into(),
+            cards: vec![Card {
+                thumb: Some("cover-a".into()),
+                ..Card::bare(CardKind::Song, "a", "A")
+            }],
+            layout: CardLayout::Carousel,
+        });
+        let rows = VecModel::from(Built::appended_sections(&Route::Home, &state, &page, 0).rows);
+        state.page = Rc::clone(&page);
+        let first = rows.row_data(1).unwrap();
+        assert!(first.lazy_art);
+        let mut lazy = LazyArtState::default();
+        let original = lazy.generation;
+        let (_, mut requests) = lazy.shelf_requests(&state, 1, &first, 0..1).unwrap();
+        let request = requests.pop().unwrap();
+        assert_eq!(request.url, "cover-a");
+        let original_request = request.ticket;
+
+        Rc::make_mut(&mut page).sections.push(Section::Tracks {
+            title: "Song mixes".into(),
+            tracks: vec![Track {
+                id: "b".into(),
+                ..Default::default()
+            }],
+            mode: QueueMode::Section,
+            numbered: false,
+        });
+        let batch =
+            Built::appended_sections(&Route::Home, &state, &page, state.page.sections.len());
+        rows.extend(batch.rows);
+        state.page = page;
+        assert_eq!(
+            availability_update(&state, false),
+            None,
+            "no Find reset on continuation"
+        );
+        assert_eq!(
+            availability_update(&state, true),
+            Some(false),
+            "close Find when leaving a searchable page"
+        );
+        assert!(rows.row_data(1).unwrap().cards == first.cards);
+        assert!(rows.row_data(3).unwrap().lazy_art);
+        assert_eq!(lazy.generation, original);
+        assert!(lazy.current(1, 0, original_request));
+        let cover = Image::from_rgba8(slint::SharedPixelBuffer::new(1, 1));
+        let shelf = rows.row_data(1).unwrap();
+        assert!(set_lazy_art(&shelf, request.index, &request.id, cover));
+        assert_eq!(first.cards.row_data(0).unwrap().art.size().width, 1);
+
+        lazy.clear_all();
+        assert_ne!(lazy.generation, original);
+        assert!(
+            lazy.mark_requested(1, 0).is_some(),
+            "the new model needs its own art"
+        );
+        assert!(!lazy.current(1, 0, original_request));
+    }
+
+    #[test]
+    fn removing_or_replacing_a_shelf_cancels_only_its_old_retry() {
+        use tokio::sync::oneshot::error::TryRecvError;
+        let mut state = LazyArtState::default();
+        let first = state.mark_requested(1, 0).unwrap();
+        let second = state.mark_requested(3, 0).unwrap();
+        let mut old = state.arm_retry(1, 0, first).unwrap();
+        let mut kept = state.arm_retry(3, 0, second).unwrap();
+        state.clear_row_tracking(1);
+        let replacement = state.mark_requested(1, 0).unwrap();
+        assert_eq!(old.try_recv(), Err(TryRecvError::Closed));
+        assert_eq!(kept.try_recv(), Err(TryRecvError::Empty));
+        assert!(!state.current(1, 0, first));
+        assert!(state.arm_retry(1, 0, first).is_none());
+        assert!(state.current(1, 0, replacement));
+        let mut pruned = state.arm_retry(1, 0, replacement).unwrap();
+        state.prune_row(1, &(10..20), 30);
+        assert_eq!(pruned.try_recv(), Err(TryRecvError::Closed));
+        state.clear_all();
+        assert_eq!(kept.try_recv(), Err(TryRecvError::Closed));
+    }
+
+    #[test]
     fn lazy_art_state_prunes_rapid_scrolls_evicts_old_rows_and_remaps() {
         let mut state = LazyArtState::default();
         for i in 0..12 {
-            assert!(state.mark_requested(2, i));
+            assert!(state.mark_requested(2, i).is_some());
             state.mark_populated(2, i);
         }
-        assert!(!state.mark_requested(2, 5));
+        state.mark_requested(2, 12).unwrap();
+        assert!(
+            state
+                .requests(2, 0..13, |_| panic!("duplicate lookup"))
+                .is_empty()
+        );
         let mut pruned = state.prune_row(2, &grid_keeps(40, 56), 100);
         pruned.sort_unstable();
         assert_eq!(pruned, (0..12).collect::<Vec<_>>());
@@ -3749,31 +3883,28 @@ mod tests {
         assert_eq!(evicted, vec![(2, vec![0])]);
         assert!(state.has_row(1) && !state.has_row(2));
 
-        assert!(state.mark_requested(4, 9));
-        assert!(!state.mark_requested(4, 9));
+        assert!(state.mark_requested(4, 9).is_some());
+        assert!(state.mark_requested(4, 9).is_none());
         state.clear_requested(4, 9);
-        assert!(state.mark_requested(4, 9));
+        assert!(state.mark_requested(4, 9).is_some());
 
         assert_eq!(remap_row_index(0, 1, 2, 0), Some(0));
         assert_eq!(remap_row_index(1, 1, 2, 0), None);
         assert_eq!(remap_row_index(3, 1, 2, 0), Some(1));
 
-        state.mark_requested(0, 0);
-        state.mark_requested(3, 0);
+        let pending = state.mark_requested(0, 0).unwrap();
+        let moved = state.mark_requested(3, 1).unwrap();
         state.remap_rows(1, 2, 0);
-        assert!(state.requested.contains_key(&0));
-        assert!(state.populated.contains_key(&1));
-        assert!(state.populated.contains_key(&2));
-        assert!(!state.requested.contains_key(&1));
+        assert!(state.current(0, 0, pending));
+        assert!(!state.current(1, 1, moved));
         assert!(!state.has_row(3));
         assert!(!state.has_row(4));
         assert_eq!(state.order, VecDeque::from([1, 2]));
 
-        // Clearing pending requests on restore preserves already-populated rows.
         state.clear_requested_all();
-        assert!(state.requested.is_empty());
-        assert!(state.populated.contains_key(&1));
-        assert!(state.populated.contains_key(&2));
+        assert!(!state.has_row(0));
+        assert_eq!(state.drop_row(1), vec![0]);
+        assert_eq!(state.drop_row(2), vec![0]);
     }
 
     #[test]

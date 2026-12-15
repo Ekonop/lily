@@ -145,42 +145,45 @@ pub fn fit_thumb<'a>(thumbs: impl Iterator<Item = (u32, &'a str)>, edge: u32) ->
     Some(resize_thumb(url, edge))
 }
 
-/// Rewrites `=w...`, `=h...` and `=s...` Google FIFE thumbs to `edge` at quality 80, keeping `-c`.
+fn resizable_fife_index(url: &str) -> Option<usize> {
+    let eq = fife_index(url)?;
+    match &url.as_bytes()[eq + 1..] {
+        [b'w' | b'h' | b's', b'0'..=b'9', ..] => Some(eq),
+        _ => None,
+    }
+}
+
+pub(crate) fn is_fife_rewritable(url: &str) -> bool {
+    resizable_fife_index(&normalise_scheme(url)).is_some()
+}
+
+/// Rewrites Google FIFE thumbs to `edge` at quality 80, keeping `-c`.
 pub fn resize_thumb(url: &str, edge: u32) -> String {
     let url = normalise_scheme(url);
-    let Some(eq) = fife_index(&url) else {
+    let Some(eq) = resizable_fife_index(&url) else {
         return url.into_owned();
     };
     let suffix = &url[eq + 1..];
-    let bytes = suffix.as_bytes();
-    if bytes.len() >= 2 && matches!(bytes[0], b'w' | b'h' | b's') && bytes[1].is_ascii_digit() {
-        let crop = bytes[0] == b's' || has_crop_flag(suffix);
-        let mut out = String::with_capacity(eq + 28);
-        out.push_str(&url[..eq]);
-        if crop {
-            let _ = write!(out, "=w{edge}-h{edge}-c-{FIFE_QUALITY}-rj");
-        } else {
-            let _ = write!(out, "=w{edge}-h{edge}-{FIFE_QUALITY}-rj");
-        }
-        return out;
+    let crop = suffix.starts_with('s') || has_crop_flag(suffix);
+    let mut out = String::with_capacity(eq + 28);
+    out.push_str(&url[..eq]);
+    if crop {
+        let _ = write!(out, "=w{edge}-h{edge}-c-{FIFE_QUALITY}-rj");
+    } else {
+        let _ = write!(out, "=w{edge}-h{edge}-{FIFE_QUALITY}-rj");
     }
-    url.into_owned()
+    out
 }
 
 /// Rewrites a Google FIFE thumbnail to a face-aware crop quantised to 64 px steps (max 2048).
 pub fn cropped(url: &str, width: u32, height: u32) -> String {
     let url = normalise_scheme(url);
-    let Some(eq) = fife_index(&url) else {
+    let Some(eq) = resizable_fife_index(&url) else {
         return url.into_owned();
     };
-    let suffix = &url[eq + 1..];
-    let bytes = suffix.as_bytes();
-    if bytes.len() >= 2 && matches!(bytes[0], b'w' | b'h' | b's') && bytes[1].is_ascii_digit() {
-        let w = quantise_banner(width);
-        let h = quantise_banner(height);
-        return format!("{}=w{w}-h{h}-p-{FIFE_QUALITY}-rj", &url[..eq]);
-    }
-    url.into_owned()
+    let w = quantise_banner(width);
+    let h = quantise_banner(height);
+    format!("{}=w{w}-h{h}-p-{FIFE_QUALITY}-rj", &url[..eq])
 }
 
 /// An artist's picture cut to the shape of their page's banner.
@@ -275,10 +278,8 @@ pub(super) fn map_string<T: MapUnit>(text: &str, flags: u32, invariant: bool) ->
         let Ok(capacity) = i32::try_from(size_of_val(out) / unit) else {
             return 0;
         };
-        // SAFETY: `wide` holds `len` units and `out` `capacity` of what the
-        // flags count (bytes for a sort key, else units), both borrowed through
-        // the call, which writes at most `capacity` and none when it is 0. The
-        // locale is null (the user's) or a static null-terminated string.
+        // SAFETY: Both buffers live through the call. Lengths use the units required by the flags
+        // (bytes for sort keys). The locale is null or a static null-terminated string.
         unsafe {
             LCMapStringEx(
                 locale,
@@ -402,6 +403,10 @@ mod tests {
             resize_thumb("//yt3.googleusercontent.com/abc=w60-h60-l90-rj", 128),
             "https://yt3.googleusercontent.com/abc=w128-h128-l80-rj"
         );
+        assert!(is_fife_rewritable(
+            "//yt3.googleusercontent.com/abc=w60-h60-l90-rj"
+        ));
+        assert!(is_fife_rewritable("https://yt3.ggpht.com/abc=s88"));
         for unchanged in [
             "https://i.ytimg.com/vi/x/hqdefault.jpg",
             "http://lh3.googleusercontent.com/abc=w60-h60",
@@ -412,7 +417,9 @@ mod tests {
             "https://lh3.googleusercontent.com/abc=wide",
             "https://lh3.googleusercontent.com/abc=high",
         ] {
+            assert!(!is_fife_rewritable(unchanged));
             assert_eq!(resize_thumb(unchanged, 360), unchanged);
+            assert_eq!(cropped(unchanged, 360, 180), unchanged);
         }
     }
 
