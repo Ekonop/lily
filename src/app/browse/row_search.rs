@@ -464,22 +464,25 @@ mod tests {
         for q in &queries {
             assert_eq!(full(q), incremental(q));
         }
-        let mut trials = [[0u128; 9]; 2];
-        for trial in 0..9 {
+        let mut trials = [[0u128; 2]; 9];
+        for (trial, times) in trials.iter_mut().enumerate() {
             for mode in [trial % 2, 1 - trial % 2] {
                 let start = Instant::now();
                 for q in &queries {
                     black_box(if mode == 0 { full(q) } else { incremental(q) });
                 }
-                trials[mode][trial] = start.elapsed().as_nanos();
+                times[mode] = start.elapsed().as_nanos();
             }
         }
-        for samples in &mut trials {
+        let median = |mode: usize| {
+            let mut samples = trials.map(|times| times[mode]);
             samples.sort_unstable();
-        }
+            samples[4]
+        };
         eprintln!(
             "5,000 rows, six keystrokes, median ns: full {}, incremental {}",
-            trials[0][4], trials[1][4]
+            median(0),
+            median(1)
         );
     }
 
