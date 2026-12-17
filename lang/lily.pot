@@ -164,30 +164,8 @@ msgstr ""
 msgid "You have no playlists of your own yet."
 msgstr ""
 
-#: ui/dialogs/replay-story.slint
-msgid "REPLAY"
-msgstr ""
-
-#: ui/dialogs/replay-story.slint
-msgid "minute listened, {}"
-msgid_plural "minutes listened, {}"
-msgstr[0] ""
-msgstr[1] ""
-
-#: ui/dialogs/replay-story.slint
-msgid "TOP SONG"
-msgstr ""
-
-#: ui/dialogs/replay-story.slint
-msgid "TOP ARTIST"
-msgstr ""
-
 #: ui/dialogs/replay-story.slint src/app/library/replay.rs
 msgid "Replay {}"
-msgstr ""
-
-#: ui/dialogs/replay-story.slint
-msgid "IN {} YOU LISTENED FOR"
 msgstr ""
 
 #: ui/dialogs/replay-story.slint ui/shell/player-bar.slint
@@ -196,34 +174,6 @@ msgid "{n} minute"
 msgid_plural "{n} minutes"
 msgstr[0] ""
 msgstr[1] ""
-
-#: ui/dialogs/replay-story.slint
-msgid "ACROSS {}"
-msgstr ""
-
-#: ui/dialogs/replay-story.slint
-msgid "YOUR TOP SONG"
-msgstr ""
-
-#: ui/dialogs/replay-story.slint
-msgid "YOUR TOP SONGS"
-msgstr ""
-
-#: ui/dialogs/replay-story.slint
-msgid "YOUR TOP ARTIST"
-msgstr ""
-
-#: ui/dialogs/replay-story.slint
-msgid "YOUR TOP ARTISTS"
-msgstr ""
-
-#: ui/dialogs/replay-story.slint
-msgid "YOUR TOP ALBUMS"
-msgstr ""
-
-#: ui/dialogs/replay-story.slint
-msgid "YOUR BIGGEST MONTH"
-msgstr ""
 
 #: ui/dialogs/replay-story.slint
 msgctxt "January"
@@ -2908,15 +2858,7 @@ msgid "Aug"
 msgstr ""
 
 #: ui/dialogs/settings.slint
-msgid "Automix will fall back to its built-in tempo analysis until you download beat detection again."
-msgstr ""
-
-#: ui/dialogs/settings.slint
 msgid "Backup"
-msgstr ""
-
-#: ui/dialogs/settings.slint src/app/settings_search.rs
-msgid "Beat detection"
 msgstr ""
 
 #: ui/dialogs/settings.slint src/app/settings_search.rs
@@ -3031,10 +2973,6 @@ msgstr ""
 msgid "Fetch"
 msgstr ""
 
-#: ui/dialogs/settings.slint
-msgid "Finds beats and bars with a neural network on this PC, for tighter blends. A one-time {} download."
-msgstr ""
-
 #: src/app/preferences.rs
 msgid "Follow Windows"
 msgstr ""
@@ -3134,6 +3072,7 @@ msgstr ""
 msgid "Listened"
 msgstr ""
 
+#: src/app/library/replay.rs ui/dialogs/replay-story.slint
 #: ui/page/replay.slint
 msgid "Listening clock"
 msgstr ""
@@ -3262,10 +3201,6 @@ msgstr ""
 
 #: ui/dialogs/history-import.slint
 msgid "Reads recent scrobbles for a public Last.fm username, up to the oldest month Replay keeps."
-msgstr ""
-
-#: ui/dialogs/settings.slint
-msgid "Remove beat detection?"
 msgstr ""
 
 #: ui/dialogs/settings.slint
@@ -4415,11 +4350,11 @@ msgstr ""
 msgid "Shows the time left"
 msgstr ""
 
-#: ui/dialogs/sleep-timer.slint
+#: src/app/library/replay.rs ui/dialogs/sleep-timer.slint
 msgid "Hours"
 msgstr ""
 
-#: ui/dialogs/sleep-timer.slint
+#: src/app/library/replay.rs ui/dialogs/sleep-timer.slint
 msgid "Minutes"
 msgstr ""
 
@@ -4578,4 +4513,350 @@ msgstr ""
 
 #: ui/dialogs/settings.slint
 msgid "Restore {}"
+msgstr ""
+
+#: ui/dialogs/replay-story.slint
+msgid "A year of your music"
+msgstr ""
+
+#: src/app/library/replay.rs
+msgid "Active days"
+msgstr ""
+
+#: src/app/library/replay.rs
+msgid "Active {} of the year"
+msgstr ""
+
+#: src/app/library/replay.rs
+msgid "After midnight."
+msgstr ""
+
+#: src/app/library/replay.rs
+msgid "Afternoon"
+msgstr ""
+
+#: src/app/library/replay.rs
+msgid "Album Listener"
+msgstr ""
+
+#: ui/dialogs/settings.slint
+msgid "All, Energise, Podcasts and the rest above Home's feed."
+msgstr ""
+
+#: ui/dialogs/replay-story.slint
+msgid "Also in your mix"
+msgstr ""
+
+#: src/app/library/replay.rs
+msgid "Always something spinning."
+msgstr ""
+
+#: src/app/settings_search.rs ui/dialogs/settings.slint
+msgid "Automix models"
+msgstr ""
+
+#: ui/dialogs/settings.slint
+msgid "Automix will fall back to its built-in tempo analysis and timed lyrics until you download the models again."
+msgstr ""
+
+#: src/app/library/replay.rs
+msgid "Barely a quiet moment all year."
+msgstr ""
+
+#: src/app/library/replay.rs
+msgid "Chill phase"
+msgstr ""
+
+#: src/app/library/replay.rs ui/dialogs/replay-story.slint
+msgid "Consistency"
+msgstr ""
+
+#: ui/dialogs/replay-story.slint
+msgid "Couldn't hit pause."
+msgstr ""
+
+#: src/app/library/replay.rs
+msgid "Cover"
+msgstr ""
+
+#: src/app/library/replay.rs
+msgid "Daily Listener"
+msgstr ""
+
+#: ui/dialogs/replay-story.slint
+msgid "Day after day."
+msgstr ""
+
+#: src/app/library/replay.rs
+msgid "Days"
+msgstr ""
+
+#: src/app/library/replay.rs
+msgid "Deep-Cut Diver"
+msgstr ""
+
+#: src/app/mod.rs
+msgid "Detects beats, bars and vocals on this PC."
+msgstr ""
+
+#: src/app/mod.rs
+msgid "Detects beats, bars and vocals on this PC. {} download."
+msgstr ""
+
+#: src/app/library/replay.rs
+msgid "Evening"
+msgstr ""
+
+#: src/app/library/replay.rs
+msgid "Evening unwind."
+msgstr ""
+
+#: src/app/library/replay.rs
+msgid "Exploration"
+msgstr ""
+
+#: src/app/library/replay.rs ui/dialogs/replay-story.slint
+msgid "First spin"
+msgstr ""
+
+#: ui/dialogs/replay-story.slint
+msgid "Headliners"
+msgstr ""
+
+#: src/app/library/replay.rs
+msgid "Headphones practically lived on."
+msgstr ""
+
+#: src/app/library/replay.rs ui/dialogs/replay-story.slint
+msgid "Heavy rotation"
+msgstr ""
+
+#: src/app/library/replay.rs
+msgid "Late night"
+msgstr ""
+
+#: ui/dialogs/replay-story.slint
+msgid "Lily Replay"
+msgstr ""
+
+#: src/app/library/replay.rs ui/dialogs/replay-story.slint
+msgid "Listener profile"
+msgstr ""
+
+#: src/app/library/replay.rs
+msgid "Long-Play Listener"
+msgstr ""
+
+#: src/app/library/replay.rs ui/dialogs/replay-story.slint
+msgid "Longest session"
+msgstr ""
+
+#: src/app/library/replay.rs
+msgid "Loop Devotee"
+msgstr ""
+
+#: src/app/library/replay.rs
+msgid "Midday groove."
+msgstr ""
+
+#: src/app/library/replay.rs
+msgid "Midnight Listener"
+msgstr ""
+
+#: src/app/library/replay.rs ui/dialogs/replay-story.slint
+msgid "Month by month"
+msgstr ""
+
+#: src/app/settings_search.rs ui/dialogs/settings.slint
+msgid "Mood pills on Home"
+msgstr ""
+
+#: src/app/library/replay.rs
+msgid "Morning"
+msgstr ""
+
+#: src/app/library/replay.rs
+msgid "Morning Listener"
+msgstr ""
+
+#: src/app/library/replay.rs
+msgid "Morning soundtrack."
+msgstr ""
+
+#: src/app/library/replay.rs
+msgid "Most played that day"
+msgstr ""
+
+#: src/app/library/replay.rs
+msgid "Most played that month"
+msgstr ""
+
+#: ui/dialogs/replay-story.slint
+msgid "Peak"
+msgstr ""
+
+#: src/app/library/replay.rs
+msgid "Peak month · {}"
+msgstr ""
+
+#: src/app/library/replay.rs
+msgid "Peak season"
+msgstr ""
+
+#: ui/page/replay.slint
+msgid "Play your Replay"
+msgstr ""
+
+#: src/app/library/replay.rs
+msgid "Plays"
+msgstr ""
+
+#: ui/dialogs/settings.slint
+msgid "Remove Automix models?"
+msgstr ""
+
+#: src/app/library/replay.rs
+msgid "Replay summary"
+msgstr ""
+
+#: src/app/library/replay.rs
+msgid "Short set, good taste."
+msgstr ""
+
+#: src/app/library/replay.rs
+msgid "Sound Explorer"
+msgstr ""
+
+#: ui/dialogs/replay-story.slint
+msgid "Start Replay"
+msgstr ""
+
+#: src/app/library/replay.rs
+msgid "The very first track you put on."
+msgstr ""
+
+#: src/app/library/replay.rs ui/dialogs/replay-story.slint
+msgid "Time listened"
+msgstr ""
+
+#: ui/dialogs/replay-story.slint
+msgid "Top artist"
+msgstr ""
+
+#: src/app/library/replay.rs
+msgid "Top of your queue on day one."
+msgstr ""
+
+#: ui/dialogs/replay-story.slint
+msgid "Top song"
+msgstr ""
+
+#: src/app/library/replay.rs
+msgid "Top weekday: {}"
+msgstr ""
+
+#: src/app/library/replay.rs
+msgid "True Fan"
+msgstr ""
+
+#: ui/dialogs/settings.slint
+msgid "Update"
+msgstr ""
+
+#: src/app/mod.rs
+msgid "Update available ({}). Keeps your installed models."
+msgstr ""
+
+#: src/app/library/replay.rs
+msgid "You averaged {0} minutes on active days, peaking at {1}."
+msgstr ""
+
+#: src/app/library/replay.rs
+msgid "You explored {0} songs across {1} artists."
+msgstr ""
+
+#: src/app/library/replay.rs
+msgid "You explored {0} songs by {1} across {2} plays."
+msgstr ""
+
+#: src/app/library/replay.rs
+msgid "You explored {} different songs."
+msgstr ""
+
+#: src/app/library/replay.rs
+msgid "You held a {0}-day streak across {1} active days."
+msgstr ""
+
+#: src/app/library/replay.rs
+msgid "You played “{0}” {1} times, {2}% of your year."
+msgstr ""
+
+#: src/app/library/replay.rs
+msgid "Your soundtrack out of the gate."
+msgstr ""
+
+#: src/app/library/replay.rs
+msgid "active day"
+msgid_plural "active days"
+msgstr[0] ""
+msgstr[1] ""
+
+#: src/app/library/replay.rs
+msgid "day streak"
+msgstr ""
+
+#: ui/dialogs/replay-story.slint
+msgid "longest run"
+msgstr ""
+
+#: src/app/library/replay.rs
+msgid "minute"
+msgid_plural "minutes"
+msgstr[0] ""
+msgstr[1] ""
+
+#: src/app/library/replay.rs
+msgid "minute in one day"
+msgid_plural "minutes in one day"
+msgstr[0] ""
+msgstr[1] ""
+
+#: src/app/library/replay.rs
+msgid "of {}"
+msgstr ""
+
+#: ui/dialogs/replay-story.slint
+msgid "top weekday"
+msgstr ""
+
+#: src/app/library/replay.rs
+msgid "{0} artists · {1} songs"
+msgstr ""
+
+#: src/app/library/replay.rs
+msgid "{0} led {1} months and made up {2}% of your plays."
+msgstr ""
+
+#: src/app/library/replay.rs
+msgid "{0} made up {1}% of your listening this year."
+msgstr ""
+
+#: src/app/library/replay.rs
+msgid "{0} vs {1}"
+msgstr ""
+
+#: src/app/library/replay.rs
+msgid "{0}% of your listening started in the morning, peaking around {1}."
+msgstr ""
+
+#: src/app/library/replay.rs
+msgid "{0}% of your plays landed after dark, peaking around {1}."
+msgstr ""
+
+#: ui/dialogs/replay-story.slint
+msgid "{} edition"
+msgstr ""
+
+#: src/app/library/replay.rs
+msgid "“{0}” led your year with {1} plays, {2}% of your total."
 msgstr ""

@@ -121,49 +121,12 @@ msgstr "プレイリストに保存"
 msgid "You have no playlists of your own yet."
 msgstr "自分で作成したプレイリストはまだありません。"
 
-msgid "REPLAY"
-msgstr "REPLAY"
-
-msgid "minute listened, {}"
-msgid_plural "minutes listened, {}"
-msgstr[0] "分間再生、{}"
-
-msgid "TOP SONG"
-msgstr "トップソング"
-
-msgid "TOP ARTIST"
-msgstr "トップアーティスト"
-
 msgid "Replay {}"
 msgstr "Replay {}"
-
-msgid "IN {} YOU LISTENED FOR"
-msgstr "{}年の再生時間"
 
 msgid "{n} minute"
 msgid_plural "{n} minutes"
 msgstr[0] "{n}分"
-
-msgid "ACROSS {}"
-msgstr "合計{}"
-
-msgid "YOUR TOP SONG"
-msgstr "あなたのトップソング"
-
-msgid "YOUR TOP SONGS"
-msgstr "あなたのトップソング"
-
-msgid "YOUR TOP ARTIST"
-msgstr "あなたのトップアーティスト"
-
-msgid "YOUR TOP ARTISTS"
-msgstr "あなたのトップアーティスト"
-
-msgid "YOUR TOP ALBUMS"
-msgstr "あなたのトップアルバム"
-
-msgid "YOUR BIGGEST MONTH"
-msgstr "いちばん聴いた月"
 
 msgctxt "January"
 msgid "J"
@@ -2181,14 +2144,8 @@ msgstr "オーディオファイル"
 msgid "Aug"
 msgstr "8月"
 
-msgid "Automix will fall back to its built-in tempo analysis until you download beat detection again."
-msgstr "ビート検出をもう一度ダウンロードするまで、Automixは内蔵のテンポ解析を使用します。"
-
 msgid "Backup"
 msgstr "バックアップ"
-
-msgid "Beat detection"
-msgstr "ビート検出"
 
 msgid "Blocked songs"
 msgstr "ブロックした曲"
@@ -2273,9 +2230,6 @@ msgstr "2月"
 
 msgid "Fetch"
 msgstr "取得"
-
-msgid "Finds beats and bars with a neural network on this PC, for tighter blends. A one-time {} download."
-msgstr "このPC上のニューラルネットワークでビートと小節を検出し、より正確につなぎます。{}の1回限りのダウンロードです。"
 
 msgid "Follow Windows"
 msgstr "Windowsに従う"
@@ -2447,9 +2401,6 @@ msgstr "再生履歴を読み込み中…"
 
 msgid "Reads recent scrobbles for a public Last.fm username, up to the oldest month Replay keeps."
 msgstr "公開されているLast.fmユーザ名の最近のScrobbleを、Replayが保存する最も古い月まで読み込みます。"
-
-msgid "Remove beat detection?"
-msgstr "ビート検出を削除しますか？"
 
 msgid "Remove {}"
 msgstr "「{}」を削除"
@@ -3403,3 +3354,261 @@ msgstr "「もう一度聴く」から削除したカードはホームに表示
 
 msgid "Restore {}"
 msgstr "「{}」を復元"
+
+msgid "A year of your music"
+msgstr "あなたの1年の音楽"
+
+msgid "Active days"
+msgstr "聴いた日数"
+
+msgid "Active {} of the year"
+msgstr "1年の{}で再生"
+
+msgid "After midnight."
+msgstr "真夜中のリスニング。"
+
+msgid "Afternoon"
+msgstr "昼"
+
+msgid "Album Listener"
+msgstr "アルバムリスナー"
+
+msgid "All, Energise, Podcasts and the rest above Home's feed."
+msgstr "ホームのフィード上の「すべて」「エナジー」「ポッドキャスト」など。"
+
+msgid "Also in your mix"
+msgstr "こんな一面も"
+
+msgid "Always something spinning."
+msgstr "いつも何かが流れていました。"
+
+msgid "Automix models"
+msgstr "Automixモデル"
+
+msgid "Automix will fall back to its built-in tempo analysis and timed lyrics until you download the models again."
+msgstr "モデルを再ダウンロードするまで、Automixは内蔵のテンポ解析と同期歌詞を使用します。"
+
+msgid "Barely a quiet moment all year."
+msgstr "一年中、音楽が途切れませんでした。"
+
+msgid "Chill phase"
+msgstr "まったり期"
+
+msgid "Consistency"
+msgstr "継続力"
+
+msgid "Couldn't hit pause."
+msgstr "一時停止できませんでした。"
+
+msgid "Cover"
+msgstr "カバー"
+
+msgid "Daily Listener"
+msgstr "毎日リスナー"
+
+msgid "Day after day."
+msgstr "毎日欠かさず。"
+
+msgid "Days"
+msgstr "日"
+
+msgid "Deep-Cut Diver"
+msgstr "深掘りリスナー"
+
+msgid "Detects beats, bars and vocals on this PC."
+msgstr "このPCでビート、小節、ボーカルを検出します。"
+
+msgid "Detects beats, bars and vocals on this PC. {} download."
+msgstr "このPCでビート、小節、ボーカルを検出します。ダウンロードサイズは{}です。"
+
+msgid "Evening"
+msgstr "夜"
+
+msgid "Evening unwind."
+msgstr "夜のリラックスタイム。"
+
+msgid "Exploration"
+msgstr "開拓期"
+
+msgid "First spin"
+msgstr "最初の1曲"
+
+msgid "Headliners"
+msgstr "ヘッドライナー"
+
+msgid "Headphones practically lived on."
+msgstr "ヘッドホンが手放せない一年でした。"
+
+msgid "Heavy rotation"
+msgstr "ヘビロテ期"
+
+msgid "Late night"
+msgstr "深夜"
+
+msgid "Lily Replay"
+msgstr "Lily Replay"
+
+msgid "Listener profile"
+msgstr "リスナープロフィール"
+
+msgid "Long-Play Listener"
+msgstr "ロングプレイ派"
+
+msgid "Longest session"
+msgstr "最長セッション"
+
+msgid "Loop Devotee"
+msgstr "リピート愛用者"
+
+msgid "Midday groove."
+msgstr "昼下がりのグルーヴ。"
+
+msgid "Midnight Listener"
+msgstr "深夜リスナー"
+
+msgid "Month by month"
+msgstr "月ごとの記録"
+
+msgid "Mood pills on Home"
+msgstr "ホームのムードボタン"
+
+msgid "Morning"
+msgstr "朝"
+
+msgid "Morning Listener"
+msgstr "朝型リスナー"
+
+msgid "Morning soundtrack."
+msgstr "朝のサウンドトラック。"
+
+msgid "Most played that day"
+msgstr "この日の最多再生"
+
+msgid "Most played that month"
+msgstr "その月で最も再生された曲"
+
+msgid "Peak"
+msgstr "ピーク"
+
+msgid "Peak month · {}"
+msgstr "ピーク月 · {}"
+
+msgid "Peak season"
+msgstr "ピーク期"
+
+msgid "Play your Replay"
+msgstr "Replayを再生"
+
+msgid "Plays"
+msgstr "再生"
+
+msgid "Remove Automix models?"
+msgstr "Automixモデルを削除しますか？"
+
+msgid "Replay summary"
+msgstr "Replayまとめ"
+
+msgid "Short set, good taste."
+msgstr "短くても、選曲は抜群。"
+
+msgid "Sound Explorer"
+msgstr "サウンドエクスプローラー"
+
+msgid "Start Replay"
+msgstr "Replayを開始"
+
+msgid "The very first track you put on."
+msgstr "今年いちばん最初に再生した曲です。"
+
+msgid "Time listened"
+msgstr "再生時間"
+
+msgid "Top artist"
+msgstr "トップアーティスト"
+
+msgid "Top of your queue on day one."
+msgstr "初日のキューのトップでした。"
+
+msgid "Top song"
+msgstr "トップソング"
+
+msgid "Top weekday: {}"
+msgstr "一番聴いた曜日：{}"
+
+msgid "True Fan"
+msgstr "一途なファン"
+
+msgid "Update"
+msgstr "アップデート"
+
+msgid "Update available ({}). Keeps your installed models."
+msgstr "アップデートがあります（{}）。インストール済みのモデルは保持されます。"
+
+msgid "You averaged {0} minutes on active days, peaking at {1}."
+msgstr "聴いた日は平均 {0} 分、最多は {1}でした。"
+
+msgid "You explored {0} songs across {1} artists."
+msgstr "{0} 曲・{1} 組のアーティストの世界を巡りました。"
+
+msgid "You explored {0} songs by {1} across {2} plays."
+msgstr "{1} の {0} 曲を合計 {2} 回再生しました。"
+
+msgid "You explored {} different songs."
+msgstr "{} 曲もの音楽を旅しました。"
+
+msgid "You held a {0}-day streak across {1} active days."
+msgstr "{1} 日間の中で、{0} 日連続再生を続けました。"
+
+msgid "You played “{0}” {1} times, {2}% of your year."
+msgstr "「{0}」を {1} 回再生しました（今年の {2}%）。"
+
+msgid "Your soundtrack out of the gate."
+msgstr "一年の幕開けを飾ったサウンドトラック。"
+
+msgid "active day"
+msgid_plural "active days"
+msgstr[0] "日リスニング"
+
+msgid "day streak"
+msgstr "日連続"
+
+msgid "longest run"
+msgstr "最長記録"
+
+msgid "minute"
+msgid_plural "minutes"
+msgstr[0] "分"
+
+msgid "minute in one day"
+msgid_plural "minutes in one day"
+msgstr[0] "分（1日で）"
+
+msgid "of {}"
+msgstr "/ {}日"
+
+msgid "top weekday"
+msgstr "一番聴いた曜日"
+
+msgid "{0} artists · {1} songs"
+msgstr "{0}組のアーティスト・{1}曲"
+
+msgid "{0} led {1} months and made up {2}% of your plays."
+msgstr "{0} は {1} か月でトップとなり、再生全体の {2}% を占めました。"
+
+msgid "{0} made up {1}% of your listening this year."
+msgstr "{0} が今年の再生の {1}% を占めました。"
+
+msgid "{0} vs {1}"
+msgstr "{1}年比 {0}"
+
+msgid "{0}% of your listening started in the morning, peaking around {1}."
+msgstr "再生の {0}% が朝から始まり、{1} 頃にピークを迎えました。"
+
+msgid "{0}% of your plays landed after dark, peaking around {1}."
+msgstr "再生の {0}% が夜の時間帯に集中し、{1} 頃にピークを迎えました。"
+
+msgid "{} edition"
+msgstr "{}年版"
+
+msgid "“{0}” led your year with {1} plays, {2}% of your total."
+msgstr "「{0}」が {1} 回再生で今年のトップ（全体の {2}%）でした。"

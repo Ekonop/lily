@@ -121,51 +121,13 @@ msgstr "Salva in una playlist"
 msgid "You have no playlists of your own yet."
 msgstr "Non hai ancora playlist tue."
 
-msgid "REPLAY"
-msgstr "REPLAY"
-
-msgid "minute listened, {}"
-msgid_plural "minutes listened, {}"
-msgstr[0] "minuto ascoltato, {}"
-msgstr[1] "minuti ascoltati, {}"
-
-msgid "TOP SONG"
-msgstr "BRANO PIÙ ASCOLTATO"
-
-msgid "TOP ARTIST"
-msgstr "ARTISTA PIÙ ASCOLTATO"
-
 msgid "Replay {}"
 msgstr "Replay {}"
-
-msgid "IN {} YOU LISTENED FOR"
-msgstr "NEL {} HAI ASCOLTATO"
 
 msgid "{n} minute"
 msgid_plural "{n} minutes"
 msgstr[0] "{n} minuto"
 msgstr[1] "{n} minuti"
-
-msgid "ACROSS {}"
-msgstr "IN {}"
-
-msgid "YOUR TOP SONG"
-msgstr "IL TUO BRANO PIÙ ASCOLTATO"
-
-msgid "YOUR TOP SONGS"
-msgstr "I TUOI BRANI PIÙ ASCOLTATI"
-
-msgid "YOUR TOP ARTIST"
-msgstr "IL TUO ARTISTA PIÙ ASCOLTATO"
-
-msgid "YOUR TOP ARTISTS"
-msgstr "I TUOI ARTISTI PIÙ ASCOLTATI"
-
-msgid "YOUR TOP ALBUMS"
-msgstr "I TUOI ALBUM PIÙ ASCOLTATI"
-
-msgid "YOUR BIGGEST MONTH"
-msgstr "IL TUO MESE RECORD"
 
 msgctxt "January"
 msgid "J"
@@ -2154,14 +2116,8 @@ msgstr "File audio"
 msgid "Aug"
 msgstr "Ago"
 
-msgid "Automix will fall back to its built-in tempo analysis until you download beat detection again."
-msgstr "Automix tornerà a usare la propria analisi del tempo integrata finché non scarichi di nuovo il rilevamento del ritmo."
-
 msgid "Backup"
 msgstr "Backup"
-
-msgid "Beat detection"
-msgstr "Rilevamento del ritmo"
 
 msgid "Blocked songs"
 msgstr "Brani bloccati"
@@ -2246,9 +2202,6 @@ msgstr "Feb"
 
 msgid "Fetch"
 msgstr "Recupera"
-
-msgid "Finds beats and bars with a neural network on this PC, for tighter blends. A one-time {} download."
-msgstr "Rileva battiti e battute con una rete neurale su questo PC, per transizioni più precise. Download una tantum di {}."
 
 msgid "Follow Windows"
 msgstr "Segui Windows"
@@ -2421,9 +2374,6 @@ msgstr "Lettura della cronologia d’ascolto…"
 
 msgid "Reads recent scrobbles for a public Last.fm username, up to the oldest month Replay keeps."
 msgstr "Legge gli scrobble recenti di un nome utente Last.fm pubblico, fino al mese più vecchio conservato da Replay."
-
-msgid "Remove beat detection?"
-msgstr "Rimuovere il rilevamento del ritmo?"
 
 msgid "Remove {}"
 msgstr "Rimuovi {}"
@@ -2994,7 +2944,7 @@ msgid "Shows “Listening to” followed by Lily."
 msgstr "Mostra «Ascolta» seguito da Lily."
 
 msgid "Shows “Listening to” followed by the artist."
-msgstr "Mostra «Ascolta» seguito dall'artista."
+msgstr "Mostra «Ascolta» seguito dall’artista."
 
 msgid "Shows “Listening to” followed by the song title."
 msgstr "Mostra «Ascolta» seguito dal titolo del brano."
@@ -3445,3 +3395,264 @@ msgid "Add {n} minute"
 msgid_plural "Add {n} minutes"
 msgstr[0] "Aggiungi {n} minuto"
 msgstr[1] "Aggiungi {n} minuti"
+
+msgid "A year of your music"
+msgstr "Un anno della tua musica"
+
+msgid "Active days"
+msgstr "Giorni attivi"
+
+msgid "Active {} of the year"
+msgstr "Attivo per il {} dell’anno"
+
+msgid "After midnight."
+msgstr "Dopo mezzanotte."
+
+msgid "Afternoon"
+msgstr "Pomeriggio"
+
+msgid "Album Listener"
+msgstr "Amante degli album"
+
+msgid "All, Energise, Podcasts and the rest above Home's feed."
+msgstr "Tutti, Energia, Podcast e gli altri sopra il feed della Home."
+
+msgid "Also in your mix"
+msgstr "Anche nel tuo mix"
+
+msgid "Always something spinning."
+msgstr "C’era sempre qualcosa in riproduzione."
+
+msgid "Automix models"
+msgstr "Modelli Automix"
+
+msgid "Automix will fall back to its built-in tempo analysis and timed lyrics until you download the models again."
+msgstr "Automix tornerà all’analisi del tempo integrata e ai testi sincronizzati finché non scaricherai di nuovo i modelli."
+
+msgid "Barely a quiet moment all year."
+msgstr "Quasi mai un attimo di silenzio tutto l’anno."
+
+msgid "Chill phase"
+msgstr "Fase relax"
+
+msgid "Consistency"
+msgstr "Costanza"
+
+msgid "Couldn't hit pause."
+msgstr "Impossibile mettere in pausa."
+
+msgid "Cover"
+msgstr "Copertina"
+
+msgid "Daily Listener"
+msgstr "Ascoltatore quotidiano"
+
+msgid "Day after day."
+msgstr "Giorno dopo giorno."
+
+msgid "Days"
+msgstr "Giorni"
+
+msgid "Deep-Cut Diver"
+msgstr "Cacciatore di perle"
+
+msgid "Detects beats, bars and vocals on this PC."
+msgstr "Rileva battiti, battute e voci su questo PC."
+
+msgid "Detects beats, bars and vocals on this PC. {} download."
+msgstr "Rileva battiti, battute e voci su questo PC. Download di {}."
+
+msgid "Evening"
+msgstr "Sera"
+
+msgid "Evening unwind."
+msgstr "Relax serale."
+
+msgid "Exploration"
+msgstr "Esplorazione"
+
+msgid "First spin"
+msgstr "Primo ascolto"
+
+msgid "Headliners"
+msgstr "Protagonisti"
+
+msgid "Headphones practically lived on."
+msgstr "Le cuffie non le hai quasi mai tolte."
+
+msgid "Heavy rotation"
+msgstr "Rotazione intensa"
+
+msgid "Late night"
+msgstr "Notte"
+
+msgid "Lily Replay"
+msgstr "Lily Replay"
+
+msgid "Listener profile"
+msgstr "Profilo d’ascolto"
+
+msgid "Long-Play Listener"
+msgstr "Ascoltatore maratoneta"
+
+msgid "Longest session"
+msgstr "Sessione più lunga"
+
+msgid "Loop Devotee"
+msgstr "Fan del repeat"
+
+msgid "Midday groove."
+msgstr "Ritmo di metà giornata."
+
+msgid "Midnight Listener"
+msgstr "Ascoltatore notturno"
+
+msgid "Month by month"
+msgstr "Mese dopo mese"
+
+msgid "Mood pills on Home"
+msgstr "Pulsanti mood nella Home"
+
+msgid "Morning"
+msgstr "Mattina"
+
+msgid "Morning Listener"
+msgstr "Ascoltatore mattutino"
+
+msgid "Morning soundtrack."
+msgstr "Colonna sonora del mattino."
+
+msgid "Most played that day"
+msgstr "Più ascoltato quel giorno"
+
+msgid "Most played that month"
+msgstr "Più ascoltato quel mese"
+
+msgid "Peak"
+msgstr "Picco"
+
+msgid "Peak month · {}"
+msgstr "Mese clou · {}"
+
+msgid "Peak season"
+msgstr "Stagione clou"
+
+msgid "Play your Replay"
+msgstr "Riproduci il tuo Replay"
+
+msgid "Plays"
+msgstr "Ascolti"
+
+msgid "Remove Automix models?"
+msgstr "Rimuovere i modelli Automix?"
+
+msgid "Replay summary"
+msgstr "Riepilogo Replay"
+
+msgid "Short set, good taste."
+msgstr "Set breve, ottimo gusto."
+
+msgid "Sound Explorer"
+msgstr "Esploratore sonoro"
+
+msgid "Start Replay"
+msgstr "Avvia Replay"
+
+msgid "The very first track you put on."
+msgstr "Il primissimo brano che hai messo su."
+
+msgid "Time listened"
+msgstr "Tempo di ascolto"
+
+msgid "Top artist"
+msgstr "Artista top"
+
+msgid "Top of your queue on day one."
+msgstr "In cima alla tua coda fin dal primo giorno."
+
+msgid "Top song"
+msgstr "Brano top"
+
+msgid "Top weekday: {}"
+msgstr "Giorno top: {}"
+
+msgid "True Fan"
+msgstr "Vero fan"
+
+msgid "Update"
+msgstr "Aggiorna"
+
+msgid "Update available ({}). Keeps your installed models."
+msgstr "Aggiornamento disponibile ({}). I modelli installati verranno mantenuti."
+
+msgid "You averaged {0} minutes on active days, peaking at {1}."
+msgstr "Hai ascoltato in media {0} minuti nei giorni attivi, toccando un picco di {1}."
+
+msgid "You explored {0} songs across {1} artists."
+msgstr "Hai spaziato tra {0} brani e {1} artisti diversi."
+
+msgid "You explored {0} songs by {1} across {2} plays."
+msgstr "Hai esplorato {0} brani di {1} in {2} riproduzioni."
+
+msgid "You explored {} different songs."
+msgstr "Hai esplorato {} brani diversi."
+
+msgid "You held a {0}-day streak across {1} active days."
+msgstr "Hai mantenuto una serie di {0} giorni su {1} giorni attivi."
+
+msgid "You played “{0}” {1} times, {2}% of your year."
+msgstr "Hai riascoltato “{0}” {1} volte — il {2}% del tuo anno."
+
+msgid "Your soundtrack out of the gate."
+msgstr "La tua colonna sonora fin dall’inizio."
+
+msgid "active day"
+msgid_plural "active days"
+msgstr[0] "giorno attivo"
+msgstr[1] "giorni attivi"
+
+msgid "day streak"
+msgstr "giorni di fila"
+
+msgid "longest run"
+msgstr "serie record"
+
+msgid "minute"
+msgid_plural "minutes"
+msgstr[0] "minuto"
+msgstr[1] "minuti"
+
+msgid "minute in one day"
+msgid_plural "minutes in one day"
+msgstr[0] "minuto in un giorno"
+msgstr[1] "minuti in un giorno"
+
+msgid "of {}"
+msgstr "su {}"
+
+msgid "top weekday"
+msgstr "giorno top"
+
+msgid "{0} artists · {1} songs"
+msgstr "{0} artisti · {1} brani"
+
+msgid "{0} led {1} months and made up {2}% of your plays."
+msgstr "{0} ha guidato {1} mesi e rappresentato il {2}% delle tue riproduzioni."
+
+msgid "{0} made up {1}% of your listening this year."
+msgstr "{0} ha rappresentato il {1}% dei tuoi ascolti quest’anno."
+
+msgid "{0} vs {1}"
+msgstr "{0} vs {1}"
+
+msgid "{0}% of your listening started in the morning, peaking around {1}."
+msgstr "Il {0}% dei tuoi ascolti è iniziato al mattino, con un picco verso le {1}."
+
+msgid "{0}% of your plays landed after dark, peaking around {1}."
+msgstr "Il {0}% delle tue riproduzioni è stato dopo il tramonto, con un picco verso le {1}."
+
+msgid "{} edition"
+msgstr "Edizione {}"
+
+msgid "“{0}” led your year with {1} plays, {2}% of your total."
+msgstr "“{0}” ha guidato il tuo anno con {1} riproduzioni — il {2}% del totale."

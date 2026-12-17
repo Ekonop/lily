@@ -121,49 +121,12 @@ msgstr "플레이리스트에 저장"
 msgid "You have no playlists of your own yet."
 msgstr "아직 직접 만든 플레이리스트가 없습니다."
 
-msgid "REPLAY"
-msgstr "리플레이"
-
-msgid "minute listened, {}"
-msgid_plural "minutes listened, {}"
-msgstr[0] "분 감상, {}"
-
-msgid "TOP SONG"
-msgstr "인기곡"
-
-msgid "TOP ARTIST"
-msgstr "인기 아티스트"
-
 msgid "Replay {}"
 msgstr "리플레이 {}"
-
-msgid "IN {} YOU LISTENED FOR"
-msgstr "{}년 감상 시간"
 
 msgid "{n} minute"
 msgid_plural "{n} minutes"
 msgstr[0] "{n}분"
-
-msgid "ACROSS {}"
-msgstr "총 {}"
-
-msgid "YOUR TOP SONG"
-msgstr "가장 많이 들은 곡"
-
-msgid "YOUR TOP SONGS"
-msgstr "가장 많이 들은 곡"
-
-msgid "YOUR TOP ARTIST"
-msgstr "가장 많이 들은 아티스트"
-
-msgid "YOUR TOP ARTISTS"
-msgstr "가장 많이 들은 아티스트"
-
-msgid "YOUR TOP ALBUMS"
-msgstr "가장 많이 들은 앨범"
-
-msgid "YOUR BIGGEST MONTH"
-msgstr "가장 많이 들은 달"
 
 msgctxt "January"
 msgid "J"
@@ -2198,14 +2161,8 @@ msgstr "오디오 파일"
 msgid "Aug"
 msgstr "8월"
 
-msgid "Automix will fall back to its built-in tempo analysis until you download beat detection again."
-msgstr "비트 감지를 다시 다운로드할 때까지 Automix는 기본 내장 템포 분석 기능을 사용합니다."
-
 msgid "Backup"
 msgstr "백업"
-
-msgid "Beat detection"
-msgstr "비트 감지"
 
 msgid "Blocked songs"
 msgstr "차단된 노래"
@@ -2290,9 +2247,6 @@ msgstr "2월"
 
 msgid "Fetch"
 msgstr "불러오기"
-
-msgid "Finds beats and bars with a neural network on this PC, for tighter blends. A one-time {} download."
-msgstr "이 PC의 신경망으로 비트와 마디를 찾아 더 정확하게 이어 줍니다. {} 1회 다운로드."
 
 msgid "Follow Windows"
 msgstr "Windows 설정 따름"
@@ -2464,9 +2418,6 @@ msgstr "감상 기록을 읽는 중…"
 
 msgid "Reads recent scrobbles for a public Last.fm username, up to the oldest month Replay keeps."
 msgstr "공개 Last.fm 사용자 이름의 최근 스크로블을 리플레이가 보관하는 가장 오래된 달까지 읽어 옵니다."
-
-msgid "Remove beat detection?"
-msgstr "비트 감지를 제거하시겠습니까?"
 
 msgid "Remove {}"
 msgstr "{} 제거"
@@ -3403,3 +3354,261 @@ msgstr "다시 듣기에서 제거한 카드는 홈에 표시되지 않습니다
 
 msgid "Restore {}"
 msgstr "{} 복원"
+
+msgid "A year of your music"
+msgstr "음악으로 채운 한 해"
+
+msgid "Active days"
+msgstr "감상한 날"
+
+msgid "Active {} of the year"
+msgstr "올해의 {} 동안 감상"
+
+msgid "After midnight."
+msgstr "자정 너머의 시간."
+
+msgid "Afternoon"
+msgstr "오후"
+
+msgid "Album Listener"
+msgstr "앨범 리스너"
+
+msgid "All, Energise, Podcasts and the rest above Home's feed."
+msgstr "홈 피드 위의 전체, 에너지, 팟캐스트 등."
+
+msgid "Also in your mix"
+msgstr "함께 담긴 성향"
+
+msgid "Always something spinning."
+msgstr "언제나 무언가 재생 중이었어요."
+
+msgid "Automix models"
+msgstr "Automix 모델"
+
+msgid "Automix will fall back to its built-in tempo analysis and timed lyrics until you download the models again."
+msgstr "모델을 다시 다운로드할 때까지 Automix는 내장 템포 분석과 싱크 가사를 사용합니다."
+
+msgid "Barely a quiet moment all year."
+msgstr "일 년 내내 고요할 틈이 없었어요."
+
+msgid "Chill phase"
+msgstr "여유로운 시기"
+
+msgid "Consistency"
+msgstr "꾸준함"
+
+msgid "Couldn't hit pause."
+msgstr "일시정지를 누를 수 없었어요."
+
+msgid "Cover"
+msgstr "커버"
+
+msgid "Daily Listener"
+msgstr "데일리 리스너"
+
+msgid "Day after day."
+msgstr "하루도 빠짐없이."
+
+msgid "Days"
+msgstr "일"
+
+msgid "Deep-Cut Diver"
+msgstr "숨은 명곡 탐험가"
+
+msgid "Detects beats, bars and vocals on this PC."
+msgstr "이 PC에서 비트, 마디, 보컬을 감지합니다."
+
+msgid "Detects beats, bars and vocals on this PC. {} download."
+msgstr "이 PC에서 비트, 마디, 보컬을 감지합니다. 다운로드 크기: {}."
+
+msgid "Evening"
+msgstr "저녁"
+
+msgid "Evening unwind."
+msgstr "저녁의 휴식."
+
+msgid "Exploration"
+msgstr "탐색기"
+
+msgid "First spin"
+msgstr "첫 번째 재생"
+
+msgid "Headliners"
+msgstr "헤드라이너"
+
+msgid "Headphones practically lived on."
+msgstr "이어폰과 거의 한 몸이었네요."
+
+msgid "Heavy rotation"
+msgstr "집중 반복기"
+
+msgid "Late night"
+msgstr "심야"
+
+msgid "Lily Replay"
+msgstr "Lily 리플레이"
+
+msgid "Listener profile"
+msgstr "리스너 프로필"
+
+msgid "Long-Play Listener"
+msgstr "롱플레이 리스너"
+
+msgid "Longest session"
+msgstr "최장 감상 세션"
+
+msgid "Loop Devotee"
+msgstr "무한 반복 애호가"
+
+msgid "Midday groove."
+msgstr "한낮의 그루브."
+
+msgid "Midnight Listener"
+msgstr "심야 리스너"
+
+msgid "Month by month"
+msgstr "월별 기록"
+
+msgid "Mood pills on Home"
+msgstr "홈의 분위기 버튼"
+
+msgid "Morning"
+msgstr "아침"
+
+msgid "Morning Listener"
+msgstr "아침형 리스너"
+
+msgid "Morning soundtrack."
+msgstr "아침의 사운드트랙."
+
+msgid "Most played that day"
+msgstr "이날 가장 많이 들은 곡"
+
+msgid "Most played that month"
+msgstr "그달 가장 많이 들은 곡"
+
+msgid "Peak"
+msgstr "피크"
+
+msgid "Peak month · {}"
+msgstr "최고의 달 · {}"
+
+msgid "Peak season"
+msgstr "전성기"
+
+msgid "Play your Replay"
+msgstr "리플레이 재생"
+
+msgid "Plays"
+msgstr "재생"
+
+msgid "Remove Automix models?"
+msgstr "Automix 모델을 삭제할까요?"
+
+msgid "Replay summary"
+msgstr "리플레이 요약"
+
+msgid "Short set, good taste."
+msgstr "짧지만 확실한 취향이었어요."
+
+msgid "Sound Explorer"
+msgstr "사운드 탐험가"
+
+msgid "Start Replay"
+msgstr "리플레이 시작"
+
+msgid "The very first track you put on."
+msgstr "올해 가장 먼저 재생한 곡이에요."
+
+msgid "Time listened"
+msgstr "감상 시간"
+
+msgid "Top artist"
+msgstr "최고 아티스트"
+
+msgid "Top of your queue on day one."
+msgstr "첫날 대기 목록의 맨 위에 있었어요."
+
+msgid "Top song"
+msgstr "최고 인기곡"
+
+msgid "Top weekday: {}"
+msgstr "최고 요일: {}"
+
+msgid "True Fan"
+msgstr "진정한 팬"
+
+msgid "Update"
+msgstr "업데이트"
+
+msgid "Update available ({}). Keeps your installed models."
+msgstr "업데이트가 있습니다({}). 설치된 모델은 유지됩니다."
+
+msgid "You averaged {0} minutes on active days, peaking at {1}."
+msgstr "감상한 날 평균 {0}분, 하루 최대 {1}을 기록했어요."
+
+msgid "You explored {0} songs across {1} artists."
+msgstr "{0}곡과 서로 다른 아티스트 {1}명을 넘나들었어요."
+
+msgid "You explored {0} songs by {1} across {2} plays."
+msgstr "{1}의 {0}곡을 총 {2}회 감상했어요."
+
+msgid "You explored {} different songs."
+msgstr "서로 다른 {}곡을 넘나들었어요."
+
+msgid "You held a {0}-day streak across {1} active days."
+msgstr "총 {1}일 동안 {0}일 연속 기록을 이어 갔어요."
+
+msgid "You played “{0}” {1} times, {2}% of your year."
+msgstr "“{0}” — {1}회 재생하며 올해의 {2}%를 채웠어요."
+
+msgid "Your soundtrack out of the gate."
+msgstr "한 해의 문을 연 사운드트랙이에요."
+
+msgid "active day"
+msgid_plural "active days"
+msgstr[0] "일 감상"
+
+msgid "day streak"
+msgstr "일 연속"
+
+msgid "longest run"
+msgstr "최장 기록"
+
+msgid "minute"
+msgid_plural "minutes"
+msgstr[0] "분"
+
+msgid "minute in one day"
+msgid_plural "minutes in one day"
+msgstr[0] "분 (하루 동안)"
+
+msgid "of {}"
+msgstr "/ {}일"
+
+msgid "top weekday"
+msgstr "최고 요일"
+
+msgid "{0} artists · {1} songs"
+msgstr "아티스트 {0}명 · {1}곡"
+
+msgid "{0} led {1} months and made up {2}% of your plays."
+msgstr "{0}: {1}개월 동안 1위를 지키며 전체 재생의 {2}%를 차지했어요."
+
+msgid "{0} made up {1}% of your listening this year."
+msgstr "{0}: 올해 전체 감상의 {1}%를 차지했어요."
+
+msgid "{0} vs {1}"
+msgstr "{1}년 대비 {0}"
+
+msgid "{0}% of your listening started in the morning, peaking around {1}."
+msgstr "감상의 {0}%가 아침에 시작되어 {1} 무렵 가장 활발했어요."
+
+msgid "{0}% of your plays landed after dark, peaking around {1}."
+msgstr "재생의 {0}%가 해 진 뒤에 몰렸고, {1} 무렵 가장 활발했어요."
+
+msgid "{} edition"
+msgstr "{} 에디션"
+
+msgid "“{0}” led your year with {1} plays, {2}% of your total."
+msgstr "“{0}” — {1}회 재생으로 올해 전체의 {2}%를 이끌었어요."

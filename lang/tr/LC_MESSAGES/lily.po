@@ -121,51 +121,13 @@ msgstr "Oynatma listesine kaydet"
 msgid "You have no playlists of your own yet."
 msgstr "Henüz size ait bir oynatma listeniz yok."
 
-msgid "REPLAY"
-msgstr "DİNLEDİKLERİN"
-
-msgid "minute listened, {}"
-msgid_plural "minutes listened, {}"
-msgstr[0] "dakika dinleme, {}"
-msgstr[1] "dakika dinleme, {}"
-
-msgid "TOP SONG"
-msgstr "EN ÇOK DİNLENEN ŞARKI"
-
-msgid "TOP ARTIST"
-msgstr "EN ÇOK DİNLENEN SANATÇI"
-
 msgid "Replay {}"
 msgstr "Dinlediklerin {}"
-
-msgid "IN {} YOU LISTENED FOR"
-msgstr "{} YILINDA DİNLEDİĞİNİZ SÜRE"
 
 msgid "{n} minute"
 msgid_plural "{n} minutes"
 msgstr[0] "{n} dakika"
 msgstr[1] "{n} dakika"
-
-msgid "ACROSS {}"
-msgstr "TOPLAM {}"
-
-msgid "YOUR TOP SONG"
-msgstr "EN ÇOK DİNLEDİĞİNİZ ŞARKI"
-
-msgid "YOUR TOP SONGS"
-msgstr "EN ÇOK DİNLEDİĞİNİZ ŞARKILAR"
-
-msgid "YOUR TOP ARTIST"
-msgstr "EN ÇOK DİNLEDİĞİNİZ SANATÇI"
-
-msgid "YOUR TOP ARTISTS"
-msgstr "EN ÇOK DİNLEDİĞİNİZ SANATÇILAR"
-
-msgid "YOUR TOP ALBUMS"
-msgstr "EN ÇOK DİNLEDİĞİNİZ ALBÜMLER"
-
-msgid "YOUR BIGGEST MONTH"
-msgstr "EN ÇOK DİNLEDİĞİNİZ AY"
 
 msgctxt "January"
 msgid "J"
@@ -2226,14 +2188,8 @@ msgstr "Ses dosyaları"
 msgid "Aug"
 msgstr "Ağu"
 
-msgid "Automix will fall back to its built-in tempo analysis until you download beat detection again."
-msgstr "Ritim algılamayı tekrar indirene kadar Otomatik miks, yerleşik tempo analizine geri döner."
-
 msgid "Backup"
 msgstr "Yedekleme"
-
-msgid "Beat detection"
-msgstr "Ritim algılama"
 
 msgid "Blocked songs"
 msgstr "Engellenen şarkılar"
@@ -2318,9 +2274,6 @@ msgstr "Şub"
 
 msgid "Fetch"
 msgstr "Getir"
-
-msgid "Finds beats and bars with a neural network on this PC, for tighter blends. A one-time {} download."
-msgstr "Daha uyumlu geçişler için bu bilgisayarda bir sinir ağıyla vuruşları ve ölçüleri bulur. Tek seferlik {} indirme."
 
 msgid "Follow Windows"
 msgstr "Windows'a uy"
@@ -2493,9 +2446,6 @@ msgstr "Dinleme geçmişi okunuyor…"
 
 msgid "Reads recent scrobbles for a public Last.fm username, up to the oldest month Replay keeps."
 msgstr "Herkese açık bir Last.fm kullanıcı adının son skroplamalarını, Dinlediklerin'in sakladığı en eski aya kadar okur."
-
-msgid "Remove beat detection?"
-msgstr "Ritim algılama kaldırılsın mı?"
 
 msgid "Remove {}"
 msgstr "Kaldır: {}"
@@ -3445,3 +3395,264 @@ msgstr "Yeniden dinle'den kaldırdığınız kartlar Ana sayfada görünmez. Ger
 
 msgid "Restore {}"
 msgstr "Geri yükle: {}"
+
+msgid "A year of your music"
+msgstr "Müzikle geçen bir yıl"
+
+msgid "Active days"
+msgstr "Aktif gün"
+
+msgid "Active {} of the year"
+msgstr "Yılın {} oranında aktif"
+
+msgid "After midnight."
+msgstr "Gece yarısından sonra."
+
+msgid "Afternoon"
+msgstr "Öğleden sonra"
+
+msgid "Album Listener"
+msgstr "Albüm Dinleyicisi"
+
+msgid "All, Energise, Podcasts and the rest above Home's feed."
+msgstr "Ana sayfa akışının üstündeki Tümü, Enerji, Podcast'ler ve diğerleri."
+
+msgid "Also in your mix"
+msgstr "Tarzınızda ayrıca"
+
+msgid "Always something spinning."
+msgstr "Her zaman çalan bir şeyler vardı."
+
+msgid "Automix models"
+msgstr "Otomatik miks modelleri"
+
+msgid "Automix will fall back to its built-in tempo analysis and timed lyrics until you download the models again."
+msgstr "Modelleri yeniden indirene kadar Otomatik miks yerleşik tempo analizini ve zamanlı şarkı sözlerini kullanmaya dönecektir."
+
+msgid "Barely a quiet moment all year."
+msgstr "Yıl boyu neredeyse hiç sessiz an olmadı."
+
+msgid "Chill phase"
+msgstr "Sakin dönem"
+
+msgid "Consistency"
+msgstr "İstikrar"
+
+msgid "Couldn't hit pause."
+msgstr "Duraklatmaya eliniz gitmedi."
+
+msgid "Cover"
+msgstr "Kapak"
+
+msgid "Daily Listener"
+msgstr "Günlük Dinleyici"
+
+msgid "Day after day."
+msgstr "Gün be gün."
+
+msgid "Days"
+msgstr "Gün"
+
+msgid "Deep-Cut Diver"
+msgstr "Derin Kâşif"
+
+msgid "Detects beats, bars and vocals on this PC."
+msgstr "Bu bilgisayarda vuruşları, ölçüleri ve vokalleri algılar."
+
+msgid "Detects beats, bars and vocals on this PC. {} download."
+msgstr "Bu bilgisayarda vuruşları, ölçüleri ve vokalleri algılar. İndirme boyutu {}."
+
+msgid "Evening"
+msgstr "Akşam"
+
+msgid "Evening unwind."
+msgstr "Akşam dinlenmesi."
+
+msgid "Exploration"
+msgstr "Keşif dönemi"
+
+msgid "First spin"
+msgstr "İlk çalan"
+
+msgid "Headliners"
+msgstr "Başroller"
+
+msgid "Headphones practically lived on."
+msgstr "Kulaklık kulağınızdan neredeyse hiç inmedi."
+
+msgid "Heavy rotation"
+msgstr "Sık tekrar"
+
+msgid "Late night"
+msgstr "Gece"
+
+msgid "Lily Replay"
+msgstr "Lily Dinlediklerin"
+
+msgid "Listener profile"
+msgstr "Dinleyici profili"
+
+msgid "Long-Play Listener"
+msgstr "Uzun Soluklu Dinleyici"
+
+msgid "Longest session"
+msgstr "En uzun oturum"
+
+msgid "Loop Devotee"
+msgstr "Tekrar Tutkunu"
+
+msgid "Midday groove."
+msgstr "Gün ortası ritmi."
+
+msgid "Midnight Listener"
+msgstr "Gece Yarısı Dinleyicisi"
+
+msgid "Month by month"
+msgstr "Ay ay"
+
+msgid "Mood pills on Home"
+msgstr "Ana sayfada ruh hâli düğmeleri"
+
+msgid "Morning"
+msgstr "Sabah"
+
+msgid "Morning Listener"
+msgstr "Sabah Dinleyicisi"
+
+msgid "Morning soundtrack."
+msgstr "Sabahın müzikleri."
+
+msgid "Most played that day"
+msgstr "O gün en çok çalınan"
+
+msgid "Most played that month"
+msgstr "O ay en çok dinlenen"
+
+msgid "Peak"
+msgstr "Zirve"
+
+msgid "Peak month · {}"
+msgstr "Zirve ayı · {}"
+
+msgid "Peak season"
+msgstr "Zirve dönemi"
+
+msgid "Play your Replay"
+msgstr "Dinlediklerini oynat"
+
+msgid "Plays"
+msgstr "Dinleme"
+
+msgid "Remove Automix models?"
+msgstr "Otomatik miks modelleri kaldırılsın mı?"
+
+msgid "Replay summary"
+msgstr "Dinlediklerin özeti"
+
+msgid "Short set, good taste."
+msgstr "Kısa ama seçkin bir seçki."
+
+msgid "Sound Explorer"
+msgstr "Ses Kâşifi"
+
+msgid "Start Replay"
+msgstr "Başlat"
+
+msgid "The very first track you put on."
+msgstr "Yılın başında açtığınız ilk parça."
+
+msgid "Time listened"
+msgstr "Dinleme süresi"
+
+msgid "Top artist"
+msgstr "En çok dinlenen sanatçı"
+
+msgid "Top of your queue on day one."
+msgstr "İlk gün listenizin zirvesindeydi."
+
+msgid "Top song"
+msgstr "En çok dinlenen parça"
+
+msgid "Top weekday: {}"
+msgstr "En yoğun gün: {}"
+
+msgid "True Fan"
+msgstr "Gerçek Hayran"
+
+msgid "Update"
+msgstr "Güncelle"
+
+msgid "Update available ({}). Keeps your installed models."
+msgstr "Güncelleme mevcut ({}). Yüklü modeller korunur."
+
+msgid "You averaged {0} minutes on active days, peaking at {1}."
+msgstr "Aktif günlerde ortalama {0} dakika dinlediniz; en yüksek gün {1} oldu."
+
+msgid "You explored {0} songs across {1} artists."
+msgstr "{0} parça ve {1} farklı sanatçı arasında gezindiniz."
+
+msgid "You explored {0} songs by {1} across {2} plays."
+msgstr "{1} sanatçısından {0} parça keşfettiniz — toplam {2} dinlenme."
+
+msgid "You explored {} different songs."
+msgstr "{} farklı parça keşfettiniz."
+
+msgid "You held a {0}-day streak across {1} active days."
+msgstr "{1} aktif gün içinde {0} günlük kesintisiz seri yakaladınız."
+
+msgid "You played “{0}” {1} times, {2}% of your year."
+msgstr "“{0}” parçasını {1} kez dinlediniz — yılınızın %{2} oranı."
+
+msgid "Your soundtrack out of the gate."
+msgstr "Yıla başlarken size eşlik eden parça."
+
+msgid "active day"
+msgid_plural "active days"
+msgstr[0] "aktif gün"
+msgstr[1] "aktif gün"
+
+msgid "day streak"
+msgstr "günlük seri"
+
+msgid "longest run"
+msgstr "en uzun seri"
+
+msgid "minute"
+msgid_plural "minutes"
+msgstr[0] "dakika"
+msgstr[1] "dakika"
+
+msgid "minute in one day"
+msgid_plural "minutes in one day"
+msgstr[0] "dakika (bir günde)"
+msgstr[1] "dakika (bir günde)"
+
+msgid "of {}"
+msgstr "/ {}"
+
+msgid "top weekday"
+msgstr "en yoğun gün"
+
+msgid "{0} artists · {1} songs"
+msgstr "{0} sanatçı · {1} parça"
+
+msgid "{0} led {1} months and made up {2}% of your plays."
+msgstr "{0}, {1} ay boyunca zirvedeydi ve dinlemelerinizin %{2} oranını oluşturdu."
+
+msgid "{0} made up {1}% of your listening this year."
+msgstr "Bu yılki dinlemelerinizin %{1} oranı {0} oldu."
+
+msgid "{0} vs {1}"
+msgstr "{1} yılına göre {0}"
+
+msgid "{0}% of your listening started in the morning, peaking around {1}."
+msgstr "Dinlemelerinizin %{0} oranı sabah başladı; zirve saati {1} civarıydı."
+
+msgid "{0}% of your plays landed after dark, peaking around {1}."
+msgstr "Dinlemelerinizin %{0} oranı hava karardıktan sonraydı; zirve saati {1} civarıydı."
+
+msgid "{} edition"
+msgstr "{} baskısı"
+
+msgid "“{0}” led your year with {1} plays, {2}% of your total."
+msgstr "“{0}” {1} dinlenme ile yılınızın zirvesindeydi — toplamın %{2} oranı."

@@ -121,53 +121,14 @@ msgstr "Сохранить в плейлист"
 msgid "You have no playlists of your own yet."
 msgstr "Своих плейлистов пока нет."
 
-msgid "REPLAY"
-msgstr "REPLAY"
-
-msgid "minute listened, {}"
-msgid_plural "minutes listened, {}"
-msgstr[0] "минута прослушивания, {}"
-msgstr[1] "минуты прослушивания, {}"
-msgstr[2] "минут прослушивания, {}"
-
-msgid "TOP SONG"
-msgstr "ТОП-ПЕСНЯ"
-
-msgid "TOP ARTIST"
-msgstr "ТОП-АРТИСТ"
-
 msgid "Replay {}"
 msgstr "Replay {}"
-
-msgid "IN {} YOU LISTENED FOR"
-msgstr "В {} ГОДУ ВЫ СЛУШАЛИ"
 
 msgid "{n} minute"
 msgid_plural "{n} minutes"
 msgstr[0] "{n} минута"
 msgstr[1] "{n} минуты"
 msgstr[2] "{n} минут"
-
-msgid "ACROSS {}"
-msgstr "ЗА {}"
-
-msgid "YOUR TOP SONG"
-msgstr "ВАША ЛУЧШАЯ ПЕСНЯ"
-
-msgid "YOUR TOP SONGS"
-msgstr "ВАШИ ЛУЧШИЕ ПЕСНИ"
-
-msgid "YOUR TOP ARTIST"
-msgstr "ВАШ ЛУЧШИЙ АРТИСТ"
-
-msgid "YOUR TOP ARTISTS"
-msgstr "ВАШИ ЛУЧШИЕ АРТИСТЫ"
-
-msgid "YOUR TOP ALBUMS"
-msgstr "ВАШИ ЛУЧШИЕ АЛЬБОМЫ"
-
-msgid "YOUR BIGGEST MONTH"
-msgstr "САМЫЙ МУЗЫКАЛЬНЫЙ МЕСЯЦ"
 
 msgctxt "January"
 msgid "J"
@@ -2218,14 +2179,8 @@ msgstr "Аудиофайлы"
 msgid "Aug"
 msgstr "Авг"
 
-msgid "Automix will fall back to its built-in tempo analysis until you download beat detection again."
-msgstr "Automix вернется к встроенному анализу темпа, пока вы снова не загрузите определение ритма."
-
 msgid "Backup"
 msgstr "Резервное копирование"
-
-msgid "Beat detection"
-msgstr "Определение ритма"
 
 msgid "Blocked songs"
 msgstr "Заблокированные песни"
@@ -2310,9 +2265,6 @@ msgstr "Фев"
 
 msgid "Fetch"
 msgstr "Получить"
-
-msgid "Finds beats and bars with a neural network on this PC, for tighter blends. A one-time {} download."
-msgstr "Находит доли и такты с помощью нейросети на этом компьютере для более точных переходов. Однократная загрузка {}."
 
 msgid "Follow Windows"
 msgstr "Как в Windows"
@@ -2486,9 +2438,6 @@ msgstr "Чтение истории прослушивания…"
 
 msgid "Reads recent scrobbles for a public Last.fm username, up to the oldest month Replay keeps."
 msgstr "Считывает недавние скробблы открытого профиля Last.fm вплоть до самого раннего месяца, который хранит Replay."
-
-msgid "Remove beat detection?"
-msgstr "Удалить определение ритма?"
 
 msgid "Remove {}"
 msgstr "Удалить: {}"
@@ -3487,3 +3436,267 @@ msgid_plural "Add {n} minutes"
 msgstr[0] "Добавить {n} минуту"
 msgstr[1] "Добавить {n} минуты"
 msgstr[2] "Добавить {n} минут"
+
+msgid "A year of your music"
+msgstr "Год вашей музыки"
+
+msgid "Active days"
+msgstr "Активные дни"
+
+msgid "Active {} of the year"
+msgstr "Активность {} года"
+
+msgid "After midnight."
+msgstr "После полуночи."
+
+msgid "Afternoon"
+msgstr "День"
+
+msgid "Album Listener"
+msgstr "Ценитель альбомов"
+
+msgid "All, Energise, Podcasts and the rest above Home's feed."
+msgstr "«Все», «Энергия», «Подкасты» и другие над лентой главной."
+
+msgid "Also in your mix"
+msgstr "А ещё в вашем миксе"
+
+msgid "Always something spinning."
+msgstr "Музыка звучала постоянно."
+
+msgid "Automix models"
+msgstr "Модели Automix"
+
+msgid "Automix will fall back to its built-in tempo analysis and timed lyrics until you download the models again."
+msgstr "Automix вернётся к встроенному анализу темпа и синхронизированным текстам, пока вы снова не загрузите модели."
+
+msgid "Barely a quiet moment all year."
+msgstr "Почти ни минуты тишины за весь год."
+
+msgid "Chill phase"
+msgstr "Спокойный период"
+
+msgid "Consistency"
+msgstr "Постоянство"
+
+msgid "Couldn't hit pause."
+msgstr "Невозможно было поставить на паузу."
+
+msgid "Cover"
+msgstr "Обложка"
+
+msgid "Daily Listener"
+msgstr "Ежедневный слушатель"
+
+msgid "Day after day."
+msgstr "День за днём."
+
+msgid "Days"
+msgstr "Дни"
+
+msgid "Deep-Cut Diver"
+msgstr "Искатель редких треков"
+
+msgid "Detects beats, bars and vocals on this PC."
+msgstr "Распознаёт доли, такты и вокал на этом компьютере."
+
+msgid "Detects beats, bars and vocals on this PC. {} download."
+msgstr "Распознаёт доли, такты и вокал на этом компьютере. Размер загрузки — {}."
+
+msgid "Evening"
+msgstr "Вечер"
+
+msgid "Evening unwind."
+msgstr "Вечерний отдых."
+
+msgid "Exploration"
+msgstr "Открытия"
+
+msgid "First spin"
+msgstr "Первый трек"
+
+msgid "Headliners"
+msgstr "Хедлайнеры"
+
+msgid "Headphones practically lived on."
+msgstr "Вы почти не снимали наушники."
+
+msgid "Heavy rotation"
+msgstr "На повторе"
+
+msgid "Late night"
+msgstr "Ночь"
+
+msgid "Lily Replay"
+msgstr "Lily Replay"
+
+msgid "Listener profile"
+msgstr "Профиль слушателя"
+
+msgid "Long-Play Listener"
+msgstr "Любитель долгих сеансов"
+
+msgid "Longest session"
+msgstr "Самый долгий сеанс"
+
+msgid "Loop Devotee"
+msgstr "Любитель повтора"
+
+msgid "Midday groove."
+msgstr "Дневной ритм."
+
+msgid "Midnight Listener"
+msgstr "Полуночный слушатель"
+
+msgid "Month by month"
+msgstr "Месяц за месяцем"
+
+msgid "Mood pills on Home"
+msgstr "Кнопки настроения на главной"
+
+msgid "Morning"
+msgstr "Утро"
+
+msgid "Morning Listener"
+msgstr "Утренний слушатель"
+
+msgid "Morning soundtrack."
+msgstr "Утренний саундтрек."
+
+msgid "Most played that day"
+msgstr "Главный трек дня"
+
+msgid "Most played that month"
+msgstr "Лидер того месяца"
+
+msgid "Peak"
+msgstr "Пик"
+
+msgid "Peak month · {}"
+msgstr "Пиковый месяц · {}"
+
+msgid "Peak season"
+msgstr "Пик года"
+
+msgid "Play your Replay"
+msgstr "Запустить Replay"
+
+msgid "Plays"
+msgstr "Прослушивания"
+
+msgid "Remove Automix models?"
+msgstr "Удалить модели Automix?"
+
+msgid "Replay summary"
+msgstr "Итоги Replay"
+
+msgid "Short set, good taste."
+msgstr "Короткий сет, отличный вкус."
+
+msgid "Sound Explorer"
+msgstr "Исследователь звука"
+
+msgid "Start Replay"
+msgstr "Начать"
+
+msgid "The very first track you put on."
+msgstr "Самый первый трек, который вы включили."
+
+msgid "Time listened"
+msgstr "Время прослушивания"
+
+msgid "Top artist"
+msgstr "Главный артист"
+
+msgid "Top of your queue on day one."
+msgstr "Главный трек вашего первого дня."
+
+msgid "Top song"
+msgstr "Главная песня"
+
+msgid "Top weekday: {}"
+msgstr "Главный день: {}"
+
+msgid "True Fan"
+msgstr "Преданный фанат"
+
+msgid "Update"
+msgstr "Обновить"
+
+msgid "Update available ({}). Keeps your installed models."
+msgstr "Доступно обновление ({}). Установленные модели сохранятся."
+
+msgid "You averaged {0} minutes on active days, peaking at {1}."
+msgstr "В активные дни в среднем {0} минут, а максимум — {1}."
+
+msgid "You explored {0} songs across {1} artists."
+msgstr "Вы открыли {0} песен от {1} разных исполнителей."
+
+msgid "You explored {0} songs by {1} across {2} plays."
+msgstr "Вы открыли {0} песен исполнителя {1} — {2} прослушиваний."
+
+msgid "You explored {} different songs."
+msgstr "Вы послушали {} разных песен."
+
+msgid "You held a {0}-day streak across {1} active days."
+msgstr "Вы держали серию {0} дней среди {1} активных дней."
+
+msgid "You played “{0}” {1} times, {2}% of your year."
+msgstr "Вы включили «{0}» {1} раз — {2} % вашего года."
+
+msgid "Your soundtrack out of the gate."
+msgstr "Ваш саундтрек с самого старта."
+
+msgid "active day"
+msgid_plural "active days"
+msgstr[0] "активный день"
+msgstr[1] "активных дня"
+msgstr[2] "активных дней"
+
+msgid "day streak"
+msgstr "дней подряд"
+
+msgid "longest run"
+msgstr "лучшая серия"
+
+msgid "minute"
+msgid_plural "minutes"
+msgstr[0] "минута"
+msgstr[1] "минуты"
+msgstr[2] "минут"
+
+msgid "minute in one day"
+msgid_plural "minutes in one day"
+msgstr[0] "минута за один день"
+msgstr[1] "минуты за один день"
+msgstr[2] "минут за один день"
+
+msgid "of {}"
+msgstr "из {}"
+
+msgid "top weekday"
+msgstr "главный день"
+
+msgid "{0} artists · {1} songs"
+msgstr "{0} исполнителей · {1} песен"
+
+msgid "{0} led {1} months and made up {2}% of your plays."
+msgstr "{0} лидировал {1} месяцев — {2} % ваших прослушиваний."
+
+msgid "{0} made up {1}% of your listening this year."
+msgstr "{0} — {1} % всего, что вы слушали в этом году."
+
+msgid "{0} vs {1}"
+msgstr "{0} к {1}"
+
+msgid "{0}% of your listening started in the morning, peaking around {1}."
+msgstr "{0} % прослушиваний начиналось утром, с пиком около {1}."
+
+msgid "{0}% of your plays landed after dark, peaking around {1}."
+msgstr "{0} % прослушиваний пришлось на тёмное время суток, с пиком около {1}."
+
+msgid "{} edition"
+msgstr "Выпуск {}"
+
+msgid "“{0}” led your year with {1} plays, {2}% of your total."
+msgstr "«{0}» возглавил год с {1} прослушиваниями — {2} % от всех."

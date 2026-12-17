@@ -121,49 +121,12 @@ msgstr "保存到播放列表"
 msgid "You have no playlists of your own yet."
 msgstr "你还没有自己的播放列表。"
 
-msgid "REPLAY"
-msgstr "音乐回忆"
-
-msgid "minute listened, {}"
-msgid_plural "minutes listened, {}"
-msgstr[0] "分钟收听，{}"
-
-msgid "TOP SONG"
-msgstr "热门歌曲"
-
-msgid "TOP ARTIST"
-msgstr "热门艺人"
-
 msgid "Replay {}"
 msgstr "{} 年音乐回忆"
-
-msgid "IN {} YOU LISTENED FOR"
-msgstr "{} 年你一共听了"
 
 msgid "{n} minute"
 msgid_plural "{n} minutes"
 msgstr[0] "{n} 分钟"
-
-msgid "ACROSS {}"
-msgstr "共 {}"
-
-msgid "YOUR TOP SONG"
-msgstr "你最常听的歌曲"
-
-msgid "YOUR TOP SONGS"
-msgstr "你最常听的歌曲"
-
-msgid "YOUR TOP ARTIST"
-msgstr "你最常听的艺人"
-
-msgid "YOUR TOP ARTISTS"
-msgstr "你最常听的艺人"
-
-msgid "YOUR TOP ALBUMS"
-msgstr "你最常听的专辑"
-
-msgid "YOUR BIGGEST MONTH"
-msgstr "你听歌最多的月份"
 
 msgctxt "January"
 msgid "J"
@@ -2181,14 +2144,8 @@ msgstr "音频文件"
 msgid "Aug"
 msgstr "8月"
 
-msgid "Automix will fall back to its built-in tempo analysis until you download beat detection again."
-msgstr "在重新下载节拍检测之前，自动过渡将回退使用内置的节奏分析。"
-
 msgid "Backup"
 msgstr "备份"
-
-msgid "Beat detection"
-msgstr "节拍检测"
 
 msgid "Blocked songs"
 msgstr "已屏蔽的歌曲"
@@ -2273,9 +2230,6 @@ msgstr "2月"
 
 msgid "Fetch"
 msgstr "获取"
-
-msgid "Finds beats and bars with a neural network on this PC, for tighter blends. A one-time {} download."
-msgstr "在此电脑上用神经网络识别节拍和小节，让过渡更精准。需一次性下载 {}。"
 
 msgid "Follow Windows"
 msgstr "跟随 Windows"
@@ -2447,9 +2401,6 @@ msgstr "正在读取收听历史…"
 
 msgid "Reads recent scrobbles for a public Last.fm username, up to the oldest month Replay keeps."
 msgstr "读取公开 Last.fm 用户名的近期收听记录，最远追溯至音乐回忆保留的最早月份。"
-
-msgid "Remove beat detection?"
-msgstr "要移除节拍检测吗？"
 
 msgid "Remove {}"
 msgstr "移除“{}”"
@@ -3403,3 +3354,261 @@ msgstr "从“再次收听”中移除的卡片不会再显示在主页。可在
 
 msgid "Restore {}"
 msgstr "恢复“{}”"
+
+msgid "A year of your music"
+msgstr "你这一年的音乐"
+
+msgid "Active days"
+msgstr "活跃天数"
+
+msgid "Active {} of the year"
+msgstr "全年活跃 {}"
+
+msgid "After midnight."
+msgstr "午夜之后。"
+
+msgid "Afternoon"
+msgstr "午后"
+
+msgid "Album Listener"
+msgstr "专辑聆听者"
+
+msgid "All, Energise, Podcasts and the rest above Home's feed."
+msgstr "主页信息流上方的“全部”“活力”“播客”等。"
+
+msgid "Also in your mix"
+msgstr "你的另一面"
+
+msgid "Always something spinning."
+msgstr "耳边总有音乐在流淌。"
+
+msgid "Automix models"
+msgstr "自动过渡模型"
+
+msgid "Automix will fall back to its built-in tempo analysis and timed lyrics until you download the models again."
+msgstr "在重新下载模型前，自动过渡将退回使用内置节拍分析和同步歌词。"
+
+msgid "Barely a quiet moment all year."
+msgstr "这一年几乎没有安静的时刻。"
+
+msgid "Chill phase"
+msgstr "惬意时光"
+
+msgid "Consistency"
+msgstr "陪伴足迹"
+
+msgid "Couldn't hit pause."
+msgstr "根本停不下来。"
+
+msgid "Cover"
+msgstr "封面"
+
+msgid "Daily Listener"
+msgstr "每日听众"
+
+msgid "Day after day."
+msgstr "日复一日。"
+
+msgid "Days"
+msgstr "天"
+
+msgid "Deep-Cut Diver"
+msgstr "深潜掘金者"
+
+msgid "Detects beats, bars and vocals on this PC."
+msgstr "在此电脑上检测节拍、小节和人声。"
+
+msgid "Detects beats, bars and vocals on this PC. {} download."
+msgstr "在此电脑上检测节拍、小节和人声。需下载 {}。"
+
+msgid "Evening"
+msgstr "傍晚"
+
+msgid "Evening unwind."
+msgstr "傍晚松弛时刻。"
+
+msgid "Exploration"
+msgstr "探索期"
+
+msgid "First spin"
+msgstr "年度首播"
+
+msgid "Headliners"
+msgstr "年度主角"
+
+msgid "Headphones practically lived on."
+msgstr "耳机几乎一整年都没摘下来过。"
+
+msgid "Heavy rotation"
+msgstr "高频循环"
+
+msgid "Late night"
+msgstr "深夜"
+
+msgid "Lily Replay"
+msgstr "Lily 音乐回忆"
+
+msgid "Listener profile"
+msgstr "听歌画像"
+
+msgid "Long-Play Listener"
+msgstr "长时聆听者"
+
+msgid "Longest session"
+msgstr "最长收听时段"
+
+msgid "Loop Devotee"
+msgstr "单曲循环迷"
+
+msgid "Midday groove."
+msgstr "午后律动。"
+
+msgid "Midnight Listener"
+msgstr "午夜听众"
+
+msgid "Month by month"
+msgstr "逐月足迹"
+
+msgid "Mood pills on Home"
+msgstr "主页心情标签"
+
+msgid "Morning"
+msgstr "清晨"
+
+msgid "Morning Listener"
+msgstr "清晨听众"
+
+msgid "Morning soundtrack."
+msgstr "清晨配乐。"
+
+msgid "Most played that day"
+msgstr "当日播放最多"
+
+msgid "Most played that month"
+msgstr "当月最常播放"
+
+msgid "Peak"
+msgstr "高峰"
+
+msgid "Peak month · {}"
+msgstr "巅峰月份 · {}"
+
+msgid "Peak season"
+msgstr "巅峰期"
+
+msgid "Play your Replay"
+msgstr "播放你的音乐回忆"
+
+msgid "Plays"
+msgstr "播放"
+
+msgid "Remove Automix models?"
+msgstr "移除自动过渡模型？"
+
+msgid "Replay summary"
+msgstr "年度回忆总结"
+
+msgid "Short set, good taste."
+msgstr "虽短却精，品味独到。"
+
+msgid "Sound Explorer"
+msgstr "声音探索者"
+
+msgid "Start Replay"
+msgstr "开始回顾"
+
+msgid "The very first track you put on."
+msgstr "你今年播放的第一首歌。"
+
+msgid "Time listened"
+msgstr "收听时长"
+
+msgid "Top artist"
+msgstr "年度艺人"
+
+msgid "Top of your queue on day one."
+msgstr "第一天就在你的播放队列之首。"
+
+msgid "Top song"
+msgstr "年度歌曲"
+
+msgid "Top weekday: {}"
+msgstr "最爱听歌日：{}"
+
+msgid "True Fan"
+msgstr "忠实乐迷"
+
+msgid "Update"
+msgstr "更新"
+
+msgid "Update available ({}). Keeps your installed models."
+msgstr "有可用更新（{}）。已安装的模型将会保留。"
+
+msgid "You averaged {0} minutes on active days, peaking at {1}."
+msgstr "你在活跃日平均听歌 {0} 分钟，单日最高达 {1}。"
+
+msgid "You explored {0} songs across {1} artists."
+msgstr "你漫游在 {0} 首歌曲和 {1} 位不同艺人之间。"
+
+msgid "You explored {0} songs by {1} across {2} plays."
+msgstr "你探索了 {1} 的 {0} 首歌曲，累计 {2} 次播放。"
+
+msgid "You explored {} different songs."
+msgstr "你听遍了 {} 首不同歌曲。"
+
+msgid "You held a {0}-day streak across {1} active days."
+msgstr "你在 {1} 个活跃日里保持了 {0} 天的连续听歌记录。"
+
+msgid "You played “{0}” {1} times, {2}% of your year."
+msgstr "你循环播放了《{0}》{1} 次，占全年播放的 {2}%。"
+
+msgid "Your soundtrack out of the gate."
+msgstr "为你拉开全年序幕的旋律。"
+
+msgid "active day"
+msgid_plural "active days"
+msgstr[0] "个活跃日"
+
+msgid "day streak"
+msgstr "天连续收听"
+
+msgid "longest run"
+msgstr "最长连续"
+
+msgid "minute"
+msgid_plural "minutes"
+msgstr[0] "分钟"
+
+msgid "minute in one day"
+msgid_plural "minutes in one day"
+msgstr[0] "分钟（单日）"
+
+msgid "of {}"
+msgstr "共 {} 天"
+
+msgid "top weekday"
+msgstr "最爱星期"
+
+msgid "{0} artists · {1} songs"
+msgstr "{0} 位艺人 · {1} 首歌曲"
+
+msgid "{0} led {1} months and made up {2}% of your plays."
+msgstr "{0} 领跑了 {1} 个月，占你总播放量的 {2}%。"
+
+msgid "{0} made up {1}% of your listening this year."
+msgstr "今年你的收听记录中，{0} 占了 {1}%。"
+
+msgid "{0} vs {1}"
+msgstr "较 {1} 年 {0}"
+
+msgid "{0}% of your listening started in the morning, peaking around {1}."
+msgstr "你有 {0}% 的听歌始于清晨，高峰出现在 {1} 左右。"
+
+msgid "{0}% of your plays landed after dark, peaking around {1}."
+msgstr "你有 {0}% 的播放发生在入夜后，高峰出现在 {1} 左右。"
+
+msgid "{} edition"
+msgstr "{} 版"
+
+msgid "“{0}” led your year with {1} plays, {2}% of your total."
+msgstr "《{0}》以 {1} 次播放领跑全年，占总播放量的 {2}%。"
