@@ -1,526 +1,2961 @@
-import { Theme } from "../theme.slint";
-import { Api } from "../types.slint";
-import { PillButton } from "../widgets/buttons.slint";
-import { Dialog } from "dialog.slint";
-import { ShareCard } from "lyric-card.slint";
+import { Icons, Theme } from "../theme.slint";
+import { Icon } from "../widgets/buttons.slint";
+import { MenuEntry, PopupMenu } from "../widgets/menu.slint";
 
-/// A song, artist or album in the story.
+/// A song, artist or album row in the story (fields kept stable for artwork cache).
 export struct StoryRow {
     title: string,
     subtitle: string,
     art: image,
 }
 
-/// A year of Replay told a page at a time, ending on a card to share; set
-/// as it opens and let go once it has gone.
+/// Telemetry cell shared by Totals (2x2 grid) and Finale (3-cell strip).
+export struct StoryMetric {
+    icon: string,
+    value: string,
+    label: string,
+}
+
+/// Contiguous listening chapter pill shown beneath the Monthly Arc spectrum.
+export struct StoryEra {
+    span: string,
+    title: string,
+    tint: color,
+}
+
+/// One daypart breakdown card on the Listening Clock slide.
+export struct StoryDaypart {
+    label: string,
+    percent: string,
+    tint: color,
+    dominant: bool,
+}
+
+/// Secondary listener profile trait card on the iridescent pearl Persona slide.
+export struct StoryTrait {
+    icon: string,
+    title: string,
+    evidence: string,
+    tint: color,
+}
+
+/// Twelve-slide editorial Replay Story state driven from Rust (`src/app/library/replay.rs`).
 export global ReplayStory {
     in-out property <bool> open;
     in property <int> year;
-    /// Those with something to show, of "minutes", "top-song", "songs",
-    /// "artist", "artists", "albums", "month" and "summary", in that order.
+    /// Available slide IDs: "cover", "totals", "first-play", "top-songs", "top-artists",
+    /// "top-albums", "monthly-arc", "biggest-day", "rhythm", "consistency", "persona", "finale".
     in property <[string]> pages;
-    in property <int> minutes;
-    in property <string> plays;
-    /// The top song's plays.
-    in property <string> top-plays;
-    /// The top song's cover, larger than its row's.
+    in property <[string]> chapter-titles;
+    in property <int> page;
+    in property <float> progress;
+    in property <bool> paused;
+    in property <bool> chrome-dimmed;
+    in property <bool> exporting;
+    in property <bool> soundtrack-available;
+    in property <bool> soundtrack-muted;
+
+    /// Active slide jewel-tone or iridescent pearl palette resolved by `story_render`.
+    in property <bool> is-light-chrome;
+    in property <color> accent: Theme.accent;
+    in property <color> secondary-accent: Theme.home-glow;
+    in property <color> text-colour: Theme.on-colour;
+    in property <color> text-secondary: Theme.on-colour.with-alpha(0.76);
+    in property <color> hairline: Theme.on-colour.with-alpha(0.18);
+    in property <color> card-surface: Theme.on-colour.with-alpha(0.09);
+
+    /// Rendered stage backdrop, featured cover and per-slide custom chart image.
+    in property <image> backdrop;
     in property <image> cover;
+    in property <image> chart-image;
+
+    // Slide 2: Totals
+    in property <string> totals-commentary;
+    in property <string> totals-minutes-text;
+    in property <string> totals-minutes-unit;
+    in property <[StoryMetric]> totals-metrics;
+    in property <string> totals-yoy;
+    in property <bool> totals-yoy-negative;
+
+    // Slide 3: First play
+    in property <string> first-play-date;
+    in property <string> first-play-title;
+    in property <string> first-play-artist;
+    in property <string> first-play-note;
+    in property <string> first-play-initial;
+
+    // Slide 4: Top songs
     in property <[StoryRow]> songs;
+    in property <[string]> song-plays;
+    in property <[string]> song-minutes;
+    in property <[float]> song-shares;
+    in property <[string]> song-initials;
+
+    // Slide 5: Top artists
     in property <[StoryRow]> artists;
+    in property <[string]> artist-minutes;
+    in property <[string]> artist-initials;
+
+    // Slide 6: Top albums
     in property <[StoryRow]> albums;
-    /// Each month's minutes against the best one's, January first.
-    in property <[float]> months;
-    in property <int> best-month;
+    in property <[string]> album-plays;
+    in property <[string]> album-minutes;
+    in property <[string]> album-songs;
+    in property <[string]> album-initials;
+
+    // Slide 7: Monthly arc
     in property <string> best-name;
     in property <string> best-minutes;
-    in property <image> backdrop;
+    in property <int> best-month;
+    in property <string> month-peak-song;
+    in property <image> month-peak-art;
+    in property <string> month-peak-initial;
+    in property <[bool]> month-active;
+    in property <[StoryEra]> eras;
+
+    // Slide 8: Biggest day
+    in property <string> binge-date;
+    in property <string> binge-minutes-text;
+    in property <string> binge-minutes-unit;
+    in property <string> binge-hours;
+    in property <string> binge-plays;
+    in property <string> binge-scope;
+    in property <string> binge-song-title;
+    in property <string> binge-song-artist;
+    in property <image> binge-song-art;
+    in property <string> binge-song-initial;
+
+    // Slide 9: Rhythm
+    in property <string> rhythm-headline;
+    in property <string> rhythm-peak-hour;
+    in property <int> rhythm-peak-index;
+    in property <[StoryDaypart]> dayparts;
+
+    // Slide 10: Consistency
+    in property <string> active-days-text;
+    in property <string> active-days-unit;
+    in property <string> elapsed-days-text;
+    in property <bool> has-streak;
+    in property <string> streak-text;
+    in property <string> streak-unit;
+    in property <string> best-weekday;
+    in property <string> consistency-footer;
+    in property <[bool]> streak-months;
+
+    // Slide 11: Persona
+    in property <string> persona-icon;
+    in property <string> persona-title;
+    in property <string> persona-evidence;
+    in property <[StoryTrait]> persona-traits;
+
+    // Slide 12: Finale
+    in property <[image]> finale-art;
+    in property <[string]> finale-initials;
+    in property <string> finale-persona-icon;
+    in property <string> finale-persona-title;
+    in property <string> finale-catalogue;
+    in property <string> finale-top-song;
+    in property <string> finale-top-song-artist;
+    in property <string> finale-top-artist;
+    in property <string> finale-top-artist-meta;
+    in property <[StoryMetric]> finale-metrics;
+
+    callback step(delta: int);
+    callback jump(index: int);
+    callback start();
+    callback toggle-pause();
+    callback toggle-mute();
+    callback set-held(held: bool);
     callback save();
     callback copy();
-    /// Gone from the screen, so what it held can go.
+    callback close();
     callback closed();
 }
 
-component Label inherits Text {
-    in property <length> unit: 1px;
-    font-size: 13 * root.unit;
-    font-weight: 700;
-    letter-spacing: 1.2 * root.unit;
-    color: Theme.on-colour.with-alpha(0.7);
-}
-
-/// The year on the card to share, as `ShareCard` draws it.
-export component ReplayCard inherits ShareCard {
-    in property <int> year;
-    in property <int> minutes;
-    in property <string> plays;
-    in property <StoryRow> song;
-    in property <image> cover;
-    in property <string> artist;
-    VerticalLayout {
-        padding: root.pad;
-        spacing: 16 * root.unit;
-        alignment: start;
-        VerticalLayout {
-            Label {
-                unit: root.unit;
-                text: @tr("REPLAY");
-            }
-
-            Text {
-                text: root.year;
-                font-size: 44 * root.unit;
-                font-weight: 800;
-                font-family: Theme.display-font;
-                color: Theme.on-colour;
-            }
-        }
-
-        VerticalLayout {
-            Text {
-                text: root.minutes;
-                font-size: 40 * root.unit;
-                font-weight: 800;
-                font-family: Theme.display-font;
-                color: Theme.on-colour;
-            }
-
-            Text {
-                text: @tr("minute listened, {}" | "minutes listened, {}" % root.minutes, root.plays);
-                font-size: 13 * root.unit;
-                font-weight: 600;
-                color: root.secondary;
-            }
-        }
-
-        VerticalLayout {
-            spacing: 8 * root.unit;
-            Label {
-                unit: root.unit;
-                text: @tr("TOP SONG");
-            }
-
-            HorizontalLayout {
-                height: 56 * root.unit;
-                spacing: 12 * root.unit;
-                if root.cover.width > 0: Rectangle {
-                    width: 56 * root.unit;
-                    border-radius: 4 * root.unit;
-                    clip: true;
-                    Image {
-                        width: 100%;
-                        height: 100%;
-                        source: root.cover;
-                        // Not `cover`, which names the property here.
-                        image-fit: ImageFit.cover;
-                    }
-                }
-                VerticalLayout {
-                    alignment: center;
-                    spacing: 2 * root.unit;
-                    Text {
-                        text: root.song.title;
-                        overflow: elide;
-                        font-size: 17 * root.unit;
-                        font-weight: 700;
-                        color: Theme.on-colour;
-                    }
-
-                    Text {
-                        text: root.song.subtitle;
-                        overflow: elide;
-                        font-size: 13 * root.unit;
-                        font-weight: 600;
-                        color: root.secondary;
-                    }
-                }
-            }
-        }
-
-        if root.artist != "": VerticalLayout {
-            spacing: 4 * root.unit;
-            Label {
-                unit: root.unit;
-                text: @tr("TOP ARTIST");
-            }
-
-            Text {
-                text: root.artist;
-                overflow: elide;
-                font-size: 22 * root.unit;
-                font-weight: 700;
-                color: Theme.on-colour;
-            }
-        }
-    }
-
-    Text {
-        x: root.pad;
-        y: root.height - root.pad - self.height;
-        text: "Lily";
-        font-size: 13 * root.unit;
-        font-weight: 700;
-        color: root.secondary;
-    }
-}
-
-/// The card drawn off screen to save or copy, never shown; Rust sets its
-/// size and scale.
-export component ReplayCardWindow inherits Window {
-    in property <int> year;
-    in property <int> minutes;
-    in property <string> plays;
-    in property <StoryRow> song;
-    in property <image> cover;
-    in property <string> artist;
-    in property <image> backdrop;
-    default-font-family: "Segoe UI Variable Text";
-    ReplayCard {
-        year: root.year;
-        minutes: root.minutes;
-        plays: root.plays;
-        song: root.song;
-        cover: root.cover;
-        artist: root.artist;
-        backdrop: root.backdrop;
-    }
-}
-
-/// A page's heading and its big line.
-component Headline inherits VerticalLayout {
+/// Translucent circular chrome button adapting to dark jewel and light pearl slides.
+component StoryChromeCircle inherits Rectangle {
+    in property <string> icon;
     in property <string> label;
-    in property <string> text;
-    in property <length> size: 44px;
-    spacing: 6px;
-    if root.label != "": Label {
-        text: root.label;
+    in property <length> icon-size: 16px;
+    callback clicked();
+
+    width: 34px;
+    height: 34px;
+    border-radius: 17px;
+    background: touch.has-hover
+        ? (ReplayStory.is-light-chrome ? ReplayStory.text-colour.with-alpha(0.16) : Theme.on-colour.with-alpha(0.24))
+        : (ReplayStory.is-light-chrome ? Theme.on-colour.with-alpha(0.68) : Theme.on-colour.with-alpha(0.14));
+    border-width: 1px;
+    border-color: ReplayStory.is-light-chrome ? ReplayStory.text-colour.with-alpha(0.12) : Theme.on-colour.with-alpha(0.22);
+    animate background { duration: Theme.fast; }
+
+    Icon {
+        path: root.icon;
+        size: root.icon-size;
+        color: ReplayStory.text-colour;
     }
 
-    Text {
-        text: root.text;
-        wrap: word-wrap;
-        font-size: root.size;
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        accessible-role: button;
+        accessible-label: root.label;
+        accessible-action-default => { root.clicked(); }
+        clicked => { root.clicked(); }
+    }
+}
+
+/// Translucent action capsule shared by Start Replay, Copy, Save and Chapters.
+component StoryActionPill inherits Rectangle {
+    in property <string> icon;
+    in property <string> text;
+    in property <bool> prominent;
+    in property <bool> enabled: true;
+    callback clicked();
+
+    height: 38px;
+    border-radius: 19px;
+    background: !root.enabled
+        ? ReplayStory.card-surface
+        : root.prominent
+            ? (touch.has-hover ? ReplayStory.accent.with-alpha(0.42) : ReplayStory.accent.with-alpha(0.28))
+            : touch.has-hover
+                ? (ReplayStory.is-light-chrome ? Theme.on-colour.with-alpha(0.92) : Theme.on-colour.with-alpha(0.24))
+                : (ReplayStory.is-light-chrome ? Theme.on-colour.with-alpha(0.76) : Theme.on-colour.with-alpha(0.14));
+    border-width: 1px;
+    border-color: root.prominent
+        ? ReplayStory.accent.with-alpha(0.55)
+        : (ReplayStory.is-light-chrome ? ReplayStory.text-colour.with-alpha(0.14) : Theme.on-colour.with-alpha(0.24));
+    opacity: root.enabled ? 1.0 : 0.5;
+    animate background { duration: Theme.fast; }
+
+    HorizontalLayout {
+        padding-left: root.prominent ? 20px : 14px;
+        padding-right: root.prominent ? 20px : 14px;
+        spacing: 7px;
+        alignment: center;
+        if root.icon != "": Icon {
+            y: (parent.height - self.height) / 2;
+            path: root.icon;
+            size: root.prominent ? 16px : 15px;
+            color: ReplayStory.text-colour;
+        }
+
+        Text {
+            text: root.text;
+            font-size: root.prominent ? 14px : 13px;
+            font-weight: root.prominent ? 700 : 600;
+            color: ReplayStory.text-colour;
+            vertical-alignment: center;
+        }
+    }
+
+    touch := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        accessible-role: button;
+        accessible-label: root.text;
+        accessible-enabled: root.enabled;
+        accessible-action-default => { if root.enabled { root.clicked(); } }
+        clicked => { root.clicked(); }
+    }
+}
+
+/// Offline-safe cover or portrait frame with theme-tinted monogram fallback.
+component StoryArtSlot inherits Rectangle {
+    in property <image> source;
+    in property <string> initial;
+    in property <length> radius: 12px;
+    in property <bool> circular;
+    in property <color> rim: ReplayStory.hairline;
+    in property <length> rim-width: 1px;
+
+    border-radius: root.circular ? min(self.width, self.height) / 2 : root.radius;
+    clip: true;
+    background: @linear-gradient(135deg, ReplayStory.accent.with-alpha(0.55) 0%, ReplayStory.card-surface 100%);
+    border-width: root.rim-width;
+    border-color: root.rim;
+
+    if root.source.width > 0: Image {
+        width: 100%;
+        height: 100%;
+        source: root.source;
+        image-fit: ImageFit.cover;
+    }
+
+    if root.source.width == 0 && root.initial != "": Text {
+        text: root.initial;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        font-size: min(parent.width, parent.height) * 0.40;
         font-weight: 800;
         font-family: Theme.display-font;
-        color: Theme.on-colour;
+        color: Theme.on-colour.with-alpha(0.92);
+    }
+
+    if root.source.width == 0 && root.initial == "": Icon {
+        path: Icons.note;
+        size: min(parent.width, parent.height) * 0.36;
+        color: Theme.on-colour.with-alpha(0.85);
     }
 }
 
-/// The first five of a top list.
-component TopList inherits VerticalLayout {
-    in property <string> label;
-    in property <[StoryRow]> rows;
-    in property <bool> round;
-    spacing: 14px;
-    Label {
-        text: root.label;
+/// Frosted tinted surface panel tuned for both dark jewel and light pearl slides.
+component StoryCard inherits Rectangle {
+    in property <length> radius: 16px;
+    in property <bool> accent-rim;
+
+    border-radius: root.radius;
+    background: ReplayStory.is-light-chrome
+        ? @linear-gradient(135deg, Theme.on-colour.with-alpha(0.84) 0%, Theme.on-colour.with-alpha(0.64) 100%)
+        : @linear-gradient(135deg, (root.accent-rim ? ReplayStory.accent.with-alpha(0.15) : Theme.on-colour.with-alpha(0.14)) 0%, Theme.on-colour.with-alpha(0.06) 100%);
+    border-width: 1px;
+    border-color: root.accent-rim
+        ? ReplayStory.accent.with-alpha(ReplayStory.is-light-chrome ? 0.42 : 0.52)
+        : (ReplayStory.is-light-chrome ? Theme.on-colour.with-alpha(0.92) : Theme.on-colour.with-alpha(0.22));
+}
+
+/// Uppercase slide section kicker paired with a Material Symbol icon.
+component StoryKicker inherits HorizontalLayout {
+    in property <string> icon;
+    in property <string> text;
+    in property <color> colour: ReplayStory.accent;
+    in property <bool> centred;
+
+    spacing: 6px;
+    alignment: root.centred ? center : start;
+    if root.icon != "": Icon {
+        y: (parent.height - self.height) / 2;
+        path: root.icon;
+        size: 12px;
+        color: root.colour;
     }
 
-    for row[i] in root.rows: HorizontalLayout {
-        height: 52px;
-        spacing: 14px;
-        Text {
-            width: 22px;
-            text: i + 1;
-            vertical-alignment: center;
-            font-size: 18px;
-            font-weight: 800;
+    Text {
+        text: root.text.to-uppercase();
+        font-size: 11px;
+        font-weight: 700;
+        letter-spacing: 1.2px;
+        color: root.colour;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+}
+
+/// Accent-gradient catalogue rank capsule for hero spotlights.
+component StoryRankPill inherits Rectangle {
+    in property <string> rank-text;
+    in property <string> icon;
+
+    height: 22px;
+    border-radius: 11px;
+    background: @linear-gradient(135deg, ReplayStory.accent 10%, ReplayStory.secondary-accent 90%);
+    border-width: 1px;
+    border-color: Theme.on-colour.with-alpha(0.32);
+
+    HorizontalLayout {
+        padding-left: 8px;
+        padding-right: 8px;
+        spacing: 4px;
+        alignment: center;
+        if root.icon != "": Icon {
+            y: (parent.height - self.height) / 2;
+            path: root.icon;
+            size: 10px;
             color: Theme.on-colour;
         }
 
-        if row.art.width > 0: Rectangle {
-            width: 52px;
-            border-radius: root.round ? 26px : 4px;
-            clip: true;
-            Image {
-                width: 100%;
-                height: 100%;
-                source: row.art;
-                image-fit: cover;
-            }
-        }
-        VerticalLayout {
-            alignment: center;
-            spacing: 2px;
-            Text {
-                text: row.title;
-                overflow: elide;
-                font-size: 16px;
-                font-weight: 700;
-                color: Theme.on-colour;
-            }
-
-            Text {
-                text: row.subtitle;
-                overflow: elide;
-                font-size: 13px;
-                color: Theme.on-colour.with-alpha(0.7);
-            }
+        Text {
+            text: root.rank-text;
+            font-size: 10px;
+            font-weight: 800;
+            color: Theme.on-colour;
+            vertical-alignment: center;
         }
     }
 }
 
-/// Steps on by itself, holds while pressed, and a tap goes back on the
-/// left third and on elsewhere.
-export component ReplayStoryDialog inherits Dialog {
-    property <int> page;
-    property <string> kind: ReplayStory.pages[root.page];
-    property <int> last: ReplayStory.pages.length - 1;
-    property <duration> page-time: 6s;
-    property <duration> elapsed;
-    property <bool> held;
-    property <duration> held-for;
+/// Shared 12-slide editorial stage used by both the live dialog and 9:16 share card exporter.
+export component StorySlideStage inherits Rectangle {
+    in property <string> kind;
+    in property <bool> compact;
+    in property <bool> export-mode;
 
-    function step(by: int) {
-        root.page = clamp(root.page + by, 0, root.last);
-        root.elapsed = 0;
+    property <[string]> month-letters: [
+        @tr("January" => "J"),
+        @tr("February" => "F"),
+        @tr("March" => "M"),
+        @tr("April" => "A"),
+        @tr("May" => "M"),
+        @tr("June" => "J"),
+        @tr("July" => "J"),
+        @tr("August" => "A"),
+        @tr("September" => "S"),
+        @tr("October" => "O"),
+        @tr("November" => "N"),
+        @tr("December" => "D"),
+    ];
+
+    clip: true;
+    background: Theme.background;
+
+    Image {
+        width: 100%;
+        height: 100%;
+        source: ReplayStory.backdrop;
+        image-fit: ImageFit.fill;
     }
 
-    title: @tr("Replay {}", ReplayStory.year);
-    dialog-width: 480px;
-    open: ReplayStory.open;
-    close => { ReplayStory.open = false; }
-    // Opened again while fading out, it is the same dialog.
-    changed open => {
-        if self.open {
-            root.page = 0;
-            root.elapsed = 0;
+    // Slide 1: Cover — angled record-crate collage with orchid lockup.
+    if root.kind == "cover": VerticalLayout {
+        padding-left: 22px;
+        padding-right: 22px;
+        padding-bottom: root.export-mode ? 54px : (root.compact ? 82px : 104px);
+        alignment: end;
+        spacing: 6px;
+
+        HorizontalLayout {
+            alignment: start;
+            Rectangle {
+                height: 26px;
+                border-radius: 13px;
+                background: @linear-gradient(135deg, ReplayStory.accent.with-alpha(0.28) 0%, ReplayStory.secondary-accent.with-alpha(0.14) 100%);
+                border-width: 1px;
+                border-color: ReplayStory.accent.with-alpha(0.55);
+                HorizontalLayout {
+                    padding-left: 11px;
+                    padding-right: 11px;
+                    spacing: 6px;
+                    Icon {
+                        y: (parent.height - self.height) / 2;
+                        path: Icons.sparkle;
+                        size: 11px;
+                        color: ReplayStory.accent;
+                    }
+
+                    Text {
+                        text: @tr("Lily Replay").to-uppercase();
+                        font-size: 11px;
+                        font-weight: 800;
+                        letter-spacing: 1.2px;
+                        color: ReplayStory.text-colour;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+        }
+
+        Text {
+            text: ReplayStory.year;
+            font-size: root.compact ? 72px : 88px;
+            font-weight: 800;
+            font-family: Theme.display-font;
+            letter-spacing: -2px;
+            color: @linear-gradient(135deg, ReplayStory.accent 10%, ReplayStory.secondary-accent 90%);
+        }
+
+        Text {
+            text: @tr("A year of your music");
+            font-size: root.compact ? 17px : 19px;
+            font-weight: 600;
+            color: ReplayStory.text-colour;
+            wrap: word-wrap;
         }
     }
-    Timer {
-        interval: 50ms;
-        running: ReplayStory.open && !Api.minimised && (root.held || root.page < root.last);
-        triggered => {
-            if root.held {
-                root.held-for += 50ms;
-            } else {
-                root.elapsed += 50ms;
-                if root.elapsed >= root.page-time {
-                    root.step(1);
+
+    // Slide 2: Totals — hero minutes, 28-segment VU meter, 2x2 metric grid & YoY pill.
+    if root.kind == "totals": VerticalLayout {
+        padding-left: 20px;
+        padding-right: 20px;
+        padding-top: root.export-mode ? 32px : (root.compact ? 62px : 74px);
+        padding-bottom: root.export-mode ? 46px : (root.compact ? 66px : 78px);
+        alignment: center;
+        spacing: root.compact ? 10px : 14px;
+
+        VerticalLayout {
+            spacing: 4px;
+            StoryKicker {
+                icon: Icons.chart;
+                text: @tr("Replay {}", ReplayStory.year);
+            }
+
+            Text {
+                text: @tr("Time listened");
+                font-size: root.compact ? 20px : 24px;
+                font-weight: 800;
+                font-family: Theme.display-font;
+                color: ReplayStory.text-colour;
+            }
+
+            Text {
+                text: ReplayStory.totals-commentary;
+                font-size: root.compact ? 19px : 22px;
+                font-weight: 800;
+                font-family: Theme.display-font;
+                color: ReplayStory.accent;
+                wrap: word-wrap;
+            }
+        }
+
+        VerticalLayout {
+            spacing: 0px;
+            Text {
+                text: ReplayStory.totals-minutes-text;
+                font-size: root.compact ? 56px : 72px;
+                font-weight: 800;
+                font-family: Theme.display-font;
+                letter-spacing: -1.8px;
+                color: @linear-gradient(90deg, ReplayStory.text-colour 35%, ReplayStory.accent 100%);
+                overflow: elide;
+            }
+
+            Text {
+                text: ReplayStory.totals-minutes-unit;
+                font-size: root.compact ? 14px : 16px;
+                font-weight: 600;
+                color: ReplayStory.text-secondary;
+            }
+        }
+
+        VerticalLayout {
+            spacing: 3px;
+            if ReplayStory.chart-image.width > 0: Image {
+                width: 100%;
+                height: root.compact ? 32px : 38px;
+                source: ReplayStory.chart-image;
+                image-fit: ImageFit.fill;
+            }
+            HorizontalLayout {
+                alignment: space-between;
+                Text {
+                    text: "-12";
+                    font-size: 9px;
+                    font-weight: 600;
+                    color: ReplayStory.text-secondary;
+                }
+
+                Text {
+                    text: "-6";
+                    font-size: 9px;
+                    font-weight: 600;
+                    color: ReplayStory.text-secondary;
+                }
+
+                Text {
+                    text: "0 dB";
+                    font-size: 9px;
+                    font-weight: 600;
+                    color: ReplayStory.text-secondary;
+                }
+            }
+        }
+
+        // 2x2 metric cards (Days/Hours, Plays, Songs, Artists).
+        VerticalLayout {
+            spacing: 8px;
+            if ReplayStory.totals-metrics.length > 0: HorizontalLayout {
+                spacing: 8px;
+                StoryCard {
+                    horizontal-stretch: 1;
+                    radius: 14px;
+                    VerticalLayout {
+                        padding-left: 12px;
+                        padding-right: 12px;
+                        padding-top: root.compact ? 8px : 10px;
+                        padding-bottom: root.compact ? 8px : 10px;
+                        spacing: 3px;
+                        HorizontalLayout {
+                            spacing: 5px;
+                            alignment: start;
+                            Icon {
+                                y: (parent.height - self.height) / 2;
+                                path: ReplayStory.totals-metrics[0].icon;
+                                size: 12px;
+                                color: ReplayStory.accent;
+                            }
+
+                            Text {
+                                text: ReplayStory.totals-metrics[0].label.to-uppercase();
+                                font-size: 10px;
+                                font-weight: 700;
+                                color: ReplayStory.text-secondary;
+                                overflow: elide;
+                            }
+                        }
+
+                        Text {
+                            text: ReplayStory.totals-metrics[0].value;
+                            font-size: root.compact ? 19px : 22px;
+                            font-weight: 800;
+                            font-family: Theme.display-font;
+                            color: ReplayStory.text-colour;
+                            overflow: elide;
+                        }
+                    }
+                }
+                if ReplayStory.totals-metrics.length > 1: StoryCard {
+                    horizontal-stretch: 1;
+                    radius: 14px;
+                    VerticalLayout {
+                        padding-left: 12px;
+                        padding-right: 12px;
+                        padding-top: root.compact ? 8px : 10px;
+                        padding-bottom: root.compact ? 8px : 10px;
+                        spacing: 3px;
+                        HorizontalLayout {
+                            spacing: 5px;
+                            alignment: start;
+                            Icon {
+                                y: (parent.height - self.height) / 2;
+                                path: ReplayStory.totals-metrics[1].icon;
+                                size: 12px;
+                                color: ReplayStory.accent;
+                            }
+
+                            Text {
+                                text: ReplayStory.totals-metrics[1].label.to-uppercase();
+                                font-size: 10px;
+                                font-weight: 700;
+                                color: ReplayStory.text-secondary;
+                                overflow: elide;
+                            }
+                        }
+
+                        Text {
+                            text: ReplayStory.totals-metrics[1].value;
+                            font-size: root.compact ? 19px : 22px;
+                            font-weight: 800;
+                            font-family: Theme.display-font;
+                            color: ReplayStory.text-colour;
+                            overflow: elide;
+                        }
+                    }
+                }
+            }
+            if ReplayStory.totals-metrics.length > 2: HorizontalLayout {
+                spacing: 8px;
+                StoryCard {
+                    horizontal-stretch: 1;
+                    radius: 14px;
+                    VerticalLayout {
+                        padding-left: 12px;
+                        padding-right: 12px;
+                        padding-top: root.compact ? 8px : 10px;
+                        padding-bottom: root.compact ? 8px : 10px;
+                        spacing: 3px;
+                        HorizontalLayout {
+                            spacing: 5px;
+                            alignment: start;
+                            Icon {
+                                y: (parent.height - self.height) / 2;
+                                path: ReplayStory.totals-metrics[2].icon;
+                                size: 12px;
+                                color: ReplayStory.accent;
+                            }
+
+                            Text {
+                                text: ReplayStory.totals-metrics[2].label.to-uppercase();
+                                font-size: 10px;
+                                font-weight: 700;
+                                color: ReplayStory.text-secondary;
+                                overflow: elide;
+                            }
+                        }
+
+                        Text {
+                            text: ReplayStory.totals-metrics[2].value;
+                            font-size: root.compact ? 19px : 22px;
+                            font-weight: 800;
+                            font-family: Theme.display-font;
+                            color: ReplayStory.text-colour;
+                            overflow: elide;
+                        }
+                    }
+                }
+                if ReplayStory.totals-metrics.length > 3: StoryCard {
+                    horizontal-stretch: 1;
+                    radius: 14px;
+                    VerticalLayout {
+                        padding-left: 12px;
+                        padding-right: 12px;
+                        padding-top: root.compact ? 8px : 10px;
+                        padding-bottom: root.compact ? 8px : 10px;
+                        spacing: 3px;
+                        HorizontalLayout {
+                            spacing: 5px;
+                            alignment: start;
+                            Icon {
+                                y: (parent.height - self.height) / 2;
+                                path: ReplayStory.totals-metrics[3].icon;
+                                size: 12px;
+                                color: ReplayStory.accent;
+                            }
+
+                            Text {
+                                text: ReplayStory.totals-metrics[3].label.to-uppercase();
+                                font-size: 10px;
+                                font-weight: 700;
+                                color: ReplayStory.text-secondary;
+                                overflow: elide;
+                            }
+                        }
+
+                        Text {
+                            text: ReplayStory.totals-metrics[3].value;
+                            font-size: root.compact ? 19px : 22px;
+                            font-weight: 800;
+                            font-family: Theme.display-font;
+                            color: ReplayStory.text-colour;
+                            overflow: elide;
+                        }
+                    }
+                }
+            }
+        }
+
+        if ReplayStory.totals-yoy != "": HorizontalLayout {
+            alignment: start;
+            Rectangle {
+                height: 30px;
+                border-radius: 15px;
+                background: @linear-gradient(135deg, ReplayStory.accent.with-alpha(0.24) 0%, ReplayStory.secondary-accent.with-alpha(0.12) 100%);
+                border-width: 1px;
+                border-color: ReplayStory.accent.with-alpha(0.50);
+                HorizontalLayout {
+                    padding-left: 12px;
+                    padding-right: 12px;
+                    spacing: 6px;
+                    Icon {
+                        y: (parent.height - self.height) / 2;
+                        path: Icons.trending-up;
+                        size: 13px;
+                        color: ReplayStory.accent;
+                    }
+
+                    Text {
+                        text: ReplayStory.totals-yoy;
+                        font-size: 12px;
+                        font-weight: 600;
+                        color: ReplayStory.text-colour;
+                        vertical-alignment: center;
+                    }
                 }
             }
         }
     }
 
-    HorizontalLayout {
-        height: 3px;
-        spacing: 4px;
-        for name[i] in ReplayStory.pages: Rectangle {
-            border-radius: 1.5px;
-            background: Theme.ink.with-alpha(0.15);
-            clip: true;
+    // Slide 3: First play — vinyl echo sleeve, cover & liner-notes card.
+    if root.kind == "first-play": VerticalLayout {
+        padding-left: 20px;
+        padding-right: 20px;
+        padding-top: root.export-mode ? 34px : (root.compact ? 62px : 74px);
+        padding-bottom: root.export-mode ? 46px : (root.compact ? 66px : 78px);
+        alignment: center;
+        spacing: root.compact ? 16px : 22px;
+
+        HorizontalLayout {
+            alignment: space-between;
             Rectangle {
-                x: 0;
-                // The last page stays, so its segment shows full.
-                width: parent.width * (i < root.page || root.page == root.last ? 1 : i > root.page ? 0 : root.elapsed / root.page-time);
-                background: Theme.accent;
+                height: 26px;
+                border-radius: 13px;
+                background: @linear-gradient(135deg, ReplayStory.accent.with-alpha(0.24) 0%, ReplayStory.secondary-accent.with-alpha(0.12) 100%);
+                border-width: 1px;
+                border-color: ReplayStory.accent.with-alpha(0.50);
+                HorizontalLayout {
+                    padding-left: 11px;
+                    padding-right: 11px;
+                    spacing: 6px;
+                    Icon {
+                        y: (parent.height - self.height) / 2;
+                        path: Icons.album;
+                        size: 12px;
+                        color: ReplayStory.accent;
+                    }
+
+                    Text {
+                        text: @tr("First spin").to-uppercase();
+                        font-size: 11px;
+                        font-weight: 700;
+                        letter-spacing: 1.1px;
+                        color: ReplayStory.text-colour;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+
+            if ReplayStory.first-play-date != "": Rectangle {
+                height: 26px;
+                border-radius: 13px;
+                background: ReplayStory.card-surface;
+                border-width: 1px;
+                border-color: ReplayStory.hairline;
+                HorizontalLayout {
+                    padding-left: 10px;
+                    padding-right: 10px;
+                    Text {
+                        text: ReplayStory.first-play-date;
+                        font-size: 11px;
+                        font-weight: 700;
+                        color: ReplayStory.accent;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+        }
+
+        HorizontalLayout {
+            alignment: center;
+            Rectangle {
+                property <length> sleeve: root.compact ? 160px : 196px;
+                width: self.sleeve + 22px;
+                height: self.sleeve + 14px;
+                // Offset echo sleeve tucked behind the cover.
+                StoryCard {
+                    x: 18px;
+                    y: 10px;
+                    width: parent.sleeve - 8px;
+                    height: parent.sleeve - 8px;
+                    radius: 14px;
+                    accent-rim: true;
+                }
+
+                StoryArtSlot {
+                    x: 2px;
+                    y: 2px;
+                    width: parent.sleeve;
+                    height: parent.sleeve;
+                    source: ReplayStory.cover;
+                    initial: ReplayStory.first-play-initial;
+                    radius: 15px;
+                    rim: ReplayStory.accent.with-alpha(0.40);
+                }
+            }
+        }
+
+        StoryCard {
+            radius: 18px;
+            accent-rim: true;
+            VerticalLayout {
+                padding: root.compact ? 14px : 16px;
+                spacing: 6px;
+                HorizontalLayout {
+                    spacing: 8px;
+                    Text {
+                        text: "01";
+                        font-size: 11px;
+                        font-weight: 800;
+                        letter-spacing: 1px;
+                        color: ReplayStory.accent;
+                        vertical-alignment: center;
+                    }
+
+                    Rectangle {
+                        y: (parent.height - self.height) / 2;
+                        horizontal-stretch: 1;
+                        height: 1px;
+                        background: ReplayStory.accent.with-alpha(0.32);
+                    }
+                }
+
+                Text {
+                    text: ReplayStory.first-play-title;
+                    font-size: root.compact ? 20px : 24px;
+                    font-weight: 800;
+                    font-family: Theme.display-font;
+                    color: @linear-gradient(90deg, ReplayStory.text-colour 40%, ReplayStory.accent 100%);
+                    wrap: word-wrap;
+                    overflow: elide;
+                    max-height: root.compact ? 54px : 64px;
+                }
+
+                if ReplayStory.first-play-artist != "": Text {
+                    text: ReplayStory.first-play-artist;
+                    font-size: 14px;
+                    font-weight: 500;
+                    color: ReplayStory.text-secondary;
+                    overflow: elide;
+                }
+
+                Rectangle {
+                    height: 1px;
+                    background: ReplayStory.hairline;
+                }
+
+                HorizontalLayout {
+                    spacing: 6px;
+                    alignment: start;
+                    Icon {
+                        y: (parent.height - self.height) / 2;
+                        path: Icons.sparkle;
+                        size: 12px;
+                        color: ReplayStory.accent;
+                    }
+
+                    Text {
+                        text: ReplayStory.first-play-note;
+                        font-size: 13px;
+                        font-weight: 600;
+                        color: ReplayStory.accent;
+                        wrap: word-wrap;
+                        horizontal-stretch: 1;
+                    }
+                }
             }
         }
     }
 
-    area := Rectangle {
-        height: min(560px, root.height - 200px);
-        border-radius: Theme.panel-radius;
-        clip: true;
-        background: Theme.accent-gradient;
-        Image {
-            width: 100%;
-            height: 100%;
-            source: ReplayStory.backdrop;
-            image-fit: fill;
+    // Slide 4: Top songs — #1 spotlight card + #2..#5 proportional play-share rows.
+    if root.kind == "top-songs": VerticalLayout {
+        padding-left: 20px;
+        padding-right: 20px;
+        padding-top: root.export-mode ? 30px : (root.compact ? 58px : 70px);
+        padding-bottom: root.export-mode ? 42px : (root.compact ? 64px : 74px);
+        alignment: center;
+        spacing: root.compact ? 8px : 11px;
+
+        VerticalLayout {
+            spacing: 4px;
+            StoryKicker {
+                icon: Icons.note;
+                text: @tr("Heavy rotation");
+            }
+
+            Text {
+                text: @tr("Top songs");
+                font-size: root.compact ? 26px : 32px;
+                font-weight: 800;
+                font-family: Theme.display-font;
+                color: @linear-gradient(90deg, ReplayStory.text-colour 40%, ReplayStory.accent 100%);
+            }
         }
 
-        touch := TouchArea {
+        if ReplayStory.songs.length > 0: StoryCard {
+            radius: 16px;
+            accent-rim: true;
+            HorizontalLayout {
+                padding: root.compact ? 10px : 12px;
+                spacing: 12px;
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    alignment: center;
+                    spacing: 4px;
+                    HorizontalLayout {
+                        alignment: start;
+                        StoryRankPill {
+                            rank-text: "01";
+                        }
+                    }
+
+                    Text {
+                        text: ReplayStory.songs[0].title;
+                        font-size: root.compact ? 17px : 20px;
+                        font-weight: 800;
+                        font-family: Theme.display-font;
+                        color: ReplayStory.text-colour;
+                        wrap: word-wrap;
+                        overflow: elide;
+                        max-height: 48px;
+                    }
+
+                    if ReplayStory.songs[0].subtitle != "": Text {
+                        text: ReplayStory.songs[0].subtitle;
+                        font-size: 12px;
+                        font-weight: 500;
+                        color: ReplayStory.text-secondary;
+                        overflow: elide;
+                    }
+
+                    HorizontalLayout {
+                        spacing: 0px;
+                        alignment: start;
+                        if ReplayStory.song-plays.length > 0: Text {
+                            text: ReplayStory.song-plays[0];
+                            font-size: 12px;
+                            font-weight: 700;
+                            color: ReplayStory.accent;
+                        }
+                        if ReplayStory.song-minutes.length > 0 && ReplayStory.song-minutes[0] != "": Text {
+                            text: " · " + ReplayStory.song-minutes[0];
+                            font-size: 12px;
+                            font-weight: 600;
+                            color: ReplayStory.text-secondary;
+                        }
+                    }
+                }
+
+                StoryArtSlot {
+                    y: (parent.height - self.height) / 2;
+                    width: root.compact ? 76px : 92px;
+                    height: root.compact ? 76px : 92px;
+                    source: ReplayStory.songs[0].art;
+                    initial: ReplayStory.song-initials.length > 0 ? ReplayStory.song-initials[0] : "";
+                    radius: 10px;
+                    rim: ReplayStory.accent.with-alpha(0.45);
+                }
+            }
+        }
+
+        VerticalLayout {
+            spacing: root.compact ? 6px : 8px;
+            for song[i] in ReplayStory.songs: StoryCard {
+                visible: i > 0;
+                height: i > 0 ? (root.compact ? 52px : 58px) : 0px;
+                radius: 12px;
+                if i > 0: VerticalLayout {
+                    padding-left: 10px;
+                    padding-right: 10px;
+                    padding-top: root.compact ? 5px : 7px;
+                    padding-bottom: root.compact ? 5px : 7px;
+                    spacing: 5px;
+                    alignment: center;
+                    HorizontalLayout {
+                        spacing: 8px;
+                        Text {
+                            width: 18px;
+                            text: "0" + (i + 1);
+                            font-size: 11px;
+                            font-weight: 800;
+                            color: ReplayStory.accent;
+                            vertical-alignment: center;
+                        }
+
+                        StoryArtSlot {
+                            y: (parent.height - self.height) / 2;
+                            width: root.compact ? 30px : 34px;
+                            height: root.compact ? 30px : 34px;
+                            source: song.art;
+                            initial: i < ReplayStory.song-initials.length ? ReplayStory.song-initials[i] : "";
+                            radius: 7px;
+                        }
+
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            alignment: center;
+                            spacing: 1px;
+                            Text {
+                                text: song.title;
+                                font-size: root.compact ? 13px : 14px;
+                                font-weight: 600;
+                                color: ReplayStory.text-colour;
+                                overflow: elide;
+                            }
+
+                            if song.subtitle != "": Text {
+                                text: song.subtitle;
+                                font-size: 11px;
+                                color: ReplayStory.text-secondary;
+                                overflow: elide;
+                            }
+                        }
+
+                        if i < ReplayStory.song-plays.length: Text {
+                            text: ReplayStory.song-plays[i];
+                            font-size: 11px;
+                            font-weight: 600;
+                            color: ReplayStory.text-colour.with-alpha(0.86);
+                            vertical-alignment: center;
+                        }
+                    }
+
+                    Rectangle {
+                        height: 3px;
+                        border-radius: 1.5px;
+                        background: ReplayStory.hairline;
+                        clip: true;
+                        Rectangle {
+                            x: 0px;
+                            width: parent.width * (i < ReplayStory.song-shares.length ? clamp(ReplayStory.song-shares[i], 0.08, 1.0) : 0.2);
+                            height: 100%;
+                            border-radius: 1.5px;
+                            background: @linear-gradient(90deg, ReplayStory.secondary-accent 0%, ReplayStory.accent 82%, Theme.on-colour 100%);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Slide 5: Top artists — #1 headliner circular portrait with 3 acoustic rings + 2x2 grid.
+    if root.kind == "top-artists": VerticalLayout {
+        padding-left: 20px;
+        padding-right: 20px;
+        padding-top: root.export-mode ? 30px : (root.compact ? 58px : 70px);
+        padding-bottom: root.export-mode ? 42px : (root.compact ? 64px : 74px);
+        alignment: center;
+        spacing: root.compact ? 10px : 14px;
+
+        VerticalLayout {
+            spacing: 4px;
+            StoryKicker {
+                icon: Icons.sparkle;
+                text: @tr("Headliners");
+                centred: true;
+            }
+
+            Text {
+                text: @tr("Top artists");
+                horizontal-alignment: center;
+                font-size: root.compact ? 26px : 32px;
+                font-weight: 800;
+                font-family: Theme.display-font;
+                color: @linear-gradient(90deg, ReplayStory.text-colour 40%, ReplayStory.accent 100%);
+            }
+        }
+
+        if ReplayStory.artists.length > 0: VerticalLayout {
+            spacing: root.compact ? 6px : 8px;
+            HorizontalLayout {
+                alignment: center;
+                Rectangle {
+                    property <length> ring3: root.compact ? 128px : 158px;
+                    property <length> ring2: root.compact ? 114px : 142px;
+                    property <length> ring1: root.compact ? 100px : 126px;
+                    property <length> face: root.compact ? 88px : 114px;
+                    width: self.ring3;
+                    height: self.ring3;
+
+                    // Outer resonance ring.
+                    Rectangle {
+                        width: parent.ring3;
+                        height: parent.ring3;
+                        border-radius: self.width / 2;
+                        border-width: 1px;
+                        border-color: ReplayStory.accent.with-alpha(0.20);
+                    }
+
+                    // Middle orbit ring.
+                    Rectangle {
+                        x: (parent.width - self.width) / 2;
+                        y: (parent.height - self.height) / 2;
+                        width: parent.ring2;
+                        height: parent.ring2;
+                        border-radius: self.width / 2;
+                        border-width: 1px;
+                        border-color: ReplayStory.secondary-accent.with-alpha(0.45);
+                    }
+
+                    // Inner halo ring.
+                    Rectangle {
+                        x: (parent.width - self.width) / 2;
+                        y: (parent.height - self.height) / 2;
+                        width: parent.ring1;
+                        height: parent.ring1;
+                        border-radius: self.width / 2;
+                        border-width: 2px;
+                        border-color: ReplayStory.accent;
+                    }
+
+                    StoryArtSlot {
+                        x: (parent.width - self.width) / 2;
+                        y: (parent.height - self.height) / 2;
+                        width: parent.face;
+                        height: parent.face;
+                        source: ReplayStory.artists[0].art;
+                        initial: ReplayStory.artist-initials.length > 0 ? ReplayStory.artist-initials[0] : "";
+                        circular: true;
+                        rim: ReplayStory.accent.with-alpha(0.55);
+                    }
+
+                    StoryRankPill {
+                        x: (parent.width - self.width) / 2;
+                        y: parent.height - self.height;
+                        rank-text: "01";
+                        icon: Icons.sparkle;
+                    }
+                }
+            }
+
+            Text {
+                text: ReplayStory.artists[0].title;
+                horizontal-alignment: center;
+                font-size: root.compact ? 22px : 26px;
+                font-weight: 800;
+                font-family: Theme.display-font;
+                color: ReplayStory.text-colour;
+                overflow: elide;
+            }
+
+            HorizontalLayout {
+                alignment: center;
+                Rectangle {
+                    height: 26px;
+                    border-radius: 13px;
+                    background: @linear-gradient(135deg, ReplayStory.accent.with-alpha(0.24) 0%, ReplayStory.secondary-accent.with-alpha(0.12) 100%);
+                    border-width: 1px;
+                    border-color: ReplayStory.accent.with-alpha(0.48);
+                    HorizontalLayout {
+                        padding-left: 12px;
+                        padding-right: 12px;
+                        Text {
+                            text: ReplayStory.artists[0].subtitle;
+                            font-size: 12px;
+                            font-weight: 700;
+                            color: ReplayStory.accent;
+                            vertical-alignment: center;
+                        }
+
+                        if ReplayStory.artist-minutes.length > 0 && ReplayStory.artist-minutes[0] != "": Text {
+                            text: " · " + ReplayStory.artist-minutes[0];
+                            font-size: 12px;
+                            font-weight: 600;
+                            color: ReplayStory.text-secondary;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Supporting 2x2 circular-portrait grid (#2..#5).
+        if ReplayStory.artists.length > 1: VerticalLayout {
+            spacing: 8px;
+            HorizontalLayout {
+                spacing: 8px;
+                for idx in [1, 2]: StoryCard {
+                    visible: idx < ReplayStory.artists.length;
+                    horizontal-stretch: 1;
+                    radius: 13px;
+                    if idx < ReplayStory.artists.length: HorizontalLayout {
+                        padding: 8px;
+                        spacing: 8px;
+                        StoryArtSlot {
+                            y: (parent.height - self.height) / 2;
+                            width: 34px;
+                            height: 34px;
+                            source: ReplayStory.artists[idx].art;
+                            initial: idx < ReplayStory.artist-initials.length ? ReplayStory.artist-initials[idx] : "";
+                            circular: true;
+                            rim: ReplayStory.accent.with-alpha(0.65);
+                        }
+
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            alignment: center;
+                            spacing: 1px;
+                            Text {
+                                text: "0" + (idx + 1);
+                                font-size: 10px;
+                                font-weight: 800;
+                                color: ReplayStory.accent;
+                            }
+
+                            Text {
+                                text: ReplayStory.artists[idx].title;
+                                font-size: 13px;
+                                font-weight: 600;
+                                color: ReplayStory.text-colour;
+                                overflow: elide;
+                            }
+
+                            Text {
+                                text: ReplayStory.artists[idx].subtitle;
+                                font-size: 11px;
+                                color: ReplayStory.text-secondary;
+                                overflow: elide;
+                            }
+                        }
+                    }
+                }
+            }
+
+            if ReplayStory.artists.length > 3: HorizontalLayout {
+                spacing: 8px;
+                for idx in [3, 4]: StoryCard {
+                    visible: idx < ReplayStory.artists.length;
+                    horizontal-stretch: 1;
+                    radius: 13px;
+                    if idx < ReplayStory.artists.length: HorizontalLayout {
+                        padding: 8px;
+                        spacing: 8px;
+                        StoryArtSlot {
+                            y: (parent.height - self.height) / 2;
+                            width: 34px;
+                            height: 34px;
+                            source: ReplayStory.artists[idx].art;
+                            initial: idx < ReplayStory.artist-initials.length ? ReplayStory.artist-initials[idx] : "";
+                            circular: true;
+                            rim: ReplayStory.accent.with-alpha(0.65);
+                        }
+
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            alignment: center;
+                            spacing: 1px;
+                            Text {
+                                text: "0" + (idx + 1);
+                                font-size: 10px;
+                                font-weight: 800;
+                                color: ReplayStory.accent;
+                            }
+
+                            Text {
+                                text: ReplayStory.artists[idx].title;
+                                font-size: 13px;
+                                font-weight: 600;
+                                color: ReplayStory.text-colour;
+                                overflow: elide;
+                            }
+
+                            Text {
+                                text: ReplayStory.artists[idx].subtitle;
+                                font-size: 11px;
+                                color: ReplayStory.text-secondary;
+                                overflow: elide;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Slide 6: Top albums — #1 gatefold hero sleeve + pressing spec + shelf for #2..#5.
+    if root.kind == "top-albums": VerticalLayout {
+        padding-left: 20px;
+        padding-right: 20px;
+        padding-top: root.export-mode ? 30px : (root.compact ? 58px : 70px);
+        padding-bottom: root.export-mode ? 42px : (root.compact ? 64px : 74px);
+        alignment: center;
+        spacing: root.compact ? 10px : 14px;
+
+        VerticalLayout {
+            spacing: 4px;
+            StoryKicker {
+                icon: Icons.album;
+                text: @tr("Albums");
+            }
+
+            Text {
+                text: @tr("Top albums");
+                font-size: root.compact ? 26px : 32px;
+                font-weight: 800;
+                font-family: Theme.display-font;
+                color: @linear-gradient(90deg, ReplayStory.text-colour 40%, ReplayStory.accent 100%);
+            }
+        }
+
+        if ReplayStory.albums.length > 0: VerticalLayout {
+            spacing: 8px;
+            HorizontalLayout {
+                spacing: 12px;
+                Rectangle {
+                    property <length> sleeve: root.compact ? 114px : 134px;
+                    width: self.sleeve + 12px;
+                    height: self.sleeve;
+                    StoryCard {
+                        x: 10px;
+                        y: 4px;
+                        width: parent.sleeve - 8px;
+                        height: parent.sleeve - 8px;
+                        radius: 10px;
+                        accent-rim: true;
+                    }
+
+                    StoryArtSlot {
+                        x: 0px;
+                        y: 0px;
+                        width: parent.sleeve;
+                        height: parent.sleeve;
+                        source: ReplayStory.albums[0].art;
+                        initial: ReplayStory.album-initials.length > 0 ? ReplayStory.album-initials[0] : "";
+                        radius: 10px;
+                        rim: ReplayStory.accent.with-alpha(0.45);
+                    }
+                }
+
+                StoryCard {
+                    horizontal-stretch: 1;
+                    radius: 14px;
+                    accent-rim: true;
+                    VerticalLayout {
+                        padding: 10px;
+                        alignment: center;
+                        spacing: 5px;
+                        HorizontalLayout {
+                            alignment: start;
+                            StoryRankPill {
+                                rank-text: "01";
+                            }
+                        }
+
+                        Rectangle {
+                            height: 1px;
+                            background: ReplayStory.accent.with-alpha(0.24);
+                        }
+
+                        if ReplayStory.album-plays.length > 0: Text {
+                            text: ReplayStory.album-plays[0];
+                            font-size: 14px;
+                            font-weight: 700;
+                            color: ReplayStory.text-colour;
+                            overflow: elide;
+                        }
+                        if ReplayStory.album-minutes.length > 0 && ReplayStory.album-minutes[0] != "": Text {
+                            text: ReplayStory.album-minutes[0];
+                            font-size: 12px;
+                            font-weight: 600;
+                            color: ReplayStory.accent;
+                            overflow: elide;
+                        }
+                        if ReplayStory.album-songs.length > 0 && ReplayStory.album-songs[0] != "": Text {
+                            text: ReplayStory.album-songs[0];
+                            font-size: 11px;
+                            color: ReplayStory.text-secondary;
+                            overflow: elide;
+                        }
+                    }
+                }
+            }
+
+            VerticalLayout {
+                spacing: 2px;
+                Text {
+                    text: ReplayStory.albums[0].title;
+                    font-size: root.compact ? 19px : 22px;
+                    font-weight: 800;
+                    font-family: Theme.display-font;
+                    color: ReplayStory.text-colour;
+                    overflow: elide;
+                }
+
+                if ReplayStory.albums[0].subtitle != "": Text {
+                    text: ReplayStory.albums[0].subtitle;
+                    font-size: 13px;
+                    color: ReplayStory.text-secondary;
+                    overflow: elide;
+                }
+            }
+        }
+
+        if ReplayStory.albums.length > 1: Rectangle {
+            height: 1px;
+            background: ReplayStory.accent.with-alpha(0.24);
+        }
+
+        if ReplayStory.albums.length > 1: VerticalLayout {
+            spacing: 8px;
+            HorizontalLayout {
+                spacing: 8px;
+                for idx in [1, 2]: StoryCard {
+                    visible: idx < ReplayStory.albums.length;
+                    horizontal-stretch: 1;
+                    radius: 12px;
+                    if idx < ReplayStory.albums.length: HorizontalLayout {
+                        padding: 7px;
+                        spacing: 8px;
+                        StoryArtSlot {
+                            y: (parent.height - self.height) / 2;
+                            width: 40px;
+                            height: 40px;
+                            source: ReplayStory.albums[idx].art;
+                            initial: idx < ReplayStory.album-initials.length ? ReplayStory.album-initials[idx] : "";
+                            radius: 7px;
+                        }
+
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            alignment: center;
+                            spacing: 1px;
+                            Text {
+                                text: "0" + (idx + 1);
+                                font-size: 10px;
+                                font-weight: 800;
+                                color: ReplayStory.accent;
+                            }
+
+                            Text {
+                                text: ReplayStory.albums[idx].title;
+                                font-size: 12px;
+                                font-weight: 600;
+                                color: ReplayStory.text-colour;
+                                overflow: elide;
+                            }
+
+                            if idx < ReplayStory.album-plays.length: Text {
+                                text: ReplayStory.album-plays[idx];
+                                font-size: 11px;
+                                color: ReplayStory.text-secondary;
+                                overflow: elide;
+                            }
+                        }
+                    }
+                }
+            }
+
+            if ReplayStory.albums.length > 3: HorizontalLayout {
+                spacing: 8px;
+                for idx in [3, 4]: StoryCard {
+                    visible: idx < ReplayStory.albums.length;
+                    horizontal-stretch: 1;
+                    radius: 12px;
+                    if idx < ReplayStory.albums.length: HorizontalLayout {
+                        padding: 7px;
+                        spacing: 8px;
+                        StoryArtSlot {
+                            y: (parent.height - self.height) / 2;
+                            width: 40px;
+                            height: 40px;
+                            source: ReplayStory.albums[idx].art;
+                            initial: idx < ReplayStory.album-initials.length ? ReplayStory.album-initials[idx] : "";
+                            radius: 7px;
+                        }
+
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            alignment: center;
+                            spacing: 1px;
+                            Text {
+                                text: "0" + (idx + 1);
+                                font-size: 10px;
+                                font-weight: 800;
+                                color: ReplayStory.accent;
+                            }
+
+                            Text {
+                                text: ReplayStory.albums[idx].title;
+                                font-size: 12px;
+                                font-weight: 600;
+                                color: ReplayStory.text-colour;
+                                overflow: elide;
+                            }
+
+                            if idx < ReplayStory.album-plays.length: Text {
+                                text: ReplayStory.album-plays[idx];
+                                font-size: 11px;
+                                color: ReplayStory.text-secondary;
+                                overflow: elide;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Slide 7: Monthly arc — peak month + peak track badge + 12-month aurora spectrum + era pills.
+    if root.kind == "monthly-arc": VerticalLayout {
+        padding-left: 20px;
+        padding-right: 20px;
+        padding-top: root.export-mode ? 30px : (root.compact ? 58px : 70px);
+        padding-bottom: root.export-mode ? 42px : (root.compact ? 64px : 74px);
+        alignment: center;
+        spacing: root.compact ? 10px : 14px;
+
+        HorizontalLayout {
+            spacing: 10px;
+            VerticalLayout {
+                horizontal-stretch: 1;
+                alignment: end;
+                spacing: 3px;
+                StoryKicker {
+                    icon: Icons.chart;
+                    text: @tr("Month by month");
+                    colour: ReplayStory.text-secondary;
+                }
+
+                Text {
+                    text: ReplayStory.best-name;
+                    font-size: root.compact ? 30px : 36px;
+                    font-weight: 800;
+                    font-family: Theme.display-font;
+                    color: @linear-gradient(135deg, ReplayStory.accent 10%, ReplayStory.secondary-accent 90%);
+                    overflow: elide;
+                }
+
+                Text {
+                    text: ReplayStory.best-minutes;
+                    font-size: 13px;
+                    font-weight: 600;
+                    color: ReplayStory.text-colour;
+                    overflow: elide;
+                }
+            }
+
+            if ReplayStory.month-peak-song != "": StoryCard {
+                width: 88px;
+                radius: 13px;
+                accent-rim: true;
+                VerticalLayout {
+                    padding: 8px;
+                    spacing: 5px;
+                    StoryArtSlot {
+                        width: 38px;
+                        height: 38px;
+                        source: ReplayStory.month-peak-art;
+                        initial: ReplayStory.month-peak-initial;
+                        radius: 8px;
+                    }
+
+                    Text {
+                        text: ReplayStory.month-peak-song;
+                        font-size: 10px;
+                        font-weight: 600;
+                        color: ReplayStory.text-colour;
+                        wrap: word-wrap;
+                        overflow: elide;
+                        max-height: 28px;
+                    }
+                }
+            }
+        }
+
+        StoryCard {
+            radius: 18px;
+            VerticalLayout {
+                padding: 10px;
+                spacing: 6px;
+                if ReplayStory.chart-image.width > 0: Image {
+                    width: 100%;
+                    height: root.compact ? 128px : 156px;
+                    source: ReplayStory.chart-image;
+                    image-fit: ImageFit.fill;
+                }
+
+                HorizontalLayout {
+                    spacing: 2px;
+                    for letter[i] in root.month-letters: Text {
+                        horizontal-stretch: 1;
+                        text: letter;
+                        horizontal-alignment: center;
+                        font-size: 10px;
+                        font-weight: i == ReplayStory.best-month ? 800 : 600;
+                        color: i == ReplayStory.best-month
+                            ? ReplayStory.accent
+                            : (i < ReplayStory.month-active.length && ReplayStory.month-active[i])
+                                ? ReplayStory.text-secondary
+                                : ReplayStory.text-secondary.with-alpha(0.42);
+                    }
+                }
+            }
+        }
+
+        if ReplayStory.eras.length > 0: VerticalLayout {
+            spacing: 7px;
+            HorizontalLayout {
+                spacing: 7px;
+                for idx in [0, 1]: StoryCard {
+                    visible: idx < ReplayStory.eras.length;
+                    horizontal-stretch: 1;
+                    radius: 11px;
+                    if idx < ReplayStory.eras.length: HorizontalLayout {
+                        padding-left: 9px;
+                        padding-right: 9px;
+                        padding-top: 7px;
+                        padding-bottom: 7px;
+                        spacing: 7px;
+                        Rectangle {
+                            y: (parent.height - self.height) / 2;
+                            width: 8px;
+                            height: 8px;
+                            border-radius: 4px;
+                            background: ReplayStory.eras[idx].tint;
+                        }
+
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            spacing: 1px;
+                            Text {
+                                text: ReplayStory.eras[idx].span;
+                                font-size: 10px;
+                                font-weight: 800;
+                                color: ReplayStory.eras[idx].tint;
+                                overflow: elide;
+                            }
+
+                            Text {
+                                text: ReplayStory.eras[idx].title;
+                                font-size: 11px;
+                                font-weight: 600;
+                                color: ReplayStory.text-colour;
+                                overflow: elide;
+                            }
+                        }
+                    }
+                }
+            }
+
+            if ReplayStory.eras.length > 2: HorizontalLayout {
+                spacing: 7px;
+                for idx in [2, 3]: StoryCard {
+                    visible: idx < ReplayStory.eras.length;
+                    horizontal-stretch: 1;
+                    radius: 11px;
+                    if idx < ReplayStory.eras.length: HorizontalLayout {
+                        padding-left: 9px;
+                        padding-right: 9px;
+                        padding-top: 7px;
+                        padding-bottom: 7px;
+                        spacing: 7px;
+                        Rectangle {
+                            y: (parent.height - self.height) / 2;
+                            width: 8px;
+                            height: 8px;
+                            border-radius: 4px;
+                            background: ReplayStory.eras[idx].tint;
+                        }
+
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            spacing: 1px;
+                            Text {
+                                text: ReplayStory.eras[idx].span;
+                                font-size: 10px;
+                                font-weight: 800;
+                                color: ReplayStory.eras[idx].tint;
+                                overflow: elide;
+                            }
+
+                            Text {
+                                text: ReplayStory.eras[idx].title;
+                                font-size: 11px;
+                                font-weight: 600;
+                                color: ReplayStory.text-colour;
+                                overflow: elide;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Slide 8: Biggest day — notched crimson session pass with dashed perforation.
+    if root.kind == "biggest-day": VerticalLayout {
+        padding-left: 20px;
+        padding-right: 20px;
+        padding-top: root.export-mode ? 34px : (root.compact ? 60px : 72px);
+        padding-bottom: root.export-mode ? 46px : (root.compact ? 64px : 76px);
+        alignment: center;
+        spacing: root.compact ? 14px : 20px;
+
+        VerticalLayout {
+            spacing: 6px;
+            HorizontalLayout {
+                alignment: space-between;
+                StoryKicker {
+                    icon: Icons.clock;
+                    text: @tr("Longest session");
+                    colour: ReplayStory.text-secondary;
+                }
+
+                if ReplayStory.binge-date != "": Rectangle {
+                    height: 24px;
+                    border-radius: 12px;
+                    background: ReplayStory.accent.with-alpha(0.16);
+                    border-width: 1px;
+                    border-color: ReplayStory.accent.with-alpha(0.40);
+                    HorizontalLayout {
+                        padding-left: 9px;
+                        padding-right: 9px;
+                        Text {
+                            text: ReplayStory.binge-date;
+                            font-size: 11px;
+                            font-weight: 800;
+                            color: ReplayStory.accent;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+            }
+
+            Text {
+                text: @tr("Couldn't hit pause.");
+                font-size: root.compact ? 25px : 30px;
+                font-weight: 800;
+                font-family: Theme.display-font;
+                color: ReplayStory.text-colour;
+                wrap: word-wrap;
+            }
+        }
+
+        // Notched ticket pass.
+        VerticalLayout {
+            spacing: 0px;
+            StoryCard {
+                radius: 20px;
+                accent-rim: true;
+                VerticalLayout {
+                    padding: root.compact ? 16px : 20px;
+                    spacing: 6px;
+                    Text {
+                        text: ReplayStory.binge-minutes-text;
+                        font-size: root.compact ? 54px : 66px;
+                        font-weight: 800;
+                        font-family: Theme.display-font;
+                        letter-spacing: -1.6px;
+                        color: @linear-gradient(135deg, ReplayStory.accent 10%, ReplayStory.secondary-accent 90%);
+                    }
+
+                    Text {
+                        text: ReplayStory.binge-minutes-unit;
+                        font-size: root.compact ? 14px : 16px;
+                        font-weight: 600;
+                        color: ReplayStory.text-colour;
+                        wrap: word-wrap;
+                    }
+
+                    if ReplayStory.binge-hours != "" || ReplayStory.binge-plays != "": HorizontalLayout {
+                        padding-top: 6px;
+                        spacing: 8px;
+                        alignment: start;
+                        if ReplayStory.binge-hours != "": Rectangle {
+                            height: 26px;
+                            border-radius: 13px;
+                            background: ReplayStory.accent.with-alpha(0.16);
+                            border-width: 1px;
+                            border-color: ReplayStory.accent.with-alpha(0.38);
+                            HorizontalLayout {
+                                padding-left: 9px;
+                                padding-right: 9px;
+                                spacing: 5px;
+                                Icon {
+                                    y: (parent.height - self.height) / 2;
+                                    path: Icons.clock;
+                                    size: 11px;
+                                    color: ReplayStory.accent;
+                                }
+
+                                Text {
+                                    text: ReplayStory.binge-hours;
+                                    font-size: 11px;
+                                    font-weight: 700;
+                                    color: ReplayStory.text-colour;
+                                    vertical-alignment: center;
+                                }
+                            }
+                        }
+
+                        if ReplayStory.binge-plays != "": Rectangle {
+                            height: 26px;
+                            border-radius: 13px;
+                            background: ReplayStory.accent.with-alpha(0.16);
+                            border-width: 1px;
+                            border-color: ReplayStory.accent.with-alpha(0.38);
+                            HorizontalLayout {
+                                padding-left: 9px;
+                                padding-right: 9px;
+                                spacing: 5px;
+                                Icon {
+                                    y: (parent.height - self.height) / 2;
+                                    path: Icons.play;
+                                    size: 11px;
+                                    color: ReplayStory.accent;
+                                }
+
+                                Text {
+                                    text: ReplayStory.binge-plays;
+                                    font-size: 11px;
+                                    font-weight: 700;
+                                    color: ReplayStory.text-colour;
+                                    vertical-alignment: center;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Perforation seam with side notch beads and dashed tear line.
+            if ReplayStory.binge-song-title != "": HorizontalLayout {
+                height: 16px;
+                padding-left: 14px;
+                padding-right: 14px;
+                spacing: 5px;
+                alignment: center;
+                for _dash in 18: Rectangle {
+                    y: (parent.height - self.height) / 2;
+                    horizontal-stretch: 1;
+                    height: 2px;
+                    border-radius: 1px;
+                    background: ReplayStory.accent.with-alpha(0.48);
+                }
+            }
+
+            if ReplayStory.binge-song-title != "": StoryCard {
+                radius: 20px;
+                HorizontalLayout {
+                    padding: root.compact ? 14px : 18px;
+                    spacing: 12px;
+                    StoryArtSlot {
+                        y: (parent.height - self.height) / 2;
+                        width: root.compact ? 54px : 64px;
+                        height: root.compact ? 54px : 64px;
+                        source: ReplayStory.binge-song-art;
+                        initial: ReplayStory.binge-song-initial;
+                        radius: 11px;
+                    }
+
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        alignment: center;
+                        spacing: 3px;
+                        if ReplayStory.binge-scope != "": Text {
+                            text: ReplayStory.binge-scope.to-uppercase();
+                            font-size: 10px;
+                            font-weight: 700;
+                            letter-spacing: 1px;
+                            color: ReplayStory.accent;
+                            overflow: elide;
+                        }
+
+                        Text {
+                            text: ReplayStory.binge-song-title;
+                            font-size: root.compact ? 14px : 16px;
+                            font-weight: 700;
+                            color: ReplayStory.text-colour;
+                            wrap: word-wrap;
+                            overflow: elide;
+                            max-height: 40px;
+                        }
+
+                        if ReplayStory.binge-song-artist != "": Text {
+                            text: ReplayStory.binge-song-artist;
+                            font-size: 12px;
+                            color: ReplayStory.text-secondary;
+                            overflow: elide;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Slide 9: Rhythm — 24-hour starlight radial dial + 4 daypart percentage cards.
+    if root.kind == "rhythm": VerticalLayout {
+        padding-left: 20px;
+        padding-right: 20px;
+        padding-top: root.export-mode ? 30px : (root.compact ? 58px : 70px);
+        padding-bottom: root.export-mode ? 42px : (root.compact ? 64px : 74px);
+        alignment: center;
+        spacing: root.compact ? 10px : 14px;
+
+        VerticalLayout {
+            spacing: 4px;
+            StoryKicker {
+                icon: Icons.clock;
+                text: @tr("Listening clock");
+                colour: ReplayStory.text-secondary;
+            }
+
+            Text {
+                text: ReplayStory.rhythm-headline;
+                font-size: root.compact ? 26px : 32px;
+                font-weight: 800;
+                font-family: Theme.display-font;
+                color: ReplayStory.text-colour;
+                wrap: word-wrap;
+            }
+        }
+
+        // Compass 00:00 / 06:00 / 12:00 / 18:00 around the native radial dial and Peak hub.
+        VerticalLayout {
+            spacing: 4px;
+            Text {
+                text: "00:00";
+                horizontal-alignment: center;
+                font-size: 10px;
+                font-weight: ReplayStory.rhythm-peak-index == 0 ? 800 : 600;
+                color: ReplayStory.rhythm-peak-index == 0 ? ReplayStory.accent : ReplayStory.text-secondary;
+            }
+
+            HorizontalLayout {
+                alignment: center;
+                spacing: 6px;
+                Text {
+                    text: "18:00";
+                    vertical-alignment: center;
+                    font-size: 10px;
+                    font-weight: ReplayStory.rhythm-peak-index == 18 ? 800 : 600;
+                    color: ReplayStory.rhythm-peak-index == 18 ? ReplayStory.accent : ReplayStory.text-secondary;
+                }
+
+                Rectangle {
+                    property <length> dial: root.compact ? 176px : 216px;
+                    property <length> hub: root.compact ? 72px : 82px;
+                    width: self.dial;
+                    height: self.dial;
+                    if ReplayStory.chart-image.width > 0: Image {
+                        width: 100%;
+                        height: 100%;
+                        source: ReplayStory.chart-image;
+                        image-fit: ImageFit.contain;
+                    }
+
+                    Rectangle {
+                        x: (parent.width - self.width) / 2;
+                        y: (parent.height - self.height) / 2;
+                        width: parent.hub;
+                        height: parent.hub;
+                        border-radius: self.width / 2;
+                        background: @linear-gradient(135deg, ReplayStory.accent.with-alpha(0.22) 0%, ReplayStory.card-surface 100%);
+                        border-width: 1px;
+                        border-color: ReplayStory.accent.with-alpha(0.55);
+                        VerticalLayout {
+                            alignment: center;
+                            spacing: 1px;
+                            Text {
+                                text: ReplayStory.rhythm-peak-hour;
+                                horizontal-alignment: center;
+                                font-size: root.compact ? 18px : 21px;
+                                font-weight: 800;
+                                font-family: Theme.display-font;
+                                color: ReplayStory.accent;
+                            }
+
+                            Text {
+                                text: @tr("Peak").to-uppercase();
+                                horizontal-alignment: center;
+                                font-size: 9px;
+                                font-weight: 700;
+                                letter-spacing: 0.8px;
+                                color: ReplayStory.text-secondary;
+                            }
+                        }
+                    }
+                }
+
+                Text {
+                    text: "06:00";
+                    vertical-alignment: center;
+                    font-size: 10px;
+                    font-weight: ReplayStory.rhythm-peak-index == 6 ? 800 : 600;
+                    color: ReplayStory.rhythm-peak-index == 6 ? ReplayStory.accent : ReplayStory.text-secondary;
+                }
+            }
+
+            Text {
+                text: "12:00";
+                horizontal-alignment: center;
+                font-size: 10px;
+                font-weight: ReplayStory.rhythm-peak-index == 12 ? 800 : 600;
+                color: ReplayStory.rhythm-peak-index == 12 ? ReplayStory.accent : ReplayStory.text-secondary;
+            }
+        }
+
+        HorizontalLayout {
+            spacing: 5px;
+            for dp in ReplayStory.dayparts: StoryCard {
+                horizontal-stretch: 1;
+                radius: 13px;
+                accent-rim: dp.dominant;
+                VerticalLayout {
+                    padding-top: root.compact ? 7px : 9px;
+                    padding-bottom: root.compact ? 7px : 9px;
+                    padding-left: 4px;
+                    padding-right: 4px;
+                    alignment: center;
+                    spacing: 4px;
+                    HorizontalLayout {
+                        alignment: center;
+                        Rectangle {
+                            width: 7px;
+                            height: 7px;
+                            border-radius: 3.5px;
+                            background: dp.tint;
+                        }
+                    }
+
+                    Text {
+                        text: dp.percent;
+                        horizontal-alignment: center;
+                        font-size: root.compact ? 15px : 17px;
+                        font-weight: 800;
+                        font-family: Theme.display-font;
+                        color: dp.dominant ? dp.tint : ReplayStory.text-colour;
+                    }
+
+                    Text {
+                        text: dp.label;
+                        horizontal-alignment: center;
+                        font-size: 10px;
+                        font-weight: dp.dominant ? 700 : 500;
+                        color: dp.dominant ? ReplayStory.text-colour : ReplayStory.text-secondary;
+                        wrap: word-wrap;
+                    }
+                }
+            }
+        }
+    }
+
+    // Slide 10: Consistency — active days, longest streak (or top weekday) & 52/53-week pulse.
+    if root.kind == "consistency": VerticalLayout {
+        padding-left: 20px;
+        padding-right: 20px;
+        padding-top: root.export-mode ? 30px : (root.compact ? 58px : 70px);
+        padding-bottom: root.export-mode ? 42px : (root.compact ? 64px : 74px);
+        alignment: center;
+        spacing: root.compact ? 12px : 16px;
+
+        VerticalLayout {
+            spacing: 4px;
+            StoryKicker {
+                icon: Icons.replay;
+                text: @tr("Consistency");
+            }
+
+            Text {
+                text: @tr("Day after day.");
+                font-size: root.compact ? 26px : 32px;
+                font-weight: 800;
+                font-family: Theme.display-font;
+                color: @linear-gradient(90deg, ReplayStory.text-colour 40%, ReplayStory.accent 100%);
+            }
+        }
+
+        HorizontalLayout {
+            spacing: 8px;
+            StoryCard {
+                horizontal-stretch: 1;
+                radius: 15px;
+                VerticalLayout {
+                    padding: root.compact ? 11px : 13px;
+                    spacing: 2px;
+                    Text {
+                        text: ReplayStory.active-days-text;
+                        font-size: root.compact ? 38px : 46px;
+                        font-weight: 800;
+                        font-family: Theme.display-font;
+                        color: ReplayStory.text-colour;
+                    }
+
+                    Text {
+                        text: ReplayStory.active-days-unit;
+                        font-size: 12px;
+                        font-weight: 600;
+                        color: ReplayStory.text-secondary;
+                        overflow: elide;
+                    }
+
+                    Text {
+                        text: ReplayStory.elapsed-days-text;
+                        font-size: 11px;
+                        font-weight: 600;
+                        color: ReplayStory.text-secondary.with-alpha(0.84);
+                        overflow: elide;
+                    }
+                }
+            }
+
+            if ReplayStory.has-streak: StoryCard {
+                horizontal-stretch: 1;
+                radius: 15px;
+                accent-rim: true;
+                VerticalLayout {
+                    padding: root.compact ? 11px : 13px;
+                    spacing: 2px;
+                    Text {
+                        text: ReplayStory.streak-text;
+                        font-size: root.compact ? 38px : 46px;
+                        font-weight: 800;
+                        font-family: Theme.display-font;
+                        color: @linear-gradient(135deg, ReplayStory.accent 10%, ReplayStory.secondary-accent 90%);
+                    }
+
+                    Text {
+                        text: ReplayStory.streak-unit;
+                        font-size: 12px;
+                        font-weight: 600;
+                        color: ReplayStory.text-secondary;
+                        overflow: elide;
+                    }
+
+                    Text {
+                        text: @tr("longest run");
+                        font-size: 11px;
+                        font-weight: 700;
+                        color: ReplayStory.accent;
+                        overflow: elide;
+                    }
+                }
+            }
+
+            if !ReplayStory.has-streak && ReplayStory.best-weekday != "": StoryCard {
+                horizontal-stretch: 1;
+                radius: 15px;
+                accent-rim: true;
+                VerticalLayout {
+                    padding: root.compact ? 11px : 13px;
+                    alignment: center;
+                    spacing: 4px;
+                    Text {
+                        text: ReplayStory.best-weekday;
+                        font-size: root.compact ? 22px : 26px;
+                        font-weight: 800;
+                        font-family: Theme.display-font;
+                        color: @linear-gradient(135deg, ReplayStory.accent 10%, ReplayStory.secondary-accent 90%);
+                        overflow: elide;
+                    }
+
+                    Text {
+                        text: @tr("top weekday");
+                        font-size: 12px;
+                        font-weight: 600;
+                        color: ReplayStory.text-secondary;
+                        overflow: elide;
+                    }
+                }
+            }
+        }
+
+        StoryCard {
+            radius: 16px;
+            VerticalLayout {
+                padding: 10px;
+                spacing: 6px;
+                if ReplayStory.chart-image.width > 0: Image {
+                    width: 100%;
+                    height: root.compact ? 88px : 108px;
+                    source: ReplayStory.chart-image;
+                    image-fit: ImageFit.fill;
+                }
+
+                HorizontalLayout {
+                    for letter[i] in root.month-letters: Text {
+                        horizontal-stretch: 1;
+                        text: letter;
+                        horizontal-alignment: center;
+                        font-size: 10px;
+                        font-weight: (i < ReplayStory.streak-months.length && ReplayStory.streak-months[i]) ? 800 : 600;
+                        color: (i < ReplayStory.streak-months.length && ReplayStory.streak-months[i])
+                            ? ReplayStory.accent
+                            : ReplayStory.text-secondary.with-alpha(0.84);
+                    }
+                }
+            }
+        }
+
+        if ReplayStory.consistency-footer != "": HorizontalLayout {
+            alignment: start;
+            Rectangle {
+                height: 30px;
+                border-radius: 15px;
+                background: ReplayStory.card-surface;
+                border-width: 1px;
+                border-color: ReplayStory.hairline;
+                HorizontalLayout {
+                    padding-left: 12px;
+                    padding-right: 12px;
+                    spacing: 7px;
+                    Icon {
+                        y: (parent.height - self.height) / 2;
+                        path: Icons.clock;
+                        size: 13px;
+                        color: ReplayStory.accent;
+                    }
+
+                    Text {
+                        text: ReplayStory.consistency-footer;
+                        font-size: 12px;
+                        font-weight: 600;
+                        color: ReplayStory.text-colour;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+        }
+    }
+
+    // Slide 11: Persona — iridescent pearl light world, prism medallion & secondary traits.
+    if root.kind == "persona": VerticalLayout {
+        padding-left: 20px;
+        padding-right: 20px;
+        padding-top: root.export-mode ? 30px : (root.compact ? 58px : 70px);
+        padding-bottom: root.export-mode ? 42px : (root.compact ? 64px : 74px);
+        alignment: center;
+        spacing: root.compact ? 10px : 14px;
+
+        // Luminous glass prism medallion.
+        HorizontalLayout {
+            alignment: start;
+            Rectangle {
+                property <length> emblem: root.compact ? 56px : 76px;
+                width: self.emblem;
+                height: self.emblem;
+                border-radius: self.emblem / 2;
+                background: Theme.on-colour.with-alpha(0.76);
+                border-width: 1.5px;
+                border-color: ReplayStory.accent.with-alpha(0.50);
+
+                Rectangle {
+                    x: (parent.width - self.width) / 2;
+                    y: (parent.height - self.height) / 2;
+                    width: parent.emblem * 0.80;
+                    height: parent.emblem * 0.80;
+                    border-radius: self.width / 2;
+                    border-width: 1px;
+                    border-color: ReplayStory.accent.with-alpha(0.24);
+                }
+
+                Rectangle {
+                    x: (parent.width - self.width) / 2;
+                    y: (parent.height - self.height) / 2;
+                    width: parent.emblem * 0.62;
+                    height: parent.emblem * 0.62;
+                    border-radius: self.width / 2;
+                    background: @linear-gradient(135deg, ReplayStory.accent 0%, ReplayStory.secondary-accent 100%);
+                    Icon {
+                        path: ReplayStory.persona-icon != "" ? ReplayStory.persona-icon : Icons.sparkle;
+                        size: parent.width * 0.50;
+                        color: Theme.on-colour;
+                    }
+                }
+            }
+        }
+
+        HorizontalLayout {
+            alignment: start;
+            Rectangle {
+                height: 26px;
+                border-radius: 13px;
+                background: ReplayStory.card-surface;
+                border-width: 1px;
+                border-color: ReplayStory.hairline;
+                HorizontalLayout {
+                    padding-left: 11px;
+                    padding-right: 11px;
+                    Text {
+                        text: @tr("Listener profile").to-uppercase();
+                        font-size: 10px;
+                        font-weight: 800;
+                        letter-spacing: 1px;
+                        color: ReplayStory.accent;
+                        vertical-alignment: center;
+                    }
+
+                    Text {
+                        text: " · ";
+                        font-size: 10px;
+                        font-weight: 700;
+                        color: ReplayStory.text-secondary;
+                        vertical-alignment: center;
+                    }
+
+                    Text {
+                        text: @tr("{} edition", ReplayStory.year).to-uppercase();
+                        font-size: 10px;
+                        font-weight: 700;
+                        letter-spacing: 1px;
+                        color: ReplayStory.text-secondary;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+        }
+
+        VerticalLayout {
+            spacing: 6px;
+            Text {
+                text: ReplayStory.persona-title;
+                font-size: root.compact ? 28px : 36px;
+                font-weight: 800;
+                font-family: Theme.display-font;
+                color: @linear-gradient(135deg, ReplayStory.accent 10%, ReplayStory.secondary-accent 90%);
+                wrap: word-wrap;
+            }
+
+            Text {
+                text: ReplayStory.persona-evidence;
+                font-size: root.compact ? 14px : 15px;
+                font-weight: 500;
+                color: ReplayStory.text-colour.with-alpha(0.90);
+                wrap: word-wrap;
+            }
+        }
+
+        if ReplayStory.persona-traits.length > 0: VerticalLayout {
+            spacing: root.compact ? 7px : 9px;
+            Rectangle {
+                height: 1px;
+                background: ReplayStory.hairline;
+            }
+
+            StoryKicker {
+                text: @tr("Also in your mix");
+                colour: ReplayStory.text-secondary;
+            }
+
+            for item in ReplayStory.persona-traits: StoryCard {
+                radius: 14px;
+                HorizontalLayout {
+                    padding-left: 11px;
+                    padding-right: 11px;
+                    padding-top: root.compact ? 7px : 9px;
+                    padding-bottom: root.compact ? 7px : 9px;
+                    spacing: 10px;
+                    Rectangle {
+                        y: (parent.height - self.height) / 2;
+                        width: root.compact ? 28px : 32px;
+                        height: root.compact ? 28px : 32px;
+                        border-radius: self.width / 2;
+                        background: item.tint.with-alpha(0.16);
+                        border-width: 1px;
+                        border-color: item.tint.with-alpha(0.38);
+                        Icon {
+                            path: item.icon;
+                            size: root.compact ? 14px : 16px;
+                            color: item.tint;
+                        }
+                    }
+
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        spacing: 2px;
+                        Text {
+                            text: item.title;
+                            font-size: 13px;
+                            font-weight: 700;
+                            color: ReplayStory.text-colour;
+                            overflow: elide;
+                        }
+
+                        Text {
+                            text: item.evidence;
+                            font-size: 11px;
+                            color: ReplayStory.text-secondary;
+                            wrap: word-wrap;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Slide 12: Finale — 5-cover bento mosaic, Replay {year}, persona/catalogue & liner notes.
+    if root.kind == "finale": VerticalLayout {
+        padding-left: 20px;
+        padding-right: 20px;
+        padding-top: root.export-mode ? 30px : (root.compact ? 58px : 70px);
+        padding-bottom: root.export-mode ? 46px : (root.compact ? 64px : 76px);
+        alignment: center;
+        spacing: root.compact ? 11px : 15px;
+
+        // 5-cover bento mosaic (hero left, 2x2 or 1x2 tiles right).
+        if ReplayStory.finale-art.length > 0: bento := HorizontalLayout {
+            alignment: center;
+            spacing: 7px;
+            property <length> hero: root.compact ? 118px : 138px;
+            property <length> tile: root.compact ? 55px : 65px;
+            StoryArtSlot {
+                width: ReplayStory.finale-art.length == 1 ? bento.hero + 16px : bento.hero;
+                height: ReplayStory.finale-art.length == 1 ? bento.hero + 16px : bento.hero;
+                source: ReplayStory.finale-art[0];
+                initial: ReplayStory.finale-initials.length > 0 ? ReplayStory.finale-initials[0] : "";
+                radius: 13px;
+                rim: Theme.on-colour.with-alpha(0.36);
+            }
+
+            if ReplayStory.finale-art.length > 1: VerticalLayout {
+                spacing: 7px;
+                HorizontalLayout {
+                    spacing: 7px;
+                    StoryArtSlot {
+                        width: bento.tile;
+                        height: bento.tile;
+                        source: ReplayStory.finale-art[1];
+                        initial: ReplayStory.finale-initials.length > 1 ? ReplayStory.finale-initials[1] : "";
+                        radius: 9px;
+                        rim: Theme.on-colour.with-alpha(0.24);
+                    }
+
+                    if ReplayStory.finale-art.length > 3: StoryArtSlot {
+                        width: bento.tile;
+                        height: bento.tile;
+                        source: ReplayStory.finale-art[2];
+                        initial: ReplayStory.finale-initials.length > 2 ? ReplayStory.finale-initials[2] : "";
+                        radius: 9px;
+                        rim: Theme.on-colour.with-alpha(0.24);
+                    }
+                }
+
+                HorizontalLayout {
+                    spacing: 7px;
+                    if ReplayStory.finale-art.length == 2: StoryCard {
+                        width: bento.tile;
+                        height: bento.tile;
+                        radius: 9px;
+                        accent-rim: true;
+                        VerticalLayout {
+                            alignment: center;
+                            spacing: 3px;
+                            HorizontalLayout {
+                                alignment: center;
+                                Icon {
+                                    path: Icons.album;
+                                    size: 18px;
+                                    color: ReplayStory.accent;
+                                }
+                            }
+
+                            Text {
+                                text: ReplayStory.year;
+                                horizontal-alignment: center;
+                                font-size: 10px;
+                                font-weight: 800;
+                                color: ReplayStory.text-secondary;
+                            }
+                        }
+                    }
+
+                    if ReplayStory.finale-art.length == 3: StoryArtSlot {
+                        width: bento.tile;
+                        height: bento.tile;
+                        source: ReplayStory.finale-art[2];
+                        initial: ReplayStory.finale-initials.length > 2 ? ReplayStory.finale-initials[2] : "";
+                        radius: 9px;
+                        rim: Theme.on-colour.with-alpha(0.24);
+                    }
+
+                    if ReplayStory.finale-art.length > 3: StoryArtSlot {
+                        width: bento.tile;
+                        height: bento.tile;
+                        source: ReplayStory.finale-art[3];
+                        initial: ReplayStory.finale-initials.length > 3 ? ReplayStory.finale-initials[3] : "";
+                        radius: 9px;
+                        rim: Theme.on-colour.with-alpha(0.24);
+                    }
+
+                    if ReplayStory.finale-art.length == 4: StoryCard {
+                        width: bento.tile;
+                        height: bento.tile;
+                        radius: 9px;
+                        accent-rim: true;
+                        VerticalLayout {
+                            alignment: center;
+                            spacing: 3px;
+                            HorizontalLayout {
+                                alignment: center;
+                                Icon {
+                                    path: Icons.album;
+                                    size: 18px;
+                                    color: ReplayStory.accent;
+                                }
+                            }
+
+                            Text {
+                                text: ReplayStory.year;
+                                horizontal-alignment: center;
+                                font-size: 10px;
+                                font-weight: 800;
+                                color: ReplayStory.text-secondary;
+                            }
+                        }
+                    }
+
+                    if ReplayStory.finale-art.length >= 5: StoryArtSlot {
+                        width: bento.tile;
+                        height: bento.tile;
+                        source: ReplayStory.finale-art[4];
+                        initial: ReplayStory.finale-initials.length > 4 ? ReplayStory.finale-initials[4] : "";
+                        radius: 9px;
+                        rim: Theme.on-colour.with-alpha(0.24);
+                    }
+                }
+            }
+        }
+
+        VerticalLayout {
+            spacing: 6px;
+            Text {
+                text: @tr("Replay {}", ReplayStory.year);
+                font-size: root.compact ? 26px : 30px;
+                font-weight: 800;
+                font-family: Theme.display-font;
+                color: @linear-gradient(90deg, ReplayStory.text-colour 42%, ReplayStory.accent 100%);
+            }
+
+            if ReplayStory.finale-persona-title != "": HorizontalLayout {
+                alignment: start;
+                Rectangle {
+                    height: 28px;
+                    border-radius: 14px;
+                    background: @linear-gradient(135deg, ReplayStory.accent.with-alpha(0.24) 0%, ReplayStory.secondary-accent.with-alpha(0.12) 100%);
+                    border-width: 1px;
+                    border-color: ReplayStory.accent.with-alpha(0.50);
+                    HorizontalLayout {
+                        padding-left: 5px;
+                        padding-right: 12px;
+                        spacing: 7px;
+                        Rectangle {
+                            y: (parent.height - self.height) / 2;
+                            width: 20px;
+                            height: 20px;
+                            border-radius: 10px;
+                            background: ReplayStory.accent.with-alpha(0.26);
+                            Icon {
+                                path: ReplayStory.finale-persona-icon != "" ? ReplayStory.finale-persona-icon : Icons.sparkle;
+                                size: 11px;
+                                color: ReplayStory.accent;
+                            }
+                        }
+
+                        Text {
+                            text: ReplayStory.finale-persona-title;
+                            font-size: 12px;
+                            font-weight: 600;
+                            color: ReplayStory.text-colour;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+            }
+
+            if ReplayStory.finale-persona-title == "" && ReplayStory.finale-catalogue != "": Text {
+                text: ReplayStory.finale-catalogue;
+                font-size: 13px;
+                font-weight: 600;
+                color: ReplayStory.text-secondary;
+                overflow: elide;
+            }
+        }
+
+        // Liner-notes panel: Top song & Top artist + 3 telemetry cells.
+        if ReplayStory.finale-top-song != "" || ReplayStory.finale-top-artist != "" || ReplayStory.finale-metrics.length > 0: StoryCard {
+            radius: 16px;
+            accent-rim: true;
+            VerticalLayout {
+                spacing: 0px;
+                if ReplayStory.finale-top-song != "" || ReplayStory.finale-top-artist != "": HorizontalLayout {
+                    if ReplayStory.finale-top-song != "": VerticalLayout {
+                        horizontal-stretch: 1;
+                        padding-left: 12px;
+                        padding-right: 12px;
+                        padding-top: root.compact ? 8px : 10px;
+                        padding-bottom: root.compact ? 8px : 10px;
+                        spacing: 2px;
+                        Text {
+                            text: @tr("Top song").to-uppercase();
+                            font-size: 10px;
+                            font-weight: 700;
+                            letter-spacing: 0.4px;
+                            color: ReplayStory.text-secondary;
+                            overflow: elide;
+                        }
+
+                        Text {
+                            text: ReplayStory.finale-top-song;
+                            font-size: 14px;
+                            font-weight: 700;
+                            color: ReplayStory.text-colour;
+                            overflow: elide;
+                        }
+
+                        if ReplayStory.finale-top-song-artist != "": Text {
+                            text: ReplayStory.finale-top-song-artist;
+                            font-size: 11px;
+                            color: ReplayStory.text-secondary;
+                            overflow: elide;
+                        }
+                    }
+
+                    if ReplayStory.finale-top-song != "" && ReplayStory.finale-top-artist != "": Rectangle {
+                        width: 1px;
+                        background: ReplayStory.hairline;
+                    }
+
+                    if ReplayStory.finale-top-artist != "": VerticalLayout {
+                        horizontal-stretch: 1;
+                        padding-left: 12px;
+                        padding-right: 12px;
+                        padding-top: root.compact ? 8px : 10px;
+                        padding-bottom: root.compact ? 8px : 10px;
+                        spacing: 2px;
+                        Text {
+                            text: @tr("Top artist").to-uppercase();
+                            font-size: 10px;
+                            font-weight: 700;
+                            letter-spacing: 0.4px;
+                            color: ReplayStory.text-secondary;
+                            overflow: elide;
+                        }
+
+                        Text {
+                            text: ReplayStory.finale-top-artist;
+                            font-size: 14px;
+                            font-weight: 700;
+                            color: ReplayStory.text-colour;
+                            overflow: elide;
+                        }
+
+                        if ReplayStory.finale-top-artist-meta != "": Text {
+                            text: ReplayStory.finale-top-artist-meta;
+                            font-size: 11px;
+                            font-weight: 600;
+                            color: ReplayStory.accent;
+                            overflow: elide;
+                        }
+                    }
+                }
+
+                if (ReplayStory.finale-top-song != "" || ReplayStory.finale-top-artist != "") && ReplayStory.finale-metrics.length > 0: Rectangle {
+                    height: 1px;
+                    background: ReplayStory.hairline;
+                }
+
+                if ReplayStory.finale-metrics.length > 0: HorizontalLayout {
+                    for metric[i] in ReplayStory.finale-metrics: HorizontalLayout {
+                        horizontal-stretch: 1;
+                        if i > 0: Rectangle {
+                            width: 1px;
+                            background: ReplayStory.hairline;
+                        }
+
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            padding-left: 10px;
+                            padding-right: 10px;
+                            padding-top: root.compact ? 8px : 10px;
+                            padding-bottom: root.compact ? 8px : 10px;
+                            spacing: 2px;
+                            Text {
+                                text: metric.value;
+                                font-size: root.compact ? 18px : 20px;
+                                font-weight: 800;
+                                font-family: Theme.display-font;
+                                color: i == 0 ? ReplayStory.accent : ReplayStory.text-colour;
+                                overflow: elide;
+                            }
+
+                            Text {
+                                text: metric.label.to-uppercase();
+                                font-size: 10px;
+                                font-weight: 700;
+                                letter-spacing: 0.4px;
+                                color: ReplayStory.text-secondary;
+                                overflow: elide;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Export-only footer stamp ("LILY · REPLAY {year}") anchored at the foot of the 9:16 card.
+    if root.export-mode: Text {
+        x: 0px;
+        y: parent.height - self.height - 18px;
+        width: parent.width;
+        horizontal-alignment: center;
+        text: "LILY · " + @tr("Replay {}", ReplayStory.year).to-uppercase();
+        font-size: 10px;
+        font-weight: 800;
+        letter-spacing: 1.6px;
+        color: ReplayStory.text-secondary.with-alpha(0.85);
+    }
+}
+
+/// Offscreen 9:16 (360x640 logical @ 3x = 1080x1920 physical) opaque card renderer for Copy and Save PNG.
+export component ReplayCardWindow inherits Window {
+    /// Active slide kind rendered for export; defaults to "finale" for standalone tests.
+    in property <string> export-kind: "finale";
+
+    default-font-family: "Segoe UI Variable Text";
+    background: Theme.background;
+
+    StorySlideStage {
+        width: 100%;
+        height: 100%;
+        kind: root.export-kind;
+        compact: true;
+        export-mode: true;
+    }
+}
+
+/// Full-window dimmed scrim centring the 9:16 Replay Story stage with chrome and gestures.
+export component ReplayStoryDialog inherits Rectangle {
+    property <string> kind: ReplayStory.page >= 0 && ReplayStory.page < ReplayStory.pages.length
+        ? ReplayStory.pages[ReplayStory.page] : "";
+    property <length> stage-h: clamp(root.height - 48px, 460px, 760px);
+    property <length> stage-w: min(root.width - 48px, self.stage-h * 9 / 16);
+    property <bool> compact: self.stage-h < 600px;
+
+    opacity: ReplayStory.open ? 1 : 0;
+    animate opacity { duration: Theme.normal; }
+
+    // Scrim absorbs clicks outside the stage and closes the story cleanly.
+    Rectangle {
+        background: Theme.shadow;
+        TouchArea {
+            clicked => { ReplayStory.close(); }
+        }
+    }
+
+    stage := Rectangle {
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        width: root.stage-w;
+        height: root.stage-h;
+        border-radius: 22px;
+        clip: true;
+        background: Theme.background;
+        drop-shadow-blur: 40px;
+        drop-shadow-offset-y: 12px;
+        drop-shadow-color: Theme.shadow;
+
+        StorySlideStage {
+            width: 100%;
+            height: 100%;
+            kind: root.kind;
+            compact: root.compact;
+            export-mode: false;
+        }
+
+        // Left 30% = Back, right 70% = Next / Start; holding >= 250ms pauses and dims chrome.
+        TouchArea {
+            width: 100%;
+            height: 100%;
             pointer-event(event) => {
                 if event.kind == PointerEventKind.cancel {
-                    root.held = false;
+                    ReplayStory.set-held(false);
+                    return;
                 }
                 if event.button != PointerEventButton.left {
                     return;
                 }
                 if event.kind == PointerEventKind.down {
-                    root.held = true;
-                    root.held-for = 0;
-                } else if event.kind == PointerEventKind.up && root.held {
-                    root.held = false;
-                    // Not `clicked`, which a hold would end in too.
-                    if root.held-for < 300ms {
-                        root.step(self.mouse-x < self.width / 3 ? -1 : 1);
+                    ReplayStory.set-held(true);
+                } else if event.kind == PointerEventKind.up {
+                    if !ReplayStory.chrome-dimmed {
+                        if self.mouse-x < self.width * 0.3 {
+                            ReplayStory.step(-1);
+                        } else if root.kind == "cover" {
+                            ReplayStory.start();
+                        } else {
+                            ReplayStory.step(1);
+                        }
                     }
+                    ReplayStory.set-held(false);
                 }
             }
         }
 
-        if root.kind == "minutes": VerticalLayout {
-            padding: 32px;
-            spacing: 12px;
-            alignment: center;
-            Headline {
-                label: @tr("IN {} YOU LISTENED FOR", ReplayStory.year);
-                text: @tr("{n} minute" | "{n} minutes" % ReplayStory.minutes);
-                size: 52px;
-            }
-
-            Label {
-                text: @tr("ACROSS {}", ReplayStory.plays.to-uppercase());
-            }
-        }
-
-        if root.kind == "top-song": VerticalLayout {
-            padding: 32px;
-            spacing: 16px;
-            alignment: center;
-            Label {
-                text: @tr("YOUR TOP SONG");
-            }
+        // Top progress segments + masthead + Mute, Pause, Close controls.
+        VerticalLayout {
+            x: 0px;
+            y: 0px;
+            width: 100%;
+            padding-left: 14px;
+            padding-right: 14px;
+            padding-top: 12px;
+            spacing: 10px;
+            opacity: ReplayStory.chrome-dimmed ? 0.25 : 1.0;
+            animate opacity { duration: Theme.fast; }
 
             HorizontalLayout {
-                alignment: start;
-                Rectangle {
-                    width: 240px;
-                    height: 240px;
-                    border-radius: 8px;
+                height: 3px;
+                spacing: 4px;
+                for _page[i] in ReplayStory.pages: Rectangle {
+                    horizontal-stretch: 1;
+                    border-radius: 1.5px;
+                    background: ReplayStory.text-colour.with-alpha(0.28);
                     clip: true;
-                    background: Theme.on-colour.with-alpha(0.15);
-                    Image {
-                        width: 100%;
-                        height: 100%;
-                        source: ReplayStory.cover;
-                        image-fit: cover;
-                    }
-                }
-            }
-
-            Headline {
-                text: ReplayStory.songs[0].title;
-                size: 30px;
-            }
-
-            Text {
-                // A local file may name no artist.
-                text: ReplayStory.songs[0].subtitle == "" ? ReplayStory.top-plays : ReplayStory.songs[0].subtitle + ", " + ReplayStory.top-plays;
-                wrap: word-wrap;
-                font-size: 15px;
-                color: Theme.on-colour.with-alpha(0.7);
-            }
-        }
-
-        if root.kind == "songs": TopList {
-            padding: 32px;
-            alignment: center;
-            label: @tr("YOUR TOP SONGS");
-            rows: ReplayStory.songs;
-        }
-
-        if root.kind == "artist": VerticalLayout {
-            padding: 32px;
-            alignment: center;
-            Headline {
-                label: @tr("YOUR TOP ARTIST");
-                text: ReplayStory.artists[0].title;
-                size: 52px;
-            }
-
-            Text {
-                text: ReplayStory.artists[0].subtitle;
-                font-size: 15px;
-                color: Theme.on-colour.with-alpha(0.7);
-            }
-        }
-
-        if root.kind == "artists": TopList {
-            padding: 32px;
-            alignment: center;
-            label: @tr("YOUR TOP ARTISTS");
-            rows: ReplayStory.artists;
-            round: true;
-        }
-
-        if root.kind == "albums": TopList {
-            padding: 32px;
-            alignment: center;
-            label: @tr("YOUR TOP ALBUMS");
-            rows: ReplayStory.albums;
-        }
-
-        if root.kind == "month": VerticalLayout {
-            padding: 32px;
-            spacing: 24px;
-            alignment: center;
-            Headline {
-                label: @tr("YOUR BIGGEST MONTH");
-                text: ReplayStory.best-name;
-            }
-
-            Label {
-                text: ReplayStory.best-minutes.to-uppercase();
-            }
-
-            HorizontalLayout {
-                height: 160px;
-                spacing: 6px;
-                for share[i] in ReplayStory.months: VerticalLayout {
-                    spacing: 6px;
-                    alignment: end;
                     Rectangle {
-                        height: max(2px, 130px * share);
-                        border-radius: 3px;
-                        background: Theme.on-colour.with-alpha(i == ReplayStory.best-month ? 1 : 0.35);
+                        x: 0px;
+                        width: parent.width * (i < ReplayStory.page ? 1.0 : i > ReplayStory.page ? 0.0 : clamp(ReplayStory.progress, 0.0, 1.0));
+                        height: 100%;
+                        border-radius: 1.5px;
+                        background: ReplayStory.text-colour;
+                    }
+                }
+            }
+
+            HorizontalLayout {
+                alignment: space-between;
+                spacing: 6px;
+                HorizontalLayout {
+                    spacing: 6px;
+                    alignment: start;
+                    Text {
+                        text: "LILY";
+                        font-size: 12px;
+                        font-weight: 800;
+                        letter-spacing: 1.4px;
+                        color: ReplayStory.text-colour;
+                        vertical-alignment: center;
                     }
 
-                    Text {
-                        // Each its own context, as initials repeat in English but not elsewhere.
-                        text: [
-                            @tr("January" => "J"), @tr("February" => "F"), @tr("March" => "M"), @tr("April" => "A"),
-                            @tr("May" => "M"), @tr("June" => "J"), @tr("July" => "J"), @tr("August" => "A"),
-                            @tr("September" => "S"), @tr("October" => "O"), @tr("November" => "N"), @tr("December" => "D")
-                        ][i];
-                        horizontal-alignment: center;
-                        font-size: 12px;
-                        font-weight: 700;
-                        color: Theme.on-colour.with-alpha(0.7);
+                    if root.kind != "cover": Text {
+                        text: @tr("Replay {}", ReplayStory.year);
+                        font-size: 13px;
+                        font-weight: 600;
+                        color: ReplayStory.text-secondary;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                }
+
+                HorizontalLayout {
+                    spacing: 6px;
+                    if ReplayStory.soundtrack-available: StoryChromeCircle {
+                        icon: ReplayStory.soundtrack-muted ? Icons.volume-off : Icons.volume;
+                        label: ReplayStory.soundtrack-muted ? @tr("Unmute") : @tr("Mute");
+                        clicked => { ReplayStory.toggle-mute(); }
+                    }
+
+                    if root.kind != "cover" && root.kind != "finale": StoryChromeCircle {
+                        icon: ReplayStory.paused ? Icons.play : Icons.pause;
+                        label: ReplayStory.paused ? @tr("Play") : @tr("Pause");
+                        clicked => { ReplayStory.toggle-pause(); }
+                    }
+
+                    StoryChromeCircle {
+                        icon: Icons.close;
+                        label: @tr("Close");
+                        clicked => { ReplayStory.close(); }
                     }
                 }
             }
         }
 
-        if root.kind == "summary": VerticalLayout {
-            padding: 24px;
-            spacing: 16px;
+        // Bottom controls: Start Replay (Cover), Copy + Save (Insights), plus Chapters (Finale).
+        HorizontalLayout {
+            x: 0px;
+            y: parent.height - self.height;
+            width: 100%;
+            padding-left: 16px;
+            padding-right: 16px;
+            padding-bottom: 16px;
             alignment: center;
-            HorizontalLayout {
-                alignment: center;
-                Rectangle {
-                    width: card.width;
-                    height: card.height;
-                    border-radius: Theme.panel-radius;
-                    clip: true;
-                    card := ReplayCard {
-                        // Room for the buttons in a short window.
-                        unit: clamp((area.height - 112px) / 450, 0.3px, 0.8px);
-                        year: ReplayStory.year;
-                        minutes: ReplayStory.minutes;
-                        plays: ReplayStory.plays;
-                        song: ReplayStory.songs[0];
-                        cover: ReplayStory.cover;
-                        artist: ReplayStory.artists[0].title;
-                        backdrop: ReplayStory.backdrop;
-                    }
-                }
+            spacing: 8px;
+            opacity: ReplayStory.chrome-dimmed ? 0.25 : 1.0;
+            animate opacity { duration: Theme.fast; }
+
+            if root.kind == "cover": StoryActionPill {
+                icon: Icons.play;
+                text: @tr("Start Replay");
+                prominent: true;
+                clicked => { ReplayStory.start(); }
             }
 
-            HorizontalLayout {
-                alignment: center;
-                spacing: 12px;
-                PillButton {
-                    text: @tr("Copy");
-                    clicked => { ReplayStory.copy(); }
-                }
+            if root.kind != "cover": StoryActionPill {
+                icon: Icons.copy;
+                text: @tr("Copy");
+                enabled: !ReplayStory.exporting;
+                clicked => { ReplayStory.copy(); }
+            }
 
-                PillButton {
-                    text: @tr("Save");
-                    primary: true;
-                    clicked => { ReplayStory.save(); }
-                }
+            if root.kind != "cover": StoryActionPill {
+                icon: Icons.download;
+                text: @tr("Save");
+                enabled: !ReplayStory.exporting;
+                clicked => { ReplayStory.save(); }
+            }
+
+            if root.kind == "finale": chapters-btn := StoryActionPill {
+                icon: Icons.chapters;
+                text: @tr("Chapters");
+                enabled: !ReplayStory.exporting;
+                clicked => { chapters-menu.show(); }
+            }
+        }
+
+        chapters-menu := PopupMenu {
+            x: max(12px, stage.width - 252px);
+            y: max(12px, stage.height - 64px - ReplayStory.chapter-titles.length * 36px);
+            for title[i] in ReplayStory.chapter-titles: MenuEntry {
+                text: title;
+                active: i == ReplayStory.page;
+                icon: i == ReplayStory.page ? Icons.check : "";
+                activated => { ReplayStory.jump(i); }
             }
         }
     }

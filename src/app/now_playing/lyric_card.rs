@@ -67,9 +67,8 @@ struct VideoExport {
     clip_start: f64,
     next_frame: u32,
     total_frames: u32,
-    /// Sorted, merged word timing intervals `(start, end)` so static gaps skip snapshots.
+    /// Sorted, merged word timing intervals `(start, end)` so static gaps batch into one frame.
     word_spans: Vec<(f32, f32)>,
-    last_t: f32,
     pending: Option<VideoFrame>,
     sender: Option<SyncSender<VideoFrame>>,
     cancel: Arc<AtomicBool>,
@@ -299,17 +298,18 @@ impl App {
         }
         let video = share.get_has_clip() && share.get_format() == 0;
         let name = file_name(&share.get_title(), video);
-        if video {
-            self.pick(
-                Pick::Save(name),
-                |path| path,
-                move |app, path| {
+        // The card is drawn once a place is picked, so a cancel costs nothing.
+        self.pick(
+            Pick::Save(name),
+            |path| path,
+            move |app, path| {
+                if video {
                     app.export_lyric_video(path);
-                },
-            );
-        } else {
-            self.save_card(name, Self::lyric_card);
-        }
+                } else {
+                    app.save_picture(path, app.lyric_card());
+                }
+            },
+        );
     }
 
     pub(in crate::app) fn copy_lyric_card(self: &Rc<Self>) {
@@ -321,32 +321,23 @@ impl App {
         self.copy_card(self.lyric_card());
     }
 
-    /// Saves the picture `card` draws once a place is picked, so a cancel
-    /// costs nothing.
-    pub(in crate::app) fn save_card(
-        self: &Rc<Self>,
-        name: String,
-        card: fn(&Rc<Self>) -> Option<Picture>,
-    ) {
-        self.pick(
-            Pick::Save(name),
-            |path| path,
-            move |app, path| {
-                let save = move |picture: &Picture| {
-                    settings::write_atomic_parts(&path, |file| {
-                        let mut out = BufWriter::new(file);
-                        png(picture, &mut out)?;
-                        out.flush()
-                    })
-                    .map_err(|e| e.to_string())
-                };
-                app.send_card(
-                    card(app),
-                    save,
-                    tr!("Picture saved"),
-                    tr!("Couldn't save the picture: {}"),
-                );
-            },
+    /// Writes `picture` to `path` as a PNG off the UI thread.
+    pub(in crate::app) fn save_picture(self: &Rc<Self>, path: PathBuf, picture: Option<Picture>) {
+        let save = move |picture: Picture| {
+            let result = settings::write_atomic_parts(&path, |file| {
+                let mut out = BufWriter::new(file);
+                png(&picture, &mut out)?;
+                out.flush()
+            })
+            .map_err(|e| e.to_string());
+            drop(picture);
+            result
+        };
+        self.send_card(
+            picture,
+            save,
+            tr!("Picture saved"),
+            tr!("Couldn't save the picture: {}"),
         );
     }
 
@@ -364,7 +355,7 @@ impl App {
     fn send_card(
         self: &Rc<Self>,
         picture: Option<Picture>,
-        send: impl FnOnce(&Picture) -> Result<(), String> + Send + 'static,
+        send: impl FnOnce(Picture) -> Result<(), String> + Send + 'static,
         done: &'static str,
         failed: &'static str,
     ) {
@@ -372,8 +363,7 @@ impl App {
             return;
         };
         let sending = async move {
-            (tokio::task::spawn_blocking(move || send(&picture)).await)
-                .map_err(|e| e.to_string())?
+            (tokio::task::spawn_blocking(move || send(picture)).await).map_err(|e| e.to_string())?
         };
         self.spawn(sending, move |app, sent| match sent {
             Ok(()) => app.toast(done),
@@ -516,7 +506,6 @@ impl App {
             next_frame: 0,
             total_frames,
             word_spans,
-            last_t: clip.start as f32,
             pending: None,
             sender: Some(export.frames),
             cancel: Arc::clone(&cancel),
@@ -564,8 +553,7 @@ impl App {
         });
     }
 
-    /// Renders up to one changed `Lines` frame per tick on the UI thread (skipping
-    /// snapshots across static gaps), ticking slower while the encoder is behind.
+    /// Renders one changed `Lines` snapshot per tick, batching any trailing still stretch into `count`.
     fn step_lyric_video(&self) {
         let timer = &self.lyric_share.export_timer;
         let mut guard = self.lyric_share.export.borrow_mut();
@@ -603,80 +591,66 @@ impl App {
                 }
             }
         }
-        loop {
-            if export.next_frame >= export.total_frames {
-                // Closing the sender tells the encoder thread to finalise and rename.
+        if export.next_frame >= export.total_frames {
+            // Closing the sender tells the encoder thread to finalise and rename.
+            export.sender = None;
+            export.card = None;
+            timer.stop();
+            return;
+        }
+        let start = export.next_frame;
+        let t = frame_time(export.clip_start, start);
+        let Some(card) = export.card.as_ref() else {
+            export.sender = None;
+            timer.stop();
+            return;
+        };
+        card.set_time(t);
+        let picture = match card.window().take_snapshot() {
+            Ok(frame) => frame,
+            Err(e) => {
+                log::warn!("couldn't render lyric video frame {start}: {e}");
                 export.sender = None;
                 export.card = None;
                 timer.stop();
                 return;
             }
-            let t = (export.clip_start + f64::from(export.next_frame) / f64::from(lyric_video::FPS))
-                as f32;
-            let is_repeat =
-                export.next_frame > 0 && !frame_changes(&export.word_spans, export.last_t, t);
-            let frame = if is_repeat {
-                export.last_t = t;
-                export.next_frame += 1;
-                if export.next_frame >= export.total_frames {
-                    export.card = None;
+        };
+        let count = still_run_len(
+            &export.word_spans,
+            export.clip_start,
+            start,
+            export.total_frames,
+        );
+        export.next_frame = start + count;
+        if export.next_frame >= export.total_frames {
+            export.card = None;
+        }
+        let Some(sender) = export.sender.as_ref() else {
+            export.card = None;
+            timer.stop();
+            return;
+        };
+        match sender.try_send(VideoFrame { picture, count }) {
+            Ok(()) => {
+                if timer.interval() != EXPORT_STEP {
+                    timer.set_interval(EXPORT_STEP);
                 }
-                VideoFrame::Repeat
-            } else {
-                let Some(card) = export.card.as_ref() else {
+                if export.next_frame >= export.total_frames {
                     export.sender = None;
                     timer.stop();
-                    return;
-                };
-                card.set_time(t);
-                match card.window().take_snapshot() {
-                    Ok(frame) => {
-                        export.last_t = t;
-                        export.next_frame += 1;
-                        if export.next_frame >= export.total_frames {
-                            export.card = None;
-                        }
-                        VideoFrame::Lines(frame)
-                    }
-                    Err(e) => {
-                        log::warn!(
-                            "couldn't render lyric video frame {}: {e}",
-                            export.next_frame
-                        );
-                        export.sender = None;
-                        export.card = None;
-                        timer.stop();
-                        return;
-                    }
                 }
-            };
-            let Some(sender) = export.sender.as_ref() else {
+            }
+            Err(TrySendError::Full(frame)) => {
+                export.pending = Some(frame);
+                if timer.interval() != EXPORT_WAIT {
+                    timer.set_interval(EXPORT_WAIT);
+                }
+            }
+            Err(TrySendError::Disconnected(_)) => {
+                export.sender = None;
                 export.card = None;
                 timer.stop();
-                return;
-            };
-            match sender.try_send(frame) {
-                Ok(()) => {
-                    if timer.interval() != EXPORT_STEP {
-                        timer.set_interval(EXPORT_STEP);
-                    }
-                    if !is_repeat {
-                        return;
-                    }
-                }
-                Err(TrySendError::Full(frame)) => {
-                    export.pending = Some(frame);
-                    if timer.interval() != EXPORT_WAIT {
-                        timer.set_interval(EXPORT_WAIT);
-                    }
-                    return;
-                }
-                Err(TrySendError::Disconnected(_)) => {
-                    export.sender = None;
-                    export.card = None;
-                    timer.stop();
-                    return;
-                }
             }
         }
     }
@@ -706,11 +680,7 @@ impl App {
         card.set_show_brand(share.get_show_brand());
         card.set_timed(timed);
         card.set_layer(0);
-        let window = card.window();
-        window.dispatch_event(WindowEvent::ScaleFactorChanged {
-            scale_factor: SCALE,
-        });
-        window.set_size(size);
+        size_card(&card, size);
         Ok(card)
     }
 
@@ -724,32 +694,12 @@ impl App {
         }
         let size = shape_size(share.get_shape());
         self.prepare_lyric_window(&share, size, false)
-            .and_then(|card| card.window().take_snapshot().map_err(|e| e.to_string()))
-            .inspect_err(|e| {
-                log::warn!("couldn't draw a card: {e}");
-                self.toast(tr!("Couldn't draw the picture"));
+            .and_then(|card| {
+                let snap = card.window().take_snapshot().map_err(|e| e.to_string());
+                // Drop the offscreen card window before background PNG/clipboard encoding runs.
+                drop(card);
+                snap
             })
-            .ok()
-    }
-
-    /// A card window `fill`ed and drawn off screen at the picture's size,
-    /// never shown, and gone with its drawing once read.
-    pub(in crate::app) fn draw_card<W>(
-        self: &Rc<Self>,
-        card: Result<W, slint::PlatformError>,
-        fill: impl FnOnce(&W),
-    ) -> Option<Picture>
-    where
-        W: ComponentHandle,
-        for<'a> Theme<'a>: slint::Global<'a, W>,
-    {
-        let drawn = card.map_err(|e| e.to_string()).and_then(|card| {
-            card.global::<Theme>()
-                .set_accent(self.ui().global::<Theme>().get_accent());
-            fill(&card);
-            draw(&card, CARD_SIZE)
-        });
-        drawn
             .inspect_err(|e| {
                 log::warn!("couldn't draw a card: {e}");
                 self.toast(tr!("Couldn't draw the picture"));
@@ -867,10 +817,28 @@ fn merge_word_spans(mut spans: Vec<(f32, f32)>) -> Vec<(f32, f32)> {
     merged
 }
 
+fn frame_time(clip_start: f64, frame: u32) -> f32 {
+    (clip_start + f64::from(frame) / f64::from(lyric_video::FPS)) as f32
+}
+
 /// True when any merged word interval overlaps `(prev_t, t]` (or crosses a zero-length word at `t`).
 fn frame_changes(spans: &[(f32, f32)], prev_t: f32, t: f32) -> bool {
     let idx = spans.partition_point(|&(_, end)| end <= prev_t);
     spans.get(idx).is_some_and(|&(start, _)| start <= t)
+}
+
+/// Counts consecutive unchanged frames starting at `start` so still stretches batch into one message.
+fn still_run_len(spans: &[(f32, f32)], clip_start: f64, start: u32, total_frames: u32) -> u32 {
+    let t = frame_time(clip_start, start);
+    let mut end = start + 1;
+    while end < total_frames {
+        let next_t = frame_time(clip_start, end);
+        if frame_changes(spans, t, next_t) {
+            break;
+        }
+        end += 1;
+    }
+    end - start
 }
 
 fn picked_count(lyrics: &Lyrics, run: RangeInclusive<usize>) -> usize {
@@ -882,13 +850,21 @@ fn picked_count(lyrics: &Lyrics, run: RangeInclusive<usize>) -> usize {
 }
 
 /// Never shown, so drawn by the CPU rather than the GPU.
-fn draw(card: &impl ComponentHandle, size: PhysicalSize) -> Result<Picture, String> {
+pub(in crate::app) fn draw(
+    card: &impl ComponentHandle,
+    size: PhysicalSize,
+) -> Result<Picture, String> {
+    size_card(card, size);
+    card.window().take_snapshot().map_err(|e| e.to_string())
+}
+
+/// Lays an offscreen card out at the export scale and size.
+fn size_card(card: &impl ComponentHandle, size: PhysicalSize) {
     let window = card.window();
     window.dispatch_event(WindowEvent::ScaleFactorChanged {
         scale_factor: SCALE,
     });
     window.set_size(size);
-    window.take_snapshot().map_err(|e| e.to_string())
 }
 
 /// The song's title as a file's name, without what Windows won't take.
@@ -921,10 +897,12 @@ fn png_fast(picture: &Picture, out: impl Write) -> io::Result<()> {
 
 /// As a bitmap, which every app takes, and as the PNG browsers and chat
 /// apps prefer.
-fn copy(picture: &Picture) -> Result<(), String> {
+fn copy(picture: Picture) -> Result<(), String> {
     let mut encoded = Vec::new();
-    png_fast(picture, &mut encoded).map_err(|e| e.to_string())?;
-    let bitmap = dib(picture);
+    png_fast(&picture, &mut encoded).map_err(|e| e.to_string())?;
+    let bitmap = dib(&picture);
+    // Drop the full RGBA snapshot before holding the clipboard open.
+    drop(picture);
     let _open = clipboard_win::Clipboard::new_attempts(10).map_err(|e| e.to_string())?;
     clipboard_win::raw::set(clipboard_win::formats::CF_DIB, &bitmap).map_err(|e| e.to_string())?;
     if let Some(format) = clipboard_win::raw::register_format("PNG") {
@@ -1058,6 +1036,29 @@ mod tests {
         assert!(!frame_changes(&[], 0.0, 1.0));
     }
 
+    #[test]
+    fn still_run_len_batches_static_gaps_and_splits_active_words() {
+        // Clip 0..3 s (90 frames at 30 fps) with one word spanning 1.0..1.1 s (frames 30..=33).
+        let spans = merge_word_spans(vec![(1.0, 1.1)]);
+        let total = 90;
+        let mut runs = Vec::new();
+        let mut frame = 0;
+        while frame < total {
+            let count = still_run_len(&spans, 0.0, frame, total);
+            assert!(count >= 1);
+            runs.push((frame, count));
+            frame += count;
+        }
+        // Leading static stretch frames 0..30 batches into one 30-frame message.
+        assert_eq!(runs[0], (0, 30));
+        // Active word frames render one by one, then trailing static stretch batches to the end.
+        let last = *runs.last().unwrap();
+        assert_eq!(last.0 + last.1, total);
+        assert!(last.1 > 50, "trailing still stretch should batch: {runs:?}");
+        // Empty spans batch the entire clip into a single message.
+        assert_eq!(still_run_len(&[], 0.0, 0, total), total);
+    }
+
     /// `cargo test --locked draws_a_card -- --ignored --test-threads=1`
     /// writes it to the temp folder to look at.
     #[test]
@@ -1181,20 +1182,17 @@ mod tests {
     #[ignore = "draws through the window system"]
     fn draws_a_replay_card() {
         let card = crate::ReplayCardWindow::new().unwrap();
-        card.set_year(2026);
-        card.set_minutes(12345);
-        card.set_plays(crate::api::plays(2345).into());
-        card.set_song(crate::StoryRow {
-            title: "A song with a long title that runs past the card's edge".into(),
-            subtitle: "Its artist".into(),
-            art: Image::default(),
-        });
-        card.set_artist("The artist played most".into());
-        let mut cover = Picture::new(2, 2);
-        let grey = Rgba8Pixel::new(60, 60, 60, 255);
-        cover.make_mut_slice().fill(grey);
-        card.set_cover(Image::from_rgba8(cover));
-        draw_to_temp(&card, CARD_SIZE, "lily replay card.png");
+        let story = card.global::<crate::ReplayStory>();
+        story.set_year(2026);
+        story.set_finale_top_song("A song with a long title that runs past the card's edge".into());
+        story.set_finale_top_song_artist("Its artist".into());
+        story.set_finale_top_artist("The artist played most".into());
+        let mut backdrop = Picture::new(2, 2);
+        backdrop
+            .make_mut_slice()
+            .fill(Rgba8Pixel::new(60, 60, 60, 255));
+        story.set_backdrop(Image::from_rgba8(backdrop));
+        draw_to_temp(&card, STORY_SIZE, "lily replay card.png");
     }
 
     fn draw_to_temp(card: &impl ComponentHandle, size: PhysicalSize, name: &str) {

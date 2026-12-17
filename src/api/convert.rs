@@ -112,8 +112,57 @@ fn fife_index(url: &str) -> Option<usize> {
     Some(eq)
 }
 
-fn has_crop_flag(suffix: &str) -> bool {
-    suffix.split('-').any(|token| token == "c")
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CropFlag {
+    None,
+    Centre,
+    Smart,
+}
+
+fn crop_flag(suffix: &str) -> CropFlag {
+    let mut found = if suffix.starts_with('s') {
+        CropFlag::Centre
+    } else {
+        CropFlag::None
+    };
+    for token in suffix.split('-') {
+        match token {
+            "p" => return CropFlag::Smart,
+            "c" => found = CropFlag::Centre,
+            _ => {}
+        }
+    }
+    found
+}
+
+fn parse_dim(text: &str, prefix: u8) -> Option<(u32, &str)> {
+    let bytes = text.as_bytes();
+    if *bytes.first()? != prefix {
+        return None;
+    }
+    let mut i = 1;
+    let mut value = 0u32;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        value = value
+            .checked_mul(10)?
+            .checked_add(u32::from(bytes[i] - b'0'))?;
+        i += 1;
+    }
+    (i > 1).then_some((value, &text[i..]))
+}
+
+fn is_wide_fife_at(url: &str, eq: usize) -> bool {
+    let suffix = &url[eq + 1..];
+    let Some((width, rest)) = parse_dim(suffix, b'w') else {
+        return false;
+    };
+    let Some(rest) = rest.strip_prefix('-') else {
+        return false;
+    };
+    let Some((height, tail)) = parse_dim(rest, b'h') else {
+        return false;
+    };
+    (tail.is_empty() || tail.starts_with('-')) && width != height
 }
 
 pub fn join_artists(artists: &[ArtistRef]) -> String {
@@ -127,12 +176,17 @@ pub fn join_artists(artists: &[ArtistRef]) -> String {
     names
 }
 
-/// Of thumbnails given as (width, URL), the smallest at least `edge`
-/// pixels wide, else the largest, sized to `edge`.
-pub fn fit_thumb<'a>(thumbs: impl Iterator<Item = (u32, &'a str)>, edge: u32) -> Option<String> {
+/// Of thumbnails given as `(width, URL)`, the smallest raw URL at least `edge` wide, else the largest.
+pub fn best_thumb_url<'a>(
+    thumbs: impl Iterator<Item = (u32, &'a str)>,
+    edge: u32,
+) -> Option<&'a str> {
     let mut smallest_ge: Option<(u32, &'a str)> = None;
     let mut largest: Option<(u32, &'a str)> = None;
     for (width, url) in thumbs {
+        if url.is_empty() {
+            continue;
+        }
         if width >= edge {
             if smallest_ge.is_none_or(|(best, _)| width < best) {
                 smallest_ge = Some((width, url));
@@ -141,8 +195,12 @@ pub fn fit_thumb<'a>(thumbs: impl Iterator<Item = (u32, &'a str)>, edge: u32) ->
             largest = Some((width, url));
         }
     }
-    let (_, url) = smallest_ge.or(largest)?;
-    Some(resize_thumb(url, edge))
+    smallest_ge.or(largest).map(|(_, url)| url)
+}
+
+/// Of thumbnails given as `(width, URL)`, the smallest at least `edge` wide, else the largest, sized to `edge`.
+pub fn fit_thumb<'a>(thumbs: impl Iterator<Item = (u32, &'a str)>, edge: u32) -> Option<String> {
+    best_thumb_url(thumbs, edge).map(|url| resize_thumb(url, edge))
 }
 
 fn resizable_fife_index(url: &str) -> Option<usize> {
@@ -157,22 +215,50 @@ pub(crate) fn is_fife_rewritable(url: &str) -> bool {
     resizable_fife_index(&normalise_scheme(url)).is_some()
 }
 
-/// Rewrites Google FIFE thumbs to `edge` at quality 80, keeping `-c`.
+fn resize_fife(url: &str, eq: usize, edge: u32, crop: CropFlag) -> String {
+    let mut out = String::with_capacity(eq + 28);
+    out.push_str(&url[..eq]);
+    match crop {
+        CropFlag::Smart => {
+            let _ = write!(out, "=w{edge}-h{edge}-p-{FIFE_QUALITY}-rj");
+        }
+        CropFlag::Centre => {
+            let _ = write!(out, "=w{edge}-h{edge}-c-{FIFE_QUALITY}-rj");
+        }
+        CropFlag::None => {
+            let _ = write!(out, "=w{edge}-h{edge}-{FIFE_QUALITY}-rj");
+        }
+    }
+    out
+}
+
+/// Rewrites Google FIFE thumbs to `edge` at quality 80, keeping `-p` or `-c` crops.
 pub fn resize_thumb(url: &str, edge: u32) -> String {
     let url = normalise_scheme(url);
     let Some(eq) = resizable_fife_index(&url) else {
         return url.into_owned();
     };
-    let suffix = &url[eq + 1..];
-    let crop = suffix.starts_with('s') || has_crop_flag(suffix);
-    let mut out = String::with_capacity(eq + 28);
-    out.push_str(&url[..eq]);
-    if crop {
-        let _ = write!(out, "=w{edge}-h{edge}-c-{FIFE_QUALITY}-rj");
+    resize_fife(&url, eq, edge, crop_flag(&url[eq + 1..]))
+}
+
+/// Square artist portrait at card size, smart-cropping wide banners so faces stay centred.
+pub fn portrait(url: &str) -> String {
+    let url = normalise_scheme(url);
+    let Some(eq) = resizable_fife_index(&url) else {
+        return url.into_owned();
+    };
+    let crop = if is_wide_fife_at(&url, eq) {
+        CropFlag::Smart
     } else {
-        let _ = write!(out, "=w{edge}-h{edge}-{FIFE_QUALITY}-rj");
-    }
-    out
+        crop_flag(&url[eq + 1..])
+    };
+    resize_fife(&url, eq, CARD_THUMB, crop)
+}
+
+/// Portrait URL checked against the host allowlist before anything stores or fetches it.
+pub fn allowed_portrait(url: &str) -> Option<String> {
+    let resolved = portrait(url);
+    crate::http::allowed(&resolved).then_some(resolved)
 }
 
 /// Rewrites a Google FIFE thumbnail to a face-aware crop quantised to 64 px steps (max 2048).
@@ -208,17 +294,6 @@ pub(super) fn library_list(sections: &mut [Section], kind: CardKind) -> Option<&
         }
         _ => None,
     })
-}
-
-/// Library's albums by artist, then title, as Windows sorts the user's
-/// language; those by no one named last, ties as they came.
-pub fn sort_by_artist(sections: &mut [Section]) {
-    if let Some(cards) = library_list(sections, CardKind::Album) {
-        cards.sort_by_cached_key(|c| {
-            let artist = album_artist(&c.subtitle);
-            (artist.is_empty(), sort_key(artist), sort_key(&c.title))
-        });
-    }
 }
 
 /// `text`'s sort key for the user's language, whose bytes compare as Windows
@@ -392,6 +467,20 @@ mod tests {
             "https://lh3.googleusercontent.com/abc=w384-h384-c-l80-rj"
         );
         assert_eq!(
+            resize_thumb(
+                "https://lh3.googleusercontent.com/abc=w240-h240-p-l90-rj",
+                544
+            ),
+            "https://lh3.googleusercontent.com/abc=w544-h544-p-l80-rj"
+        );
+        assert_eq!(
+            resize_thumb(
+                "https://lh3.googleusercontent.com/abc=w240-h240-c-p-l90-rj",
+                384
+            ),
+            "https://lh3.googleusercontent.com/abc=w384-h384-p-l80-rj"
+        );
+        assert_eq!(
             resize_thumb("https://lh3.googleusercontent.com/abc=h1200", 256),
             "https://lh3.googleusercontent.com/abc=w256-h256-l80-rj"
         );
@@ -489,53 +578,44 @@ mod tests {
     }
 
     #[test]
-    fn orders_albums_by_artist_then_title() {
-        let card = |kind, id: &str, title: &str, subtitle: &str| Card {
-            subtitle: subtitle.to_owned(),
-            ..Card::bare(kind, id, title)
-        };
-        let album =
-            |id: &str, subtitle: &str| card(CardKind::Album, id, &format!("Album {id}"), subtitle);
-        fn ids(section: &Section) -> Vec<&str> {
-            match section {
-                Section::Cards { cards, .. } => cards.iter().map(|c| c.id.as_str()).collect(),
-                Section::Tracks { .. } => Vec::new(),
-            }
-        }
-        let others = card_section(
-            "Albums for you",
-            vec![album("z", "Album • Zed"), album("y", "Album • Abba")],
-            CardLayout::Grid,
-        );
-        let albums = card_section(
-            "Albums",
-            vec![
-                album("c", "Album • 2015"),
-                album("d", "EP • Tame Impala • 2019"),
-                album("a", "Single • Beck"),
-                card(CardKind::Album, "j", "Vol 10", "Album • Beck"),
-                card(CardKind::Album, "i", "Vol 2", "Album • Beck"),
-                album("b", "Album • Tame Impala • 2015"),
-                album("e", "Album • air • 1998"),
-                card(CardKind::Playlist, "p", "Mix", "Playlist • Zed"),
-                card(CardKind::Album, "g", "lemonade", "Album • BEYONCE"),
-                card(CardKind::Album, "f", "Lemonade", "Album • Beyoncé • 2016"),
-                album("h", "Album • Tyler, The Creator & Kali Uchis • 2017"),
-            ],
-            CardLayout::Grid,
-        );
-        let mut sections: Vec<Section> = albums.into_iter().chain(others).collect();
-        sort_by_artist(&mut sections);
+    fn portrait_smart_crops_wide_fife_and_checks_allowlist() {
         assert_eq!(
-            ids(&sections[1]),
-            ["z", "y"],
-            "only the first list of albums"
+            portrait("https://lh3.googleusercontent.com/b=w544-h544-l90-rj"),
+            "https://lh3.googleusercontent.com/b=w240-h240-l80-rj"
         );
         assert_eq!(
-            ids(&sections[0]),
-            ["e", "a", "i", "j", "g", "f", "b", "d", "h", "p", "c"],
-            "by artist whatever the case or accents, then title with numbers by value, ties as \
-             they came, a stray card too, and no artist last"
+            portrait("https://i.ytimg.com/vi/x/hqdefault.jpg"),
+            "https://i.ytimg.com/vi/x/hqdefault.jpg"
         );
+        assert_eq!(
+            portrait("https://lh3.googleusercontent.com/b=w1440-h600-l90-rj"),
+            "https://lh3.googleusercontent.com/b=w240-h240-p-l80-rj"
+        );
+        assert_eq!(
+            portrait("//lh3.googleusercontent.com/b=w1440-h600-l90-rj"),
+            "https://lh3.googleusercontent.com/b=w240-h240-p-l80-rj"
+        );
+        assert_eq!(
+            portrait("https://yt3.ggpht.com/a=s800-c-k-no-rj"),
+            "https://yt3.ggpht.com/a=w240-h240-c-l80-rj"
+        );
+        assert_eq!(
+            portrait("//lh3.googleusercontent.com/a=w544-h544-p-l90-rj"),
+            "https://lh3.googleusercontent.com/a=w240-h240-p-l80-rj"
+        );
+        assert_eq!(
+            allowed_portrait("https://lh3.googleusercontent.com/b=w1440-h600").as_deref(),
+            Some("https://lh3.googleusercontent.com/b=w240-h240-p-l80-rj")
+        );
+        assert_eq!(allowed_portrait("https://evil.example/a.jpg"), None);
+        assert_eq!(
+            allowed_portrait("http://lh3.googleusercontent.com/a=s80"),
+            None
+        );
+
+        let thumbs = [(60, ""), (120, "a"), (240, "b"), (544, "c")];
+        assert_eq!(best_thumb_url(thumbs.into_iter(), 240), Some("b"));
+        assert_eq!(best_thumb_url(thumbs.into_iter(), 900), Some("c"));
+        assert_eq!(best_thumb_url([(60, "")].into_iter(), 120), None);
     }
 }

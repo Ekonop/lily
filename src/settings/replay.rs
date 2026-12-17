@@ -1,10 +1,18 @@
 //! Replay: what played most each month from this PC's plays and imported history.
 //! Only unsaved plays stay in memory; the file loads on open and merges on save.
 
+mod story;
+
+pub use story::{
+    BingeTrackScope, Daypart, EraKind, EraPhase, ListeningEra, OpeningPrecision, PersonaEvidence,
+    PersonaKind, ReplayStorySlide, ReplayYearStory,
+};
+
 use std::{
     cmp::{Ordering, Reverse},
     collections::{HashMap, HashSet},
     io,
+    ops::Range,
     path::{Path, PathBuf},
     sync::{LazyLock, Mutex, MutexGuard, PoisonError},
     time::Duration,
@@ -17,7 +25,7 @@ use super::{
     files::{ReadJsonError, read_or_set_aside, try_read_json_within, try_write_json},
 };
 use crate::api::{
-    self, ArtistRef, Card, CardKind, ReplayDays, ReplayMonth, ReplayPeriod, Track,
+    self, Card, CardKind, ReplayDays, ReplayMonth, ReplayPeriod, Track,
     import::MAX_ROWS,
     listening_history::{HistoryPlay, HistorySource, ListeningHistory, SongKey},
 };
@@ -28,6 +36,8 @@ const SONGS_PER_MONTH: usize = 300;
 const DAYS_KEPT: usize = 100;
 /// A day of radio can run past this; its least played go, its total stays.
 const SONGS_PER_DAY: usize = 100;
+/// Upper bound for cached artist portraits so `replay.json` stays small.
+const ARTIST_THUMBNAIL_LIMIT: usize = 500;
 /// Earlier months offered beside this one, its year and all time.
 const MONTHS_OFFERED: usize = 11;
 /// Far past what the limits above let it grow to.
@@ -256,18 +266,38 @@ pub struct ImportSpan {
 }
 
 /// Each month's plays of each song, newest month first, and those songs.
-#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 pub struct Replay {
     months: Vec<MonthPlays>,
     /// Newest first, within `DAYS_KEPT` of the latest play.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     daily: Vec<DayPlays>,
     tracks: HashMap<String, Track>,
+    /// Resolved artist portrait URLs keyed by channel ID so Replay works offline.
+    #[serde(skip_serializing_if = "HashMap::is_empty")]
+    artist_thumbnails: HashMap<String, String>,
     /// Earliest Unix timestamp of Lily's own plays; `None` before the first.
     #[serde(skip_serializing_if = "Option::is_none")]
     since: Option<i64>,
     /// Spans already imported, kept even when empty so pre-import files stay distinct.
     imports: Vec<ImportSpan>,
+    /// Bumped on import, clear/reset, rollover eviction and artist portrait updates.
+    #[serde(skip)]
+    bulk_revision: u64,
+    /// Bumped on live plays and bulk mutations.
+    #[serde(skip)]
+    live_revision: u64,
+}
+
+impl PartialEq for Replay {
+    fn eq(&self, other: &Self) -> bool {
+        self.months == other.months
+            && self.daily == other.daily
+            && self.tracks == other.tracks
+            && self.artist_thumbnails == other.artist_thumbnails
+            && self.since == other.since
+            && self.imports == other.imports
+    }
 }
 
 impl<'de> Deserialize<'de> for Replay {
@@ -278,6 +308,8 @@ impl<'de> Deserialize<'de> for Replay {
             months: Vec<MonthPlays>,
             daily: Vec<DayPlays>,
             tracks: HashMap<String, Track>,
+            #[serde(alias = "artistThumbnails")]
+            artist_thumbnails: HashMap<String, String>,
             since: Option<i64>,
             imports: Option<Vec<ImportSpan>>,
         }
@@ -320,13 +352,21 @@ impl<'de> Deserialize<'de> for Replay {
         } else {
             None
         };
-        Ok(Self {
+        let mut replay = Self {
             months: stored.months,
             daily: stored.daily,
             tracks: stored.tracks,
+            artist_thumbnails: HashMap::new(),
             since: stored.since.or(legacy_since),
             imports: stored.imports.unwrap_or_default(),
-        })
+            bulk_revision: 0,
+            live_revision: 0,
+        };
+        if !stored.artist_thumbnails.is_empty() {
+            replay.store_artist_thumbnails(&stored.artist_thumbnails);
+            replay.bulk_revision = 0;
+        }
+        Ok(replay)
     }
 }
 
@@ -427,9 +467,7 @@ pub struct Summary {
     pub minutes: u64,
     pub plays: u64,
     pub songs: Vec<Track>,
-    /// Plays of the first of `songs`.
-    pub top_song_plays: u32,
-    /// Without art, as none is kept for artists.
+    /// Artist portraits when known, filled in lazily on Replay.
     pub artists: Vec<Card>,
     pub albums: Vec<Card>,
     /// A day range reaching past the days kept by song: only `minutes` holds.
@@ -527,15 +565,28 @@ pub fn local_offset_at(dt: time::OffsetDateTime) -> time::UtcOffset {
 // Gives the offset at each instant; tests pin it, the app passes `local_offset_at`.
 type OffsetAt = fn(time::OffsetDateTime) -> time::UtcOffset;
 
-fn local_time_cached(
-    at: i64,
-    offset_at: OffsetAt,
-    offsets: &mut HashMap<i64, time::UtcOffset>,
-) -> Option<time::OffsetDateTime> {
-    let dt = time::OffsetDateTime::from_unix_timestamp(at).ok()?;
-    let hour = at.div_euclid(3600);
-    let offset = *offsets.entry(hour).or_insert_with(|| offset_at(dt));
-    Some(dt.to_offset(offset))
+// Caches UTC offsets by hour with a single-slot hot path for monotonic play streams.
+#[derive(Default)]
+struct OffsetCache {
+    last: Option<(i64, time::UtcOffset)>,
+    map: HashMap<i64, time::UtcOffset>,
+}
+
+impl OffsetCache {
+    fn local_time(&mut self, at: i64, offset_at: OffsetAt) -> Option<time::OffsetDateTime> {
+        let dt = time::OffsetDateTime::from_unix_timestamp(at).ok()?;
+        let hour = at.div_euclid(3600);
+        let offset = if let Some((last_hour, last_offset)) = self.last
+            && last_hour == hour
+        {
+            last_offset
+        } else {
+            let resolved = *self.map.entry(hour).or_insert_with(|| offset_at(dt));
+            self.last = Some((hour, resolved));
+            resolved
+        };
+        Some(dt.to_offset(offset))
+    }
 }
 
 fn month_of(dt: time::OffsetDateTime) -> ReplayMonth {
@@ -765,6 +816,11 @@ impl Replay {
         save_import(&path(), history, found, offset_at)
     }
 
+    /// Persists resolved artist portraits to `replay.json`; returns whether anything changed.
+    pub fn save_artist_thumbnails(entries: &HashMap<String, String>) -> io::Result<bool> {
+        save_artist_thumbnails(&path(), entries)
+    }
+
     /// Forgets every play, those handed over too, once any save has written.
     pub fn clear() -> io::Result<()> {
         clear(&path())
@@ -772,6 +828,91 @@ impl Replay {
 
     pub fn is_empty(&self) -> bool {
         self.months.is_empty()
+    }
+
+    pub fn bulk_revision(&self) -> u64 {
+        self.bulk_revision
+    }
+
+    pub fn live_revision(&self) -> u64 {
+        self.live_revision
+    }
+
+    #[cfg(test)]
+    pub fn artist_thumbnail(&self, id: &str) -> Option<&str> {
+        self.artist_thumbnails.get(id).map(String::as_str)
+    }
+
+    /// Saves validated artist portraits and enforces the cap; returns whether anything changed.
+    pub fn store_artist_thumbnails(&mut self, entries: &HashMap<String, String>) -> bool {
+        let mut updates: Vec<(String, String)> = Vec::new();
+        for (id, raw) in entries {
+            if id.is_empty() || !api::id_chars(id) {
+                continue;
+            }
+            let Some(url) = api::allowed_portrait(raw) else {
+                continue;
+            };
+            if self.artist_thumbnails.get(id).map(String::as_str) != Some(url.as_str()) {
+                updates.push((id.clone(), url));
+            }
+        }
+        if updates.is_empty() {
+            return false;
+        }
+        let before = (self.artist_thumbnails.len() >= ARTIST_THUMBNAIL_LIMIT)
+            .then(|| self.artist_thumbnails.clone());
+        let mut fresh = HashSet::with_capacity(updates.len());
+        for (id, url) in updates {
+            fresh.insert(id.clone());
+            self.artist_thumbnails.insert(id, url);
+        }
+        if self.artist_thumbnails.len() > ARTIST_THUMBNAIL_LIMIT {
+            self.trim_artist_thumbnails(&fresh);
+        }
+        let changed = before.is_none_or(|prev| prev != self.artist_thumbnails);
+        if changed {
+            self.bulk_revision = self.bulk_revision.wrapping_add(1);
+        }
+        changed
+    }
+
+    fn trim_artist_thumbnails(&mut self, fresh: &HashSet<String>) {
+        if self.artist_thumbnails.len() <= ARTIST_THUMBNAIL_LIMIT {
+            return;
+        }
+        let mut plays_by_artist: HashMap<&str, u64> =
+            HashMap::with_capacity(self.artist_thumbnails.len());
+        let song_plays = self.plays_by_id();
+        for (song_id, track) in &self.tracks {
+            let count = u64::from(
+                song_plays
+                    .get(song_id.as_str())
+                    .copied()
+                    .unwrap_or(0)
+                    .max(1),
+            );
+            for artist in &track.artists {
+                if let Some(id) = artist.id.as_deref() {
+                    let entry = plays_by_artist.entry(id).or_insert(0);
+                    *entry = entry.saturating_add(count);
+                }
+            }
+        }
+        // Evict unreferenced artists first, then lowest-play artists, keeping top artists cached.
+        let excess = self.artist_thumbnails.len() - ARTIST_THUMBNAIL_LIMIT;
+        let mut ordered: Vec<(bool, u64, bool, String)> = self
+            .artist_thumbnails
+            .keys()
+            .map(|id| {
+                let plays = plays_by_artist.get(id.as_str()).copied().unwrap_or(0);
+                (plays > 0, plays, fresh.contains(id), id.clone())
+            })
+            .collect();
+        ordered.select_nth_unstable(excess);
+        for (_, _, _, id) in ordered.into_iter().take(excess) {
+            self.artist_thumbnails.remove(&id);
+        }
     }
 
     #[cfg(test)]
@@ -871,6 +1012,7 @@ impl Replay {
         self.months.insert(at, MonthPlays::new(month));
         if self.months.len() > MONTHS_KEPT {
             self.months.pop();
+            self.bulk_revision = self.bulk_revision.wrapping_add(1);
         }
         (at < self.months.len()).then_some(at)
     }
@@ -903,6 +1045,7 @@ impl Replay {
             for id in oldest.songs.keys() {
                 self.forget_unheld(id);
             }
+            self.bulk_revision = self.bulk_revision.wrapping_add(1);
         }
         (at < self.months.len()).then_some(at)
     }
@@ -930,7 +1073,10 @@ impl Replay {
         match entry.songs.get_mut(id) {
             Some(kept) => kept.add(tally),
             // A dropped song's time counts in the total, day and hour alone.
-            None if tally.plays == 0 => return true,
+            None if tally.plays == 0 => {
+                self.live_revision = self.live_revision.wrapping_add(1);
+                return true;
+            }
             None => {
                 entry.songs.insert(id.to_owned(), tally);
                 if entry.songs.len() > SONGS_PER_MONTH {
@@ -947,6 +1093,7 @@ impl Replay {
         if let Some(least) = dropped {
             self.forget_unheld(&least);
         }
+        self.live_revision = self.live_revision.wrapping_add(1);
         true
     }
 
@@ -1064,30 +1211,47 @@ impl Replay {
             return self.summary_days(days, top);
         }
         let (songs, total) = self.songs_of(period);
-        self.build_summary(songs, total, top)
+        self.build_summary(&songs, total, top)
     }
 
-    fn songs_of(&self, period: ReplayPeriod) -> (HashMap<&str, Tally>, Tally) {
-        let mut songs: HashMap<&str, Tally> = HashMap::new();
+    fn songs_of(&self, period: ReplayPeriod) -> (SongTallies<'_>, Tally) {
         let mut total = Tally::default();
+        let mut first: Option<&HashMap<String, Tally>> = None;
+        let mut estimated = 0usize;
         for month in self.months.iter().filter(|m| period.contains(m.month)) {
             total.add(month.total);
-            for (id, tally) in &month.songs {
-                songs.entry(id.as_str()).or_default().add(*tally);
+            estimated += month.songs.len();
+            if first.is_none() && !month.songs.is_empty() {
+                first = Some(&month.songs);
             }
         }
-        (songs, total)
+        // Single-month views borrow the month's song map directly with zero allocation.
+        if let Some(only) = first
+            && estimated == only.len()
+        {
+            return (SongTallies::Single(only), total);
+        }
+        let mut songs: HashMap<&str, Tally> =
+            HashMap::with_capacity(estimated.min(self.tracks.len()));
+        for month in self.months.iter().filter(|m| period.contains(m.month)) {
+            for (id, &tally) in &month.songs {
+                songs.entry(id.as_str()).or_default().add(tally);
+            }
+        }
+        (SongTallies::Merged(songs), total)
     }
 
-    fn build_summary(&self, songs: HashMap<&str, Tally>, total: Tally, top: usize) -> Summary {
+    fn build_summary(&self, songs: &SongTallies<'_>, total: Tally, top: usize) -> Summary {
         let mut heard = Vec::with_capacity(songs.len());
-        // By name, as some rows lack an ID, taking any song's ID.
-        let mut artists: HashMap<String, (&ArtistRef, Tally)> = HashMap::new();
-        let mut albums: HashMap<&str, (&Track, Tally)> = HashMap::new();
+        // By name, as some rows lack an ID, taking the strongest song's ID deterministically.
+        let mut artists: HashMap<String, ArtistEntry<'_>> =
+            HashMap::with_capacity(songs.len().min(512));
+        let mut albums: HashMap<&str, (&Track, Tally)> =
+            HashMap::with_capacity(songs.len().min(512));
         let mut scratch = String::new();
-        for (id, tally) in songs {
+        songs.for_each(|id, tally| {
             let Some(track) = self.tracks.get(id) else {
-                continue;
+                return;
             };
             heard.push((track, tally));
             add_artists(&mut artists, track, tally, &mut scratch);
@@ -1095,28 +1259,30 @@ impl Replay {
                 let (_, sum) = albums.entry(album).or_insert((track, Tally::default()));
                 sum.add(tally);
             }
-        }
+        });
         let songs = ranked(heard, top, |t| (&t.title, &t.id));
-        let artists = (artists.into_values())
-            .filter(|(artist, _)| artist.id.is_some())
+        let artist_items: Vec<(&ArtistEntry<'_>, Tally)> = artists
+            .values()
+            .filter(|entry| entry.id.is_some())
+            .map(|entry| (entry, entry.tally))
             .collect();
-        let artists = ranked(artists, top, |a| (&a.name, a.id.as_deref().unwrap_or("")));
+        let artists = ranked(artist_items, top, |a| (a.name, a.id.unwrap_or("")));
         let albums = ranked(albums.into_values().collect(), top, |t| {
             (t.album_name(), t.album_id().unwrap_or(""))
         });
         Summary {
             minutes: minutes(total.ms),
             plays: total.plays.into(),
-            top_song_plays: songs.first().map_or(0, |(_, tally)| tally.plays),
             songs: songs.into_iter().map(|(t, _)| t.clone()).collect(),
-            artists: (artists.into_iter())
-                .map(|(artist, tally)| Card {
-                    subtitle: api::plays(tally.plays.into()),
-                    ..Card::bare(
-                        CardKind::Artist,
-                        artist.id.clone().unwrap_or_default(),
-                        &artist.name,
-                    )
+            artists: artists
+                .into_iter()
+                .filter_map(|(entry, tally)| {
+                    let id = entry.id?;
+                    Some(Card {
+                        subtitle: api::plays(tally.plays.into()),
+                        thumb: self.artist_thumbnails.get(id).cloned(),
+                        ..Card::bare(CardKind::Artist, id, entry.name)
+                    })
                 })
                 .collect(),
             albums: (albums.into_iter())
@@ -1208,67 +1374,62 @@ impl Replay {
                 songs.entry(id.as_str()).or_default().add(*tally);
             }
         }
-        self.build_summary(songs, total, top)
+        self.build_summary(&SongTallies::Merged(songs), total, top)
     }
 
     /// By ID, else by name, as some rows lack an ID.
     fn artist(&self, id: &str, name: &str, top: usize) -> Option<ReplayArtist> {
         let (heard, _) = self.songs_of(ReplayPeriod::AllTime);
-        let mut artists: HashMap<String, (&ArtistRef, Tally)> = HashMap::new();
+        let mut artists: HashMap<String, ArtistEntry<'_>> = HashMap::new();
         let mut scratch = String::new();
-        for (&song_id, &tally) in &heard {
+        heard.for_each(|song_id, tally| {
             if let Some(track) = self.tracks.get(song_id) {
                 add_artists(&mut artists, track, tally, &mut scratch);
             }
-        }
+        });
         let key = (!id.is_empty())
             .then(|| {
                 artists
                     .iter()
-                    .filter(|(_, (artist, _))| artist.id.as_deref() == Some(id))
-                    .max_by(|(ka, (_, ta)), (kb, (_, tb))| ta.cmp(tb).then_with(|| kb.cmp(ka)))
+                    .filter(|(_, entry)| entry.id == Some(id))
+                    .max_by(|(ka, ea), (kb, eb)| ea.tally.cmp(&eb.tally).then_with(|| kb.cmp(ka)))
                     .map(|(k, _)| k.clone())
             })
             .flatten()
             .unwrap_or_else(|| name.to_lowercase());
-        let &(mine_ref, mine_tally) = artists.get(&key)?;
-        if mine_tally.plays == 0 {
+        let mine = artists.get(&key)?;
+        if mine.tally.plays == 0 {
             return None;
         }
-        let mine_sort = (mine_ref.name.as_str(), mine_ref.id.as_deref().unwrap_or(""));
+        let mine_sort = (mine.name, mine.id.unwrap_or(""));
         let ahead = artists
             .iter()
-            .filter(|(other_key, (other_ref, other_tally))| {
+            .filter(|(other_key, other)| {
                 other_key.as_str() != key.as_str()
-                    && other_ref.id.is_some()
-                    && match other_tally.cmp(&mine_tally) {
+                    && other.id.is_some()
+                    && match other.tally.cmp(&mine.tally) {
                         Ordering::Greater => true,
                         Ordering::Less => false,
-                        Ordering::Equal => {
-                            (
-                                other_ref.name.as_str(),
-                                other_ref.id.as_deref().unwrap_or(""),
-                            ) < mine_sort
-                        }
+                        Ordering::Equal => (other.name, other.id.unwrap_or("")) < mine_sort,
                     }
             })
             .count();
         let mut theirs: Vec<(&Track, Tally)> = Vec::new();
-        for (&song_id, &tally) in &heard {
+        heard.for_each(|song_id, tally| {
             let Some(track) = self.tracks.get(song_id) else {
-                continue;
+                return;
             };
             if track.artists.iter().any(|a| eq_lowercased(&a.name, &key)) {
                 theirs.push((track, tally));
             }
-        }
+        });
         let songs = ranked(theirs, top, |t| (&t.title, &t.id))
             .into_iter()
             .map(|(t, _)| t.clone())
             .collect();
         Some(ReplayArtist {
-            minutes: minutes(mine_tally.ms),
-            plays: mine_tally.plays.into(),
+            minutes: minutes(mine.tally.ms),
+            plays: mine.tally.plays.into(),
             rank: ahead + 1,
             songs,
         })
@@ -1411,9 +1572,7 @@ impl Replay {
         let mut scratch = String::new();
         let name = self
             .top_artist_in_months(std::iter::once(&self.months[0]), &mut scratch)?
-            .0
-            .name
-            .as_str();
+            .name;
         let key = name.to_lowercase();
         let mut run = 1u32;
         for pair in self.months.windows(2) {
@@ -1421,7 +1580,7 @@ impl Replay {
             if older != newer.before()
                 || !self
                     .top_artist_in_months(std::iter::once(&pair[1]), &mut scratch)
-                    .is_some_and(|(artist, _)| eq_lowercased(&artist.name, &key))
+                    .is_some_and(|artist| eq_lowercased(artist.name, &key))
             {
                 break;
             }
@@ -1435,8 +1594,8 @@ impl Replay {
         &'a self,
         months: impl Iterator<Item = &'a MonthPlays>,
         scratch: &mut String,
-    ) -> Option<(&'a ArtistRef, Tally)> {
-        let mut artists: HashMap<String, (&'a ArtistRef, Tally)> = HashMap::new();
+    ) -> Option<ArtistEntry<'a>> {
+        let mut artists: HashMap<String, ArtistEntry<'a>> = HashMap::new();
         for month in months {
             for (id, &tally) in &month.songs {
                 if let Some(track) = self.tracks.get(id) {
@@ -1446,12 +1605,11 @@ impl Replay {
         }
         artists
             .into_values()
-            .filter(|(artist, _)| artist.id.is_some())
-            .min_by(|(a, x), (b, y)| {
-                y.cmp(x).then_with(|| {
-                    (a.name.as_str(), a.id.as_deref().unwrap_or(""))
-                        .cmp(&(b.name.as_str(), b.id.as_deref().unwrap_or("")))
-                })
+            .filter(|entry| entry.id.is_some())
+            .min_by(|a, b| {
+                b.tally
+                    .cmp(&a.tally)
+                    .then_with(|| (a.name, a.id.unwrap_or("")).cmp(&(b.name, b.id.unwrap_or(""))))
             })
     }
 
@@ -1477,7 +1635,7 @@ impl Replay {
 
     /// Top artist IDs across all time (for Release Radar's pool), most played first.
     pub fn top_artists(&self, limit: usize) -> Vec<String> {
-        let mut artists: HashMap<String, (&ArtistRef, Tally)> = HashMap::new();
+        let mut artists: HashMap<String, ArtistEntry<'_>> = HashMap::new();
         let mut scratch = String::new();
         for month in &self.months {
             for (id, &tally) in &month.songs {
@@ -1491,13 +1649,14 @@ impl Replay {
                 add_artists(&mut artists, track, tally, &mut scratch);
             }
         }
-        let items: Vec<_> = artists
-            .into_values()
-            .filter(|(artist, _)| artist.id.is_some())
+        let items: Vec<(&ArtistEntry<'_>, Tally)> = artists
+            .values()
+            .filter(|entry| entry.id.is_some())
+            .map(|entry| (entry, entry.tally))
             .collect();
-        ranked(items, limit, |a| (&a.name, a.id.as_deref().unwrap_or("")))
+        ranked(items, limit, |a| (a.name, a.id.unwrap_or("")))
             .into_iter()
-            .filter_map(|(a, _)| a.id.clone())
+            .filter_map(|(a, _)| a.id.map(str::to_owned))
             .collect()
     }
 
@@ -1582,19 +1741,17 @@ impl Replay {
         let top_artists = years
             .into_iter()
             .filter_map(|year| {
-                let (artist, tally) = self.top_artist_in_months(
+                let entry = self.top_artist_in_months(
                     self.months.iter().filter(|m| m.month.year == year),
                     &mut scratch,
                 )?;
+                let id = entry.id?;
                 Some(MilestoneYear {
                     year,
                     artist: Card {
-                        subtitle: api::plays(tally.plays.into()),
-                        ..Card::bare(
-                            CardKind::Artist,
-                            artist.id.clone().unwrap_or_default(),
-                            &artist.name,
-                        )
+                        subtitle: api::plays(entry.tally.plays.into()),
+                        thumb: self.artist_thumbnails.get(id).cloned(),
+                        ..Card::bare(CardKind::Artist, id, entry.name)
                     },
                 })
             })
@@ -1626,13 +1783,16 @@ impl Replay {
         (to > from).then_some((from, to))
     }
 
-    /// Filters and ranks `history` to plays Replay would keep, putting searchable top songs first.
-    pub fn importable(&self, history: &ListeningHistory, offset_at: OffsetAt) -> ListeningHistory {
-        let Some(source) = history.source() else {
-            return history.clone();
-        };
+    /// Filters `plays` against existing spans and month cap into contiguous per-month batches.
+    fn batches(
+        &self,
+        plays: &[HistoryPlay],
+        source: HistorySource,
+        offset_at: OffsetAt,
+        offsets: &mut OffsetCache,
+    ) -> Vec<ImportBatch> {
         // Spotify and other apps scrobble to Last.fm, so Last.fm overlaps every other source.
-        let spans: Vec<&ImportSpan> = self
+        let mut raw_spans: Vec<(i64, i64)> = self
             .imports
             .iter()
             .filter(|s| {
@@ -1640,98 +1800,166 @@ impl Replay {
                     || s.source == HistorySource::LastFm
                     || source == HistorySource::LastFm
             })
+            .map(|s| {
+                (
+                    s.from.saturating_sub(SPAN_SLACK),
+                    s.to.saturating_add(SPAN_SLACK),
+                )
+            })
             .collect();
+        raw_spans.sort_unstable_by_key(|&(from, _)| from);
+        let mut spans: Vec<(i64, i64)> = Vec::with_capacity(raw_spans.len());
+        for (from, to) in raw_spans {
+            if let Some(last) = spans.last_mut()
+                && from <= last.1
+            {
+                if to > last.1 {
+                    last.1 = to;
+                }
+            } else {
+                spans.push((from, to));
+            }
+        }
+
+        let mut span_idx = 0usize;
+        let mut covered = |at: i64| -> bool {
+            if spans.is_empty() {
+                return false;
+            }
+            if span_idx < spans.len() && at >= spans[span_idx].0 {
+                while span_idx < spans.len() && spans[span_idx].1 < at {
+                    span_idx += 1;
+                }
+                return span_idx < spans.len() && spans[span_idx].0 <= at;
+            }
+            let pos = spans[..span_idx].partition_point(|&(from, _)| from <= at);
+            if pos > 0 {
+                span_idx = pos - 1;
+                at <= spans[pos - 1].1
+            } else {
+                span_idx = 0;
+                false
+            }
+        };
+
         let cutoff = source.holds_lily_plays().then_some(self.since).flatten();
         // A play from the future is a bad row; a day's slack covers time zones.
         let latest = time::OffsetDateTime::now_utc().unix_timestamp() + SPAN_GAP;
 
-        let mut offsets: HashMap<i64, time::UtcOffset> = HashMap::new();
-        let fresh: Vec<(&HistoryPlay, ReplayMonth)> = history
-            .plays()
-            .iter()
-            .filter_map(|play| {
-                if play.at > latest || cutoff.is_some_and(|c| play.at >= c) {
-                    return None;
-                }
-                if spans
-                    .iter()
-                    .any(|s| s.from - SPAN_SLACK <= play.at && play.at <= s.to + SPAN_SLACK)
-                {
-                    return None;
-                }
-                Some((
-                    play,
-                    month_of(local_time_cached(play.at, offset_at, &mut offsets)?),
-                ))
-            })
-            .collect();
+        let mut fresh: Vec<ImportBatch> = Vec::new();
+        let mut keys: HashSet<ReplayMonth> = self.months.iter().map(|m| m.month).collect();
+        for (index, play) in plays.iter().enumerate() {
+            if play.at > latest || cutoff.is_some_and(|c| play.at >= c) || covered(play.at) {
+                continue;
+            }
+            let Some(dt) = offsets.local_time(play.at, offset_at) else {
+                continue;
+            };
+            let month = month_of(dt);
+            if let Some(last) = fresh.last_mut()
+                && last.month == month
+                && last.range.end == index
+            {
+                last.range.end = index + 1;
+            } else {
+                keys.insert(month);
+                fresh.push(ImportBatch {
+                    month,
+                    range: index..index + 1,
+                });
+            }
+        }
 
         // Keep only the newest `MONTHS_KEPT` months across existing and incoming plays.
-        let mut all_months: Vec<ReplayMonth> = self
-            .months
-            .iter()
-            .map(|m| m.month)
-            .chain(fresh.iter().map(|&(_, m)| m))
-            .collect();
-        all_months.sort_unstable_by(|a, b| b.cmp(a));
-        all_months.dedup();
-        let kept: HashSet<ReplayMonth> = all_months.into_iter().take(MONTHS_KEPT).collect();
+        if keys.len() > MONTHS_KEPT {
+            let mut all_months: Vec<ReplayMonth> = keys.into_iter().collect();
+            all_months.sort_unstable_by(|a, b| b.cmp(a));
+            let kept: HashSet<ReplayMonth> = all_months.into_iter().take(MONTHS_KEPT).collect();
+            fresh.retain(|batch| kept.contains(&batch.month));
+        }
+        fresh
+    }
 
-        let taken: Vec<(&HistoryPlay, ReplayMonth)> = fresh
-            .into_iter()
-            .filter(|&(_, m)| kept.contains(&m))
-            .collect();
+    /// Filters and ranks `history` to plays Replay would keep, putting searchable top songs first.
+    pub fn importable(&self, history: &ListeningHistory, offset_at: OffsetAt) -> ListeningHistory {
+        let Some(source) = history.source() else {
+            return history.clone();
+        };
+        let mut offsets = OffsetCache::default();
+        let taken = self.batches(history.plays(), source, offset_at, &mut offsets);
+        if taken.is_empty() {
+            return ListeningHistory::ranked(source, Vec::new(), Vec::new(), 0);
+        }
 
         let mut counts: HashMap<ReplayMonth, HashMap<usize, u32>> = HashMap::new();
-        for &(play, month) in &taken {
-            *counts
-                .entry(month)
-                .or_default()
-                .entry(play.song)
-                .or_insert(0) += 1;
-        }
-        let mut totals: HashMap<usize, u32> = HashMap::new();
-        let mut tops: HashSet<usize> = HashSet::new();
-        for songs in counts.values() {
-            for (&song, &plays) in songs {
-                *totals.entry(song).or_insert(0) += plays;
+        let mut total_plays = 0usize;
+        for batch in &taken {
+            total_plays += batch.range.len();
+            let songs = counts.entry(batch.month).or_default();
+            for play in &history.plays()[batch.range.clone()] {
+                *songs.entry(play.song).or_insert(0) += 1;
             }
-            let mut ranked_month: Vec<(usize, u32)> = songs.iter().map(|(&s, &p)| (s, p)).collect();
-            ranked_month.sort_unstable_by(|(sa, pa), (sb, pb)| pb.cmp(pa).then_with(|| sa.cmp(sb)));
-            tops.extend(
-                ranked_month
-                    .into_iter()
-                    .take(SONGS_PER_MONTH)
-                    .map(|(s, _)| s),
-            );
         }
 
-        let mut ranked_songs: Vec<usize> = totals.keys().copied().collect();
-        ranked_songs.sort_unstable_by(|&a, &b| {
-            let key = |s: usize| (tops.contains(&s), totals.get(&s).copied().unwrap_or(0));
-            key(b).cmp(&key(a)).then_with(|| a.cmp(&b))
-        });
-        let places: HashMap<usize, usize> = ranked_songs
+        // Dense vectors indexed by song avoid per-song hashing during ranking.
+        let mut totals: Vec<(u32, bool)> = vec![(0, false); history.songs().len()];
+        for songs in counts.values() {
+            let all_fit = songs.len() <= SONGS_PER_MONTH;
+            for (&song, &plays) in songs {
+                totals[song].0 = totals[song].0.saturating_add(plays);
+                if all_fit {
+                    totals[song].1 = true;
+                }
+            }
+            if !all_fit {
+                let mut ranked_month: Vec<(usize, u32)> =
+                    songs.iter().map(|(&s, &p)| (s, p)).collect();
+                ranked_month.select_nth_unstable_by(SONGS_PER_MONTH, |(sa, pa), (sb, pb)| {
+                    pb.cmp(pa).then_with(|| sa.cmp(sb))
+                });
+                for &(song, _) in &ranked_month[..SONGS_PER_MONTH] {
+                    totals[song].1 = true;
+                }
+            }
+        }
+
+        let mut ranked_songs: Vec<usize> = totals
             .iter()
             .enumerate()
-            .map(|(new_i, &old_i)| (old_i, new_i))
+            .filter_map(|(idx, &(plays, _))| (plays > 0).then_some(idx))
             .collect();
+        ranked_songs.sort_unstable_by(|&a, &b| {
+            let (pa, ta) = totals[a];
+            let (pb, tb) = totals[b];
+            tb.cmp(&ta)
+                .then_with(|| pb.cmp(&pa))
+                .then_with(|| a.cmp(&b))
+        });
+
+        let mut places: Vec<usize> = vec![0; history.songs().len()];
+        for (new_i, &old_i) in ranked_songs.iter().enumerate() {
+            places[old_i] = new_i;
+        }
+        let top_count = ranked_songs
+            .iter()
+            .take_while(|&&old_i| totals[old_i].1)
+            .count();
 
         let songs = ranked_songs
             .into_iter()
             .map(|old_i| history.songs()[old_i].clone())
             .collect();
-        let plays = taken
-            .into_iter()
-            .filter_map(|(play, _)| {
-                places.get(&play.song).map(|&song| HistoryPlay {
-                    song,
+        let mut plays = Vec::with_capacity(total_plays);
+        for batch in &taken {
+            for play in &history.plays()[batch.range.clone()] {
+                plays.push(HistoryPlay {
+                    song: places[play.song],
                     at: play.at,
                     seconds: play.seconds,
-                })
-            })
-            .collect();
-        ListeningHistory::ranked(source, songs, plays, tops.len().min(MAX_ROWS))
+                });
+            }
+        }
+        ListeningHistory::ranked(source, songs, plays, top_count.min(MAX_ROWS))
     }
 
     /// Merges `history` using matched YouTube tracks in `found`; unmatched plays still count in totals.
@@ -1741,23 +1969,49 @@ impl Replay {
         found: &HashMap<SongKey, Track>,
         offset_at: OffsetAt,
     ) -> bool {
-        let filtered = self.importable(history, offset_at);
-        let Some(source) = filtered.source() else {
+        let Some(source) = history.source() else {
             return false;
         };
-        let mut times: Vec<i64> = filtered.plays().iter().map(|p| p.at).collect();
+        let mut offsets = OffsetCache::default();
+        let taken = self.batches(history.plays(), source, offset_at, &mut offsets);
+        if taken.is_empty() {
+            return false;
+        }
+
+        let total_plays: usize = taken.iter().map(|b| b.range.len()).sum();
+        let mut times = Vec::with_capacity(total_plays);
+        for batch in &taken {
+            for play in &history.plays()[batch.range.clone()] {
+                times.push(play.at);
+            }
+        }
         times.sort_unstable();
         let Some(&first_time) = times.first() else {
             return false;
         };
 
         #[derive(Default)]
-        struct HeardMonth {
-            songs: HashMap<String, (Track, Tally)>,
+        struct BorrowedDayBucket<'a> {
+            total: Tally,
+            songs: HashMap<&'a str, Tally>,
+        }
+
+        impl<'a> BorrowedDayBucket<'a> {
+            fn add(&mut self, tally: Tally, id: Option<&'a str>) {
+                self.total.add(tally);
+                if let Some(id) = id {
+                    self.songs.entry(id).or_default().add(tally);
+                }
+            }
+        }
+
+        #[derive(Default)]
+        struct HeardMonth<'a> {
+            songs: HashMap<&'a str, (&'a Track, Tally)>,
             unmatched: Tally,
             days: HashMap<u8, Tally>,
             hours: [Tally; 24],
-            detail: HashMap<u8, DayBucket>,
+            detail: HashMap<u8, BorrowedDayBucket<'a>>,
         }
 
         // Takeout and Last.fm omit duration, so unmatched plays borrow the matched ones' average.
@@ -1766,62 +2020,57 @@ impl Replay {
             .filter_map(|t| t.duration)
             .fold((0u64, 0u64), |(s, c), d| (s + u64::from(d), c + 1));
         let average_secs = sum_dur.checked_div(count_dur).unwrap_or(0);
-        let mut offsets: HashMap<i64, time::UtcOffset> = HashMap::new();
         // Days older than the newest play's window would only be dropped.
         let recent_jd = times
             .last()
-            .and_then(|&last| local_time_cached(last, offset_at, &mut offsets))
+            .and_then(|&last| offsets.local_time(last, offset_at))
             .map(|dt| dt.date().to_julian_day() - DAYS_KEPT as i32);
 
         // Pre-resolve unique history rows once instead of recomputing `SongKey` per play.
-        let matched: Vec<Option<&Track>> = filtered
+        let matched: Vec<Option<&Track>> = history
             .songs()
             .iter()
             .map(|row| found.get(&SongKey::from_row(row)))
             .collect();
 
-        let mut heard: HashMap<ReplayMonth, HeardMonth> = HashMap::new();
-        for play in filtered.plays() {
-            let Some(dt) = local_time_cached(play.at, offset_at, &mut offsets) else {
-                continue;
-            };
-            let month = month_of(dt);
-            let track = matched[play.song];
-            let ms = play
-                .seconds
-                .map(|s| (s * 1000.0).round() as u64)
-                .or_else(|| track.and_then(|t| t.duration).map(|d| u64::from(d) * 1000))
-                .unwrap_or(average_secs * 1000);
-            let tally = Tally { plays: 1, ms };
-            let bucket = heard.entry(month).or_default();
-            if let Some(track) = track {
-                match bucket.songs.get_mut(&track.id) {
-                    Some((kept, sum)) => {
-                        update(kept, track);
-                        sum.add(tally);
-                    }
-                    None => {
-                        bucket
-                            .songs
-                            .insert(track.id.clone(), (track.clone(), tally));
-                    }
+        let mut heard: HashMap<ReplayMonth, HeardMonth<'_>> = HashMap::new();
+        for batch in &taken {
+            let bucket = heard.entry(batch.month).or_default();
+            for play in &history.plays()[batch.range.clone()] {
+                let Some(dt) = offsets.local_time(play.at, offset_at) else {
+                    continue;
+                };
+                let track = matched[play.song];
+                let ms = play
+                    .seconds
+                    .map(|s| (s * 1000.0).round() as u64)
+                    .or_else(|| track.and_then(|t| t.duration).map(|d| u64::from(d) * 1000))
+                    .unwrap_or(average_secs * 1000);
+                let tally = Tally { plays: 1, ms };
+                if let Some(track) = track {
+                    bucket
+                        .songs
+                        .entry(track.id.as_str())
+                        .or_insert((track, Tally::default()))
+                        .1
+                        .add(tally);
+                } else {
+                    bucket.unmatched.add(tally);
                 }
-            } else {
-                bucket.unmatched.add(tally);
-            }
-            bucket.days.entry(dt.day()).or_default().add(tally);
-            bucket.hours[usize::from(dt.hour())].add(tally);
-            if recent_jd.is_some_and(|cut| dt.date().to_julian_day() > cut) {
-                bucket
-                    .detail
-                    .entry(dt.day())
-                    .or_default()
-                    .add(tally, track.map(|t| t.id.as_str()));
+                bucket.days.entry(dt.day()).or_default().add(tally);
+                bucket.hours[usize::from(dt.hour())].add(tally);
+                if recent_jd.is_some_and(|cut| dt.date().to_julian_day() > cut) {
+                    bucket
+                        .detail
+                        .entry(dt.day())
+                        .or_default()
+                        .add(tally, track.map(|t| t.id.as_str()));
+                }
             }
         }
 
-        // Newest month first so oldest go; batch-trim per month/day and sweep `tracks` once.
-        let mut by_month: Vec<(ReplayMonth, HeardMonth)> = heard.into_iter().collect();
+        // Newest month first so oldest go; combine previous plays before trimming per month/day.
+        let mut by_month: Vec<(ReplayMonth, HeardMonth<'_>)> = heard.into_iter().collect();
         by_month.sort_unstable_by(|(a, _), (b, _)| b.cmp(a));
         let today = today_jd();
         for (month, bucket) in by_month {
@@ -1831,12 +2080,12 @@ impl Replay {
             {
                 let entry = &mut self.months[at];
                 entry.total.add(bucket.unmatched);
-                for (id, (_, tally)) in &bucket.songs {
-                    entry.total.add(*tally);
+                for (&id, &(_, tally)) in &bucket.songs {
+                    entry.total.add(tally);
                     match entry.songs.get_mut(id) {
-                        Some(kept) => kept.add(*tally),
+                        Some(kept) => kept.add(tally),
                         None => {
-                            entry.songs.insert(id.clone(), *tally);
+                            entry.songs.insert(id.to_owned(), tally);
                         }
                     }
                 }
@@ -1847,7 +2096,7 @@ impl Replay {
                 for (hour, tally) in bucket.hours.into_iter().enumerate() {
                     entry.add_day_hour(None, Some(hour as u8), tally);
                 }
-                for (id, (track, _)) in &bucket.songs {
+                for (&id, &(track, _)) in &bucket.songs {
                     if entry.songs.contains_key(id) {
                         keep_track(&mut self.tracks, id, track);
                     }
@@ -1858,7 +2107,8 @@ impl Replay {
                 && let Ok(first) = time::Date::from_calendar_date(month.year, m, 1)
             {
                 let first_jd = first.to_julian_day();
-                let mut details: Vec<(u8, DayBucket)> = bucket.detail.into_iter().collect();
+                let mut details: Vec<(u8, BorrowedDayBucket<'_>)> =
+                    bucket.detail.into_iter().collect();
                 details.sort_unstable_by(|(a, _), (b, _)| b.cmp(a));
                 let latest = today + 1;
                 for (day_num, detail) in details {
@@ -1895,7 +2145,7 @@ impl Replay {
                     {
                         let kept = &mut self.daily[day_at];
                         kept.total.add(detail.total);
-                        for (id, &tally) in &detail.songs {
+                        for (&id, &tally) in &detail.songs {
                             if tally == Tally::default() {
                                 continue;
                             }
@@ -1904,13 +2154,13 @@ impl Replay {
                             if let Some(sum) = kept.songs.get_mut(id) {
                                 sum.add(tally);
                             } else if tally.plays > 0 && has_track {
-                                kept.songs.insert(id.clone(), tally);
+                                kept.songs.insert(id.to_owned(), tally);
                             }
                         }
                         trim_songs(&mut kept.songs, SONGS_PER_DAY);
-                        for id in detail.songs.keys() {
+                        for &id in detail.songs.keys() {
                             if kept.songs.contains_key(id)
-                                && let Some((track, _)) = bucket.songs.get(id)
+                                && let Some(&(track, _)) = bucket.songs.get(id)
                             {
                                 keep_track(&mut self.tracks, id, track);
                             }
@@ -1939,11 +2189,13 @@ impl Replay {
         if self.months.len() == MONTHS_KEPT
             && let Some(oldest) = self.months.last()
             && let Some(utc) = month_start_ts(oldest.month, time::UtcOffset::UTC)
-            && let Some(at) = local_time_cached(utc, offset_at, &mut offsets)
+            && let Some(at) = offsets.local_time(utc, offset_at)
             && let Some(start) = month_start_ts(oldest.month, at.offset())
         {
             self.imports.retain(|span| span.to + SPAN_SLACK >= start);
         }
+        self.bulk_revision = self.bulk_revision.wrapping_add(1);
+        self.live_revision = self.live_revision.wrapping_add(1);
         true
     }
 
@@ -2042,24 +2294,141 @@ fn lowercase_into(name: &str, scratch: &mut String) {
     }
 }
 
-/// Merges `track`'s artists into `artists` by lower-cased name, filling in any ID seen.
+struct ImportBatch {
+    month: ReplayMonth,
+    range: Range<usize>,
+}
+
+enum SongTallies<'a> {
+    Single(&'a HashMap<String, Tally>),
+    Merged(HashMap<&'a str, Tally>),
+}
+
+impl<'a> SongTallies<'a> {
+    fn len(&self) -> usize {
+        match self {
+            Self::Single(map) => map.len(),
+            Self::Merged(map) => map.len(),
+        }
+    }
+
+    fn for_each(&self, mut visit: impl FnMut(&'a str, Tally)) {
+        match self {
+            Self::Single(map) => {
+                for (id, &tally) in *map {
+                    visit(id.as_str(), tally);
+                }
+            }
+            Self::Merged(map) => {
+                for (&id, &tally) in map {
+                    visit(id, tally);
+                }
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct SongRank<'a> {
+    tally: Tally,
+    id: &'a str,
+}
+
+impl<'a> SongRank<'a> {
+    fn beats(self, other: Self) -> bool {
+        self.tally > other.tally || (self.tally == other.tally && self.id < other.id)
+    }
+}
+
+struct ArtistEntry<'a> {
+    name: &'a str,
+    id: Option<&'a str>,
+    tally: Tally,
+    best_channel_song: Option<SongRank<'a>>,
+}
+
+fn eq_ignore_case(a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
+    }
+    if a.is_ascii() && b.is_ascii() {
+        return a.eq_ignore_ascii_case(b);
+    }
+    if !a.contains('Σ') && !b.contains('Σ') {
+        return a
+            .chars()
+            .flat_map(char::to_lowercase)
+            .eq(b.chars().flat_map(char::to_lowercase));
+    }
+    a.to_lowercase() == b.to_lowercase()
+}
+
+/// Visits `track`'s artists deduplicated case-insensitively without heap allocation for 1-2 artists.
+fn unique_song_artists<'a>(track: &'a Track, mut visit: impl FnMut(&'a str, Option<&'a str>)) {
+    match track.artists.as_slice() {
+        [] => {}
+        [only] => visit(&only.name, only.id.as_deref()),
+        [first, second] => {
+            if eq_ignore_case(&first.name, &second.name) {
+                visit(&first.name, first.id.as_deref().or(second.id.as_deref()));
+            } else {
+                visit(&first.name, first.id.as_deref());
+                visit(&second.name, second.id.as_deref());
+            }
+        }
+        many => {
+            let mut unique: Vec<(&'a str, Option<&'a str>)> = Vec::with_capacity(many.len());
+            for artist in many {
+                if let Some((_, id)) = unique
+                    .iter_mut()
+                    .find(|(name, _)| eq_ignore_case(name, &artist.name))
+                {
+                    if id.is_none() {
+                        *id = artist.id.as_deref();
+                    }
+                } else {
+                    unique.push((&artist.name, artist.id.as_deref()));
+                }
+            }
+            for (name, id) in unique {
+                visit(name, id);
+            }
+        }
+    }
+}
+
+/// Folds `track`'s artists by lowercased name, picking the strongest song's channel ID deterministically.
 fn add_artists<'a>(
-    artists: &mut HashMap<String, (&'a ArtistRef, Tally)>,
+    artists: &mut HashMap<String, ArtistEntry<'a>>,
     track: &'a Track,
     tally: Tally,
     scratch: &mut String,
 ) {
-    for artist in &track.artists {
-        lowercase_into(&artist.name, scratch);
-        if let Some((kept, sum)) = artists.get_mut(scratch.as_str()) {
-            sum.add(tally);
-            if kept.id.is_none() {
-                *kept = artist;
+    let rank = SongRank {
+        tally,
+        id: track.id.as_str(),
+    };
+    unique_song_artists(track, |name, id| {
+        lowercase_into(name, scratch);
+        if let Some(entry) = artists.get_mut(scratch.as_str()) {
+            entry.tally.add(tally);
+            if id.is_some() && entry.best_channel_song.is_none_or(|best| rank.beats(best)) {
+                entry.name = name;
+                entry.id = id;
+                entry.best_channel_song = Some(rank);
             }
         } else {
-            artists.insert(scratch.clone(), (artist, tally));
+            artists.insert(
+                scratch.clone(),
+                ArtistEntry {
+                    name,
+                    id,
+                    tally,
+                    best_channel_song: id.map(|_| rank),
+                },
+            );
         }
-    }
+    });
 }
 
 /// The `top` most played, ties by the longer heard, then by name and ID, so
@@ -2324,9 +2693,36 @@ fn save_import(
     found: &HashMap<SongKey, Track>,
     offset_at: OffsetAt,
 ) -> io::Result<bool> {
+    rewrite(path, |replay| {
+        replay.merge_imported(history, found, offset_at)
+    })
+}
+
+fn save_artist_thumbnails(path: &Path, entries: &HashMap<String, String>) -> io::Result<bool> {
+    if entries.is_empty() {
+        return Ok(false);
+    }
+    rewrite(path, |replay| replay.store_artist_thumbnails(entries))
+}
+
+/// Applies `change` to the file with the plays handed over merged in, writing only if
+/// either changed it; returns what `change` did. Reuses the held copy while the files match.
+fn rewrite(path: &Path, change: impl FnOnce(&mut Replay) -> bool) -> io::Result<bool> {
     let mut held = lock(&FILE);
+    recover(path)?;
+    let stamp = replay_stamp(path);
     let plays = std::mem::take(&mut *lock(&UNSAVED));
-    let mut replay = match read(path) {
+    let replay = match held.take() {
+        Some((held_path, held_stamp, replay)) if held_path == path && held_stamp == stamp => {
+            Ok(replay)
+        }
+        // Dropped first so a stale copy goes before a new one is read.
+        stale => {
+            drop(stale);
+            read(path)
+        }
+    };
+    let mut replay = match replay {
         Ok(replay) => replay,
         Err(e) => {
             lock(&UNSAVED).absorb(plays);
@@ -2334,17 +2730,22 @@ fn save_import(
         }
     };
     replay.merge(&plays);
-    let added = replay.merge_imported(history, found, offset_at);
-    if !added && plays.is_empty() {
+    let changed = change(&mut replay);
+    if !changed && plays.is_empty() {
+        *held = Some((path.to_path_buf(), stamp, replay));
         return Ok(false);
     }
-    let written = write(path, &replay);
-    if written.is_err() {
-        lock(&UNSAVED).absorb(plays);
-    } else {
-        held.take();
+    // A failed write drops the copy, as the plays merged into it go back to UNSAVED.
+    match write(path, &replay) {
+        Ok(()) => {
+            *held = Some((path.to_path_buf(), replay_stamp(path), replay));
+            Ok(changed)
+        }
+        Err(e) => {
+            lock(&UNSAVED).absorb(plays);
+            Err(e)
+        }
     }
-    written.map(|()| added)
 }
 
 fn clear(path: &Path) -> io::Result<()> {
@@ -2370,6 +2771,7 @@ fn read(path: &Path) -> io::Result<Replay> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::api::ArtistRef;
 
     const NOVEMBER: ReplayMonth = ReplayMonth {
         year: 2026,
@@ -2457,7 +2859,6 @@ mod tests {
         assert_eq!(ids(&summary.songs), ["b", "d", "a"], "by time, then name");
         assert_eq!(summary.plays, 10);
         assert_eq!(summary.minutes, (180 + 300 + 600 + 300) / 60);
-        assert_eq!(summary.top_song_plays, 3);
     }
 
     #[test]
@@ -2537,7 +2938,7 @@ mod tests {
             play(&mut replay, track, times, 0, NOVEMBER);
         }
         let summary = replay.summary(ReplayPeriod::AllTime, 5);
-        assert_eq!(summary.top_song_plays, 5, "d's, played the most");
+        assert_eq!(summary.songs[0].id, "d", "played the most");
         let card_ids = |cards: &[Card]| cards.iter().map(|c| c.id.clone()).collect::<Vec<_>>();
         assert_eq!(card_ids(&summary.artists), ["UCx", "UCy"]);
         assert_eq!(summary.artists[0].subtitle, "3 plays");
@@ -2855,6 +3256,46 @@ mod tests {
     }
 
     static FILE_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn rewrites_hold_the_written_copy_and_skip_unchanged_writes() {
+        let _serial = lock(&FILE_TEST_LOCK);
+        let dir = std::env::temp_dir().join(format!("lily-replay-rewrite-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("replay.json");
+        *lock(&FILE) = None;
+        let mut plays = Plays::default();
+        let track = song("a", &[(Some("UCa"), "A")], None);
+        plays.count(&track, NOVEMBER, Duration::from_secs(30));
+        *lock(&UNSAVED) = plays;
+        let portrait = HashMap::from([(
+            "UCa".to_owned(),
+            "https://lh3.googleusercontent.com/a=w240-h240".to_owned(),
+        )]);
+        let held_stamp = || lock(&FILE).as_ref().map(|(_, stamp, _)| stamp.clone());
+
+        assert!(save_artist_thumbnails(&file, &portrait).unwrap());
+        assert!(
+            lock(&UNSAVED).is_empty(),
+            "the waiting plays went in with it"
+        );
+        let stamp = replay_stamp(&file);
+        assert_eq!(
+            held_stamp(),
+            Some(stamp.clone()),
+            "the written copy is held"
+        );
+        let summary = read(&file).unwrap().summary(ReplayPeriod::AllTime, 5);
+        assert_eq!(summary.plays, 1);
+        assert!(summary.artists[0].thumb.is_some());
+
+        assert!(!save_artist_thumbnails(&file, &portrait).unwrap());
+        assert_eq!(replay_stamp(&file), stamp, "nothing new, nothing written");
+        assert_eq!(held_stamp(), Some(stamp), "and the copy kept");
+
+        *lock(&FILE) = None;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn plays_since_the_last_save_join_the_file() {
@@ -3843,5 +4284,270 @@ mod tests {
 
         *lock(&FILE) = None;
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_full_month_combines_previous_plays_before_ranking_an_import() {
+        let mut replay = Replay::default();
+        for i in 0..SONGS_PER_MONTH {
+            let id = format!("S{i}");
+            let plays = if i == 0 { 1 } else { 3 };
+            let track = song(&id, &[], None);
+            play(&mut replay, &track, plays, 60, NOVEMBER);
+        }
+        let entries: Vec<String> = ["New", "New", "S0", "S0", "S0"]
+            .into_iter()
+            .map(|title| spotify_entry(title, 60_000, "2026-11-10T12:01:00Z"))
+            .collect();
+        let read = history_from(&entries);
+        let found: HashMap<SongKey, Track> = read
+            .songs()
+            .iter()
+            .map(|row| (SongKey::from_row(row), song(&row.title, &[], None)))
+            .collect();
+        assert!(replay.merge_imported(&read, &found, UTC));
+
+        let month = &replay.months[0];
+        assert_eq!(
+            month.songs.get("S0").copied(),
+            Some(Tally {
+                plays: 4,
+                ms: 240_000
+            })
+        );
+        assert!(!month.songs.contains_key("New"));
+        assert_eq!(month.songs.len(), SONGS_PER_MONTH);
+        assert_eq!(month.total.plays, SONGS_PER_MONTH as u32 * 3 + 3);
+        assert_eq!(
+            replay.daily[0].songs.get("New").map(|t| t.plays),
+            Some(2),
+            "New stays in daily detail even though evicted from month top 300"
+        );
+    }
+
+    #[test]
+    fn non_adjacent_month_batches_keep_order_and_recheck_coverage() {
+        let mut replay = Replay::default();
+        let first = spotify_entry("January", 60_000, "2026-01-05T12:01:00Z");
+        let middle = spotify_entry("Covered", 90_000, "2026-01-12T12:01:30Z");
+        let last = spotify_entry("January", 60_000, "2026-01-16T12:01:00Z");
+        let other = spotify_entry("February", 120_000, "2026-02-02T12:02:00Z");
+        let raw = history_from(&[
+            other.clone(),
+            first,
+            middle.clone(),
+            last.clone(),
+            other,
+            last,
+        ]);
+        let ranked = replay.importable(&raw, UTC);
+        let found: HashMap<SongKey, Track> = ranked
+            .songs()
+            .iter()
+            .map(|row| (SongKey::from_row(row), song(&row.title, &[], None)))
+            .collect();
+        assert!(replay.merge_imported(&history_from(&[middle]), &HashMap::new(), UTC));
+
+        let fresh = replay.importable(&ranked, UTC);
+        assert_eq!(
+            fresh
+                .songs()
+                .iter()
+                .map(|s| s.title.as_str())
+                .collect::<Vec<_>>(),
+            ["January", "February"]
+        );
+        assert_eq!(
+            fresh.plays().iter().map(|p| p.song).collect::<Vec<_>>(),
+            [1, 0, 0, 1, 0]
+        );
+        assert!(replay.merge_imported(&ranked, &found, UTC));
+        assert_eq!(
+            replay
+                .months
+                .iter()
+                .map(|m| m.total.plays)
+                .collect::<Vec<_>>(),
+            [2, 4]
+        );
+        assert_eq!(
+            replay.months.iter().map(|m| m.total.ms).collect::<Vec<_>>(),
+            [240_000, 270_000]
+        );
+        assert!(!replay.tracks.contains_key("Covered"));
+        assert!(!replay.merge_imported(&ranked, &found, UTC));
+    }
+
+    #[test]
+    fn artist_portraits_persist_normalise_and_feed_summary_milestones_and_story() {
+        let mut replay = Replay::default();
+        let now = moment(2026, 11, 15, 12);
+        let main = song("a", &[(Some("UCmain"), "Aurora")], None);
+        let alias = song("b", &[(Some("UCalias"), "aurora")], None);
+        for _ in 0..5 {
+            replay.record(&main, Duration::from_secs(180), now);
+        }
+        replay.record(&alias, Duration::from_secs(180), now);
+
+        let entries = HashMap::from([
+            (
+                "UCmain".to_owned(),
+                "https://lh3.googleusercontent.com/portrait=w1440-h600-p-l90-rj".to_owned(),
+            ),
+            (
+                "UCbadHost".to_owned(),
+                "https://evil.example/portrait.jpg".to_owned(),
+            ),
+            (
+                "../escape".to_owned(),
+                "https://lh3.googleusercontent.com/escape=w240-h240".to_owned(),
+            ),
+        ]);
+        assert!(replay.store_artist_thumbnails(&entries));
+        assert!(
+            !replay.store_artist_thumbnails(&HashMap::from([(
+                "UCmain".to_owned(),
+                "https://lh3.googleusercontent.com/portrait=w1440-h600-p-l90-rj".to_owned(),
+            )])),
+            "unchanged portrait is a no-op"
+        );
+        let expected = "https://lh3.googleusercontent.com/portrait=w240-h240-p-l80-rj";
+        assert_eq!(replay.artist_thumbnail("UCmain"), Some(expected));
+        assert_eq!(replay.artist_thumbnail("UCbadHost"), None);
+        assert_eq!(replay.artist_thumbnail("../escape"), None);
+
+        let decoded: Replay =
+            serde_json::from_str(&serde_json::to_string(&replay).unwrap()).unwrap();
+        let summary = decoded.summary(ReplayPeriod::AllTime, 5);
+        assert_eq!(summary.artists[0].id, "UCmain");
+        assert_eq!(summary.artists[0].thumb.as_deref(), Some(expected));
+        let story = decoded.year_story(2026, now, None).unwrap();
+        assert_eq!(story.top_artists[0].channel_id.as_deref(), Some("UCmain"));
+        assert_eq!(story.top_artists[0].thumbnail.as_deref(), Some(expected));
+        let milestones = decoded.milestones(now.date(), 5);
+        assert_eq!(
+            milestones.top_artists[0].artist.thumb.as_deref(),
+            Some(expected)
+        );
+
+        // Decoding sanitises untrusted backups.
+        let dirty = r#"{"months":[],"tracks":{},"artistThumbnails":{"UCok":"https://lh3.googleusercontent.com/ok=w1440-h600","UCbad":"https://evil.example/x.jpg","../bad":"https://lh3.googleusercontent.com/a=w240-h240"}}"#;
+        let cleaned: Replay = serde_json::from_str(dirty).unwrap();
+        assert_eq!(
+            cleaned.artist_thumbnail("UCok"),
+            Some("https://lh3.googleusercontent.com/ok=w240-h240-p-l80-rj")
+        );
+        assert_eq!(cleaned.artist_thumbnail("UCbad"), None);
+        assert_eq!(cleaned.artist_thumbnail("../bad"), None);
+    }
+
+    #[test]
+    fn artist_portrait_cache_respects_cap_and_keeps_top_artists() {
+        let mut replay = Replay::default();
+        let oct = moment(2026, 10, 15, 12);
+        let nov = moment(2026, 11, 15, 12);
+        let top = song("top", &[(Some("UC000top"), "Top")], None);
+        for _ in 0..20 {
+            replay.record(&top, Duration::from_secs(60), nov);
+        }
+        let mut bulk = HashMap::from([(
+            "UC000top".to_owned(),
+            "https://lh3.googleusercontent.com/top=w240-h240-p-l90-rj".to_owned(),
+        )]);
+        for i in 0..ARTIST_THUMBNAIL_LIMIT {
+            let id = format!("UCref{i}");
+            if i < ARTIST_THUMBNAIL_LIMIT - 1 {
+                // Split across two months so none of the 499 referenced songs hit SONGS_PER_MONTH.
+                let at = if i < 250 { oct } else { nov };
+                let s = song(&format!("s{i}"), &[(Some(&id), &format!("R{i}"))], None);
+                replay.record(&s, Duration::from_secs(60), at);
+            }
+            bulk.insert(
+                id,
+                format!("https://lh3.googleusercontent.com/r{i}=w240-h240-p-l90-rj"),
+            );
+        }
+        assert!(replay.store_artist_thumbnails(&bulk));
+        assert_eq!(replay.artist_thumbnails.len(), ARTIST_THUMBNAIL_LIMIT);
+        assert!(replay.artist_thumbnail("UC000top").is_some());
+        assert_eq!(
+            replay.artist_thumbnail(&format!("UCref{}", ARTIST_THUMBNAIL_LIMIT - 1)),
+            None,
+            "unreferenced artist evicted before referenced ones"
+        );
+
+        let noop = replay.store_artist_thumbnails(&HashMap::from([(
+            "UCunref".to_owned(),
+            "https://lh3.googleusercontent.com/u=w240-h240-p-l90-rj".to_owned(),
+        )]));
+        assert!(!noop);
+        assert_eq!(replay.artist_thumbnail("UCunref"), None);
+    }
+
+    #[test]
+    fn case_only_duplicate_artists_count_once_and_revisions_track_mutations() {
+        let mut replay = Replay::default();
+        assert_eq!((replay.bulk_revision(), replay.live_revision()), (0, 0));
+
+        let dup_a = Track {
+            id: "b".into(),
+            title: "Twin".into(),
+            artists: vec![
+                ArtistRef {
+                    id: None,
+                    name: "x".into(),
+                },
+                ArtistRef {
+                    id: Some("UCx".into()),
+                    name: "X".into(),
+                },
+            ],
+            ..Default::default()
+        };
+        let dup_b = Track {
+            id: "a".into(),
+            ..dup_a.clone()
+        };
+        replay.record(&dup_a, Duration::from_secs(60), moment(2026, 11, 1, 12));
+        replay.record(&dup_b, Duration::from_secs(60), moment(2026, 11, 1, 12));
+        assert_eq!(
+            replay.bulk_revision(),
+            0,
+            "live plays do not bump bulk_revision"
+        );
+        assert_eq!(replay.live_revision(), 2);
+
+        let summary = replay.summary(ReplayPeriod::AllTime, 5);
+        assert_eq!(ids(&summary.songs), ["a", "b"]);
+        assert_eq!(summary.artists.len(), 1);
+        assert_eq!(summary.artists[0].id, "UCx");
+        assert_eq!(summary.artists[0].subtitle, "2 plays");
+
+        // Artist portrait store bumps bulk_revision without bumping live_revision.
+        let prev_live = replay.live_revision();
+        assert!(replay.store_artist_thumbnails(&HashMap::from([(
+            "UCx".to_owned(),
+            "https://lh3.googleusercontent.com/x=w240-h240".to_owned(),
+        )])));
+        assert_eq!(replay.bulk_revision(), 1);
+        assert_eq!(replay.live_revision(), prev_live);
+
+        // Month rollover eviction past MONTHS_KEPT bumps bulk_revision.
+        let mut rolling = Replay::default();
+        for n in 0..MONTHS_KEPT {
+            let at = moment(2020 + n as i32 / 12, (n % 12) as u8 + 1, 10, 12);
+            rolling.record(
+                &song(&format!("m{n}"), &[], None),
+                Duration::from_secs(60),
+                at,
+            );
+        }
+        assert_eq!(rolling.bulk_revision(), 0);
+        rolling.record(
+            &song("overflow", &[], None),
+            Duration::from_secs(60),
+            moment(2023, 1, 10, 12),
+        );
+        assert_eq!(rolling.bulk_revision(), 1);
     }
 }

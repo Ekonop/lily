@@ -45,6 +45,7 @@ impl App {
     pub(in crate::app) fn queue_clicked(self: &Rc<Self>, index: usize, control: bool, shift: bool) {
         if !(control || shift) {
             self.clear_selection();
+            self.cancel_story_soundtrack();
             self.flush_pending_radio();
             if self.state.borrow_mut().queue.jump(index).is_some() {
                 self.wake_from_sleep_fade();

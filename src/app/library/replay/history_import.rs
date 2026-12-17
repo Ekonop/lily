@@ -2,17 +2,19 @@
 //! Takeout `watch-history.json` or a public Last.fm account.
 
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
+    future::Future,
     path::PathBuf,
     rc::Rc,
     sync::{
-        Arc,
+        Arc, Mutex, PoisonError,
         atomic::{AtomicU64, Ordering},
     },
+    time::{Duration, Instant},
 };
 
 use slint::{ComponentHandle, ModelRc, SharedString};
-use tokio::task::AbortHandle;
+use tokio::task::{AbortHandle, JoinSet};
 
 use crate::{
     HistoryImport,
@@ -24,6 +26,7 @@ use crate::{
     i18n::{tr, trn},
     lastfm,
     platform::file_dialog::Pick,
+    scrobbling::Error as ScrobbleError,
     settings::{Replay, local_offset_at},
 };
 
@@ -32,6 +35,166 @@ const MAX_SEARCHED: usize = 300;
 /// Safety cap on Last.fm pagination (500 * 200 = 100k scrobbles).
 const MAX_LASTFM_PAGES: u32 = 500;
 const LASTFM_PAGE_LIMIT: u32 = 200;
+/// Bounded width and pacing keep parallel pagination safely under Last.fm's 5 req/s limit.
+const MAX_PAGE_CONCURRENCY: usize = 3;
+const MAX_PENDING_LOOKAHEAD: usize = 12;
+const MIN_PAGE_INTERVAL: Duration = Duration::from_millis(220);
+const MAX_RATE_LIMIT_BACKOFF: Duration = Duration::from_secs(30);
+const PAGE_ATTEMPTS: u32 = 3;
+
+/// Shares request spacing and 429 cooldowns across all Last.fm page workers and retries.
+struct Pacer {
+    interval: Duration,
+    next_slot: Mutex<Instant>,
+}
+
+impl Pacer {
+    fn new(interval: Duration) -> Self {
+        Self {
+            interval,
+            next_slot: Mutex::new(Instant::now()),
+        }
+    }
+
+    async fn wait_turn(&self) {
+        loop {
+            let wait_until = {
+                let mut slot = self
+                    .next_slot
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                let now = Instant::now();
+                if now < *slot {
+                    Some(*slot)
+                } else {
+                    *slot = now + self.interval;
+                    None
+                }
+            };
+            let Some(until) = wait_until else {
+                return;
+            };
+            tokio::time::sleep_until(tokio::time::Instant::from_std(until)).await;
+        }
+    }
+
+    fn backoff(&self, wait: Duration) {
+        let clamped = wait.min(MAX_RATE_LIMIT_BACKOFF);
+        let until = Instant::now() + clamped;
+        let mut slot = self
+            .next_slot
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if until > *slot {
+            *slot = until;
+        }
+    }
+}
+
+async fn fetch_page_with_retry<F, Fut>(
+    page: u32,
+    pacer: &Pacer,
+    fetch_page: &F,
+) -> Result<lastfm::RecentPage, ScrobbleError>
+where
+    F: Fn(u32) -> Fut,
+    Fut: Future<Output = Result<lastfm::RecentPage, ScrobbleError>>,
+{
+    let mut attempt = 1u32;
+    loop {
+        match fetch_page(page).await {
+            Ok(resp) => return Ok(resp),
+            Err(ScrobbleError::RateLimited(wait)) if attempt < PAGE_ATTEMPTS => {
+                pacer.backoff(wait);
+                attempt += 1;
+                pacer.wait_turn().await;
+            }
+            Err(ScrobbleError::Failed(_)) if attempt < PAGE_ATTEMPTS => {
+                tokio::time::sleep(Duration::from_secs(2 * u64::from(attempt))).await;
+                attempt += 1;
+                pacer.wait_turn().await;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+/// Reads Last.fm pages with bounded 3-worker pacing, appending pages in exact order via `BTreeMap`.
+async fn fetch_lastfm_pages<F, Fut, P>(
+    page_interval: Duration,
+    fetch_page: Arc<F>,
+    on_progress: P,
+) -> api::Result<ListeningHistory>
+where
+    F: Fn(u32) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = Result<lastfm::RecentPage, ScrobbleError>> + Send + 'static,
+    P: Fn(u32, u32),
+{
+    let mut history = ListeningHistory::with_source(HistorySource::LastFm);
+    let pacer = Arc::new(Pacer::new(page_interval));
+    let first = fetch_page_with_retry(1, &pacer, fetch_page.as_ref())
+        .await
+        .map_err(|e| e.to_string())?;
+    history.append_lastfm(&first.tracks);
+    let total = first.total_pages.min(MAX_LASTFM_PAGES);
+    if total > 1 {
+        on_progress(1, total);
+    }
+    if first.tracks.is_empty() || total <= 1 {
+        return Ok(history);
+    }
+    if !page_interval.is_zero() {
+        pacer.backoff(page_interval);
+    }
+
+    let mut next_to_launch = 2u32;
+    let mut next_to_append = 2u32;
+    let mut in_flight = 0usize;
+    let mut completed = 1u32;
+    let mut pending: BTreeMap<u32, Vec<lastfm::RecentTrack>> = BTreeMap::new();
+    let mut tasks = JoinSet::new();
+
+    loop {
+        while next_to_launch <= total
+            && in_flight < MAX_PAGE_CONCURRENCY
+            && (next_to_launch - next_to_append) < MAX_PENDING_LOOKAHEAD as u32
+        {
+            pacer.wait_turn().await;
+            let page_num = next_to_launch;
+            next_to_launch += 1;
+            in_flight += 1;
+            let pacer = Arc::clone(&pacer);
+            let fetch_page = Arc::clone(&fetch_page);
+            tasks.spawn(async move {
+                let resp = fetch_page_with_retry(page_num, &pacer, fetch_page.as_ref()).await?;
+                Ok::<(u32, Vec<lastfm::RecentTrack>), ScrobbleError>((page_num, resp.tracks))
+            });
+        }
+        let Some(joined) = tasks.join_next().await else {
+            break;
+        };
+        in_flight -= 1;
+        let (page_num, tracks) = match joined {
+            Ok(Ok(item)) => item,
+            Ok(Err(err)) => {
+                tasks.abort_all();
+                return Err(err.to_string());
+            }
+            Err(err) => {
+                tasks.abort_all();
+                return Err(err.to_string());
+            }
+        };
+        completed += 1;
+        on_progress(completed, total);
+        pending.insert(page_num, tracks);
+        while let Some(ready) = pending.remove(&next_to_append) {
+            history.append_lastfm(&ready);
+            next_to_append += 1;
+        }
+    }
+    Ok(history)
+}
 
 /// Active history import dialog state held on `App`.
 pub(in crate::app) struct HistoryImportState {
@@ -208,38 +371,30 @@ impl App {
                 let Some((from, to)) = replay.scrobble_window(now) else {
                     return api::Result::Ok(None);
                 };
-                let mut history = ListeningHistory::with_source(HistorySource::LastFm);
-                let mut page = 1u32;
-                loop {
-                    let resp = lastfm::recent_tracks_in(
-                        &username,
-                        Some(from),
-                        Some(to),
-                        page,
-                        LASTFM_PAGE_LIMIT,
-                    )
-                    .await
-                    .map_err(|e| e.to_string())?;
-                    history.append_lastfm(&resp.tracks);
-                    let total = resp.total_pages;
-                    if total > 1 {
-                        let c = Arc::clone(&counter);
-                        let msg = tr!("Read {} of {} pages from Last.fm", page, total);
-                        let _ = weak_ui.upgrade_in_event_loop(move |ui| {
-                            if c.load(Ordering::Acquire) == generation {
-                                ui.global::<HistoryImport>().set_status(msg.into());
-                            }
-                        });
+                let user = Arc::new(username);
+                let fetch_page = Arc::new(move |page: u32| {
+                    let user = Arc::clone(&user);
+                    async move {
+                        lastfm::recent_tracks_in(
+                            &user,
+                            Some(from),
+                            Some(to),
+                            page,
+                            LASTFM_PAGE_LIMIT,
+                        )
+                        .await
                     }
-                    if total == 0
-                        || page >= total
-                        || page >= MAX_LASTFM_PAGES
-                        || resp.tracks.is_empty()
-                    {
-                        break;
-                    }
-                    page += 1;
-                }
+                });
+                let history = fetch_lastfm_pages(MIN_PAGE_INTERVAL, fetch_page, |done, total| {
+                    let c = Arc::clone(&counter);
+                    let msg = tr!("Read {} of {} pages from Last.fm", done, total);
+                    let _ = weak_ui.upgrade_in_event_loop(move |ui| {
+                        if c.load(Ordering::Acquire) == generation {
+                            ui.global::<HistoryImport>().set_status(msg.into());
+                        }
+                    });
+                })
+                .await?;
                 let ranked = tokio::task::spawn_blocking(move || {
                     replay.importable(&history, local_offset_at)
                 })
@@ -428,6 +583,9 @@ impl App {
             match saved {
                 Ok(Ok(true)) => {
                     app.close_history_import();
+                    // Revisions restart on each read, so cached views can't tell.
+                    app.state.borrow_mut().replay_cache.clear();
+                    super::clear_artist_replay_cache();
                     app.toast(trn!(
                         "Imported {n} play into Replay",
                         "Imported {n} plays into Replay",
@@ -510,5 +668,74 @@ mod tests {
                 .map(|t| t.id.as_str()),
             Some("dQw4w9WgXcQ")
         );
+    }
+
+    #[test]
+    fn paced_lastfm_import_caps_concurrency_and_appends_pages_in_exact_order() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize};
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let active = Arc::new(AtomicUsize::new(0));
+            let peak = Arc::new(AtomicUsize::new(0));
+            let rate_limited_once = Arc::new(AtomicBool::new(false));
+            let total = 8u32;
+
+            let fetch = {
+                let active = Arc::clone(&active);
+                let peak = Arc::clone(&peak);
+                let rl = Arc::clone(&rate_limited_once);
+                Arc::new(move |page: u32| {
+                    let active = Arc::clone(&active);
+                    let peak = Arc::clone(&peak);
+                    let rl = Arc::clone(&rl);
+                    async move {
+                        let now_active = active.fetch_add(1, Ordering::AcqRel) + 1;
+                        peak.fetch_max(now_active, Ordering::AcqRel);
+                        // Finish later pages faster to verify BTreeMap reorders cleanly.
+                        let delay_ms = u64::from((total + 1).saturating_sub(page)) * 2;
+                        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                        active.fetch_sub(1, Ordering::AcqRel);
+                        if page == 3 && !rl.swap(true, Ordering::AcqRel) {
+                            return Err(ScrobbleError::RateLimited(Duration::from_millis(5)));
+                        }
+                        Ok(lastfm::RecentPage {
+                            tracks: vec![lastfm::RecentTrack {
+                                title: format!("Track {page}"),
+                                artist: "Band".into(),
+                                album: "Album".into(),
+                                timestamp: 1_760_000_000 - i64::from(page) * 60,
+                            }],
+                            page,
+                            total_pages: total,
+                        })
+                    }
+                })
+            };
+
+            let progress = Arc::new(Mutex::new(Vec::new()));
+            let p_ref = Arc::clone(&progress);
+            let history = fetch_lastfm_pages(Duration::ZERO, fetch, move |done, total| {
+                p_ref.lock().unwrap().push((done, total));
+            })
+            .await
+            .unwrap();
+
+            assert!(peak.load(Ordering::Acquire) <= MAX_PAGE_CONCURRENCY);
+            assert!(peak.load(Ordering::Acquire) >= 2);
+            assert_eq!(history.plays().len(), total as usize);
+            let expected_ts: Vec<i64> = (1..=total)
+                .map(|p| 1_760_000_000 - i64::from(p) * 60)
+                .collect();
+            let got_ts: Vec<i64> = history.plays().iter().map(|p| p.at).collect();
+            assert_eq!(got_ts, expected_ts, "pages must append in exact order");
+            assert_eq!(
+                progress.lock().unwrap().last().copied(),
+                Some((total, total))
+            );
+        });
     }
 }

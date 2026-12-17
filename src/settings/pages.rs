@@ -391,6 +391,36 @@ pub fn page_ticket(route: &Route) -> u64 {
     ticket
 }
 
+#[derive(Deserialize)]
+struct HeaderThumbProbe {
+    header: Option<HeaderThumb>,
+}
+
+#[derive(Deserialize)]
+struct HeaderThumb {
+    thumb: Option<String>,
+}
+
+/// Reads only a cached page's header thumbnail without touching its LRU mtime or decoding shelves.
+pub fn cached_header_thumbnail(route: &Route) -> Option<String> {
+    cached_header_thumbnail_in(&pages_dir(), route)
+}
+
+fn cached_header_thumbnail_in(dir: &Path, route: &Route) -> Option<String> {
+    let name = file_name(route)?;
+    if stale_mark(dir).exists() {
+        return None;
+    }
+    let order = lock(&ORDER);
+    let pending = lock(&ASKED).get(&name).map(|&(t, _)| t) > order.done.get(&name).copied();
+    drop(order);
+    if pending {
+        return None;
+    }
+    let probe: HeaderThumbProbe = read_json_within(&dir.join(name), MOST_INFLATED)?;
+    crate::api::allowed_portrait(&probe.header?.thumb?)
+}
+
 /// Loads a kept page together with its fetch timestamp (`None` for legacy
 /// or different-locale copies, which callers should revalidate).
 pub fn load_page_with_age(
@@ -1116,5 +1146,60 @@ mod tests {
             "the last account's"
         );
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cached_header_thumbnail_reads_portrait_without_touching_mtime() {
+        let dir = std::env::temp_dir().join(format!("lily-page-thumb-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let route = Route::Artist("UCthumb1".into());
+        let artist_page = Page {
+            header: Some(Header {
+                title: "Artist".into(),
+                thumb: Some("https://lh3.googleusercontent.com/b=w1440-h600".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        save(&dir, &route, artist_page);
+        let file = dir.join(file_name(&route).unwrap());
+        let old_time = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        fs::File::options()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_modified(old_time)
+            .unwrap();
+        let before = fs::metadata(&file).unwrap().modified().unwrap();
+
+        assert_eq!(
+            cached_header_thumbnail_in(&dir, &route).as_deref(),
+            Some("https://lh3.googleusercontent.com/b=w240-h240-p-l80-rj")
+        );
+        assert_eq!(
+            fs::metadata(&file).unwrap().modified().unwrap(),
+            before,
+            "probing header thumbnail must not touch LRU mtime"
+        );
+
+        let evil = Route::Artist("UCevil".into());
+        let evil_page = Page {
+            header: Some(Header {
+                title: "Evil".into(),
+                thumb: Some("https://evil.example/portrait.jpg".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        save(&dir, &evil, evil_page);
+        assert_eq!(cached_header_thumbnail_in(&dir, &evil), None);
+        assert_eq!(
+            cached_header_thumbnail_in(&dir, &Route::Artist("UCmissing".into())),
+            None
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

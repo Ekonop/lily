@@ -56,6 +56,7 @@ async fn fetch(q: &Query, id: &str, include_chapters: bool) -> Result<String> {
     let body = json!({ "videoId": video_id(id)? });
     let q = q
         .clone()
+        .without_visitor()
         .field_mask(masks::replays_markers(include_chapters))
         .no_retries();
     q.post_as(WEB, "next", body).await.map_err(err)

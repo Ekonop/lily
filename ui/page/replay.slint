@@ -1,5 +1,5 @@
-import { Theme } from "../theme.slint";
-import { PillButton } from "../widgets/buttons.slint";
+import { Icons, Theme } from "../theme.slint";
+import { Icon, PillButton } from "../widgets/buttons.slint";
 import { SettingRow } from "../dialogs/dialog.slint";
 
 /// One cell in the monthly Replay calendar heatmap (or a leading/trailing blank).
@@ -65,7 +65,13 @@ export global ReplayExtras {
 
     in property <[MilestoneTile]> milestones;
 
+    /// Replay Story entry banner shown on year periods with listening history.
+    in property <bool> story-available;
+    in property <int> story-year;
+    in property <string> story-subtitle;
+
     callback open-import();
+    callback open-story();
 
     public pure function calendar-width(inner: length) -> length {
         return max(140px, min(inner, 420px));
@@ -98,11 +104,16 @@ export global ReplayExtras {
         return 60px + ceil(self.milestones.length / self.milestone-cols(inner)) * 86px;
     }
 
+    public pure function story-banner-height() -> length {
+        return (!self.empty && self.story-available) ? 104px : 0px;
+    }
+
     public pure function height(inner: length) -> length {
         if self.empty {
             return 160px + 112px;
         }
-        return self.calendar-height(inner)
+        return self.story-banner-height()
+            + self.calendar-height(inner)
             + self.chart-height(self.has-months)
             + self.chart-height(self.has-clock)
             + self.chart-height(self.has-week)
@@ -228,6 +239,96 @@ export component ReplayExtrasView inherits VerticalLayout {
             font-weight: 600;
             color: Theme.text;
             wrap: word-wrap;
+        }
+    }
+
+    if !ReplayExtras.empty && ReplayExtras.story-available: VerticalLayout {
+        height: ReplayExtras.story-banner-height();
+        padding-top: 16px;
+        padding-bottom: 4px;
+        alignment: start;
+        Rectangle {
+            height: 84px;
+            border-radius: 14px;
+            background: story-touch.has-hover ? Theme.highlight : Theme.elevated;
+            border-width: 1px;
+            border-color: Theme.accent.with-alpha(story-touch.has-hover ? 0.45 : 0.28);
+            clip: true;
+            animate background, border-color { duration: Theme.fast; }
+
+            Rectangle {
+                background: @linear-gradient(141deg, Theme.accent.with-alpha(0.14) 20%, Theme.home-glow.with-alpha(0.14) 80%);
+            }
+
+            story-touch := TouchArea {
+                mouse-cursor: pointer;
+                accessible-role: button;
+                accessible-label: @tr("Play your Replay");
+                accessible-action-default => { ReplayExtras.open-story(); }
+                clicked => { ReplayExtras.open-story(); }
+            }
+
+            HorizontalLayout {
+                padding-left: 16px;
+                padding-right: 16px;
+                spacing: 14px;
+                alignment: space-between;
+
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    alignment: center;
+                    spacing: 2px;
+
+                    HorizontalLayout {
+                        spacing: 5px;
+                        alignment: start;
+                        Icon {
+                            y: (parent.height - self.height) / 2;
+                            path: Icons.sparkle;
+                            size: 12px;
+                            color: Theme.accent;
+                        }
+
+                        Text {
+                            text: @tr("Replay {}", ReplayExtras.story-year).to-uppercase();
+                            font-size: 11px;
+                            font-weight: 700;
+                            letter-spacing: 1.1px;
+                            color: Theme.accent;
+                            vertical-alignment: center;
+                        }
+                    }
+
+                    Text {
+                        text: @tr("Play your Replay");
+                        font-size: 17px;
+                        font-weight: 700;
+                        font-family: Theme.display-font;
+                        color: Theme.text;
+                        overflow: elide;
+                    }
+
+                    if ReplayExtras.story-subtitle != "": Text {
+                        text: ReplayExtras.story-subtitle;
+                        font-size: 13px;
+                        color: Theme.text-secondary;
+                        overflow: elide;
+                    }
+                }
+
+                Rectangle {
+                    y: (parent.height - self.height) / 2;
+                    width: 40px;
+                    height: 40px;
+                    border-radius: 20px;
+                    background: Theme.accent;
+                    Icon {
+                        path: Icons.play;
+                        size: 18px;
+                        color: Theme.on-colour;
+                    }
+                }
+            }
         }
     }
 

@@ -6,13 +6,14 @@ use serde::Deserialize;
 
 use crate::api::{
     ArtistRef, Card, CardKind, CardLayout, Header, Page, QueueMode, Result, Track,
-    convert::{card_section, track_section},
+    convert::{CARD_THUMB, allowed_portrait, best_thumb_url, card_section, track_section},
     err,
     format::{self, compact},
-    innertube::{Query, logged_in, masks},
+    id_chars,
+    innertube::{Error as TubeError, Query, logged_in, masks},
     parse::{
-        Browse, Browsed, Columns, DOT, Item, List, MoreButton, Run, Runs, ThumbnailRenderer,
-        TwoRow, continued, count_in, describe_in,
+        Browse, Browsed, Columns, DOT, Item, List, MoreButton, Run, Runs, Thumbnail,
+        ThumbnailRenderer, TwoRow, continued, count_in, describe_in,
         locale::{self, AlbumType},
         parts,
         proto::text_field,
@@ -56,7 +57,24 @@ fn merged_releases(discography: Vec<Release>, shown: Vec<Release>) -> Vec<Releas
 /// The page's songs alone, without the discography or non-song shelves.
 pub(super) async fn top_songs(q: &Query, id: &str) -> Result<Vec<Track>> {
     let mask = masks::artist_top_songs(q.is_signed_in());
-    Ok(fetch_with_mask(q, id, mask).await?.songs)
+    Ok(fetch_with_mask(q, id, mask, true).await?.songs)
+}
+
+/// Lightweight unauthenticated portrait lookup, following at most one alias hop when empty.
+pub(super) async fn fetch_artist_thumbnail(
+    q: &Query,
+    id: &str,
+) -> std::result::Result<(String, Option<String>), TubeError> {
+    let q = q.pinned().field_mask(masks::ARTIST_THUMBNAIL);
+    let body = q.browse(id, None).await?;
+    let (own_id, thumb) = parse_artist_thumbnail(&body, id)?;
+    if thumb.is_some() || own_id == id || own_id.is_empty() || !id_chars(&own_id) {
+        return Ok((own_id, thumb));
+    }
+    // Alias headers can omit artwork, so check the canonical artist once.
+    let body = q.browse(&own_id, None).await?;
+    let (_, alias_thumb) = parse_artist_thumbnail(&body, &own_id)?;
+    Ok((own_id, alias_thumb))
 }
 
 /// The albums and singles the page shows, in one request: no discography,
@@ -77,17 +95,29 @@ pub(super) async fn releases(
 
 /// Asked again by the artist's own ID should `id` be an alias (a secondary channel).
 async fn fetch(q: &Query, id: &str) -> Result<Artist> {
-    fetch_with_mask(q, id, masks::artist(q.is_signed_in())).await
+    fetch_with_mask(q, id, masks::artist(q.is_signed_in()), false).await
 }
 
-async fn fetch_with_mask(q: &Query, id: &str, mask: &'static str) -> Result<Artist> {
+async fn fetch_with_mask(
+    q: &Query,
+    id: &str,
+    mask: &'static str,
+    songs_only: bool,
+) -> Result<Artist> {
     let q = q.pinned();
     let lang = q.hl();
     let answer = ask(&q, id, mask).await?;
-    Ok(match answer.own_id().filter(|own| own != id) {
-        Some(own) => ask(&q, &own, mask).await?.artist(own, &lang),
-        None => answer.artist(id.to_owned(), &lang),
-    })
+    let Some(own) = answer.own_id().filter(|own| own != id) else {
+        return Ok(answer.artist(id.to_owned(), &lang));
+    };
+    // An alias can already carry playable rows; full pages still need the owner's header.
+    if songs_only {
+        let alias = answer.artist(own.clone(), &lang);
+        if !alias.songs.is_empty() {
+            return Ok(alias);
+        }
+    }
+    Ok(ask(&q, &own, mask).await?.artist(own, &lang))
 }
 
 async fn ask(q: &Query, id: &str, mask: &'static str) -> Result<ArtistAnswer> {
@@ -432,6 +462,88 @@ struct ShareEntity {
     serialized_share_entity: String,
 }
 
+#[derive(Deserialize, Default)]
+#[serde(default, rename_all = "camelCase")]
+struct ArtistThumbnailResponse {
+    header: ArtistThumbnailHeaderWrap,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default, rename_all = "camelCase")]
+struct ArtistThumbnailHeaderWrap {
+    music_visual_header_renderer: Option<ArtistThumbnailHeader>,
+    music_immersive_header_renderer: Option<ArtistThumbnailHeader>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default, rename_all = "camelCase")]
+struct ArtistThumbnailHeader {
+    foreground_thumbnail: ArtistThumbSlot,
+    thumbnail: ArtistThumbSlot,
+    share_endpoint: ShareEndpoint,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default, rename_all = "camelCase")]
+struct ArtistThumbSlot {
+    music_thumbnail_renderer: Option<Thumbnail>,
+    cropped_square_thumbnail_renderer: Option<Thumbnail>,
+}
+
+impl ArtistThumbSlot {
+    fn best_url(&self, edge: u32) -> Option<&str> {
+        fn pick(t: &Thumbnail, edge: u32) -> Option<&str> {
+            best_thumb_url(
+                t.thumbnail
+                    .thumbnails
+                    .iter()
+                    .map(|t| (t.width, t.url.as_str())),
+                edge,
+            )
+        }
+        self.music_thumbnail_renderer
+            .as_ref()
+            .and_then(|t| pick(t, edge))
+            .or_else(|| {
+                self.cropped_square_thumbnail_renderer
+                    .as_ref()
+                    .and_then(|t| pick(t, edge))
+            })
+    }
+}
+
+fn parse_artist_thumbnail(
+    body: &str,
+    id: &str,
+) -> std::result::Result<(String, Option<String>), TubeError> {
+    let parsed: ArtistThumbnailResponse = serde_json::from_str(body)
+        .map_err(|e| TubeError::Failed(FetchError::from(e.to_string())))?;
+    let visual = parsed.header.music_visual_header_renderer.as_ref();
+    let immersive = parsed.header.music_immersive_header_renderer.as_ref();
+    let own_id = visual
+        .into_iter()
+        .chain(immersive)
+        .find_map(|h| {
+            text_field(
+                &h.share_endpoint
+                    .share_entity_endpoint
+                    .serialized_share_entity,
+                3,
+            )
+            .filter(|own| !own.is_empty() && id_chars(own))
+        })
+        .unwrap_or_else(|| id.to_owned());
+    // Visual headers carry a dedicated square avatar ahead of the banner.
+    let raw = visual
+        .and_then(|h| {
+            h.foreground_thumbnail
+                .best_url(CARD_THUMB)
+                .or_else(|| h.thumbnail.best_url(CARD_THUMB))
+        })
+        .or_else(|| immersive.and_then(|h| h.thumbnail.best_url(CARD_THUMB)));
+    Ok((own_id, raw.and_then(allowed_portrait)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -758,5 +870,56 @@ mod tests {
             .unwrap()
             .artist(OWN.to_owned(), "en");
         assert!(!small.has_more_releases);
+    }
+
+    #[test]
+    fn parses_artist_thumbnails_with_visual_priority_alias_and_allowlist() {
+        let visual = r#"{"header":{"musicVisualHeaderRenderer":{
+            "foregroundThumbnail":{"croppedSquareThumbnailRenderer":{"thumbnail":{"thumbnails":[
+                {"url":"https://yt3.ggpht.com/avatar=s800-c-k-no-rj","width":800}]}}},
+            "thumbnail":{"musicThumbnailRenderer":{"thumbnail":{"thumbnails":[
+                {"url":"https://lh3.googleusercontent.com/banner=w1440-h600","width":1440}]}}}}}}"#;
+        assert_eq!(
+            parse_artist_thumbnail(visual, "UCv").unwrap(),
+            (
+                "UCv".to_owned(),
+                Some("https://yt3.ggpht.com/avatar=w240-h240-c-l80-rj".to_owned())
+            )
+        );
+
+        let visual_banner_only = r#"{"header":{"musicVisualHeaderRenderer":{
+            "thumbnail":{"musicThumbnailRenderer":{"thumbnail":{"thumbnails":[
+                {"url":"https://lh3.googleusercontent.com/banner=w1440-h600","width":1440}]}}}}}}"#;
+        assert_eq!(
+            parse_artist_thumbnail(visual_banner_only, "UCb").unwrap(),
+            (
+                "UCb".to_owned(),
+                Some("https://lh3.googleusercontent.com/banner=w240-h240-p-l80-rj".to_owned())
+            )
+        );
+
+        let alias_empty = format!(
+            r#"{{"header":{{"musicImmersiveHeaderRenderer":{{"shareEndpoint":{{"shareEntityEndpoint":{{"serializedShareEntity":"{SHARED}"}}}}}}}}}}"#
+        );
+        assert_eq!(
+            parse_artist_thumbnail(&alias_empty, "UCalias").unwrap(),
+            (OWN.to_owned(), None)
+        );
+
+        // Protobuf field 3 length 0 decodes to an empty string and keeps the original ID.
+        let blank_alias = r#"{"header":{"musicImmersiveHeaderRenderer":{"shareEndpoint":{"shareEntityEndpoint":{"serializedShareEntity":"GgA"}}}}}"#;
+        assert_eq!(
+            parse_artist_thumbnail(blank_alias, "UCblank").unwrap(),
+            ("UCblank".to_owned(), None)
+        );
+
+        let bad_host = r#"{"header":{"musicImmersiveHeaderRenderer":{"thumbnail":{"musicThumbnailRenderer":{"thumbnail":{"thumbnails":[
+            {"url":"https://evil.example/a.jpg","width":544}]}}}}}}"#;
+        assert_eq!(
+            parse_artist_thumbnail(bad_host, "UCbad").unwrap(),
+            ("UCbad".to_owned(), None)
+        );
+
+        assert!(parse_artist_thumbnail("not json", "UCerr").is_err());
     }
 }

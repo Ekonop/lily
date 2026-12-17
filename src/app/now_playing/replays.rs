@@ -160,6 +160,9 @@ impl App {
         }
         let include_chapters = track.video || track.is_episode();
         if force || track.is_episode() {
+            if !force && crate::platform::network::offline() {
+                return;
+            }
             self.replays_timer.stop();
             {
                 let curves = &mut self.state.borrow_mut().replay_curves;
@@ -272,6 +275,38 @@ impl App {
         let api = ui.global::<ApiGlobal>();
         api.set_chapters_loading(loading);
         api.set_chapters_error(error);
+    }
+
+    /// Cancels non-episode replay heatmap timers and in-flight fetches when Battery Saver turns on.
+    pub(in crate::app) fn cancel_non_episode_replays(&self) {
+        let is_episode = self
+            .state
+            .borrow()
+            .queue
+            .current()
+            .is_some_and(Track::is_episode);
+        if is_episode {
+            return;
+        }
+        let had_timer = self.replays_timer.running();
+        self.replays_timer.stop();
+        let cancelled = {
+            let curves = &mut self.state.borrow_mut().replay_curves;
+            let had_flight = curves.in_flight.is_some();
+            curves.abort_in_flight();
+            if (had_timer || had_flight)
+                && curves
+                    .shown
+                    .as_deref()
+                    .is_some_and(|id| !curves.has_cached(id))
+            {
+                curves.shown = None;
+            }
+            had_flight
+        };
+        if cancelled {
+            self.set_chapters_state(false, SharedString::new());
+        }
     }
 
     /// Blanks the curve and chapters, aborting any timer or lookup for the old track.
