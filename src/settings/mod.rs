@@ -63,16 +63,18 @@ pub use library_artists::LibraryArtistsDisk;
 pub use local_library::{LocalLibrary, LocalPlaylist};
 pub use lyrics_picks::{LyricsPicks, MAX_TENTHS, Pick};
 pub use pages::{
-    keeps_page, kept_alike, load_page_with_age, page_is_fresh, page_ticket, page_ttl, pages_dir,
-    remove_pages, save_page, sweep_pages, worth_saving,
+    cached_header_thumbnail, keeps_page, kept_alike, load_page_with_age, page_is_fresh,
+    page_ticket, page_ttl, pages_dir, remove_pages, save_page, sweep_pages, worth_saving,
 };
 pub use pins::Pins;
 pub use radar::Radar;
+pub use replay::{
+    BingeTrackScope, Daypart, EraKind, EraPhase, ListeningEra, Milestones, OpeningPrecision,
+    PersonaEvidence, PersonaKind, Plays, Replay, ReplayArtist, ReplayStorySlide, ReplayYearStory,
+    Summary, local_offset_at, oldest_kept_date,
+};
 #[cfg(test)]
 pub use replay::{MilestoneSong, MilestoneYear};
-pub use replay::{
-    Milestones, Plays, Replay, ReplayArtist, Summary, local_offset_at, oldest_kept_date,
-};
 pub use searches::Searches;
 pub use session::{Session, SessionCache, SessionSave};
 pub use song_versions::SongVersionsCache;
@@ -101,7 +103,9 @@ pub struct WindowGeometry {
 /// How much of a stream to ask for. Low and Normal cap the bitrate, for
 /// metered connections; High takes the best YouTube offers, which is 256
 /// kbps when signed in with Premium. Ordered worst first.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, Default)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Default,
+)]
 #[serde(rename_all = "lowercase")]
 pub enum Quality {
     Low,
@@ -685,6 +689,20 @@ pub struct ListSort {
     pub reversed: bool,
 }
 
+/// Drops unsupported orders to Added so a view's sort menu and rows agree;
+/// `None` when that leaves the default, unreversed order.
+pub fn clamp_list_sort(
+    (by, reversed): (crate::api::LibrarySort, bool),
+    allowed: &[crate::api::LibrarySort],
+) -> Option<(crate::api::LibrarySort, bool)> {
+    let by = if allowed.contains(&by) {
+        by
+    } else {
+        crate::api::LibrarySort::Added
+    };
+    (by != crate::api::LibrarySort::Added || reversed).then_some((by, reversed))
+}
+
 /// Library playlists grouped locally, since YouTube Music has no folders.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct PlaylistFolder {
@@ -838,6 +856,9 @@ pub struct Settings {
     /// Per-section Library sort orders; defaults to `Added` when absent.
     #[serde(deserialize_with = "library_sorts")]
     pub library_sorts: HashMap<crate::api::LibraryList, crate::api::LibrarySort>,
+    /// Which Library lists are flipped upside down.
+    #[serde(deserialize_with = "library_reversed")]
+    pub library_reversed: HashSet<crate::api::LibraryList>,
     /// Song orders of playlists and albums by ID, latest first, at most `KEPT_LIST_SORTS`.
     #[serde(deserialize_with = "list_sorts")]
     pub list_sorts: Vec<ListSort>,
@@ -852,6 +873,8 @@ pub struct Settings {
     pub folders: Vec<PlaylistFolder>,
     /// Hides podcast shows and episodes across Home, Library and search.
     pub hides_podcasts: bool,
+    /// Shows the mood and activity filter chips at the top of Home.
+    pub shows_home_chips: bool,
     /// Shows listed oldest-first by playlist ID; others list newest-first.
     #[serde(deserialize_with = "string_set")]
     pub oldest_first_shows: HashSet<String>,
@@ -986,6 +1009,17 @@ fn library_sorts<'de, D: serde::Deserializer<'de>>(
     Ok(kept)
 }
 
+// Unknown Library lists from newer builds drop only themselves.
+fn library_reversed<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<HashSet<crate::api::LibraryList>, D::Error> {
+    let mut out = HashSet::new();
+    read_seq_each(d, |list| {
+        out.insert(list);
+    })?;
+    Ok(out)
+}
+
 /// Drops orders lists don't offer and repeated IDs, keeping the latest `KEPT_LIST_SORTS`.
 fn list_sorts<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<ListSort>, D::Error> {
     let mut seen = HashSet::new();
@@ -1099,15 +1133,17 @@ fn scrobble_percent<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u32, D::Er
     Ok(percent)
 }
 
-/// Older versions had six bands, which are carried over to the ten by
-/// interpolating in log-frequency between their centres, to the whole dB
-/// the sliders step in, so the old presets land on the new ones.
+/// Older versions had six bands; interpolate in log-frequency onto ten whole-dB sliders.
 fn equaliser_gains<'de, D: serde::Deserializer<'de>>(
     d: D,
 ) -> Result<crate::audio::eq::Gains, D::Error> {
     use crate::audio::eq::BANDS;
     const OLD: [f64; 6] = [60.0, 150.0, 400.0, 1_000.0, 2_400.0, 15_000.0];
-    let gains = Vec::<f32>::deserialize(d)?;
+    let mut gains = Vec::<f32>::deserialize(d)?;
+    // Clamp first so extreme backup floats never overflow during interpolation.
+    for db in &mut gains {
+        *db = clamp_db(*db);
+    }
     if let Ok(gains) = gains.as_slice().try_into() {
         return Ok(gains);
     }
@@ -1126,6 +1162,16 @@ fn equaliser_gains<'de, D: serde::Deserializer<'de>>(
         // Adding 0 turns a rounded -0 into 0.
         db.round() + 0.0
     }))
+}
+
+/// A gain within the sliders' range; a non-finite one is flat.
+fn clamp_db(db: f32) -> f32 {
+    use crate::audio::eq::MAX_DB;
+    if db.is_finite() {
+        db.clamp(-MAX_DB, MAX_DB)
+    } else {
+        0.0
+    }
 }
 
 /// So the preset menu stays short.
@@ -1269,6 +1315,7 @@ impl Default for Settings {
             content_region: None,
             albums_by_artist: false,
             library_sorts: HashMap::new(),
+            library_reversed: HashSet::new(),
             list_sorts: Vec::new(),
             library_layout: LibraryLayout::Grid,
             start_page: StartPage::Home,
@@ -1276,6 +1323,7 @@ impl Default for Settings {
             new_releases: NewReleases::Everyone,
             folders: Vec::new(),
             hides_podcasts: false,
+            shows_home_chips: true,
             oldest_first_shows: HashSet::new(),
             hides_listened: false,
             animated_art: false,
@@ -1388,15 +1436,10 @@ impl Settings {
             .clamp(crate::audio::MIN_SPEED, crate::audio::MAX_SPEED);
         settings.balance = settings.balance.clamp(-1.0, 1.0);
         settings.reverb_mix = settings.reverb_mix.clamp(0.0, 1.0);
-        let max_db = crate::audio::eq::MAX_DB;
-        let clamp = |gains: &mut crate::audio::eq::Gains| {
-            *gains = gains.map(|db| db.clamp(-max_db, max_db));
-        };
-        clamp(&mut settings.equaliser_gains);
-        settings
-            .equaliser_presets
-            .iter_mut()
-            .for_each(|p| clamp(&mut p.gains));
+        // `equaliser_gains` is clamped as it is read; presets are read plainly.
+        for preset in &mut settings.equaliser_presets {
+            preset.gains = preset.gains.map(clamp_db);
+        }
         settings.crossfade_secs = settings
             .crossfade_secs
             .clamp(CROSSFADE_SECS[0], CROSSFADE_SECS[CROSSFADE_SECS.len() - 1]);
@@ -1479,6 +1522,10 @@ impl Settings {
 
     pub fn library_sort(&self, list: crate::api::LibraryList) -> crate::api::LibrarySort {
         self.library_sorts.get(&list).copied().unwrap_or_default()
+    }
+
+    pub fn library_reversed(&self, list: crate::api::LibraryList) -> bool {
+        self.library_reversed.contains(&list)
     }
 
     /// How playlist or album `id` orders its songs, and whether reversed.
@@ -1707,13 +1754,15 @@ impl Settings {
 }
 
 /// Maps camelCase keys from other builds' backups to our names.
-const FIELD_ALIASES: [(&str, &str); 6] = [
+const FIELD_ALIASES: [(&str, &str); 8] = [
     ("scrobblePercent", "scrobble_percent"),
     ("lastFMLove", "lastfm_love"),
     ("avoidQueueDuplicates", "avoid_queue_duplicates"),
     ("tapKeepsQueue", "tap_keeps_queue"),
     ("startTab", "start_page"),
     ("keepScreenOn", "keep_screen_on"),
+    ("libraryReversed", "library_reversed"),
+    ("showsHomeChips", "shows_home_chips"),
 ];
 
 fn canonical_field(key: &str) -> &str {
@@ -2916,5 +2965,126 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn library_reversed_and_list_sort_clamped_decode_resiliently() {
+        use crate::api::{LibraryList, LibrarySort};
+
+        assert!(Settings::default().library_reversed.is_empty());
+        assert!(!Settings::default().library_reversed(LibraryList::Songs));
+        assert!(Settings::parse(b"{}").library_reversed.is_empty());
+
+        let resilient = Settings::parse(
+            br#"{"library_reversed": ["songs", "radio", 42, "playlists"], "volume": 0.4}"#,
+        );
+        assert!(resilient.library_reversed(LibraryList::Songs));
+        assert!(resilient.library_reversed(LibraryList::Playlists));
+        assert!(!resilient.library_reversed(LibraryList::Albums));
+        assert_eq!(resilient.volume, 0.4);
+        assert!(
+            Settings::parse(br#"{"library_reversed": "songs"}"#)
+                .library_reversed
+                .is_empty()
+        );
+
+        let mut base = Settings::default();
+        base.library_reversed
+            .extend([LibraryList::Songs, LibraryList::Albums]);
+        assert_eq!(round_trip(&base), base);
+
+        // Omitting library_reversed in a backup keeps existing choices; [] clears them.
+        let omitted = Settings::from_backup(
+            br#"{"app": "Lily", "version": 1, "settings": {"look": "dark"}}"#,
+        )
+        .unwrap()
+        .settings;
+        assert_eq!(
+            base.with_backup(omitted).library_reversed,
+            base.library_reversed
+        );
+
+        let cleared = Settings::from_backup(
+            br#"{"app": "Lily", "version": 1, "settings": {"library_reversed": []}}"#,
+        )
+        .unwrap()
+        .settings;
+        assert!(base.with_backup(cleared).library_reversed.is_empty());
+
+        let alias = Settings::from_backup(
+            br#"{"app": "Lily", "version": 1, "settings": {"libraryReversed": ["artists"]}}"#,
+        )
+        .unwrap()
+        .settings;
+        assert_eq!(
+            base.with_backup(alias).library_reversed,
+            HashSet::from([LibraryList::Artists])
+        );
+
+        let card_allowed = [LibrarySort::Added, LibrarySort::Title];
+        assert_eq!(
+            clamp_list_sort((LibrarySort::Artist, false), &card_allowed),
+            None
+        );
+        assert_eq!(
+            clamp_list_sort((LibrarySort::Artist, true), &card_allowed),
+            Some((LibrarySort::Added, true))
+        );
+        assert_eq!(
+            clamp_list_sort((LibrarySort::Title, false), &card_allowed),
+            Some((LibrarySort::Title, false))
+        );
+    }
+
+    #[test]
+    fn shows_home_chips_defaults_true_and_accepts_camel_case_alias() {
+        assert!(Settings::default().shows_home_chips);
+        assert!(Settings::parse(b"{}").shows_home_chips);
+        assert!(!Settings::parse(br#"{"shows_home_chips": false}"#).shows_home_chips);
+        assert!(Settings::parse(br#"{"shows_home_chips": "nope"}"#).shows_home_chips);
+
+        let hidden = Settings {
+            shows_home_chips: false,
+            ..Default::default()
+        };
+        assert_eq!(round_trip(&hidden), hidden);
+
+        let alias = Settings::from_backup(
+            br#"{"app": "Lily", "version": 1, "settings": {"showsHomeChips": false}}"#,
+        )
+        .unwrap()
+        .settings;
+        assert!(!Settings::default().with_backup(alias).shows_home_chips);
+    }
+
+    #[test]
+    fn equaliser_gains_clamps_extreme_and_non_finite_floats_before_interpolating() {
+        let max_db = crate::audio::eq::MAX_DB;
+        let six_extreme = Settings::parse(br#"{"equaliser_gains": [-3e38, 3e38, 0, 0, 0, 0]}"#);
+        assert_eq!(six_extreme.equaliser_gains[0], -max_db);
+        assert!(
+            six_extreme
+                .equaliser_gains
+                .iter()
+                .all(|db| db.is_finite() && db.abs() <= max_db)
+        );
+
+        // 1e39 overflows f32 to infinity on decode and must sanitise to 0 dB.
+        let six_inf = Settings::parse(br#"{"equaliser_gains": [1e39, -1e39, 6, 0, 0, 0]}"#);
+        assert_eq!(six_inf.equaliser_gains[0], 0.0);
+        assert!(
+            six_inf
+                .equaliser_gains
+                .iter()
+                .all(|db| db.is_finite() && db.abs() <= max_db)
+        );
+
+        let ten_inf = Settings::parse(
+            br#"{"equaliser_gains": [1e39, -3e38, 3e38, 0, 0, 0, 0, 0, 0, -1e39]}"#,
+        );
+        assert_eq!(ten_inf.equaliser_gains[0], 0.0);
+        assert_eq!(ten_inf.equaliser_gains[1], -max_db);
+        assert_eq!(ten_inf.equaliser_gains[2], max_db);
+        assert_eq!(ten_inf.equaliser_gains[9], 0.0);
     }
 }

@@ -916,9 +916,8 @@ impl App {
             });
             self.spawn(adopt, move |app, result| match result {
                 Ok(Some(saved)) => {
-                    app.download_done(Ok(saved));
-                    // The cache's copy is gone, so index it now rather than lose it to a crash.
-                    app.schedule_downloads_save(false);
+                    // Cache copy is already gone, so flush the index once immediately.
+                    app.download_done_with(Ok(saved), true);
                 }
                 _ if cancel.is_cancelled() => {
                     app.download_done(Err((track, DownloadError::Cancelled)))
@@ -953,12 +952,25 @@ impl App {
     }
 
     fn save_download(self: &Rc<Self>, track: Track, stream: ResolvedStream, cancel: Arc<Cancel>) {
+        let quality = stream
+            .asked
+            .map_or(self.state.borrow().settings.quality, |(q, _)| q);
+        let transfer = self.join_live_transfer(&track.id, &stream, quality);
+        let redirected_url = stream.redirected_url.get().cloned();
         let (source, refresh) = self.remote_source(&track.id, stream.clone());
         let failed_track = track.clone();
         // Blocking, as the player's download is, so off Tokio's workers.
-        let save = self
-            .rt
-            .spawn_blocking(move || Saved::fetch(track, stream, source, refresh, cancel));
+        let save = self.rt.spawn_blocking(move || {
+            Saved::fetch_shared(
+                track,
+                stream,
+                source,
+                refresh,
+                cancel,
+                transfer,
+                redirected_url,
+            )
+        });
         self.spawn(save, move |app, result| {
             let result = match result {
                 Ok(Ok(saved)) => Ok(saved),
@@ -973,6 +985,14 @@ impl App {
     }
 
     fn download_done(self: &Rc<Self>, result: Result<Saved, (Track, DownloadError)>) {
+        self.download_done_with(result, false);
+    }
+
+    fn download_done_with(
+        self: &Rc<Self>,
+        result: Result<Saved, (Track, DownloadError)>,
+        immediate_save: bool,
+    ) {
         let cancelled = self
             .state
             .borrow_mut()
@@ -1001,7 +1021,7 @@ impl App {
                     }
                     finished
                 };
-                self.downloads_changed();
+                self.downloads_changed_with(immediate_save);
                 self.keep_download_lyrics(track.clone());
                 self.prefetch_sponsorblock(track);
                 if finished && !cancelled {
@@ -1275,8 +1295,12 @@ impl App {
 
     /// Saves the index off the UI thread (debounced mid-batch) and refreshes download badges.
     fn downloads_changed(self: &Rc<Self>) {
-        let batching = !self.state.borrow().download_queue.is_empty();
-        self.schedule_downloads_save(batching);
+        self.downloads_changed_with(false);
+    }
+
+    fn downloads_changed_with(self: &Rc<Self>, immediate_save: bool) {
+        let debounce = !immediate_save && !self.state.borrow().download_queue.is_empty();
+        self.schedule_downloads_save(debounce);
         self.show_downloaded();
         self.refresh_downloads_page();
     }

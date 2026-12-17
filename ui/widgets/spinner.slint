@@ -6,7 +6,8 @@ export component Spinner {
     in property <color> color: Theme.accent;
     width: root.size;
     height: root.size;
-    property <duration> t: animation-tick();
+    // Pauses the frame clock while minimised so an idle spinner draws nothing.
+    property <duration> t: !Api.minimised ? animation-tick() : 0ms;
     // The arc sweeps between 30° and 270°, and the whole spinner turns.
     property <float> breath: 0.5 - 0.5 * cos(mod(root.t / 1400ms, 1) * 360deg);
     property <angle> sweep: 30deg + 240deg * root.breath;

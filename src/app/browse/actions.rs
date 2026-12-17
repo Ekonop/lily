@@ -13,10 +13,10 @@ use crate::app::{
         pins::{find_card, shown_cards},
     },
     playback::DeferredRadio,
-    state::{Played, Ratings, leaves_out},
+    state::{PageStamp, Played, Ratings, leaves_out},
 };
 use crate::i18n::{tr, trn};
-use crate::settings::{Episodes, Settings};
+use crate::settings::{self, Episodes, Settings};
 
 // Extracts tracks from a completed page's first section without cloning when uniquely owned.
 fn take_section_tracks(page: Rc<Page>, from: usize) -> Vec<Track> {
@@ -73,6 +73,7 @@ struct Continuation {
     queued: usize,
     hiding_listened: bool,
     from_cache: bool,
+    first_version: Option<u64>,
 }
 
 /// Steps from the unfiltered cached copy when it covers what shows, else from `page`.
@@ -83,7 +84,10 @@ fn continuation_source(
     shown: &[Track],
     hiding_listened: bool,
 ) -> Option<Continuation> {
-    let cached = state.page_cache.get(route).map(|(cached, _)| cached);
+    let cached = state
+        .page_cache
+        .get(route)
+        .map(|(cached, stamp)| (cached, stamp.first_version));
     continuation_from_cached(
         cached,
         route,
@@ -96,7 +100,7 @@ fn continuation_source(
 }
 
 fn continuation_from_cached(
-    cached: Option<&Rc<Page>>,
+    cached: Option<(&Rc<Page>, u64)>,
     route: &Route,
     page: &Rc<Page>,
     shown: &[Track],
@@ -104,9 +108,13 @@ fn continuation_from_cached(
     episodes: &Episodes,
     hiding_listened: bool,
 ) -> Option<Continuation> {
-    let picked = cached.and_then(|cached| {
+    let picked = cached.and_then(|(cached, first_version)| {
         if Rc::ptr_eq(cached, page) {
-            return Some((Rc::clone(cached), cached.header_tracks().len()));
+            return Some((
+                Rc::clone(cached),
+                cached.header_tracks().len(),
+                first_version,
+            ));
         }
         let unfiltered = cached.header_tracks();
         if unfiltered.len() < shown.len() {
@@ -117,31 +125,33 @@ fn continuation_from_cached(
             (hiding_listened && episodes.is_listened(&track.id))
                 || (hiding_explicit && track.explicit)
         })?;
-        Some((Rc::clone(cached), queued))
+        Some((Rc::clone(cached), queued, first_version))
     });
     let from_cache = picked.is_some();
-    let (source, queued) = picked.unwrap_or_else(|| (Rc::clone(page), page.header_tracks().len()));
+    let (source, queued, first_version) = picked
+        .map(|(p, q, fv)| (p, q, Some(fv)))
+        .unwrap_or_else(|| (Rc::clone(page), page.header_tracks().len(), None));
     (queued > 0).then_some(Continuation {
         page: source,
         queued,
         hiding_listened,
         from_cache,
+        first_version,
     })
 }
 
-/// A newer cached copy stands in only for a continuation that started from the cache,
-/// as its offsets count the unfiltered list.
+/// A newer cached copy stands in only for a continuation from the same lineage.
 fn queue_rest_step<'a>(
     page: &Rc<Page>,
     from_cache: bool,
-    cached: impl FnOnce() -> Option<(&'a Rc<Page>, u64)>,
+    first_version: Option<u64>,
+    cached: impl FnOnce() -> Option<(&'a Rc<Page>, u64, u64)>,
 ) -> (Option<u64>, Page) {
-    let picked = from_cache
-        .then(cached)
-        .flatten()
-        .filter(|(c, _)| c.header_tracks().len() >= page.header_tracks().len());
-    let taken = picked.map(|(_, version)| version);
-    let page = (**picked.map_or(page, |(c, _)| c)).clone();
+    let picked = from_cache.then(cached).flatten().filter(|(c, _, fv)| {
+        Some(*fv) == first_version && c.header_tracks().len() >= page.header_tracks().len()
+    });
+    let taken = picked.map(|(_, version, _)| version);
+    let page = (**picked.map_or(page, |(c, _, _)| c)).clone();
     (taken, page)
 }
 
@@ -483,6 +493,9 @@ impl App {
         if tracks.is_empty() {
             return;
         }
+        if self.is_playing_story_soundtrack() {
+            self.cancel_story_soundtrack();
+        }
         let (empty, range, removed, first_title) = {
             let mut state = self.state.borrow_mut();
             let empty = state.queue.is_empty();
@@ -657,6 +670,7 @@ impl App {
             if self.is_current(&track.id) {
                 return;
             }
+            self.cancel_story_soundtrack();
             {
                 let mut state = self.state.borrow_mut();
                 if state.settings.avoid_queue_duplicates {
@@ -688,25 +702,26 @@ impl App {
             };
             match mode {
                 QueueMode::Section => {
-                    let continuation = if section == 0
-                        && matches!(state.page.more, Some(More::Tracks(_)))
-                    {
-                        let hiding_listened =
-                            super::page::hides_listened_on(&state.route, &state.settings);
-                        continuation_source(
-                            &state,
-                            &state.route,
-                            &state.page,
-                            tracks,
-                            hiding_listened,
-                        )
-                        .filter(|rest| {
-                            !super::page::sorts_locally(&state.route, &rest.page, &state.settings)
-                        })
-                        .map(|rest| (state.route.clone(), rest))
-                    } else {
-                        None
-                    };
+                    let continuation =
+                        if section == 0 && matches!(state.page.more, Some(More::Tracks(_))) {
+                            let hiding_listened =
+                                super::page::hides_listened_on(&state.route, &state.settings);
+                            continuation_source(
+                                &state,
+                                &state.route,
+                                &state.page,
+                                tracks,
+                                hiding_listened,
+                            )
+                            .filter(|rest| {
+                                let wanted =
+                                    super::page::wants_local_order(&state.route, &state.settings);
+                                !super::page::sorts_locally(&state.route, &rest.page, wanted)
+                            })
+                            .map(|rest| (state.route.clone(), rest))
+                        } else {
+                            None
+                        };
                     SectionPlay::Section(tracks.clone(), continuation)
                 }
                 QueueMode::Radio => SectionPlay::Radio(track.clone()),
@@ -730,6 +745,7 @@ impl App {
             self.play_queue(vec![track], Some(0));
             return;
         }
+        self.cancel_story_soundtrack();
         let seed = track.id.clone();
         let (queue_generation, radio_generation) = {
             let mut state = self.state.borrow_mut();
@@ -856,6 +872,11 @@ impl App {
         if tracks.is_empty() {
             return;
         }
+        // Replay's soundtrack holds the active queue, so playlist continuations join the stashed one.
+        if self.is_playing_story_soundtrack() {
+            self.append_to_saved_soundtrack_queue(tracks);
+            return;
+        }
         self.state.borrow_mut().queue.extend(tracks);
         self.refresh_queue();
         // Shuffled in, one may now be next.
@@ -895,6 +916,7 @@ impl App {
             self.toast(message);
             return false;
         }
+        self.cancel_story_soundtrack();
         {
             let mut state = self.state.borrow_mut();
             let shuffle = state.settings.shuffle;
@@ -1220,62 +1242,79 @@ impl App {
         }
     }
 
-    // Updates the cached copy if the completed page is still fresh, returning the page to use.
-    // `taken` is the cached copy's version it stepped from; a newer one stays.
+    // Updates the cached copy if it matches the same lineage and version, else adopts any ahead batch.
+    #[allow(clippy::too_many_arguments)]
     fn store_completed_page(
         &self,
         route: &Route,
         account: u64,
         edits: Option<u64>,
+        first_version: Option<u64>,
         taken: Option<u64>,
+        asked_more: Option<&More>,
         mut page: Page,
         whole: bool,
-    ) -> Rc<Page> {
-        let keep = whole && {
+    ) -> (Rc<Page>, bool) {
+        let valid = {
             let state = self.state.borrow();
             state.account == account && state.page_edits.get(route).copied() == edits
         };
-        if !keep {
-            return Rc::new(page);
+        if !valid {
+            return (Rc::new(page), whole);
         }
         let mut guard = self.state.borrow_mut();
         let state = &mut *guard;
-        let Some((cached, stamp)) = state
-            .page_cache
-            .get_mut(route)
-            .filter(|(_, stamp)| Some(stamp.version) == taken)
-        else {
-            return Rc::new(page);
-        };
-        super::page::keep_library_state(&mut page, Some(cached.as_ref()));
-        let complete = page.more.is_none();
-        let rc = Rc::new(page);
-        *cached = Rc::clone(&rc);
-        state.page_stamp_seq += 1;
-        stamp.version = state.page_stamp_seq;
-        drop(guard);
-        if complete {
-            self.keep_on_disk(route);
+        let matches = whole
+            && state.page_cache.get(route).is_some_and(|(_, stamp)| {
+                Some(stamp.first_version) == first_version && Some(stamp.version) == taken
+            });
+        if matches && let Some((cached, stamp)) = state.page_cache.get_mut(route) {
+            super::page::keep_library_state(&mut page, Some(cached.as_ref()));
+            let complete = page.more.is_none();
+            let rc = Rc::new(page);
+            *cached = Rc::clone(&rc);
+            state.page_stamp_seq += 1;
+            stamp.version = state.page_stamp_seq;
+            drop(guard);
+            if complete {
+                self.keep_on_disk(route);
+            }
+            return (rc, true);
         }
-        rc
+        if let Some(latest) =
+            super::page::cached_ahead(state, route, first_version, asked_more, false)
+        {
+            return (latest, true);
+        }
+        (Rc::new(page), whole)
     }
 
     /// Continues a scroll-paged open playlist from `page.more` instead of re-fetching batch 1.
     fn download_open_playlist(self: &Rc<Self>) {
-        let (route, page, account, edits, taken) = {
+        let (route, page, account, edits, first_version, taken) = {
             let state = self.state.borrow();
             let route = state.route.clone();
             let cached = state.page_cache.get(&route);
             let page = cached.map_or_else(|| (*state.page).clone(), |(p, _)| (**p).clone());
             let edits = state.page_edits.get(&route).copied();
+            let first_version = cached.map(|(_, stamp)| stamp.first_version);
             let taken = cached.map(|(_, stamp)| stamp.version);
-            (route, page, state.account, edits, taken)
+            (route, page, state.account, edits, first_version, taken)
         };
         let api = self.api.clone();
         self.spawn(
             async move { super::navigation::complete_all(&api, page).await },
             move |app, (page, whole)| {
-                let page = app.store_completed_page(&route, account, edits, taken, page, whole);
+                let (page, _) = app.store_completed_page(
+                    &route,
+                    account,
+                    edits,
+                    first_version,
+                    taken,
+                    None,
+                    page,
+                    whole,
+                );
                 let tracks = match Rc::try_unwrap(page) {
                     Ok(page) => page.into_header_tracks(),
                     Err(page) => page.header_tracks().to_vec(),
@@ -1381,57 +1420,103 @@ impl App {
         // A queue chosen while it loads stands.
         let queue_generation = self.state.borrow().queue_generation;
         let route = match kind {
-            CardKind::Album => Route::Album(id),
-            CardKind::Playlist => Route::Playlist(id),
-            CardKind::Podcast => Route::Podcast(id),
-            _ => {
-                let api = self.api.clone();
-                self.spawn(
-                    async move { api.card_tracks(kind, &id).await },
-                    move |app, result| {
-                        if app.state.borrow().queue_generation != queue_generation {
-                            return;
-                        }
-                        match result {
-                            Ok(tracks) => app.play_card_tracks(tracks, radio),
-                            Err(e) => app.toast(tr!("Couldn't load: {}", e)),
-                        }
-                    },
-                );
-                return;
-            }
+            CardKind::Album => Route::Album(id.clone()),
+            CardKind::Playlist => Route::Playlist(id.clone()),
+            CardKind::Podcast => Route::Podcast(id.clone()),
+            CardKind::Artist => Route::Artist(id.clone()),
+            CardKind::Song | CardKind::Genre => return,
         };
+        let public_artist = kind == CardKind::Artist && !route.is_upload();
         // An expired copy may be missing songs added since.
-        if let Some((page, true, _)) = self.cached_page(&route) {
+        if let Some((page, true, _)) = self.cached_page(&route)
+            && (!public_artist || !page.header_tracks().is_empty())
+        {
             self.play_page(route, page, radio);
             return;
         }
-        let api = self.api.clone();
-        let (signed_in, account) = {
+        let disk_check = {
             let state = self.state.borrow();
-            (state.signed_in, state.account)
+            (settings::keeps_page(&route)
+                && !state.page_cache.contains_key(&route)
+                && !state.page_loads.contains_key(&route))
+            .then(|| {
+                (
+                    state.account,
+                    state.page_edits.get(&route).copied(),
+                    state.settings.effective_locale(),
+                )
+            })
         };
-        let asked = route.clone();
-        self.spawn(
-            async move { api.page(&asked, signed_in).await },
-            move |app, result| {
-                let wanted = app.state.borrow().queue_generation == queue_generation;
-                match result {
-                    Ok(page) => {
-                        let page = Rc::new(page);
-                        // So opening it next shows it at once.
-                        if app.state.borrow().account == account {
-                            app.cache_page(route.clone(), Rc::clone(&page));
-                        }
-                        if wanted {
-                            app.play_page(route, page, radio);
-                        }
-                    }
-                    Err(e) if wanted => app.toast(tr!("Couldn't load: {}", e)),
-                    Err(_) => {}
+        if let Some((account, edits, (hl, gl))) = disk_check {
+            let disk_route = route.clone();
+            let load = self.rt.spawn_blocking(move || {
+                settings::load_page_with_age(&disk_route, &hl, gl.as_deref())
+            });
+            self.spawn(load, move |app, kept| {
+                if app.state.borrow().queue_generation != queue_generation {
+                    return;
                 }
-            },
-        );
+                let usable = {
+                    let state = app.state.borrow();
+                    state.account == account
+                        && state.page_edits.get(&route).copied() == edits
+                        && !state.page_cache.contains_key(&route)
+                };
+                if usable
+                    && let Some((page, Some(fetched_at))) = kept.ok().flatten()
+                    && settings::page_is_fresh(&route, Some(fetched_at), PageStamp::unix_now())
+                    && (!public_artist || !page.header_tracks().is_empty())
+                {
+                    let page = Rc::new(page);
+                    app.admit_page(route.clone(), Rc::clone(&page), fetched_at);
+                    app.play_page(route, page, radio);
+                    return;
+                }
+                app.play_card_remote(kind, id, route, public_artist, radio, queue_generation);
+            });
+            return;
+        }
+        self.play_card_remote(kind, id, route, public_artist, radio, queue_generation);
+    }
+
+    /// Fetches a card's playable tracks after RAM and disk caches miss.
+    fn play_card_remote(
+        self: &Rc<Self>,
+        kind: CardKind,
+        id: String,
+        route: Route,
+        public_artist: bool,
+        radio: bool,
+        queue_generation: u64,
+    ) {
+        if public_artist {
+            // Only top songs are needed on a miss; leave the artist's discography alone.
+            let api = self.api.clone();
+            self.spawn(
+                async move { api.card_tracks(kind, &id).await },
+                move |app, result| {
+                    if app.state.borrow().queue_generation != queue_generation {
+                        return;
+                    }
+                    match result {
+                        Ok(tracks) => app.play_card_tracks(tracks, radio),
+                        Err(e) => app.toast(tr!("Couldn't load: {}", e)),
+                    }
+                },
+            );
+            return;
+        }
+        let signed_in = self.state.borrow().signed_in;
+        let play_route = route.clone();
+        self.fetch_page_shared(route, signed_in, false, move |app, result| {
+            if app.state.borrow().queue_generation != queue_generation {
+                return;
+            }
+            match result {
+                Ok(page) => app.play_page(play_route, page, radio),
+                Err(e) => app.toast(tr!("Couldn't load: {}", e)),
+            }
+        });
     }
 
     /// Plays `tracks`, or with `radio` the first playable one's radio.
@@ -1494,88 +1579,158 @@ impl App {
             queued,
             hiding_listened,
             from_cache,
+            first_version,
         } = rest;
         // Read once the queue is set, so it is this queue's.
-        let (queue_generation, account, edits, taken, page) = {
+        let (ahead, queue_generation, account, edits, taken, step_page) = {
             let state = self.state.borrow();
             let edits = state.page_edits.get(&route).copied();
-            let (taken, page) = queue_rest_step(&page, from_cache, || {
-                state
-                    .page_cache
-                    .get(&route)
-                    .map(|(c, stamp)| (c, stamp.version))
-            });
-            (state.queue_generation, state.account, edits, taken, page)
+            let ahead = from_cache
+                .then(|| {
+                    super::page::cached_ahead(
+                        &state,
+                        &route,
+                        first_version,
+                        page.more.as_ref(),
+                        false,
+                    )
+                })
+                .flatten();
+            let (taken, step_page) = if ahead.is_some() {
+                (None, Page::default())
+            } else {
+                queue_rest_step(&page, from_cache, first_version, || {
+                    state
+                        .page_cache
+                        .get(&route)
+                        .map(|(c, stamp)| (c, stamp.version, stamp.first_version))
+                })
+            };
+            (
+                ahead,
+                state.queue_generation,
+                state.account,
+                edits,
+                taken,
+                step_page,
+            )
         };
+        if let Some(latest) = ahead {
+            self.finish_queue_rest(
+                route,
+                latest,
+                true,
+                queued,
+                hiding_listened,
+                from_cache,
+                first_version,
+                waits,
+                queue_generation,
+            );
+            return;
+        }
+        let asked_more = step_page.more.clone();
         let api = self.api.clone();
         self.spawn(
-            async move { api.complete(page).await },
+            async move { api.complete(step_page).await },
             move |app, (page, whole)| {
-                let page = app.store_completed_page(&route, account, edits, taken, page, whole);
-                if app.state.borrow().queue_generation != queue_generation {
-                    return;
-                }
-                let tracks = page.header_tracks();
-                let len = tracks.len();
-                let all_out = waits && {
-                    let state = app.state.borrow();
-                    all_batch_excluded(
-                        tracks,
-                        &state.settings,
-                        &state.ratings,
-                        &state.episodes,
-                        hiding_listened,
-                    )
-                };
-                let next = (whole && page.more.is_some()).then(|| Rc::clone(&page));
-                if all_out {
-                    // Every song filtered, it says so only once the whole list is in.
-                    if let Some(next) = next {
-                        app.queue_rest(
-                            route,
-                            Continuation {
-                                page: next,
-                                queued: 0,
-                                hiding_listened,
-                                from_cache,
-                            },
-                            true,
-                        );
-                        return;
-                    }
-                    if !whole {
-                        app.toast(tr!("Couldn't load the rest of this playlist"));
-                        return;
-                    }
-                }
-                if waits {
-                    let batch =
-                        take_batch_tracks(page, 0, &app.state.borrow().episodes, hiding_listened);
-                    app.play_tracks(batch, false);
-                } else if len > queued {
-                    let batch = take_batch_tracks(
-                        page,
-                        queued,
-                        &app.state.borrow().episodes,
-                        hiding_listened,
-                    );
-                    // Not deduplicated, as a playlist may list a song twice.
-                    app.append(batch);
-                }
-                if let Some(next) = next {
-                    app.queue_rest(
-                        route,
-                        Continuation {
-                            page: next,
-                            queued: len,
-                            hiding_listened,
-                            from_cache,
-                        },
-                        false,
-                    );
-                }
+                let (page, whole) = app.store_completed_page(
+                    &route,
+                    account,
+                    edits,
+                    first_version,
+                    taken,
+                    asked_more.as_ref(),
+                    page,
+                    whole,
+                );
+                app.finish_queue_rest(
+                    route,
+                    page,
+                    whole,
+                    queued,
+                    hiding_listened,
+                    from_cache,
+                    first_version,
+                    waits,
+                    queue_generation,
+                );
             },
         );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish_queue_rest(
+        self: &Rc<Self>,
+        route: Route,
+        page: Rc<Page>,
+        whole: bool,
+        queued: usize,
+        hiding_listened: bool,
+        from_cache: bool,
+        first_version: Option<u64>,
+        waits: bool,
+        queue_generation: u64,
+    ) {
+        if self.state.borrow().queue_generation != queue_generation {
+            return;
+        }
+        let tracks = page.header_tracks();
+        let len = tracks.len();
+        let all_out = waits && {
+            let state = self.state.borrow();
+            all_batch_excluded(
+                tracks,
+                &state.settings,
+                &state.ratings,
+                &state.episodes,
+                hiding_listened,
+            )
+        };
+        let next = (whole && page.more.is_some()).then(|| Rc::clone(&page));
+        if all_out {
+            // Every song filtered, it says so only once the whole list is in.
+            if let Some(next) = next {
+                self.queue_rest(
+                    route,
+                    Continuation {
+                        page: next,
+                        queued: 0,
+                        hiding_listened,
+                        from_cache,
+                        first_version,
+                    },
+                    true,
+                );
+                return;
+            }
+            if !whole {
+                self.toast(tr!("Couldn't load the rest of this playlist"));
+                return;
+            }
+        }
+        if waits {
+            let batch = take_batch_tracks(page, 0, &self.state.borrow().episodes, hiding_listened);
+            self.play_tracks(batch, false);
+        } else if len > queued {
+            let batch =
+                take_batch_tracks(page, queued, &self.state.borrow().episodes, hiding_listened);
+            // Not deduplicated, as a playlist may list a song twice.
+            self.append(batch);
+        }
+        if let Some(next) = next {
+            self.queue_rest(
+                route,
+                Continuation {
+                    page: next,
+                    queued: len,
+                    hiding_listened,
+                    from_cache,
+                    first_version,
+                },
+                false,
+            );
+        }
     }
 
     pub(in crate::app) fn download_card(self: &Rc<Self>, kind: &str, id: String) {
@@ -1880,7 +2035,7 @@ mod tests {
         let open_tracks = vec![track("t1"), track("t2"), track("t3"), track("t4")];
         let open_page = track_page(open_tracks.clone());
         let cont = continuation_from_cached(
-            Some(&stale_cache),
+            Some((&stale_cache, 1)),
             &route,
             &open_page,
             &open_tracks,
@@ -1892,11 +2047,12 @@ mod tests {
         assert!(Rc::ptr_eq(&cont.page, &open_page));
         assert_eq!(cont.queued, 4);
         assert!(!cont.from_cache);
+        assert_eq!(cont.first_version, None);
 
         // same-length diverged cache missing a shown track also falls back to the open page
         let diverged_cache = track_page(vec![track("t1"), track("t2"), track("x3"), track("x4")]);
         let cont = continuation_from_cached(
-            Some(&diverged_cache),
+            Some((&diverged_cache, 2)),
             &route,
             &open_page,
             &open_tracks,
@@ -1908,6 +2064,7 @@ mod tests {
         assert!(Rc::ptr_eq(&cont.page, &open_page));
         assert_eq!(cont.queued, 4);
         assert!(!cont.from_cache);
+        assert_eq!(cont.first_version, None);
 
         // matching unfiltered cache is reused with the offset past hidden items
         let mut hidden_explicit = track("t2");
@@ -1917,7 +2074,7 @@ mod tests {
         let shown = vec![track("t1"), track("t3")];
         let filtered_page = track_page(shown.clone());
         let cont = continuation_from_cached(
-            Some(&unfiltered_cache),
+            Some((&unfiltered_cache, 42)),
             &route,
             &filtered_page,
             &shown,
@@ -1929,6 +2086,7 @@ mod tests {
         assert!(Rc::ptr_eq(&cont.page, &unfiltered_cache));
         assert_eq!(cont.queued, 3);
         assert!(cont.from_cache);
+        assert_eq!(cont.first_version, Some(42));
     }
 
     #[test]
@@ -1959,7 +2117,7 @@ mod tests {
         };
 
         let cont = continuation_from_cached(
-            Some(&stale_cache),
+            Some((&stale_cache, 7)),
             &podcast,
             &filtered_page,
             &shown_90,
@@ -1973,10 +2131,11 @@ mod tests {
         assert!(!cont.from_cache);
 
         let mut looked_up = false;
-        let (taken, step_page) = queue_rest_step(&cont.page, cont.from_cache, || {
-            looked_up = true;
-            Some((&stale_cache, 7))
-        });
+        let (taken, step_page) =
+            queue_rest_step(&cont.page, cont.from_cache, cont.first_version, || {
+                looked_up = true;
+                Some((&stale_cache, 7, 7))
+            });
         assert!(!looked_up);
         assert_eq!(taken, None);
         assert_eq!(
@@ -2015,7 +2174,7 @@ mod tests {
             ..Default::default()
         };
         let pl_cont = continuation_from_cached(
-            Some(&pl_stale_cache),
+            Some((&pl_stale_cache, 9)),
             &playlist,
             &pl_filtered_page,
             &pl_shown_90,
@@ -2027,20 +2186,34 @@ mod tests {
         assert!(Rc::ptr_eq(&pl_cont.page, &pl_filtered_page));
         assert_eq!(pl_cont.queued, 90);
         assert!(!pl_cont.from_cache);
-        let (pl_taken, pl_step) = queue_rest_step(&pl_cont.page, pl_cont.from_cache, || {
-            Some((&pl_stale_cache, 9))
-        });
+        let (pl_taken, pl_step) = queue_rest_step(
+            &pl_cont.page,
+            pl_cont.from_cache,
+            pl_cont.first_version,
+            || Some((&pl_stale_cache, 9, 9)),
+        );
         assert_eq!(pl_taken, None);
         assert_eq!(ids(pl_step.header_tracks().to_vec()), ids(pl_shown_90));
 
-        // cache-backed continuations still step from an equally long or newer cached page
+        // cache-backed continuations step from a newer batch in the same lineage only
         let advanced_cache = track_page((0..120).map(|i| track(&format!("pl{i:03}"))).collect());
-        let (taken, step) = queue_rest_step(&pl_stale_cache, true, || Some((&advanced_cache, 11)));
+        let (taken, step) = queue_rest_step(&pl_stale_cache, true, Some(5), || {
+            Some((&advanced_cache, 11, 5))
+        });
         assert_eq!(taken, Some(11));
         assert_eq!(step.header_tracks().len(), 120);
 
+        // A refreshed copy with a different first_version is never mixed with an older continuation.
+        let (taken, step) = queue_rest_step(&pl_stale_cache, true, Some(5), || {
+            Some((&advanced_cache, 11, 6))
+        });
+        assert_eq!(taken, None);
+        assert_eq!(step.header_tracks().len(), 100);
+
         let shorter_cache = track_page(vec![track("pl000")]);
-        let (taken, step) = queue_rest_step(&pl_stale_cache, true, || Some((&shorter_cache, 12)));
+        let (taken, step) = queue_rest_step(&pl_stale_cache, true, Some(5), || {
+            Some((&shorter_cache, 12, 5))
+        });
         assert_eq!(taken, None);
         assert_eq!(step.header_tracks().len(), 100);
     }

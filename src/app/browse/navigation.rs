@@ -1,17 +1,23 @@
 use std::{
     cell::Cell,
     collections::{HashMap, HashSet},
+    fs,
+    path::{Path, PathBuf},
     rc::Rc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
+use serde::{Deserialize, Serialize};
 use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 
-use crate::app::{App, HistoryEntry, HomeAheadOutcome, library, s, state::PageStamp};
+use crate::app::{
+    App, HistoryEntry, HomeAheadOutcome, library, s,
+    state::{HistoryCache, InFlightPage, PageStamp},
+};
 use crate::{
     Api as ApiGlobal, AppWindow, PageFind,
     api::{
-        self, Card, CardLayout, Header, HomeChip, LibraryList, LibrarySort, Page, QueueMode,
+        self, Card, CardLayout, Header, HomeChip, LibraryList, LibrarySort, More, Page, QueueMode,
         ReplayPeriod, Route, Section, UploadList,
     },
     i18n::{self, tr, trn},
@@ -22,10 +28,111 @@ use crate::{
 
 const PAGE_CACHE_SIZE: usize = 10;
 const SUGGEST_DELAY: Duration = Duration::from_millis(280);
+/// Short-lived History copy, valid while no new play or edit happened within 60 s.
+const HISTORY_CACHE_TTL: Duration = Duration::from_secs(60);
+/// Bounded read cap for the signed-out public Home cache file.
+const PUBLIC_HOME_MAX_BYTES: u64 = 4 << 20;
 
 thread_local! {
     /// True while Explore's "Your artists" cache walk is in flight on the UI thread.
     static EXPLORE_ARTISTS_ACTIVE: Cell<bool> = const { Cell::new(false) };
+    /// Monotonic ticket distinguishing coalesced in-flight page loads and refreshes.
+    static IN_FLIGHT_TICKET: Cell<u64> = const { Cell::new(0) };
+}
+
+fn next_in_flight_ticket() -> u64 {
+    IN_FLIGHT_TICKET.with(|c| {
+        let next = c.get().wrapping_add(1).max(1);
+        c.set(next);
+        next
+    })
+}
+
+#[derive(Serialize, Deserialize)]
+struct SavedPublicHome {
+    sections: Vec<Section>,
+    fetched_at: u64,
+}
+
+fn sanitise_locale_tag(tag: &str) -> String {
+    let cleaned: String = tag
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if cleaned.is_empty() {
+        "auto".to_owned()
+    } else {
+        cleaned
+    }
+}
+
+fn public_home_path(dir: &Path, app_lang: &str, hl: &str, gl: Option<&str>) -> PathBuf {
+    dir.join(format!(
+        "public-home-{}-{}-{}.json",
+        sanitise_locale_tag(app_lang),
+        sanitise_locale_tag(hl),
+        sanitise_locale_tag(gl.unwrap_or("auto")),
+    ))
+}
+
+fn load_public_home_at(path: &Path, now: u64) -> Option<(Page, u64)> {
+    let saved: SavedPublicHome = settings::read_json_within(path, PUBLIC_HOME_MAX_BYTES)?;
+    if saved.sections.is_empty()
+        || !settings::page_is_fresh(&Route::Home, Some(saved.fetched_at), now)
+    {
+        return None;
+    }
+    Some((
+        Page {
+            sections: saved.sections,
+            ..Page::default()
+        },
+        saved.fetched_at,
+    ))
+}
+
+fn save_public_home_at(path: &Path, sections: Vec<Section>, fetched_at: u64) {
+    if sections.is_empty() {
+        return;
+    }
+    let Ok(bytes) = serde_json::to_vec(&SavedPublicHome {
+        sections,
+        fetched_at,
+    }) else {
+        return;
+    };
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let _ = settings::write_atomic(path, &bytes);
+}
+
+fn history_cache_valid(
+    cached: &HistoryCache,
+    plays: u64,
+    edits: u64,
+    pending_undo: bool,
+    now: Instant,
+) -> bool {
+    !pending_undo
+        && cached.plays == plays
+        && cached.edits == edits
+        && now.saturating_duration_since(cached.fetched_at) < HISTORY_CACHE_TTL
+}
+
+/// Whether a background refresh drains every batch instead of stopping at the first screenful;
+/// `wanted` is `wants_local_order`'s answer for `route`.
+fn should_complete_refresh(route: &Route, page: &Page, was_whole: bool, wanted: bool) -> bool {
+    if matches!(page.more, Some(More::SearchShelves(_))) {
+        return false;
+    }
+    was_whole || !route.pages_on_scroll() || super::page::needs_full_page_for(route, page, wanted)
 }
 
 pub(super) fn explore_artists_loading() -> bool {
@@ -428,6 +535,12 @@ impl App {
                 self.show_local_history();
                 return;
             }
+            Route::History if !reload => {
+                if let Some(page) = self.cached_history() {
+                    self.show_loaded(page);
+                    return;
+                }
+            }
             Route::Downloads => {
                 self.show_downloads();
                 return;
@@ -437,7 +550,7 @@ impl App {
                 return;
             }
             Route::ReleaseRadar => {
-                self.show_release_radar(generation);
+                self.show_release_radar(generation, reload);
                 return;
             }
             Route::Replay(period) => {
@@ -465,6 +578,10 @@ impl App {
             self.load_personal_home(generation, reload);
             return;
         }
+        if route == Route::Home && !signed_in && !reload {
+            self.load_public_home(generation);
+            return;
+        }
 
         // First, so the page leaves out what an edit just took off it.
         self.commit_undo_for(route, move |app, route| {
@@ -474,7 +591,7 @@ impl App {
             if settings::keeps_page(&route) {
                 app.load_kept_page(route, signed_in, generation);
             } else {
-                app.fetch_page(route, signed_in, generation);
+                app.fetch_page(route, signed_in, generation, reload);
             }
         });
     }
@@ -908,7 +1025,7 @@ impl App {
                     && !state.page_cache.contains_key(&route)
             };
             let Some((page, disk_fetched_at)) = kept.filter(|_| stands) else {
-                return app.fetch_page(route, signed_in, generation);
+                return app.fetch_page(route, signed_in, generation, false);
             };
             let stripped = is_stripped_own_playlist(&route, &page, signed_in);
             let fetched_at = if stripped {
@@ -931,26 +1048,177 @@ impl App {
         self.spawn(load, move |app, kept| shown(app, kept.ok().flatten()));
     }
 
-    fn fetch_page(self: &Rc<Self>, route: Route, signed_in: bool, generation: u64) {
+    /// Short-lived cached History page when unedited and within its 60 s window.
+    fn cached_history(&self) -> Option<Rc<Page>> {
+        let pending_undo = self.undo_touches(&Route::History);
+        let state = self.state.borrow();
+        let cached = state.history_cache.as_ref()?;
+        let edits = state.page_edits.get(&Route::History).copied().unwrap_or(0);
+        history_cache_valid(
+            cached,
+            state.history_plays,
+            edits,
+            pending_undo,
+            Instant::now(),
+        )
+        .then(|| Rc::clone(&cached.page))
+    }
+
+    /// Serves signed-out public Home from disk while within its TTL, else fetches live.
+    fn load_public_home(self: &Rc<Self>, generation: u64) {
+        let (account, (hl, gl)) = {
+            let state = self.state.borrow();
+            (state.account, state.settings.effective_locale())
+        };
+        let path = public_home_path(&settings::pages_dir(), i18n::code(), &hl, gl.as_deref());
+        let load = self
+            .rt
+            .spawn_blocking(move || load_public_home_at(&path, PageStamp::unix_now()));
+        self.spawn(load, move |app, kept| {
+            let stands = {
+                let state = app.state.borrow();
+                if state.page_generation != generation {
+                    return;
+                }
+                !state.signed_in
+                    && state.account == account
+                    && !state.page_cache.contains_key(&Route::Home)
+            };
+            let Some((page, fetched_at)) = kept.ok().flatten().filter(|_| stands) else {
+                return app.fetch_page(Route::Home, false, generation, false);
+            };
+            let page = Rc::new(page);
+            app.admit_page(Route::Home, Rc::clone(&page), fetched_at);
+            app.ui().set_page_loading(false);
+            app.show_loaded(page);
+        });
+    }
+
+    /// Fetches `route`, coalescing concurrent callers for the same route and account.
+    pub(super) fn fetch_page_shared(
+        self: &Rc<Self>,
+        route: Route,
+        signed_in: bool,
+        reload: bool,
+        on_done: impl FnOnce(&Rc<Self>, api::Result<Rc<Page>>) + 'static,
+    ) {
+        let pending_undo = self.undo_touches(&route);
+        if !reload && !pending_undo {
+            let mut state = self.state.borrow_mut();
+            let account = state.account;
+            if let Some(in_flight) = state
+                .page_loads
+                .get_mut(&route)
+                .filter(|load| load.account == account)
+            {
+                in_flight.waiters.push(Box::new(on_done));
+                return;
+            }
+        }
         let api = self.api.clone();
         let asked = route.clone();
-        let (account, sorts, include_podcasts) = {
+        let ticket = next_in_flight_ticket();
+        let (account, plays, edits, sorts, include_podcasts) = {
             let state = self.state.borrow();
             (
                 state.account,
+                state.history_plays,
+                state.page_edits.get(&route).copied(),
                 state.settings.library_sorts.clone(),
                 !state.settings.hides_podcasts,
             )
         };
-        self.spawn(
+        let route_key = route.clone();
+        let abort = self.spawn(
             async move { fetch_route(&api, &asked, signed_in, &sorts, include_podcasts).await },
             move |app, result| {
-                // The history isn't cached, so a song just played shows, nor
-                // a page of an account since signed out of.
-                let ours = route != Route::History && app.state.borrow().account == account;
-                app.page_loaded(generation, result, ours.then_some(route))
+                let waiters = {
+                    let mut state = app.state.borrow_mut();
+                    if state
+                        .page_loads
+                        .get(&route)
+                        .is_some_and(|load| load.ticket == ticket)
+                    {
+                        state
+                            .page_loads
+                            .remove(&route)
+                            .map(|load| load.waiters)
+                            .unwrap_or_default()
+                    } else {
+                        Vec::new()
+                    }
+                };
+                let outcome: api::Result<Rc<Page>> = match result {
+                    Ok(page) => {
+                        let rc = Rc::new(page);
+                        let (same_account, unedited, replacement) = {
+                            let state = app.state.borrow();
+                            let same = state.account == account;
+                            let unedited = state.page_edits.get(&route).copied() == edits;
+                            let replacement = (same && !unedited)
+                                .then(|| {
+                                    state
+                                        .page_cache
+                                        .get(&route)
+                                        .map(|(cached, _)| Rc::clone(cached))
+                                })
+                                .flatten();
+                            (same, unedited, replacement)
+                        };
+                        if let Some(edited_copy) = replacement {
+                            Ok(edited_copy)
+                        } else {
+                            if same_account && unedited {
+                                if route == Route::History {
+                                    let mut state = app.state.borrow_mut();
+                                    if state.history_plays == plays {
+                                        state.history_cache = Some(HistoryCache {
+                                            page: Rc::clone(&rc),
+                                            plays,
+                                            edits: edits.unwrap_or(0),
+                                            fetched_at: Instant::now(),
+                                        });
+                                    }
+                                } else {
+                                    app.cache_page(route.clone(), Rc::clone(&rc));
+                                    if route == Route::Home && !signed_in && rc.more.is_none() {
+                                        app.save_home(&rc);
+                                    }
+                                }
+                            }
+                            Ok(rc)
+                        }
+                    }
+                    Err(e) => Err(e),
+                };
+                for waiter in waiters {
+                    waiter(app, outcome.clone());
+                }
             },
         );
+        let mut waiters: Vec<crate::app::state::PageWaiter> = vec![Box::new(on_done)];
+        let mut state = self.state.borrow_mut();
+        if let Some(old) = state.page_loads.remove(&route_key) {
+            old.abort.abort();
+            if old.account == account {
+                waiters.extend(old.waiters);
+            }
+        }
+        state.page_loads.insert(
+            route_key,
+            InFlightPage {
+                account,
+                ticket,
+                abort,
+                waiters,
+            },
+        );
+    }
+
+    fn fetch_page(self: &Rc<Self>, route: Route, signed_in: bool, generation: u64, reload: bool) {
+        self.fetch_page_shared(route, signed_in, reload, move |app, result| {
+            app.page_loaded_rc(generation, result);
+        });
     }
 
     /// The cached copy of `route`, whether it is fresh, and its stamp version.
@@ -967,25 +1235,13 @@ impl App {
         Some(found)
     }
 
-    fn page_loaded(
-        self: &Rc<Self>,
-        generation: u64,
-        result: api::Result<Page>,
-        cache_as: Option<Route>,
-    ) {
+    fn page_loaded_rc(self: &Rc<Self>, generation: u64, result: api::Result<Rc<Page>>) {
         if self.state.borrow().page_generation != generation {
             return;
         }
-        let ui = self.ui();
-        ui.set_page_loading(false);
+        self.ui().set_page_loading(false);
         match result {
-            Ok(page) => {
-                let page = Rc::new(page);
-                if let Some(route) = cache_as {
-                    self.cache_page(route, Rc::clone(&page));
-                }
-                self.show_loaded(page);
-            }
+            Ok(page) => self.show_loaded(page),
             Err(e) => {
                 let empty = matches!(
                     &self.state.borrow().route,
@@ -998,6 +1254,25 @@ impl App {
                 self.show_error(i18n::text(&e).into());
             }
         }
+    }
+
+    fn page_loaded(
+        self: &Rc<Self>,
+        generation: u64,
+        result: api::Result<Page>,
+        cache_as: Option<Route>,
+    ) {
+        if self.state.borrow().page_generation != generation {
+            return;
+        }
+        let result = result.map(|page| {
+            let page = Rc::new(page);
+            if let Some(route) = cache_as {
+                self.cache_page(route, Rc::clone(&page));
+            }
+            page
+        });
+        self.page_loaded_rc(generation, result);
     }
 
     /// Tries a failed page again once Windows says the internet is back.
@@ -1029,6 +1304,29 @@ impl App {
         generation: u64,
         cached_version: u64,
     ) {
+        let (account, revision, edits, was_whole, wanted, sorts, include_podcasts) = {
+            let state = self.state.borrow();
+            if state
+                .page_refreshes
+                .get(&route)
+                .is_some_and(|r| r.account == state.account)
+            {
+                return;
+            }
+            let was_whole = state
+                .page_cache
+                .get(&route)
+                .is_some_and(|(p, _)| p.more.is_none());
+            (
+                state.account,
+                state.library_revision,
+                state.page_edits.get(&route).copied(),
+                was_whole,
+                super::page::wants_local_order(&route, &state.settings),
+                state.settings.library_sorts.clone(),
+                !state.settings.hides_podcasts,
+            )
+        };
         let home = route == Route::Home && signed_in;
         // A mood feed shuffles like Home's, so neither swaps in under the user.
         let stays = home || matches!(route, Route::HomeMood(_));
@@ -1036,41 +1334,60 @@ impl App {
             // Checked at most once per 24 h unless forced on sign-in.
             self.refresh_account(false);
         }
-        let (revision, edits, sorts, include_podcasts) = {
-            let state = self.state.borrow();
-            (
-                state.library_revision,
-                state.page_edits.get(&route).copied(),
-                state.settings.library_sorts.clone(),
-                !state.settings.hides_podcasts,
-            )
-        };
+        let ticket = next_in_flight_ticket();
         let api = self.api.clone();
         let asked = route.clone();
-        self.spawn(
+        let route_key = route.clone();
+        let abort = self.spawn(
             async move {
                 let page = fetch_route(&api, &asked, signed_in, &sorts, include_podcasts).await?;
-                // Only whole pages show expired, so the fresh copy must be whole too or it shrinks.
-                match complete_all(&api, page).await {
-                    (page, true) => Ok(page),
-                    (_, false) => Err("part of it failed".to_owned()),
+                if should_complete_refresh(&asked, &page, was_whole, wanted) {
+                    match complete_all(&api, page).await {
+                        (page, true) => Ok(page),
+                        (_, false) => Err("part of it failed".to_owned()),
+                    }
+                } else {
+                    Ok(page)
                 }
             },
             move |app, result: api::Result<Page>| {
+                let waiters = {
+                    let mut state = app.state.borrow_mut();
+                    if state
+                        .page_refreshes
+                        .get(&route)
+                        .is_some_and(|r| r.ticket == ticket)
+                    {
+                        state
+                            .page_refreshes
+                            .remove(&route)
+                            .map(|r| r.waiters)
+                            .unwrap_or_default()
+                    } else {
+                        Vec::new()
+                    }
+                };
                 let mut page = match result {
                     Ok(page) => page,
                     Err(e) => {
                         log::warn!("could not refresh the page: {e}");
+                        for waiter in waiters {
+                            waiter(app, Err(e.clone()));
+                        }
                         return;
                     }
                 };
                 let (ours, swap, adopt) = {
                     let state = app.state.borrow();
-                    // Gone, as after a like or signing out, it is to load
-                    // afresh. Still ours, it is cached even once the user has
-                    // moved on. Replaced while still on screen, it was by an
-                    // earlier refresh from a visit left and come back to.
+                    // Gone, as after a like or signing out, it is to load afresh.
                     let Some((cached, stamp)) = state.page_cache.get(&route) else {
+                        drop(state);
+                        if !waiters.is_empty() && app.state.borrow().account == account {
+                            let rc = Rc::new(page);
+                            for waiter in waiters {
+                                waiter(app, Ok(Rc::clone(&rc)));
+                            }
+                        }
                         return;
                     };
                     if state.page_edits.get(&route).copied() != edits {
@@ -1081,8 +1398,6 @@ impl App {
                         super::page::keep_library_state(&mut page, Some(cached.as_ref()));
                     }
                     let ours = stamp.version == cached_version;
-                    // Back on the page with its copy untouched, the screen still shows that
-                    // copy, and a later visit's refresh would only compare with this one.
                     let current =
                         state.page_generation == generation || (ours && state.route == route);
                     if !ours && !current {
@@ -1092,8 +1407,6 @@ impl App {
                     // what is shown, so its fresh feed waits for the next visit.
                     let (swap, adopt) = if current && !stays {
                         let same = cached.header == page.header && cached.sections == page.sections;
-                        // The disk's copy of an own playlist lacks its entry IDs,
-                        // which no row shows, so it takes them without redrawing.
                         let adopt = !same
                             && page.header.as_ref().is_some_and(|h| h.editable)
                             && settings::kept_alike(
@@ -1106,7 +1419,7 @@ impl App {
                     };
                     (ours, swap, adopt)
                 };
-                if ours && home && page.more.is_none() {
+                if ours && route == Route::Home && page.more.is_none() {
                     app.save_home(&page);
                 }
                 log::debug!(
@@ -1122,25 +1435,33 @@ impl App {
                     }
                 );
                 let page = Rc::new(page);
-                if !swap && !adopt {
-                    if ours {
-                        // Home refreshes never swap on screen, so don't prefetch artwork for an unshown copy.
-                        app.cache_page(route, page);
-                    }
-                    return;
-                }
                 if ours {
                     app.cache_page(route, Rc::clone(&page));
                 }
                 if adopt {
-                    app.state.borrow_mut().page = page;
+                    app.state.borrow_mut().page = Rc::clone(&page);
                     app.offer_edits();
-                    return;
+                } else if swap {
+                    app.prepare_reshow();
+                    app.show_loaded(Rc::clone(&page));
                 }
-                app.prepare_reshow();
-                app.show_loaded(page);
+                for waiter in waiters {
+                    waiter(app, Ok(Rc::clone(&page)));
+                }
             },
         );
+        let mut state = self.state.borrow_mut();
+        if let Some(old) = state.page_refreshes.insert(
+            route_key,
+            InFlightPage {
+                account,
+                ticket,
+                abort,
+                waiters: Vec::new(),
+            },
+        ) {
+            old.abort.abort();
+        }
     }
 
     /// Before the page on screen shows again where it is scrolled. Rows move,
@@ -1287,6 +1608,15 @@ impl App {
             (state.signed_in, state.settings.effective_locale())
         };
         if !signed_in {
+            if page.more.is_some() || page.sections.is_empty() {
+                return;
+            }
+            let path = public_home_path(&settings::pages_dir(), i18n::code(), &hl, gl.as_deref());
+            let sections = page.sections.clone();
+            let fetched_at = PageStamp::unix_now();
+            self.rt.spawn_blocking(move || {
+                save_public_home_at(&path, sections, fetched_at);
+            });
             return;
         }
         let feed = (page.sections.clone(), page.chips.clone());
@@ -1302,7 +1632,7 @@ impl App {
     }
 
     /// Into the memory cache alone, stamped with `fetched_at` (`0` = expired / forced refresh).
-    fn admit_page(&self, route: Route, page: Rc<Page>, fetched_at: u64) -> PageStamp {
+    pub(super) fn admit_page(&self, route: Route, page: Rc<Page>, fetched_at: u64) -> PageStamp {
         let now = PageStamp::unix_now();
         let mut state = self.state.borrow_mut();
         let state = &mut *state;
@@ -1336,6 +1666,9 @@ impl App {
         let mut guard = self.state.borrow_mut();
         let state = &mut *guard;
         state.page_cache.remove(route);
+        if *route == Route::History {
+            state.history_cache = None;
+        }
         // So a copy on its way from the disk, or a step from YouTube, is dropped.
         *state.page_edits.entry(route.clone()).or_default() += 1;
         if is_library_list(route) {
@@ -1430,6 +1763,33 @@ impl App {
 
     pub(in crate::app) fn reload(self: &Rc<Self>) {
         let route = self.state.borrow().route.clone();
+        if route == Route::Home {
+            let joining = {
+                let mut state = self.state.borrow_mut();
+                let account = state.account;
+                if state
+                    .page_refreshes
+                    .get(&Route::Home)
+                    .is_some_and(|r| r.account == account)
+                {
+                    state.page_generation += 1;
+                    Some(state.page_generation)
+                } else {
+                    None
+                }
+            };
+            if let Some(generation) = joining {
+                self.ui().set_page_loading(true);
+                self.ui().set_page_error(SharedString::new());
+                if let Some(refresh) = self.state.borrow_mut().page_refreshes.get_mut(&Route::Home)
+                {
+                    refresh.waiters.push(Box::new(move |app, result| {
+                        app.page_loaded_rc(generation, result);
+                    }));
+                    return;
+                }
+            }
+        }
         self.forget_page(&route);
         self.navigate_inner(route, false, true);
     }
@@ -1516,7 +1876,7 @@ impl App {
         let global = ui.global::<ApiGlobal>();
         let state = self.state.borrow();
         let chips = &state.home_chips;
-        if !state.signed_in || chips.is_empty() {
+        if !state.signed_in || !state.settings.shows_home_chips || chips.is_empty() {
             global.set_page_filter(-1);
             return;
         }
@@ -1632,6 +1992,13 @@ impl App {
             state.suggest_generation += 1;
             state.suggest_generation
         };
+        if let Some(terms) = self.api.peek_suggestions(&query) {
+            self.suggest_timer.stop();
+            let terms: Vec<SharedString> = terms.iter().take(8).map(s).collect();
+            self.ui()
+                .set_suggestions(ModelRc::from(Rc::new(VecModel::from(terms))));
+            return;
+        }
         // Restarting the timer drops the previous keystroke's request.
         self.after(&self.suggest_timer, SUGGEST_DELAY, move |app| {
             let api = app.api.clone();
@@ -1776,6 +2143,7 @@ mod tests {
                         fetched_at: now,
                         touched: i as u64 + 1,
                         version: i as u64 + 1,
+                        first_version: i as u64 + 1,
                     },
                 ),
             );
@@ -1816,6 +2184,7 @@ mod tests {
                     fetched_at: 0,
                     touched: 2_000,
                     version: 2_000,
+                    first_version: 2_000,
                 },
             ),
         );
@@ -1827,6 +2196,7 @@ mod tests {
                     fetched_at: 0,
                     touched: 2_001,
                     version: 2_001,
+                    first_version: 2_001,
                 },
             ),
         );
@@ -1838,6 +2208,7 @@ mod tests {
                     fetched_at: 0,
                     touched: 2_002,
                     version: 2_002,
+                    first_version: 2_002,
                 },
             ),
         );
@@ -1849,6 +2220,7 @@ mod tests {
                     fetched_at: 0,
                     touched: 2_003,
                     version: 2_003,
+                    first_version: 2_003,
                 },
             ),
         );
@@ -1983,6 +2355,7 @@ mod tests {
                     fetched_at: 1_700_000_123,
                     touched: 1,
                     version: 1,
+                    first_version: 1,
                 },
             ),
         );
@@ -1997,6 +2370,7 @@ mod tests {
                     fetched_at: 1_700_000_456,
                     touched: 2,
                     version: 2,
+                    first_version: 2,
                 },
             ),
         );
@@ -2069,5 +2443,128 @@ mod tests {
         assert_eq!(upgraded.language.as_deref(), Some("en"));
         assert_eq!(upgraded.liked_fetched_at, 0);
         assert!(upgraded.liked_ids.is_empty());
+    }
+
+    #[test]
+    fn history_cache_validates_ttl_plays_edits_and_pending_undo() {
+        let start = Instant::now();
+        let entry = HistoryCache {
+            page: Rc::new(Page::default()),
+            plays: 5,
+            edits: 2,
+            fetched_at: start,
+        };
+        assert!(history_cache_valid(
+            &entry,
+            5,
+            2,
+            false,
+            start + Duration::from_secs(59)
+        ));
+        assert!(!history_cache_valid(
+            &entry,
+            5,
+            2,
+            false,
+            start + HISTORY_CACHE_TTL
+        ));
+        assert!(!history_cache_valid(
+            &entry,
+            6,
+            2,
+            false,
+            start + Duration::from_secs(1)
+        ));
+        assert!(!history_cache_valid(
+            &entry,
+            5,
+            3,
+            false,
+            start + Duration::from_secs(1)
+        ));
+        assert!(!history_cache_valid(
+            &entry,
+            5,
+            2,
+            true,
+            start + Duration::from_secs(1)
+        ));
+    }
+
+    #[test]
+    fn public_home_cache_round_trips_locale_paths_and_honours_ttl() {
+        let dir =
+            std::env::temp_dir().join(format!("lily-public-home-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let path = public_home_path(&dir, "en", "es-419", Some("US"));
+        assert_eq!(
+            path.file_name().and_then(|n| n.to_str()),
+            Some("public-home-en-es-419-US.json")
+        );
+        let auto_path = public_home_path(&dir, "ja", "ja", None);
+        assert_eq!(
+            auto_path.file_name().and_then(|n| n.to_str()),
+            Some("public-home-ja-ja-auto.json")
+        );
+
+        let now = 1_800_000_000;
+        let sections = vec![Section::Cards {
+            title: "Quick picks".into(),
+            cards: vec![Card::bare(api::CardKind::Album, "MPREb1", "Album")],
+            layout: CardLayout::Carousel,
+        }];
+        save_public_home_at(&path, sections.clone(), now);
+        let (loaded, fetched_at) = load_public_home_at(&path, now + 60).unwrap();
+        assert_eq!(fetched_at, now);
+        assert_eq!(loaded.sections, sections);
+        // Expired beyond Home TTL returns None.
+        let expired = now + settings::page_ttl(&Route::Home).as_secs() + 1;
+        assert!(load_public_home_at(&path, expired).is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn refresh_completion_gates_deferred_search_shelves_and_scroll_pages() {
+        let search_route = Route::Search("daft punk".into(), None);
+        let deferred = Page {
+            more: Some(More::SearchShelves("tok".into())),
+            ..Page::default()
+        };
+        assert!(!should_complete_refresh(
+            &search_route,
+            &deferred,
+            true,
+            true
+        ));
+
+        let playlist_route = Route::Playlist("PL1".into());
+        let partial_playlist = Page {
+            more: Some(More::Tracks(api::MoreTracks::test_step("tok", &[]))),
+            ..Page::default()
+        };
+        assert!(should_complete_refresh(
+            &playlist_route,
+            &partial_playlist,
+            true,
+            false
+        ));
+        assert!(!should_complete_refresh(
+            &playlist_route,
+            &partial_playlist,
+            false,
+            false
+        ));
+        assert!(should_complete_refresh(
+            &playlist_route,
+            &partial_playlist,
+            false,
+            true
+        ));
+        assert!(should_complete_refresh(
+            &Route::Album("MPREb1".into()),
+            &Page::default(),
+            false,
+            false
+        ));
     }
 }

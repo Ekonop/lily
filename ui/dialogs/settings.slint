@@ -53,7 +53,11 @@ export struct HiddenCardItem {
 
 /// Settings fields and callbacks added alongside the base `AppWindow` properties.
 export global SettingsExtras {
-    in property <string> beat-model-size;
+    /// 0 absent, 1 downloading, 2 partial (update available), 3 complete.
+    in property <int> automix-model-state;
+    in property <float> automix-model-progress;
+    in property <string> automix-model-detail;
+    in property <string> automix-model-error;
     in property <bool> skip-silence;
     in property <bool> sponsor-music-offtopic: true;
     in property <bool> sponsor-sponsor;
@@ -66,6 +70,7 @@ export global SettingsExtras {
     /// 0 Grid, 1 Compact, 2 List.
     in property <int> library-layout;
     in property <bool> hides-podcasts;
+    in property <bool> shows-home-chips: true;
     /// Tenths of a second every song's lyrics move later, earlier below zero.
     in property <int> lyrics-offset;
     /// Rust's `MAX_LYRICS_OFFSET`, the furthest either way.
@@ -131,9 +136,9 @@ export global SettingsExtras {
     in property <bool> search-pending;
     in-out property <int> search-focus-seq;
 
-    callback install-beat-model();
-    callback cancel-beat-model-install();
-    callback remove-beat-model();
+    callback install-automix-models();
+    callback cancel-automix-models-install();
+    callback remove-automix-models();
     callback set-skip-silence(value: bool);
     /// Index into `SegmentCategory::ALL` (0..6).
     callback set-sponsor-block(category: int, on: bool);
@@ -141,6 +146,7 @@ export global SettingsExtras {
     callback open-locale-picker(region: bool);
     callback set-library-layout(index: int);
     callback set-hides-podcasts(value: bool);
+    callback set-shows-home-chips(value: bool);
     /// From 0, the earliest, to 1, the latest; `done` once let go.
     callback set-lyrics-offset(value: float, done: bool);
     callback set-explicit-filter(index: int);
@@ -679,11 +685,7 @@ export component SettingsDialog inherits Dialog {
     in property <[string]> crossfade-lengths;
     in property <int> crossfade-secs;
     in property <bool> automix;
-    /// 0 absent, 1 downloading, 2 installed.
-    in property <int> beat-model-state;
-    in property <float> beat-model-progress;
-    in property <string> beat-model-error;
-    in-out property <bool> remove-beat-model-open;
+    in-out property <bool> remove-automix-models-open;
     in property <bool> fade-on-skip;
     in property <bool> pause-on-unplug;
     in property <[string]> output-devices;
@@ -1054,19 +1056,19 @@ export component SettingsDialog inherits Dialog {
             toggled(v) => { root.set-automix(v); }
         }
 
-        // Kept while Automix is off if a download can be cancelled or a model removed.
-        if root.automix || root.beat-model-state != 0: SettingRow {
-            setting-id: "beat-detection";
-            label: @tr("Beat detection");
-            detail: root.beat-model-error != "" ? root.beat-model-error
-                : @tr("Finds beats and bars with a neural network on this PC, for tighter blends. A one-time {} download.", SettingsExtras.beat-model-size);
-            if root.beat-model-state == 0: PillButton {
+        // Kept while Automix is off if a download can be cancelled or models removed.
+        if root.automix || SettingsExtras.automix-model-state != 0: SettingRow {
+            setting-id: "automix-models";
+            label: @tr("Automix models");
+            detail: SettingsExtras.automix-model-error != "" ? SettingsExtras.automix-model-error
+                : SettingsExtras.automix-model-detail;
+            if SettingsExtras.automix-model-state == 0: PillButton {
                 y: (parent.height - self.height) / 2;
                 text: @tr("Download");
                 small: true;
-                clicked => { SettingsExtras.install-beat-model(); }
+                clicked => { SettingsExtras.install-automix-models(); }
             }
-            if root.beat-model-state == 1: HorizontalLayout {
+            if SettingsExtras.automix-model-state == 1: HorizontalLayout {
                 spacing: 12px;
                 alignment: end;
                 Rectangle {
@@ -1078,10 +1080,10 @@ export component SettingsDialog inherits Dialog {
                     clip: true;
                     accessible-role: progress-indicator;
                     accessible-label: @tr("Downloading");
-                    accessible-value: "\{round(clamp(root.beat-model-progress, 0, 1) * 100)}%";
+                    accessible-value: "\{round(clamp(SettingsExtras.automix-model-progress, 0, 1) * 100)}%";
                     Rectangle {
                         x: 0;
-                        width: parent.width * clamp(root.beat-model-progress, 0, 1);
+                        width: parent.width * clamp(SettingsExtras.automix-model-progress, 0, 1);
                         border-radius: 3px;
                         background: Theme.accent;
                     }
@@ -1090,14 +1092,30 @@ export component SettingsDialog inherits Dialog {
                     y: (parent.height - self.height) / 2;
                     text: @tr("Cancel");
                     small: true;
-                    clicked => { SettingsExtras.cancel-beat-model-install(); }
+                    clicked => { SettingsExtras.cancel-automix-models-install(); }
                 }
             }
-            if root.beat-model-state == 2: PillButton {
+            if SettingsExtras.automix-model-state == 2: HorizontalLayout {
+                horizontal-stretch: 0;
+                spacing: 8px;
+                PillButton {
+                    y: (parent.height - self.height) / 2;
+                    text: @tr("Update");
+                    small: true;
+                    clicked => { SettingsExtras.install-automix-models(); }
+                }
+                PillButton {
+                    y: (parent.height - self.height) / 2;
+                    text: @tr("Remove");
+                    small: true;
+                    clicked => { root.remove-automix-models-open = true; }
+                }
+            }
+            if SettingsExtras.automix-model-state == 3: PillButton {
                 y: (parent.height - self.height) / 2;
                 text: @tr("Remove");
                 small: true;
-                clicked => { root.remove-beat-model-open = true; }
+                clicked => { root.remove-automix-models-open = true; }
             }
         }
 
@@ -1700,6 +1718,14 @@ export component SettingsDialog inherits Dialog {
             toggled(v) => { SettingsExtras.set-hides-podcasts(v); }
         }
 
+        if Api.signed-in: ToggleRow {
+            setting-id: "shows-home-chips";
+            label: @tr("Mood pills on Home");
+            detail: @tr("All, Energise, Podcasts and the rest above Home's feed.");
+            checked: SettingsExtras.shows-home-chips;
+            toggled(v) => { SettingsExtras.set-shows-home-chips(v); }
+        }
+
         SettingRow {
             setting-id: "content-language";
             label: @tr("Music language");
@@ -2220,10 +2246,10 @@ export component AnimatedArtDialog inherits ConfirmDialog {
     action: @tr("Turn on");
 }
 
-/// Asks before removing the downloaded neural beat detection model.
-export component RemoveBeatModelDialog inherits ConfirmDialog {
-    title: @tr("Remove beat detection?");
-    message: @tr("Automix will fall back to its built-in tempo analysis until you download beat detection again.");
+/// Asks before removing the downloaded neural Automix models.
+export component RemoveAutomixModelsDialog inherits ConfirmDialog {
+    title: @tr("Remove Automix models?");
+    message: @tr("Automix will fall back to its built-in tempo analysis and timed lyrics until you download the models again.");
     action: @tr("Remove");
 }
 

@@ -5,10 +5,14 @@ use std::{
     collections::{HashMap, HashSet},
     future::Future,
     rc::Rc,
-    sync::Arc,
+    sync::{Arc, Mutex, PoisonError},
+    time::{Duration, Instant},
 };
 
-use tokio::{sync::mpsc, task::JoinSet};
+use tokio::{
+    sync::{mpsc, watch},
+    task::JoinSet,
+};
 
 use crate::app::{App, browse::page::any_credit_run};
 use crate::{
@@ -25,6 +29,151 @@ use crate::{
 const READS_AT_ONCE: usize = 3;
 /// Replay artists considered beside subscriptions and recent history.
 const REPLAY_ARTISTS: usize = 300;
+/// Minimum wait between automatic Release Radar refreshes when subscriptions haven't changed.
+const RADAR_COOLDOWN: Duration = Duration::from_secs(3_600);
+/// Per-refresh cap on shared collaborator album and track date lookups.
+const DATE_CACHE_LIMIT: usize = 128;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct AlbumDate {
+    last_date: u64,
+    /// Set only when distinct from the last track so first reads skip re-browsing the album.
+    first_track: Option<String>,
+}
+
+/// Extracts an HTTP status code from InnerTube or reqwest error messages.
+fn http_status_code(message: &str) -> Option<u16> {
+    if let Some(rest) = message.split("YouTube answered ").nth(1) {
+        let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if digits.len() == 3 {
+            return digits.parse().ok();
+        }
+    }
+    if let Some(rest) = message.split("error (").nth(1) {
+        let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if digits.len() == 3 {
+            return digits.parse().ok();
+        }
+    }
+    None
+}
+
+/// True when an offline error, HTTP 429 or 5xx should halt the radar pass and keep artists due.
+fn stops_radar_refresh(error: &FetchError) -> bool {
+    error.offline
+        || http_status_code(&error.message)
+            .is_some_and(|code| code == 429 || (500..600).contains(&code))
+}
+
+type InflightMap<V> = Mutex<HashMap<String, watch::Receiver<Option<Result<V, FetchError>>>>>;
+
+/// Coalesces and caches per-refresh lookups so collaborator artists share album and track dates.
+struct CoalescedCache<V> {
+    limit: usize,
+    done: Mutex<HashMap<String, V>>,
+    inflight: InflightMap<V>,
+}
+
+impl<V: Clone> CoalescedCache<V> {
+    fn new(limit: usize) -> Self {
+        Self {
+            limit,
+            done: Mutex::new(HashMap::new()),
+            inflight: Mutex::new(HashMap::new()),
+        }
+    }
+
+    async fn get_or_fetch<F, Fut>(&self, key: &str, mut fetch: F) -> Result<V, FetchError>
+    where
+        F: FnMut() -> Fut,
+        Fut: Future<Output = Result<V, FetchError>>,
+    {
+        loop {
+            if let Some(hit) = self
+                .done
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get(key)
+                .cloned()
+            {
+                return Ok(hit);
+            }
+            enum Role<V> {
+                Leader(watch::Sender<Option<Result<V, FetchError>>>),
+                Follower(watch::Receiver<Option<Result<V, FetchError>>>),
+            }
+            let role = {
+                let mut map = self.inflight.lock().unwrap_or_else(PoisonError::into_inner);
+                if let Some(rx) = map.get(key) {
+                    Role::Follower(rx.clone())
+                } else {
+                    let (tx, rx) = watch::channel(None);
+                    map.insert(key.to_owned(), rx);
+                    Role::Leader(tx)
+                }
+            };
+            match role {
+                Role::Follower(mut rx) => {
+                    if let Ok(val) = rx.wait_for(Option::is_some).await
+                        && let Some(res) = (*val).clone()
+                    {
+                        return res;
+                    }
+                }
+                Role::Leader(tx) => {
+                    struct Cleanup<'a, V> {
+                        map: &'a InflightMap<V>,
+                        key: Option<String>,
+                    }
+                    impl<V> Drop for Cleanup<'_, V> {
+                        fn drop(&mut self) {
+                            if let Some(key) = self.key.take() {
+                                self.map
+                                    .lock()
+                                    .unwrap_or_else(PoisonError::into_inner)
+                                    .remove(&key);
+                            }
+                        }
+                    }
+                    let mut cleanup = Cleanup {
+                        map: &self.inflight,
+                        key: Some(key.to_owned()),
+                    };
+                    let res = fetch().await;
+                    if let Ok(ref value) = res {
+                        let mut done = self.done.lock().unwrap_or_else(PoisonError::into_inner);
+                        if done.len() < self.limit || done.contains_key(key) {
+                            done.insert(key.to_owned(), value.clone());
+                        }
+                    }
+                    if let Some(k) = cleanup.key.take() {
+                        self.inflight
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .remove(&k);
+                    }
+                    let _ = tx.send(Some(res.clone()));
+                    return res;
+                }
+            }
+        }
+    }
+}
+
+/// Shared caches for one Release Radar pass so collaborator artists reuse album and track dates.
+struct AlbumDateCache {
+    albums: CoalescedCache<Option<AlbumDate>>,
+    first_tracks: CoalescedCache<Option<u64>>,
+}
+
+impl AlbumDateCache {
+    fn new() -> Self {
+        Self {
+            albums: CoalescedCache::new(DATE_CACHE_LIMIT),
+            first_tracks: CoalescedCache::new(DATE_CACHE_LIMIT),
+        }
+    }
+}
 
 fn empty() -> &'static str {
     tr!("No new releases from the artists you follow yet.")
@@ -87,65 +236,118 @@ fn radar_page(radar: &Radar, blocked: &Blocked) -> Option<Page> {
     (!page.sections.is_empty()).then_some(page)
 }
 
-/// Resolves an album's publish date from its last track, also checking its first
-/// track on a first read when the last track predates the 60-day window (deluxe editions).
-async fn resolve_release_date<F, Fut>(
-    track_ids: &[String],
+/// An album's publish date from its last track, also checking its first track on a
+/// first read when the last track predates the 60-day window (deluxe editions).
+async fn release_date<F, Fut>(
+    album: AlbumDate,
     first_read_at: Option<u64>,
-    mut fetch_date: F,
-) -> Result<Option<u64>, FetchError>
+    first_date: F,
+) -> Result<u64, FetchError>
 where
-    F: FnMut(String) -> Fut,
-    Fut: Future<Output = Result<Option<i64>, FetchError>>,
+    F: FnOnce(String) -> Fut,
+    Fut: Future<Output = Result<Option<u64>, FetchError>>,
 {
-    let Some(last) = track_ids.last() else {
-        return Ok(None);
-    };
-    let Some(ts) = fetch_date(last.clone()).await? else {
-        return Ok(None);
-    };
-    let Ok(date) = u64::try_from(ts) else {
-        return Ok(None);
-    };
     if let Some(now) = first_read_at
-        && Radar::is_before_window(date, now)
-        && let Some(first) = track_ids.first()
-        && first != last
+        && Radar::is_before_window(album.last_date, now)
+        && let Some(first) = album.first_track
     {
-        match fetch_date(first.clone()).await {
-            Ok(Some(first_ts)) => {
-                if let Ok(first_date) = u64::try_from(first_ts) {
-                    return Ok(Some(date.max(first_date)));
-                }
-            }
-            Ok(None) => {}
-            Err(e) if e.offline => return Err(e),
-            Err(_) => {}
+        match first_date(first).await {
+            Ok(Some(date)) => return Ok(album.last_date.max(date)),
+            Err(e) if stops_radar_refresh(&e) => return Err(e),
+            _ => {}
         }
     }
-    Ok(Some(date))
+    Ok(album.last_date)
+}
+
+async fn fetch_album_date(api: &api::Api, album_id: &str) -> Result<Option<AlbumDate>, FetchError> {
+    let ids = match api.album_video_ids(album_id).await {
+        Ok(ids) => ids,
+        Err(e) if stops_radar_refresh(&e) => return Err(e),
+        Err(_) => return Ok(None),
+    };
+    let Some(last) = ids.last() else {
+        return Ok(None);
+    };
+    let Some(ts) = api.publish_date(last).await? else {
+        return Ok(None);
+    };
+    let Ok(last_date) = u64::try_from(ts) else {
+        return Ok(None);
+    };
+    let first_track = ids.first().filter(|first| *first != last).cloned();
+    Ok(Some(AlbumDate {
+        last_date,
+        first_track,
+    }))
 }
 
 async fn fetch_release_date(
     api: &api::Api,
     album_id: &str,
     first_read_at: Option<u64>,
+    cache: &AlbumDateCache,
 ) -> Result<Option<u64>, FetchError> {
-    let ids = api.album_video_ids(album_id).await?;
-    resolve_release_date(&ids, first_read_at, |id| {
-        let api = api.clone();
-        async move { api.publish_date(&id).await }
+    let Some(album) = cache
+        .albums
+        .get_or_fetch(album_id, || fetch_album_date(api, album_id))
+        .await?
+    else {
+        return Ok(None);
+    };
+    release_date(album, first_read_at, |first| async move {
+        cache
+            .first_tracks
+            .get_or_fetch(&first, || async {
+                let ts = api.publish_date(&first).await?;
+                Ok(ts.and_then(|v| u64::try_from(v).ok()))
+            })
+            .await
     })
     .await
+    .map(Some)
 }
 
-/// Fetches one artist's latest releases and dates unseen ones (stopping each release kind
-/// after two in a row before the 60-day window).
+/// Dates one release kind's unseen albums newest-first, stopping after two before the 60-day window.
+async fn date_release_group(
+    api: api::Api,
+    album_ids: Vec<String>,
+    first_read_at: Option<u64>,
+    now: u64,
+    cache: Arc<AlbumDateCache>,
+) -> Result<HashMap<String, u64>, FetchError> {
+    let mut published = HashMap::new();
+    let mut past = 0u8;
+    for album_id in album_ids {
+        if past >= 2 {
+            break;
+        }
+        match fetch_release_date(&api, &album_id, first_read_at, &cache).await {
+            Ok(Some(date)) => {
+                published.insert(album_id, date);
+                if Radar::is_before_window(date, now) {
+                    past += 1;
+                } else {
+                    past = 0;
+                }
+            }
+            Ok(None) => past = 0,
+            Err(e) if stops_radar_refresh(&e) => return Err(e),
+            Err(e) => {
+                log::debug!("release radar could not date {album_id}: {}", e.message);
+            }
+        }
+    }
+    Ok(published)
+}
+
+/// Fetches one artist's latest releases and dates unseen kinds in parallel.
 async fn read_artist(
     api: api::Api,
     id: String,
     before: Arc<Radar>,
     now: u64,
+    cache: Arc<AlbumDateCache>,
 ) -> (
     String,
     Result<(Vec<Card>, HashMap<String, u64>), FetchError>,
@@ -155,41 +357,57 @@ async fn read_artist(
         Err(e) => return (id, Err(e)),
     };
     let cards: Vec<Card> = releases.iter().map(|(c, _)| c.clone()).collect();
-    let unseen: HashSet<String> = before
+    let mut unseen: HashSet<String> = before
         .unseen(&cards, &id, now)
         .into_iter()
         .map(|c| c.id)
         .collect();
-    let first_read_at = before.is_first_read(&id).then_some(now);
-    let mut published: HashMap<String, u64> = HashMap::new();
-    let mut past: HashMap<AlbumType, u8> = HashMap::new();
+    let mut by_type: HashMap<AlbumType, Vec<String>> = HashMap::new();
     for (card, kind) in &releases {
-        if !unseen.contains(&card.id) || past.get(kind).copied().unwrap_or(0) >= 2 {
-            continue;
-        }
-        match fetch_release_date(&api, &card.id, first_read_at).await {
-            Ok(Some(date)) => {
-                published.insert(card.id.clone(), date);
-                if Radar::is_before_window(date, now) {
-                    *past.entry(*kind).or_insert(0) += 1;
-                } else {
-                    past.insert(*kind, 0);
-                }
-            }
-            Ok(None) => {
-                past.insert(*kind, 0);
-            }
-            Err(e) if e.offline => return (id, Err(e)),
-            Err(e) => {
-                log::debug!("release radar could not date {}: {}", card.id, e.message);
-            }
+        if unseen.remove(&card.id) {
+            by_type.entry(*kind).or_default().push(card.id.clone());
         }
     }
+    let first_read_at = before.is_first_read(&id).then_some(now);
+    let published = match by_type.len() {
+        0 => HashMap::new(),
+        1 => {
+            let group = by_type.into_values().next().unwrap_or_default();
+            match date_release_group(api, group, first_read_at, now, cache).await {
+                Ok(dates) => dates,
+                Err(e) => return (id, Err(e)),
+            }
+        }
+        _ => {
+            let mut tasks = JoinSet::new();
+            for group in by_type.into_values() {
+                tasks.spawn(date_release_group(
+                    api.clone(),
+                    group,
+                    first_read_at,
+                    now,
+                    Arc::clone(&cache),
+                ));
+            }
+            let mut merged = HashMap::new();
+            while let Some(joined) = tasks.join_next().await {
+                match joined {
+                    Ok(Ok(dates)) => merged.extend(dates),
+                    Ok(Err(e)) => {
+                        tasks.abort_all();
+                        return (id, Err(e));
+                    }
+                    Err(_) => {}
+                }
+            }
+            merged
+        }
+    };
     (id, Ok((cards, published)))
 }
 
 /// Notes each artist's releases, `READS_AT_ONCE` pages at a time, streaming partial
-/// updates through `updates` per chunk until offline; returns whether any read was offline.
+/// updates through `updates` per chunk until offline or throttled; returns whether stopped.
 async fn read(
     api: api::Api,
     radar: &mut Radar,
@@ -197,6 +415,7 @@ async fn read(
     now: u64,
     updates: mpsc::UnboundedSender<Radar>,
 ) -> bool {
+    let cache = Arc::new(AlbumDateCache::new());
     for chunk in due.chunks(READS_AT_ONCE) {
         let before = Arc::new(radar.clone());
         let before_cards = before.releases_cards();
@@ -207,16 +426,17 @@ async fn read(
                 id.clone(),
                 Arc::clone(&before),
                 now,
+                Arc::clone(&cache),
             ));
         }
-        let mut offline = false;
+        let mut stopped = false;
         while let Some(joined) = reads.join_next().await {
             let Ok((id, result)) = joined else {
                 continue;
             };
             match result {
                 Ok((cards, published)) => radar.note(&id, Some(cards), &published, now),
-                Err(e) if e.offline => offline = true,
+                Err(e) if stops_radar_refresh(&e) => stopped = true,
                 Err(e) => {
                     log::debug!("release radar could not read an artist: {}", e.message);
                     radar.note(&id, None, &HashMap::new(), now);
@@ -226,7 +446,7 @@ async fn read(
         if radar.releases_cards() != before_cards {
             let _ = updates.send(radar.clone());
         }
-        if offline {
+        if stopped {
             return true;
         }
     }
@@ -234,7 +454,7 @@ async fn read(
 }
 
 impl App {
-    pub(in crate::app) fn show_release_radar(self: &Rc<Self>, generation: u64) {
+    pub(in crate::app) fn show_release_radar(self: &Rc<Self>, generation: u64, manual: bool) {
         let account = self.state.borrow().account;
         let load = self.rt.spawn_blocking(|| Radar::load(now()));
         self.spawn(load, move |app, radar| {
@@ -246,22 +466,33 @@ impl App {
             }
             let radar = radar.unwrap_or_default();
             let page = radar_page(&radar, &app.state.borrow().settings.blocked_artists);
+            let saved = page.is_some();
             if let Some(page) = page {
                 app.show_or_empty(Some(page), empty());
             }
-            app.read_radar(radar, account);
+            app.read_radar(radar, account, manual, saved);
         });
     }
 
-    /// Reads the artists due, one read at a time: a visit meanwhile shows
-    /// what that read finds incrementally per chunk.
-    fn read_radar(self: &Rc<Self>, mut radar: Radar, account: u64) {
+    /// Reads the artists due, one read at a time; automatic visits respect the 1 h cooldown
+    /// and, while `saved` releases show, `skips_prefetch()`; a manual reload bypasses both.
+    fn read_radar(self: &Rc<Self>, mut radar: Radar, account: u64, manual: bool, saved: bool) {
         let now = now();
-        if self.state.borrow().radar_reading {
+        let (reading, artists_rev, recently_refreshed) = {
+            let state = self.state.borrow();
+            let recent = state.radar_refreshed_at.is_some_and(|(at, rev)| {
+                rev == state.artists_revision && at.elapsed() < RADAR_COOLDOWN
+            });
+            (state.radar_reading, state.artists_revision, recent)
+        };
+        if reading {
             return;
         }
-        // Skip loading Replay / scanning subscribed & heard pools when daily read budget is spent.
-        if radar.reads_left(now) == 0 {
+        // Skip Replay decode and artist reads when budget is spent, on cooldown, or saving data/power
+        // with saved releases to show; with none, a read offline shows the error with Try again.
+        if radar.reads_left(now) == 0
+            || (!manual && (recently_refreshed || (saved && self.skips_prefetch())))
+        {
             self.show_radar(radar, false, false);
             return;
         }
@@ -376,12 +607,18 @@ impl App {
                 };
                 if mismatch {
                     if let Some(generation) = retry_gen {
-                        app.show_release_radar(generation);
+                        app.show_release_radar(generation, false);
                     }
                     return;
                 }
                 match result {
-                    Ok((radar, offline, did_read)) => app.show_radar(radar, offline, did_read),
+                    Ok((radar, offline, did_read)) => {
+                        if !offline {
+                            app.state.borrow_mut().radar_refreshed_at =
+                                Some((Instant::now(), artists_rev));
+                        }
+                        app.show_radar(radar, offline, did_read);
+                    }
                     Err(e) => {
                         log::warn!("release radar failed: {e}");
                         if app.state.borrow().route == Route::ReleaseRadar {
@@ -439,59 +676,49 @@ mod tests {
         let rt = tokio::runtime::Builder::new_current_thread()
             .build()
             .unwrap();
-        let tracks = vec!["bonus_first".to_owned(), "old_last".to_owned()];
+        let album = |last_date| AlbumDate {
+            last_date,
+            first_track: Some("bonus_first".to_owned()),
+        };
 
         // First read: last track is 200 days old, first track is 5 days old -> keeps newest.
         let mut asked = Vec::new();
         let got = rt
-            .block_on(resolve_release_date(&tracks, Some(NOW), |id| {
-                asked.push(id.clone());
-                async move {
-                    Ok(Some(if id == "old_last" {
-                        (NOW - 200 * DAY) as i64
-                    } else {
-                        (NOW - 5 * DAY) as i64
-                    }))
-                }
+            .block_on(release_date(album(NOW - 200 * DAY), Some(NOW), |id| {
+                asked.push(id);
+                async { Ok(Some(NOW - 5 * DAY)) }
             }))
             .unwrap();
-        assert_eq!(got, Some(NOW - 5 * DAY));
-        assert_eq!(asked, ["old_last", "bonus_first"]);
+        assert_eq!(got, NOW - 5 * DAY);
+        assert_eq!(asked, ["bonus_first"]);
 
         // First read when last track is already recent: skips first track.
-        let mut asked_recent = Vec::new();
         let got = rt
-            .block_on(resolve_release_date(&tracks, Some(NOW), |id| {
-                asked_recent.push(id);
-                async move { Ok(Some((NOW - 10 * DAY) as i64)) }
+            .block_on(release_date(album(NOW - 10 * DAY), Some(NOW), |id| {
+                asked.push(id);
+                async { Ok(None) }
             }))
             .unwrap();
-        assert_eq!(got, Some(NOW - 10 * DAY));
-        assert_eq!(asked_recent, ["old_last"]);
+        assert_eq!(got, NOW - 10 * DAY);
 
         // Later read (`first_read_at == None`): never asks the first track.
-        let mut asked_later = Vec::new();
         let got = rt
-            .block_on(resolve_release_date(&tracks, None, |id| {
-                asked_later.push(id);
-                async move { Ok(Some((NOW - 200 * DAY) as i64)) }
+            .block_on(release_date(album(NOW - 200 * DAY), None, |id| {
+                asked.push(id);
+                async { Ok(None) }
             }))
             .unwrap();
-        assert_eq!(got, Some(NOW - 200 * DAY));
-        assert_eq!(asked_later, ["old_last"]);
+        assert_eq!(got, NOW - 200 * DAY);
+        assert_eq!(asked, ["bonus_first"]);
 
         // Offline error on deluxe first-track check propagates instead of being swallowed.
         let err = rt
-            .block_on(resolve_release_date(&tracks, Some(NOW), |id| async move {
-                if id == "old_last" {
-                    Ok(Some((NOW - 200 * DAY) as i64))
-                } else {
-                    Err(FetchError {
-                        message: "offline".into(),
-                        offline: true,
-                        lasting: false,
-                    })
-                }
+            .block_on(release_date(album(NOW - 200 * DAY), Some(NOW), |_| async {
+                Err(FetchError {
+                    message: "offline".into(),
+                    offline: true,
+                    lasting: false,
+                })
             }))
             .unwrap_err();
         assert!(err.offline);
@@ -551,5 +778,97 @@ mod tests {
             name: "Tyler, The Creator".into(),
         });
         assert!(radar_page(&radar, &blocked).is_none());
+    }
+
+    #[test]
+    fn stops_radar_refresh_on_offline_429_and_5xx_only() {
+        let err = |message: &str, offline: bool| FetchError {
+            message: message.into(),
+            offline,
+            lasting: false,
+        };
+        assert!(stops_radar_refresh(&err("timed out", true)));
+        assert!(stops_radar_refresh(&err("YouTube answered 429", false)));
+        assert!(stops_radar_refresh(&err(
+            "YouTube answered 503: unavailable",
+            false
+        )));
+        assert!(stops_radar_refresh(&err(
+            "HTTP status server error (502 Bad Gateway)",
+            false
+        )));
+        assert!(stops_radar_refresh(&err(
+            "HTTP status client error (429 Too Many Requests)",
+            false
+        )));
+        assert!(!stops_radar_refresh(&err("YouTube answered 404", false)));
+        assert!(!stops_radar_refresh(&err("YouTube answered 403", false)));
+        assert!(!stops_radar_refresh(&err("unexpected json", false)));
+    }
+
+    #[test]
+    fn coalesced_cache_shares_collaborator_reads_and_skips_caching_errors() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let cache = Arc::new(CoalescedCache::<Option<u64>>::new(4));
+            let calls = Arc::new(AtomicUsize::new(0));
+            let c1 = Arc::clone(&cache);
+            let n1 = Arc::clone(&calls);
+            let c2 = Arc::clone(&cache);
+            let n2 = Arc::clone(&calls);
+            let (r1, r2) = tokio::join!(
+                c1.get_or_fetch("MPREb_collab", || {
+                    let n = Arc::clone(&n1);
+                    async move {
+                        n.fetch_add(1, Ordering::Relaxed);
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                        Ok(Some(NOW))
+                    }
+                }),
+                c2.get_or_fetch("MPREb_collab", || {
+                    let n = Arc::clone(&n2);
+                    async move {
+                        n.fetch_add(1, Ordering::Relaxed);
+                        Ok(Some(NOW))
+                    }
+                }),
+            );
+            assert_eq!(r1.unwrap(), Some(NOW));
+            assert_eq!(r2.unwrap(), Some(NOW));
+            assert_eq!(calls.load(Ordering::Relaxed), 1);
+
+            // Subsequent lookup hits cache without re-fetching.
+            let r3 = cache
+                .get_or_fetch("MPREb_collab", || async {
+                    calls.fetch_add(1, Ordering::Relaxed);
+                    Ok(None)
+                })
+                .await
+                .unwrap();
+            assert_eq!(r3, Some(NOW));
+            assert_eq!(calls.load(Ordering::Relaxed), 1);
+
+            // Errors are never cached, so a later attempt retries.
+            let fail = cache
+                .get_or_fetch("MPREb_err", || async {
+                    Err(FetchError {
+                        message: "YouTube answered 429".into(),
+                        offline: false,
+                        lasting: false,
+                    })
+                })
+                .await;
+            assert!(fail.is_err());
+            let ok = cache
+                .get_or_fetch("MPREb_err", || async { Ok(Some(NOW - DAY)) })
+                .await
+                .unwrap();
+            assert_eq!(ok, Some(NOW - DAY));
+        });
     }
 }

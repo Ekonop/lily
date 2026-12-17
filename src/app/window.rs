@@ -429,6 +429,18 @@ impl App {
                 self.stop_motion();
                 self.forget_guess();
                 self.cancel_prefetches(None);
+                self.state
+                    .borrow_mut()
+                    .sung_fetching
+                    .retain(|_, (network, handle)| {
+                        if *network {
+                            handle.abort();
+                            false
+                        } else {
+                            true
+                        }
+                    });
+                self.cancel_non_episode_replays();
                 self.stop_quiet_download();
             }
             PowerTransition::LeaveUnmetered | PowerTransition::LeaveMetered => {
@@ -540,13 +552,16 @@ impl App {
     }
 
     /// Stops hidden timers, animated art, transient pickers, the wake lock and lyrics checks.
-    fn pause_hidden_work(&self) {
+    fn pause_hidden_work(self: &Rc<Self>) {
         self.hidden_paused.set(true);
         self.sync_tick_interval();
         self.lyric_timer.stop();
+        self.pause_related_hidden();
         self.pause_motion_hidden();
         self.stop_lyrics_pass();
         self.stop_lyric_preview();
+        self.pause_story_hidden(true);
+        self.set_story_soundtrack_backgrounded(true);
         self.close_cast_picker();
         self.dismiss_replay_range();
         self.sync_keep_screen_on();
@@ -575,6 +590,8 @@ impl App {
         self.load_related();
         self.load_replays();
         self.sync_lyric_preview();
+        self.pause_story_hidden(false);
+        self.set_story_soundtrack_backgrounded(false);
         self.arm_idle_trim();
         // The tick ignores an open Settings while hidden, so its status may be stale.
         if self.ui().get_settings_open() {

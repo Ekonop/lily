@@ -13,9 +13,9 @@ import { DeleteDialog, RenameDialog } from "dialogs/playlist-edit.slint";
 import { ImportDialog, ImportItem, PlaylistImport } from "dialogs/playlist-import.slint";
 import { PlaylistPicker } from "dialogs/playlist-picker.slint";
 import { RangeDay, ReplayRange, ReplayRangeDialog } from "dialogs/replay-range.slint";
-import { ReplayCardWindow, ReplayStory, ReplayStoryDialog, StoryRow } from "dialogs/replay-story.slint";
+import { ReplayCardWindow, ReplayStory, ReplayStoryDialog, StoryDaypart, StoryEra, StoryMetric, StoryRow, StoryTrait } from "dialogs/replay-story.slint";
 import { SelfTest, SelfTestDialog, SelfTestRow } from "dialogs/self-test.slint";
-import { AnimatedArtDialog, BlockAiDialog, BlockedSongItem, CacheItem, HiddenCardItem, HotkeyRow, OtherAccountItem, RemoveBeatModelDialog, RestoreBackupDialog, SettingSearchResult, SettingsDialog, SettingsExtras } from "dialogs/settings.slint";
+import { AnimatedArtDialog, BlockAiDialog, BlockedSongItem, CacheItem, HiddenCardItem, HotkeyRow, OtherAccountItem, RemoveAutomixModelsDialog, RestoreBackupDialog, SettingSearchResult, SettingsDialog, SettingsExtras } from "dialogs/settings.slint";
 import { SignInDialog } from "dialogs/sign-in.slint";
 import { SleepTimerDialog } from "dialogs/sleep-timer.slint";
 import { StatsForNerdsDialog } from "dialogs/stats-for-nerds.slint";
@@ -105,7 +105,11 @@ export {
     SettingSearchResult,
     SettingsExtras,
     SettingsFocus,
+    StoryDaypart,
+    StoryEra,
+    StoryMetric,
     StoryRow,
+    StoryTrait,
     Icons,
     Theme,
     TrackItem,
@@ -202,11 +206,7 @@ export component AppWindow inherits Window {
     in property <string> np-chapter;
     in property <[ChapterItem]> chapters;
     in property <int> chapter-current: -1;
-    /// Beat model status for Settings > Playback: 0 absent, 1 downloading, 2 installed.
-    in property <int> beat-model-state;
-    in property <float> beat-model-progress;
-    in property <string> beat-model-error;
-    property <bool> remove-beat-model-open;
+    property <bool> remove-automix-models-open;
     /// The index in `speeds` of the one playing, or -1.
     in property <int> np-speed;
     in-out property <float> volume: 0.8;
@@ -557,7 +557,7 @@ export component AppWindow inherits Window {
         }
     }
     // take focus off Settings' search box when a dialog without a text field opens over it
-    property <bool> keyless-over-settings: root.block-ai-open || root.animated-art-open || root.remove-beat-model-open || SettingsExtras.restore-backup-open || SelfTest.open || WhatsNew.open;
+    property <bool> keyless-over-settings: root.block-ai-open || root.animated-art-open || root.remove-automix-models-open || SettingsExtras.restore-backup-open || SelfTest.open || WhatsNew.open;
     changed keyless-over-settings => {
         if root.keyless-over-settings {
             keys.focus();
@@ -607,7 +607,7 @@ export component AppWindow inherits Window {
 
     property <bool> dialog-open: root.settings-open || root.other-dialog-open;
     /// Any dialog but Settings, so Settings is on top when this is off.
-    property <bool> other-dialog-open: root.sign-in-open || root.picker-open || root.eq-open || root.eq-naming || root.hp-open || root.rename-open || root.delete-open || root.delete-upload-open || root.clear-replay-open || root.remove-downloads-open || root.block-ai-open || root.animated-art-open || root.remove-beat-model-open || SettingsExtras.restore-backup-open || root.sleep-timer-open || LocalePicker.open || SelfTest.open || HistoryImport.open || LyricShare.open || PlaylistImport.open || ReplayStory.open || ReplayRange.open || CreditsDialogState.open || VersionsDialogState.open || LocalMatchState.open || FolderDialogState.open || AboutTextState.open || ConfirmDedupState.open || WhatsNew.open || StatsDialogState.open || LyricsSearchState.open || CommandPalette.open || CastState.open;
+    property <bool> other-dialog-open: root.sign-in-open || root.picker-open || root.eq-open || root.eq-naming || root.hp-open || root.rename-open || root.delete-open || root.delete-upload-open || root.clear-replay-open || root.remove-downloads-open || root.block-ai-open || root.animated-art-open || root.remove-automix-models-open || SettingsExtras.restore-backup-open || root.sleep-timer-open || LocalePicker.open || SelfTest.open || HistoryImport.open || LyricShare.open || PlaylistImport.open || ReplayStory.open || ReplayRange.open || CreditsDialogState.open || VersionsDialogState.open || LocalMatchState.open || FolderDialogState.open || AboutTextState.open || ConfirmDedupState.open || WhatsNew.open || StatsDialogState.open || LyricsSearchState.open || CommandPalette.open || CastState.open;
     /// Typing and dialogs keep their keys.
     property <bool> keys-free: !TextInputInterface.text-input-focused && !root.dialog-open;
 
@@ -652,6 +652,14 @@ export component AppWindow inherits Window {
     story-linger := Linger {
         open: ReplayStory.open;
         closed => { ReplayStory.closed(); }
+    }
+    // Hand focus to keys when Replay Story opens so navigation and mute keys work at once.
+    property <bool> story-open: ReplayStory.open;
+    changed story-open => {
+        if root.story-open {
+            root.close-search();
+            keys.focus();
+        }
     }
     replay-range-linger := Linger {
         open: ReplayRange.open;
@@ -742,8 +750,8 @@ export component AppWindow inherits Window {
     animated-art-linger := Linger {
         open: root.animated-art-open;
     }
-    remove-beat-model-linger := Linger {
-        open: root.remove-beat-model-open;
+    remove-automix-models-linger := Linger {
+        open: root.remove-automix-models-open;
     }
     restore-backup-linger := Linger {
         open: SettingsExtras.restore-backup-open;
@@ -824,13 +832,42 @@ export component AppWindow inherits Window {
                 CastState.close-picker();
                 return accept;
             }
+            // Replay Story owns Escape, step, pause and mute while open.
+            if ReplayStory.open {
+                let plain = !ev.modifiers.control && !ev.modifiers.alt && !ev.modifiers.meta;
+                if ev.text == Key.Escape {
+                    ReplayStory.close();
+                    return accept;
+                }
+                if plain && ev.text == Key.LeftArrow {
+                    ReplayStory.step(-1);
+                    return accept;
+                }
+                if plain && ev.text == Key.RightArrow {
+                    ReplayStory.step(1);
+                    return accept;
+                }
+                if plain && ev.text == " " {
+                    if !ev.repeat {
+                        ReplayStory.toggle-pause();
+                    }
+                    return accept;
+                }
+                if plain && ev.text.to-lowercase() == "m" {
+                    if !ev.repeat {
+                        ReplayStory.toggle-mute();
+                    }
+                    return accept;
+                }
+                return reject;
+            }
             // Over Settings, which stays open beneath it.
             if ev.text == Key.Escape && LocalePicker.open {
                 LocalePicker.close();
                 return accept;
             }
-            if ev.text == Key.Escape && root.remove-beat-model-open {
-                root.remove-beat-model-open = false;
+            if ev.text == Key.Escape && root.remove-automix-models-open {
+                root.remove-automix-models-open = false;
                 return accept;
             }
             if ev.text == Key.Escape && root.block-ai-open {
@@ -914,7 +951,6 @@ export component AppWindow inherits Window {
                     ReplayRange.close();
                 }
                 CommandPalette.open = false;
-                ReplayStory.open = false;
                 return accept;
             }
             if ev.text == Key.Escape && PageFind.open && !root.full-player {
@@ -1267,10 +1303,7 @@ export component AppWindow inherits Window {
             crossfade-lengths: root.crossfade-lengths;
             crossfade-secs: root.crossfade-secs;
             automix: root.automix;
-            beat-model-state: root.beat-model-state;
-            beat-model-progress: root.beat-model-progress;
-            beat-model-error: root.beat-model-error;
-            remove-beat-model-open <=> root.remove-beat-model-open;
+            remove-automix-models-open <=> root.remove-automix-models-open;
             fade-on-skip: root.fade-on-skip;
             pause-on-unplug: root.pause-on-unplug;
             output-devices: root.output-devices;
@@ -1393,9 +1426,9 @@ export component AppWindow inherits Window {
             cancelled => { root.animated-art = false; }
         }
 
-        if remove-beat-model-linger.shown: RemoveBeatModelDialog {
-            asking <=> root.remove-beat-model-open;
-            confirm => { SettingsExtras.remove-beat-model(); }
+        if remove-automix-models-linger.shown: RemoveAutomixModelsDialog {
+            asking <=> root.remove-automix-models-open;
+            confirm => { SettingsExtras.remove-automix-models(); }
         }
 
         if restore-backup-linger.shown: RestoreBackupDialog {

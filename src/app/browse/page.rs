@@ -1,4 +1,5 @@
 use std::{
+    borrow::Cow,
     cell::RefCell,
     cmp::Reverse,
     collections::{HashMap, HashSet, VecDeque},
@@ -23,17 +24,18 @@ use crate::app::{
         pins::{PINNED, pinned_cards},
     },
     opaque, s,
+    state::PageStamp,
 };
 use crate::{
     Api as ApiGlobal, AppWindow, CardItem, PageHeaderState, PageJump, PageSelection, RowItem,
     RowKind, Rows, Theme,
     api::{
-        self, Card, CardKind, CardLayout, Header, LIST_SORTS, LibraryList, LibrarySort, More, Page,
-        QueueMode, ReplayPeriod, Route, Section, Track,
+        self, CARD_SORTS, Card, CardKind, CardLayout, Header, LIST_SORTS, LibraryList, LibrarySort,
+        More, Page, QueueMode, ReplayPeriod, Route, Section, Track, UploadList,
     },
     i18n::{self, tr},
     images,
-    settings::{LibraryLayout, NewReleases},
+    settings::{self, LibraryLayout, NewReleases},
 };
 
 /// Synthetic row sections outside `page.sections`.
@@ -48,7 +50,9 @@ const PREVIEW_LIST: usize = 8;
 const EXPLORE_VIDEOS: usize = 20;
 /// Minimum sorted items in a single-section list before enabling the letter HUD.
 const LETTER_SCROLLER_MIN: usize = 60;
-/// The sort menu's target for a playlist's or album's songs.
+/// Threshold above which local sorts move off the UI thread onto Tokio's blocking pool.
+const OFF_MAIN_SORT_THRESHOLD: usize = 150;
+/// The sort menu's target for a playlist's, album's or local list's items.
 const LIST_TARGET: &str = "list";
 /// How long cached Release Radar cards stay fresh for Explore filtering.
 const RADAR_FRESH_FOR: Duration = Duration::from_secs(5 * 60);
@@ -737,43 +741,89 @@ fn sort_label(sort: LibrarySort) -> &'static str {
     }
 }
 
-/// The playlist or album whose song order is kept.
-fn list_id(route: &Route) -> Option<&str> {
+/// Pages whose order is kept by ID, using fixed prefixes so local ones never clash with YouTube's.
+fn list_id(route: &Route) -> Option<Cow<'_, str>> {
     match route {
-        Route::Playlist(id) | Route::Album(id) => Some(id),
+        Route::Playlist(id) | Route::Album(id) => Some(Cow::Borrowed(id.as_str())),
+        Route::Uploads(UploadList::Songs) => Some(Cow::Borrowed("uploads")),
+        Route::Uploads(UploadList::Artists) => Some(Cow::Borrowed("uploadedArtists")),
+        Route::Downloads => Some(Cow::Borrowed("downloads")),
+        Route::LocalFiles => Some(Cow::Borrowed("yourFiles")),
+        Route::LocalPlaylist(id) => Some(Cow::Owned(format!("local:{id}"))),
+        Route::Folder(id) => Some(Cow::Owned(format!("folder:{id}"))),
         _ => None,
     }
 }
 
-/// The open list's song order, unless YouTube's own.
-fn list_order(route: &Route, settings: &crate::settings::Settings) -> Option<(LibrarySort, bool)> {
-    list_id(route)
-        .map(|id| settings.list_sort(id))
-        .filter(|&order| order != Default::default())
-}
-
-/// Whether the open list's songs show in an order of this PC's, which takes them all.
-pub(in crate::app) fn sorted_here(route: &Route, settings: &crate::settings::Settings) -> bool {
+/// Allowed sort keys for a list-sorted route.
+fn list_sorts_for(route: &Route) -> &'static [LibrarySort] {
     match route {
-        Route::LibrarySongs => settings.library_sort(LibraryList::Songs) == LibrarySort::Artist,
-        _ => list_order(route, settings).is_some(),
+        Route::Folder(_) | Route::Uploads(UploadList::Artists) => &CARD_SORTS,
+        _ => &LIST_SORTS,
     }
 }
 
-/// The list order menu's labels, its last reversing the current one.
-fn list_sort_labels((current, reversed): (LibrarySort, bool)) -> Vec<SharedString> {
-    let label = |sort| match sort {
-        LibrarySort::Added => tr!("Default"),
+/// Whether the default sort reads "Default" rather than "Recently added".
+fn uses_default_label(route: &Route) -> bool {
+    !matches!(
+        route,
+        Route::Uploads(_) | Route::Downloads | Route::LocalFiles
+    )
+}
+
+/// True when section 0 of a list-sorted route has items eligible for sorting.
+fn sortable_list_section(route: &Route, section: &Section) -> bool {
+    if *route == Route::Downloads {
+        return matches!(
+            section,
+            Section::Tracks { title, tracks, .. } if title.is_empty() && tracks.len() > 1
+        );
+    }
+    section.item_count() > 1
+}
+
+/// The open list's clamped order, or `None` when in its default unreversed order.
+fn list_order(route: &Route, settings: &crate::settings::Settings) -> Option<(LibrarySort, bool)> {
+    let id = list_id(route)?;
+    crate::settings::clamp_list_sort(settings.list_sort(id.as_ref()), list_sorts_for(route))
+}
+
+/// Whether the open list shows in a local order or direction, which requires every batch.
+pub(in crate::app) fn sorted_here(route: &Route, settings: &crate::settings::Settings) -> bool {
+    if let Some(list) = library_sort_list(route) {
+        let sort = settings.library_sort(list);
+        return settings.library_reversed(list)
+            || (sort != LibrarySort::Added && !list.sorted_by_youtube(sort));
+    }
+    list_order(route, settings).is_some()
+}
+
+/// Shared sort menu labels; appends "Reverse order" on whole Library subpages and lists.
+fn sort_menu_labels(
+    sorts: &[LibrarySort],
+    current: LibrarySort,
+    reversed: bool,
+    uses_default: bool,
+    can_reverse: bool,
+) -> Vec<SharedString> {
+    let label = |sort: LibrarySort| match sort {
+        LibrarySort::Added if uses_default => tr!("Default"),
         sort => sort_label(sort),
     };
-    LIST_SORTS
+    let mut labels: Vec<SharedString> = sorts
         .iter()
-        .map(|&sort| match sort == current && reversed {
-            true => s(tr!("{} (reversed)", label(sort))),
-            false => s(label(sort)),
+        .map(|&sort| {
+            if can_reverse && sort == current && reversed {
+                s(tr!("{} (reversed)", label(sort)))
+            } else {
+                s(label(sort))
+            }
         })
-        .chain([s(tr!("Reverse order"))])
-        .collect()
+        .collect();
+    if can_reverse {
+        labels.push(s(tr!("Reverse order")));
+    }
+    labels
 }
 
 fn library_list_target(list: LibraryList) -> &'static str {
@@ -807,10 +857,11 @@ fn library_more_route(list: LibraryList) -> &'static str {
     }
 }
 
-fn route_library_list(route: &Route) -> Option<LibraryList> {
+/// The Library list whose order `route` follows, uploaded albums sharing Albums.
+fn library_sort_list(route: &Route) -> Option<LibraryList> {
     match route {
         Route::LibraryPlaylists => Some(LibraryList::Playlists),
-        Route::LibraryAlbums => Some(LibraryList::Albums),
+        Route::LibraryAlbums | Route::Uploads(UploadList::Albums) => Some(LibraryList::Albums),
         Route::LibraryArtists => Some(LibraryList::Artists),
         Route::LibrarySongs => Some(LibraryList::Songs),
         Route::LibraryPodcasts => Some(LibraryList::Podcasts),
@@ -819,7 +870,7 @@ fn route_library_list(route: &Route) -> Option<LibraryList> {
 }
 
 fn section_library_list(route: &Route, section: &Section) -> Option<LibraryList> {
-    if let Some(list) = route_library_list(route) {
+    if let Some(list) = library_sort_list(route) {
         return match (list, section) {
             (LibraryList::Podcasts, Section::Tracks { .. }) => None,
             _ => Some(list),
@@ -857,41 +908,73 @@ fn section_complete(page: &Page, kind: Option<CardKind>) -> bool {
     more_complete(page.more.as_ref(), kind)
 }
 
-fn sort_cards(cards: &mut [Card], list: LibraryList, sort: LibrarySort) {
+/// Sorts cards in place, keeping Liked Music pinned at index 0 across every sort and direction.
+fn sort_cards(cards: &mut [Card], sort: LibrarySort, reversed: bool) {
+    if cards.len() <= 1 || (sort == LibrarySort::Added && !reversed) {
+        return;
+    }
+    let lm_pos = cards.iter().position(|c| c.id == "LM");
+    if let Some(pos) = lm_pos
+        && pos > 0
+    {
+        cards[..=pos].rotate_right(1);
+    }
+    let lead = usize::from(lm_pos.is_some());
+    let rest = &mut cards[lead..];
+    if rest.len() <= 1 {
+        return;
+    }
     match sort {
-        LibrarySort::Added | LibrarySort::Artist | LibrarySort::Album | LibrarySort::Duration => {}
+        LibrarySort::Added | LibrarySort::Album | LibrarySort::Duration => {
+            if reversed {
+                rest.reverse();
+            }
+        }
         LibrarySort::Title => {
-            let keep_lm = list == LibraryList::Playlists;
-            cards.sort_by_cached_key(|c| (keep_lm && c.id != "LM", api::sort_key(&c.title)));
+            rest.sort_by_cached_key(|c| Directed(api::sort_key(&c.title), reversed));
+        }
+        LibrarySort::Artist => {
+            rest.sort_by_cached_key(|c| {
+                let artist = api::album_artist(&c.subtitle);
+                let names = (api::sort_key(artist), api::sort_key(&c.title));
+                (artist.is_empty(), Directed(names, reversed))
+            });
         }
         LibrarySort::Year => {
-            cards.sort_by_cached_key(|c| {
+            rest.sort_by_cached_key(|c| {
                 let year = c.year();
+                let artist = api::album_artist(&c.subtitle);
+                let names = (api::sort_key(artist), api::sort_key(&c.title));
                 (
                     year.is_none(),
-                    Reverse(year.unwrap_or(i32::MIN)),
-                    api::sort_key(&c.title),
+                    Directed(Reverse(year), reversed),
+                    artist.is_empty(),
+                    Directed(names, reversed),
                 )
             });
         }
     }
 }
 
-/// Stable, so ties keep the list's order, and those missing what's sorted by go last.
-fn sort_tracks(tracks: &mut [Track], sort: LibrarySort) {
+/// Stable track sort; missing keys stay last and ties keep added order in either direction.
+fn sort_tracks(tracks: &mut [Track], sort: LibrarySort, reversed: bool) {
+    if tracks.len() <= 1 || (sort == LibrarySort::Added && !reversed) {
+        return;
+    }
     match sort {
-        LibrarySort::Added | LibrarySort::Year => {}
+        LibrarySort::Added | LibrarySort::Year => {
+            if reversed {
+                tracks.reverse();
+            }
+        }
         LibrarySort::Title => {
-            tracks.sort_by_cached_key(|t| api::sort_key(&t.title));
+            tracks.sort_by_cached_key(|t| Directed(api::sort_key(&t.title), reversed));
         }
         LibrarySort::Artist => {
             tracks.sort_by_cached_key(|t| {
                 let artist = t.artist_names();
-                (
-                    artist.is_empty(),
-                    api::sort_key(&artist),
-                    api::sort_key(&t.title),
-                )
+                let names = (api::sort_key(&artist), api::sort_key(&t.title));
+                (artist.is_empty(), Directed(names, reversed))
             });
         }
         LibrarySort::Album => {
@@ -899,21 +982,33 @@ fn sort_tracks(tracks: &mut [Track], sort: LibrarySort) {
                 let album = t.album_name();
                 (
                     album.is_empty(),
-                    api::sort_key(album),
+                    Directed(api::sort_key(album), reversed),
                     t.track_nr.is_none(),
-                    t.track_nr,
+                    Directed(t.track_nr, reversed),
                 )
             });
         }
-        LibrarySort::Duration => tracks.sort_by_key(|t| (t.duration.is_none(), t.duration)),
+        LibrarySort::Duration => {
+            tracks.sort_by_key(|t| (t.duration.is_none(), Directed(t.duration, reversed)));
+        }
     }
 }
 
-/// `tracks` in a list's order of this PC's.
-fn sort_list(tracks: &mut [Track], (sort, reversed): (LibrarySort, bool)) {
-    sort_tracks(tracks, sort);
-    if reversed {
-        tracks.reverse();
+/// A sort key, descending when its flag is set; missing-value flags stay outside it so
+/// they sort last either way.
+#[derive(PartialEq, Eq)]
+struct Directed<K>(K, bool);
+
+impl<K: Ord> Ord for Directed<K> {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        let order = self.0.cmp(&other.0);
+        if self.1 { order.reverse() } else { order }
+    }
+}
+
+impl<K: Ord> PartialOrd for Directed<K> {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
     }
 }
 
@@ -995,26 +1090,27 @@ fn podcast_can_sort_oldest(page: &Page) -> bool {
         < 500
 }
 
-/// Whether this route orders its tracks on this PC rather than as YouTube does.
-pub(super) fn sorts_locally(
-    route: &Route,
-    page: &Page,
-    settings: &crate::settings::Settings,
-) -> bool {
+/// Whether the settings ask `route` for an order of this PC's; split from the page so a
+/// worker can check a fetched page without the settings.
+pub(super) fn wants_local_order(route: &Route, settings: &crate::settings::Settings) -> bool {
     match route {
-        Route::Podcast(id) => {
-            settings.oldest_first_shows.contains(id) && podcast_can_sort_oldest(page)
-        }
+        Route::Podcast(id) => settings.oldest_first_shows.contains(id),
         _ => sorted_here(route, settings),
     }
 }
 
+/// Whether this route orders its tracks on this PC rather than as YouTube does, `wanted`
+/// being `wants_local_order`'s answer.
+pub(super) fn sorts_locally(route: &Route, page: &Page, wanted: bool) -> bool {
+    wanted && (!matches!(route, Route::Podcast(_)) || podcast_can_sort_oldest(page))
+}
+
 /// True when a scroll-paged route must still drain all batches up front: own
 /// playlists need every entry's `set_video_id` to edit, and local sorts need it all.
-fn needs_full_page_for(route: &Route, page: &Page, settings: &crate::settings::Settings) -> bool {
+pub(super) fn needs_full_page_for(route: &Route, page: &Page, wanted: bool) -> bool {
     let editable_playlist =
         matches!(route, Route::Playlist(_)) && page.header.as_ref().is_some_and(|h| h.editable);
-    editable_playlist || sorts_locally(route, page, settings)
+    editable_playlist || sorts_locally(route, page, wanted)
 }
 
 /// True when `route` scroll-pages a track list rather than a card grid.
@@ -1047,57 +1143,112 @@ fn should_pause_more(
     let track_shortfall =
         auto_fill && scroll_pages_tracks(route) && visible_track_count(page) < MORE_AHEAD;
     more && route.pages_on_scroll()
-        && !needs_full_page_for(route, page, settings)
+        && !needs_full_page_for(route, page, wants_local_order(route, settings))
         && !track_shortfall
 }
 
-/// Computes the alphabetical HUD index when a single-section page is loaded whole and long.
-fn compute_letter_index(route: &Route, page: &Page, state: &State) -> Vec<char> {
+/// First-letter index for any whole single-section alphabetically sorted list.
+fn section_letters(route: &Route, page: &Page, settings: &crate::settings::Settings) -> Vec<char> {
     if matches!(route, Route::Library) || page.more.is_some() || page.sections.len() != 1 {
         return Vec::new();
     }
     let Some(section) = page.sections.first() else {
         return Vec::new();
     };
-    let letters: Vec<char> = match (route, section) {
-        (
-            Route::LibraryPlaylists | Route::LibraryArtists | Route::LibraryPodcasts,
-            Section::Cards { cards, .. },
-        ) if route_library_list(route)
-            .is_some_and(|l| state.settings.library_sort(l) == LibrarySort::Title) =>
-        {
-            cards.iter().map(|c| letter_for(&c.title)).collect()
+    let sort = if let Some((by, _)) = list_order(route, settings) {
+        Some(by)
+    } else if let Some(list) = library_sort_list(route) {
+        Some(settings.library_sort(list))
+    } else if *route == Route::LocalFiles {
+        // Local files arrive sorted by artist by default.
+        Some(LibrarySort::Artist)
+    } else {
+        None
+    };
+    let Some(sort) = sort else {
+        return Vec::new();
+    };
+    match (section, sort) {
+        (Section::Tracks { tracks, .. }, LibrarySort::Title) => {
+            tracks.iter().map(|t| letter_for(&t.title)).collect()
         }
-        (Route::LibraryAlbums, Section::Cards { cards, .. }) => {
-            match state.settings.library_sort(LibraryList::Albums) {
-                LibrarySort::Title => cards.iter().map(|c| letter_for(&c.title)).collect(),
-                LibrarySort::Artist => cards
-                    .iter()
-                    .map(|c| letter_for(api::album_artist(&c.subtitle)))
-                    .collect(),
-                _ => Vec::new(),
-            }
-        }
-        (Route::LibrarySongs, Section::Tracks { tracks, .. }) => {
-            match state.settings.library_sort(LibraryList::Songs) {
-                LibrarySort::Title => tracks.iter().map(|t| letter_for(&t.title)).collect(),
-                LibrarySort::Artist => tracks
-                    .iter()
-                    .map(|t| letter_for(t.artists.first().map_or("", |a| a.name.as_str())))
-                    .collect(),
-                _ => Vec::new(),
-            }
-        }
-        (Route::LocalFiles, Section::Tracks { tracks, .. }) => tracks
+        (Section::Tracks { tracks, .. }, LibrarySort::Artist) => tracks
             .iter()
             .map(|t| letter_for(t.artists.first().map_or("", |a| a.name.as_str())))
             .collect(),
+        (Section::Tracks { tracks, .. }, LibrarySort::Album) => {
+            tracks.iter().map(|t| letter_for(t.album_name())).collect()
+        }
+        (Section::Cards { cards, .. }, LibrarySort::Title) => {
+            cards.iter().map(|c| letter_for(&c.title)).collect()
+        }
+        (Section::Cards { cards, .. }, LibrarySort::Artist) => cards
+            .iter()
+            .map(|c| letter_for(api::album_artist(&c.subtitle)))
+            .collect(),
         _ => Vec::new(),
-    };
+    }
+}
+
+/// Computes the alphabetical HUD index when a single-section page is loaded whole and long.
+fn compute_letter_index(route: &Route, page: &Page, state: &State) -> Vec<char> {
+    let letters = section_letters(route, page, &state.settings);
     if letters.len() > LETTER_SCROLLER_MIN {
         letters
     } else {
         Vec::new()
+    }
+}
+
+/// How one section sorts: a podcast's episodes oldest first, or by a list order and direction.
+#[derive(Clone, Copy)]
+enum SectionSort {
+    Oldest,
+    By(LibrarySort, bool),
+}
+
+/// Deferred local sorts by ascending section index, run off the UI thread on big pages.
+type SortPlan = Vec<(usize, SectionSort)>;
+
+fn sort_section(section: &mut Section, how: SectionSort) {
+    match (section, how) {
+        (Section::Tracks { tracks, .. }, SectionSort::Oldest) => sort_episodes_oldest_first(tracks),
+        (Section::Tracks { tracks, .. }, SectionSort::By(sort, reversed)) => {
+            sort_tracks(tracks, sort, reversed);
+        }
+        (Section::Cards { cards, .. }, SectionSort::By(sort, reversed)) => {
+            sort_cards(cards, sort, reversed);
+        }
+        (Section::Cards { .. }, SectionSort::Oldest) => {}
+    }
+}
+
+fn apply_sort_plan(page: &mut Page, plan: &[(usize, SectionSort)]) {
+    for &(idx, how) in plan {
+        if let Some(section) = page.sections.get_mut(idx) {
+            sort_section(section, how);
+        }
+    }
+}
+
+/// `page` with `sorted`'s sections, by ascending index, in place of its own; clones only the rest.
+fn with_sections(page: &Page, sorted: Vec<(usize, SectionSort, Section)>) -> Page {
+    let mut sorted = sorted.into_iter().peekable();
+    let sections = page
+        .sections
+        .iter()
+        .enumerate()
+        .map(|(i, section)| match sorted.next_if(|&(idx, ..)| idx == i) {
+            Some((.., done)) => done,
+            None => section.clone(),
+        })
+        .collect();
+    Page {
+        header: page.header.clone(),
+        sections,
+        more: page.more.clone(),
+        albums_cut_short: page.albums_cut_short,
+        chips: page.chips.clone(),
     }
 }
 
@@ -1250,8 +1401,8 @@ pub(super) fn is_local_playlists(title: &str) -> bool {
     title == tr!("Playlists on this PC")
 }
 
-// Applies display-only filters and sorts via copy-on-write without touching `state.page_cache`.
-fn transform_page(state: &State, mut page: Rc<Page>) -> Transformed {
+// Applies display-only filters via copy-on-write and plans any local sorting.
+fn prepare_page(state: &State, mut page: Rc<Page>) -> (Transformed, SortPlan) {
     let route = &state.route;
     let hides_podcasts = state.settings.hides_podcasts;
     let hides_explicit = state.settings.explicit_filter.hides_explicit();
@@ -1323,6 +1474,7 @@ fn transform_page(state: &State, mut page: Rc<Page>) -> Transformed {
         }
     }
 
+    let mut sort_plan = SortPlan::new();
     let mut can_sort_oldest = false;
     let mut podcast_all_listened = false;
     if let Route::Podcast(id) = route {
@@ -1336,33 +1488,35 @@ fn transform_page(state: &State, mut page: Rc<Page>) -> Transformed {
                 Some(Section::Tracks { tracks, .. })
                     if tracks.iter().any(|t| state.episodes.is_listened(&t.id))
             );
-        if do_sort || has_listened {
+        if has_listened {
             let page_mut = Rc::make_mut(&mut page);
             if let Some(Section::Tracks { tracks, .. }) = page_mut.sections.first_mut() {
-                if do_sort {
-                    sort_episodes_oldest_first(tracks);
-                }
-                if has_listened {
-                    let had = !tracks.is_empty();
-                    tracks.retain(|t| !state.episodes.is_listened(&t.id));
-                    podcast_all_listened = had && tracks.is_empty() && page_mut.more.is_none();
-                }
+                let had = !tracks.is_empty();
+                tracks.retain(|t| !state.episodes.is_listened(&t.id));
+                podcast_all_listened = had && tracks.is_empty() && page_mut.more.is_none();
             }
             page_mut.sections.retain(|s| !s.is_empty());
         } else if page.sections.iter().any(Section::is_empty) {
             Rc::make_mut(&mut page).sections.retain(|s| !s.is_empty());
         }
+        if do_sort
+            && matches!(
+                page.sections.first(),
+                Some(Section::Tracks { tracks, .. }) if tracks.len() > 1
+            )
+        {
+            sort_plan = vec![(0, SectionSort::Oldest)];
+        }
     }
 
     if page.more.is_none()
-        && let Some(order) = list_order(route, &state.settings)
-        && matches!(
-            page.sections.first(),
-            Some(Section::Tracks { tracks, .. }) if tracks.len() > 1
-        )
-        && let Some(Section::Tracks { tracks, .. }) = Rc::make_mut(&mut page).sections.first_mut()
+        && let Some((sort, reversed)) = list_order(route, &state.settings)
+        && page
+            .sections
+            .first()
+            .is_some_and(|s| sortable_list_section(route, s))
     {
-        sort_list(tracks, order);
+        sort_plan = vec![(0, SectionSort::By(sort, reversed))];
     }
 
     let mut podcasts_new_episodes = None;
@@ -1385,6 +1539,7 @@ fn transform_page(state: &State, mut page: Rc<Page>) -> Transformed {
             .collect();
         let is_whole = page.more.is_none();
         let podcast_sort = state.settings.library_sort(LibraryList::Podcasts);
+        let podcast_reversed = state.settings.library_reversed(LibraryList::Podcasts);
         let needs_mut = !continue_tracks.is_empty()
             || page.sections.iter().any(|s| match s {
                 Section::Tracks { title, tracks, .. } => {
@@ -1398,11 +1553,7 @@ fn transform_page(state: &State, mut page: Rc<Page>) -> Transformed {
                                 })))
                 }
                 Section::Cards { cards, .. } => {
-                    cards.is_empty()
-                        || cards.iter().any(|c| matches!(c.id.as_str(), "RDPN" | "SE"))
-                        || (is_whole
-                            && cards.len() > 1
-                            && matches!(podcast_sort, LibrarySort::Title | LibrarySort::Year))
+                    cards.is_empty() || cards.iter().any(|c| matches!(c.id.as_str(), "RDPN" | "SE"))
                 }
             });
         if needs_mut {
@@ -1420,9 +1571,6 @@ fn transform_page(state: &State, mut page: Rc<Page>) -> Transformed {
                     }
                     Section::Cards { cards, .. } => {
                         cards.retain(|c| !matches!(c.id.as_str(), "RDPN" | "SE"));
-                        if is_whole {
-                            sort_cards(cards, LibraryList::Podcasts, podcast_sort);
-                        }
                     }
                     _ => {}
                 }
@@ -1440,6 +1588,21 @@ fn transform_page(state: &State, mut page: Rc<Page>) -> Transformed {
                 );
             }
         }
+        if is_whole && (podcast_sort != LibrarySort::Added || podcast_reversed) {
+            let how = SectionSort::By(podcast_sort, podcast_reversed);
+            let jobs: SortPlan = page
+                .sections
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, s)| {
+                    matches!(s, Section::Cards { cards, .. } if cards.len() > 1)
+                        .then_some((idx, how))
+                })
+                .collect();
+            if !jobs.is_empty() {
+                sort_plan = jobs;
+            }
+        }
         podcasts_new_episodes = page
             .sections
             .iter()
@@ -1453,6 +1616,7 @@ fn transform_page(state: &State, mut page: Rc<Page>) -> Transformed {
                 | Route::LibraryAlbums
                 | Route::LibraryArtists
                 | Route::LibrarySongs
+                | Route::Uploads(UploadList::Albums)
         )
     {
         let filed: HashSet<&str> = state
@@ -1464,7 +1628,6 @@ fn transform_page(state: &State, mut page: Rc<Page>) -> Transformed {
             .map(|c| c.id.as_str())
             .collect();
         let playlists_title = tr!("Playlists");
-        let more_ref = page.more.as_ref();
         let needs_mut = page.sections.iter().any(|section| {
             let removable_empty = section.is_empty()
                 && !(*route == Route::Library
@@ -1475,62 +1638,24 @@ fn transform_page(state: &State, mut page: Rc<Page>) -> Transformed {
             let Some(list) = section_library_list(route, section) else {
                 return false;
             };
-            let sort = state.settings.library_sort(list);
-            let complete = more_complete(more_ref, list.card_kind());
-            match section {
-                Section::Cards { cards, .. } => {
-                    let drops_card = list == LibraryList::Playlists
-                        && cards.iter().any(|c| {
-                            filed.contains(c.id.as_str())
-                                || (*route == Route::Library && c.id == "LM")
-                        });
-                    let sorts = complete
-                        && ((cards.len() > 1
-                            && matches!(sort, LibrarySort::Title | LibrarySort::Year))
-                            || (list == LibraryList::Albums && sort == LibrarySort::Artist));
-                    drops_card || sorts
-                }
-                Section::Tracks { tracks, .. } => {
-                    complete
-                        && tracks.len() > 1
-                        && !matches!(sort, LibrarySort::Added | LibrarySort::Year)
-                }
-            }
+            matches!(section, Section::Cards { cards, .. }
+            if list == LibraryList::Playlists
+                && cards.iter().any(|c| {
+                    filed.contains(c.id.as_str())
+                        || (*route == Route::Library && c.id == "LM")
+                }))
         });
         if needs_mut {
-            let mut sort_albums_by_artist = false;
-            let Page { sections, more, .. } = Rc::make_mut(&mut page);
-            let more_ref = more.as_ref();
+            let Page { sections, .. } = Rc::make_mut(&mut page);
             for section in sections.iter_mut() {
-                let Some(list) = section_library_list(route, section) else {
-                    continue;
-                };
-                let sort = state.settings.library_sort(list);
-                let complete = more_complete(more_ref, list.card_kind());
-                match section {
-                    Section::Cards { cards, .. } => {
-                        if list == LibraryList::Playlists {
-                            cards.retain(|c| {
-                                !filed.contains(c.id.as_str())
-                                    && !(*route == Route::Library && c.id == "LM")
-                            });
-                        }
-                        if complete {
-                            if list == LibraryList::Albums && sort == LibrarySort::Artist {
-                                sort_albums_by_artist = true;
-                            } else {
-                                sort_cards(cards, list, sort);
-                            }
-                        }
-                    }
-                    Section::Tracks { tracks, .. } if complete => {
-                        sort_tracks(tracks, sort);
-                    }
-                    _ => {}
+                if section_library_list(route, section) == Some(LibraryList::Playlists)
+                    && let Section::Cards { cards, .. } = section
+                {
+                    cards.retain(|c| {
+                        !filed.contains(c.id.as_str())
+                            && !(*route == Route::Library && c.id == "LM")
+                    });
                 }
-            }
-            if sort_albums_by_artist {
-                api::sort_by_artist(sections);
             }
             // Keep Playlists title row on signed-in Library so its action bar stays reachable.
             sections.retain(|s| {
@@ -1538,6 +1663,23 @@ fn transform_page(state: &State, mut page: Rc<Page>) -> Transformed {
                     || (*route == Route::Library
                         && matches!(s, Section::Cards { title, .. } if title == playlists_title))
             });
+        }
+        let allow_reverse = *route != Route::Library;
+        let more_ref = page.more.as_ref();
+        let mut jobs = Vec::new();
+        for (idx, section) in page.sections.iter().enumerate() {
+            let Some(list) = section_library_list(route, section) else {
+                continue;
+            };
+            let sort = state.settings.library_sort(list);
+            let reversed = allow_reverse && state.settings.library_reversed(list);
+            let complete = more_complete(more_ref, list.card_kind());
+            if complete && section.item_count() > 1 && (sort != LibrarySort::Added || reversed) {
+                jobs.push((idx, SectionSort::By(sort, reversed)));
+            }
+        }
+        if !jobs.is_empty() {
+            sort_plan = jobs;
         }
     }
 
@@ -1628,13 +1770,24 @@ fn transform_page(state: &State, mut page: Rc<Page>) -> Transformed {
         }
     }
 
-    Transformed {
-        page,
-        can_sort_oldest,
-        podcasts_new_episodes,
-        explore_empty_note,
-        podcast_all_listened,
+    (
+        Transformed {
+            page,
+            can_sort_oldest,
+            podcasts_new_episodes,
+            explore_empty_note,
+            podcast_all_listened,
+        },
+        sort_plan,
+    )
+}
+
+fn transform_page(state: &State, page: Rc<Page>) -> Transformed {
+    let (mut transformed, plan) = prepare_page(state, page);
+    if !plan.is_empty() {
+        apply_sort_plan(Rc::make_mut(&mut transformed.page), &plan);
     }
+    transformed
 }
 
 struct TitleMeta {
@@ -1683,10 +1836,11 @@ fn title_meta_for(
         local_playlist_cards: false,
     };
 
-    let fill_library_sort = |meta: &mut TitleMeta, list: LibraryList| {
+    let fill_library_sort = |meta: &mut TitleMeta, list: LibraryList, can_reverse: bool| {
         let sorts = list.sorts();
         let current = state.settings.library_sort(list);
-        meta.sort_labels = sorts.iter().map(|&opt| s(sort_label(opt))).collect();
+        let reversed = can_reverse && state.settings.library_reversed(list);
+        meta.sort_labels = sort_menu_labels(sorts, current, reversed, false, can_reverse);
         meta.sort_index = sorts.iter().position(|&opt| opt == current).unwrap_or(0) as i32;
         meta.sort_target = library_list_target(list);
     };
@@ -1704,7 +1858,7 @@ fn title_meta_for(
         }
         Route::Library if state.signed_in => {
             if let Some(list) = section_library_list(route, section) {
-                fill_library_sort(&mut meta, list);
+                fill_library_sort(&mut meta, list, false);
                 meta.use_library_layout = true;
                 meta.card_limit = match state.settings.library_layout {
                     LibraryLayout::Compact => Some(PREVIEW_COMPACT),
@@ -1736,10 +1890,11 @@ fn title_meta_for(
         Route::LibraryPlaylists
         | Route::LibraryAlbums
         | Route::LibraryArtists
-        | Route::LibrarySongs => {
-            if let Some(list) = route_library_list(route) {
-                fill_library_sort(&mut meta, list);
-                meta.use_library_layout = *route != Route::LibrarySongs;
+        | Route::LibrarySongs
+        | Route::Uploads(UploadList::Albums) => {
+            if let Some(list) = library_sort_list(route) {
+                fill_library_sort(&mut meta, list, true);
+                meta.use_library_layout = uses_library_card_layout(route);
                 if *route == Route::LibraryPlaylists
                     && !state.settings.folders.is_empty()
                     && meta.title.is_empty()
@@ -1752,23 +1907,26 @@ fn title_meta_for(
             if transformed.podcasts_new_episodes == Some(section_index) {
                 meta.more_route = "playlist:RDPN".to_owned();
             } else if matches!(section, Section::Cards { .. }) {
-                fill_library_sort(&mut meta, LibraryList::Podcasts);
+                fill_library_sort(&mut meta, LibraryList::Podcasts, true);
                 meta.use_library_layout = true;
             }
         }
-        Route::Folder(_) => {
-            meta.use_library_layout = true;
-        }
-        Route::Playlist(id) | Route::Album(id)
+        _ => {
+            if matches!(route, Route::Folder(_)) {
+                meta.use_library_layout = true;
+            }
             if section_index == 0
-                && matches!(section, Section::Tracks { tracks, .. } if tracks.len() > 1) =>
-        {
-            let order = state.settings.list_sort(id);
-            meta.sort_labels = list_sort_labels(order);
-            meta.sort_index = LIST_SORTS.iter().position(|&o| o == order.0).unwrap_or(0) as i32;
-            meta.sort_target = LIST_TARGET;
+                && list_id(route).is_some()
+                && sortable_list_section(route, section)
+            {
+                let sorts = list_sorts_for(route);
+                let (by, reversed) = list_order(route, &state.settings).unwrap_or_default();
+                meta.sort_labels =
+                    sort_menu_labels(sorts, by, reversed, uses_default_label(route), true);
+                meta.sort_index = sorts.iter().position(|&o| o == by).unwrap_or(0) as i32;
+                meta.sort_target = LIST_TARGET;
+            }
         }
-        _ => {}
     }
 
     meta
@@ -2082,10 +2240,103 @@ fn artist_replay_target(route: &Route, page: &Page) -> Option<(String, String)> 
     Some((artist_id, header.title.clone()))
 }
 
+/// Returns a cached copy of `route` already ahead of `more` in the same fetch lineage.
+pub(super) fn cached_ahead(
+    state: &State,
+    route: &Route,
+    first_version: Option<u64>,
+    more: Option<&More>,
+    on_screen: bool,
+) -> Option<Rc<Page>> {
+    let (cached, stamp) = state.page_cache.get(route)?;
+    if Some(stamp.first_version) != first_version {
+        return on_screen.then(|| Rc::clone(cached));
+    }
+    let Some(More::Tracks(asked)) = more else {
+        return None;
+    };
+    if !settings::page_is_fresh(route, Some(stamp.fetched_at), PageStamp::unix_now()) {
+        return None;
+    }
+    match cached.more.as_ref() {
+        None => Some(Rc::clone(cached)),
+        Some(More::Tracks(later)) if asked.followed_by(later) => Some(Rc::clone(cached)),
+        _ => None,
+    }
+}
+
+fn same_more(a: Option<&More>, b: Option<&More>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(a), Some(b)) => a.same_step(b),
+        _ => false,
+    }
+}
+
 impl App {
     pub(in crate::app) fn show_page(self: &Rc<Self>, page: Rc<Page>) {
-        let transformed = transform_page(&self.state.borrow(), page);
-        self.show_transformed(transformed);
+        let (mut transformed, plan, generations) = {
+            let mut state = self.state.borrow_mut();
+            state.sort_generation = state.sort_generation.wrapping_add(1);
+            let (transformed, plan) = prepare_page(&state, page);
+            (
+                transformed,
+                plan,
+                (state.page_generation, state.sort_generation),
+            )
+        };
+        let sections = &transformed.page.sections;
+        let items: usize = plan
+            .iter()
+            .filter_map(|&(idx, _)| sections.get(idx))
+            .map(Section::item_count)
+            .sum();
+        if items <= OFF_MAIN_SORT_THRESHOLD {
+            if !plan.is_empty() {
+                apply_sort_plan(Rc::make_mut(&mut transformed.page), &plan);
+            }
+            self.show_transformed(transformed);
+            return;
+        }
+        // Keep current rows visible while large sorts run off the UI thread. Only the sorted
+        // sections cross, as the page is usually shared with the cache.
+        let mut sorting: Vec<(usize, SectionSort, Section)> = plan
+            .into_iter()
+            .filter_map(|(idx, how)| Some((idx, how, sections.get(idx)?.clone())))
+            .collect();
+        // Only a page shown for this route changes meanwhile, so a change means a newer copy.
+        let shown = Rc::downgrade(&self.state.borrow().page);
+        let handle = self.rt.spawn_blocking(move || {
+            for (_, how, section) in &mut sorting {
+                sort_section(section, *how);
+            }
+            sorting
+        });
+        self.spawn(handle, move |app, result| {
+            let replaced = {
+                let state = app.state.borrow();
+                if (state.page_generation, state.sort_generation) != generations {
+                    return;
+                }
+                !std::ptr::eq(shown.as_ptr(), Rc::as_ptr(&state.page))
+            };
+            // An edit, append or adopted refresh landed meanwhile: sort its newer cached copy.
+            if replaced {
+                app.reshow_page();
+                return;
+            }
+            // A panicked sort still shows the page, unsorted.
+            if let Ok(sorted) = result {
+                if let Some(page) = Rc::get_mut(&mut transformed.page) {
+                    for (idx, _, section) in sorted {
+                        page.sections[idx] = section;
+                    }
+                } else {
+                    transformed.page = Rc::new(with_sections(&transformed.page, sorted));
+                }
+            }
+            app.show_transformed(transformed);
+        });
     }
 
     /// Redraws the open page in place from its raw cached copy (or local source) after a toggle.
@@ -2117,6 +2368,15 @@ impl App {
             Route::LocalPlaylist(id) => {
                 self.prepare_reshow();
                 self.show_local_playlist(&id);
+            }
+            Route::Downloads => {
+                self.prepare_reshow();
+                self.show_downloads();
+            }
+            Route::LocalFiles => {
+                self.prepare_reshow();
+                let generation = self.state.borrow().page_generation;
+                self.load_local_files(generation);
             }
             _ => {
                 // Taken rather than cloned, so the reshow's edits don't copy the page.
@@ -2432,13 +2692,28 @@ impl App {
         let Some(list) = library_list_from_target(target) else {
             return;
         };
-        let Some(&new_sort) = list.sorts().get(index) else {
+        let sorts = list.sorts();
+        if index == sorts.len() {
+            if self.state.borrow().route == Route::Library {
+                return;
+            }
+            self.update_settings(|s| {
+                if !s.library_reversed.remove(&list) {
+                    s.library_reversed.insert(list);
+                }
+            });
+            self.reshow_page();
+            self.drain_if_needed();
+            return;
+        }
+        let Some(&new_sort) = sorts.get(index) else {
             return;
         };
         let (old_sort, route, whole) = {
             let state = self.state.borrow();
             let old = state.settings.library_sort(list);
-            if old == new_sort {
+            let was_reversed = state.settings.library_reversed(list);
+            if old == new_sort && !was_reversed {
                 return;
             }
             let whole = state
@@ -2449,25 +2724,32 @@ impl App {
         };
         self.update_settings(|s| {
             s.library_sorts.insert(list, new_sort);
+            s.library_reversed.remove(&list);
         });
         // Switching to Title on a list already loaded whole sorts identically on this PC.
+        let on_uploads = matches!(route, Route::Uploads(_));
         let server_changed = list.sorted_by_youtube(old_sort) != list.sorted_by_youtube(new_sort);
-        let needs_refetch = server_changed && (new_sort != LibrarySort::Title || !whole);
+        let needs_refetch =
+            !on_uploads && server_changed && (new_sort != LibrarySort::Title || !whole);
         if server_changed {
-            let other = if route == Route::Library {
-                list.route()
+            let affected: &[Route] = if on_uploads {
+                &[Route::Library, list.route()]
+            } else if route == Route::Library {
+                &[list.route()]
             } else {
-                Route::Library
+                &[Route::Library]
             };
-            let drop_other = new_sort != LibrarySort::Title
-                || self
-                    .state
-                    .borrow()
-                    .page_cache
-                    .get(&other)
-                    .is_some_and(|(p, _)| !section_complete(p, list.card_kind()));
-            if drop_other {
-                self.forget_page(&other);
+            for other in affected {
+                let drop_other = new_sort != LibrarySort::Title
+                    || self
+                        .state
+                        .borrow()
+                        .page_cache
+                        .get(other)
+                        .is_some_and(|(p, _)| !section_complete(p, list.card_kind()));
+                if drop_other {
+                    self.forget_page(other);
+                }
             }
         }
         if needs_refetch {
@@ -2479,20 +2761,22 @@ impl App {
         self.drain_if_needed();
     }
 
-    /// Orders the open playlist's or album's songs by `LIST_SORTS[index]`, or
-    /// past them reverses the current order.
+    /// Orders the open list by its allowed sorts, or past them reverses the current order.
     fn set_list_sort(self: &Rc<Self>, index: usize) {
-        let (id, (by, reversed)) = {
+        let (id, sorts, (by, reversed)) = {
             let state = self.state.borrow();
             let Some(id) = list_id(&state.route) else {
                 return;
             };
-            (id.to_owned(), state.settings.list_sort(id))
+            let sorts = list_sorts_for(&state.route);
+            let order = list_order(&state.route, &state.settings).unwrap_or_default();
+            (id.into_owned(), sorts, order)
         };
-        let order = match LIST_SORTS.get(index) {
-            Some(&new) if new == by => return,
+        let order = match sorts.get(index) {
+            Some(&new) if new == by && !reversed => return,
             Some(&new) => (new, false),
-            None => (by, !reversed),
+            None if index == sorts.len() => (by, !reversed),
+            None => return,
         };
         self.update_settings(|s| s.set_list_sort(&id, order.0, order.1));
         self.reshow_page();
@@ -3249,7 +3533,10 @@ impl App {
             let mut state = self.state.borrow_mut();
             if state.page.more.is_some()
                 && state.more_paused == Some(state.page_generation)
-                && (finding || needs_full_page_for(&state.route, &state.page, &state.settings))
+                && (finding || {
+                    let wanted = wants_local_order(&state.route, &state.settings);
+                    needs_full_page_for(&state.route, &state.page, wanted)
+                })
             {
                 state.more_paused = None;
                 Some((state.route.clone(), state.page_generation))
@@ -3327,25 +3614,49 @@ impl App {
 
     /// Fetches one step of `Page.more`; the next follows once it is on screen.
     fn complete_page(self: &Rc<Self>, route: Route, generation: u64) {
-        let (page, account, edits, taken_version) = {
+        let (ahead, page, account, edits, taken_version, first_version) = {
             let state = self.state.borrow();
             let edits = state.page_edits.get(&route).copied();
             let cached = state.page_cache.get(&route);
+            let first_version = cached.map(|(_, s)| s.first_version);
+            let ahead = cached_ahead(
+                &state,
+                &route,
+                first_version,
+                state.page.more.as_ref(),
+                true,
+            );
             // Step from the raw cached copy so display filters/sorts never leak into continuations.
-            let page = match cached {
-                Some((page, _)) => (**page).clone(),
-                None => {
-                    let mut page = (*state.page).clone();
-                    if matches!(state.route, Route::Artist(_)) {
-                        crate::app::library::replay::strip_artist_replay_sections(
-                            &mut page.sections,
-                        );
+            let page = if ahead.is_some() {
+                Page::default()
+            } else {
+                match cached {
+                    Some((page, _)) => (**page).clone(),
+                    None => {
+                        let mut page = (*state.page).clone();
+                        if matches!(state.route, Route::Artist(_)) {
+                            crate::app::library::replay::strip_artist_replay_sections(
+                                &mut page.sections,
+                            );
+                        }
+                        page
                     }
-                    page
                 }
             };
-            (page, state.account, edits, cached.map(|(_, s)| s.version))
+            (
+                ahead,
+                page,
+                state.account,
+                edits,
+                cached.map(|(_, s)| s.version),
+                first_version,
+            )
         };
+        if let Some(latest) = ahead {
+            self.extend_page(latest, route, generation, true);
+            return;
+        }
+        let asked_more = page.more.clone();
         let shown = page.sections.len();
         let api = self.api.clone();
         self.spawn(
@@ -3377,35 +3688,51 @@ impl App {
                     };
                     keep_library_state(&mut page, live);
                 }
-                let page = Rc::new(page);
+                let mut page = Rc::new(page);
+                let mut whole = whole;
                 if route == Route::Home {
                     if current {
                         app.complete_home(&page, shown, whole);
                     }
-                } else if !whole && page.more.is_none() {
-                    // Cut short, it would play and show as whole; the next visit asks again.
-                    app.forget_page(&route);
                 } else {
-                    // Edited or cached afresh since we asked? Then the cache is newer.
+                    // Another reader or the queue may already have advanced the cache past this step.
                     let mut state = app.state.borrow_mut();
                     let edited = state.page_edits.get(&route).copied() != edits;
-                    let next_version = state.page_stamp_seq + 1;
-                    let updated = if !edited
-                        && let Some((cached, stamp)) = state.page_cache.get_mut(&route)
-                        && Some(stamp.version) == taken_version
-                    {
-                        *cached = Rc::clone(&page);
-                        stamp.version = next_version;
-                        true
+                    let matches = !edited
+                        && state.page_cache.get(&route).is_some_and(|(cached, stamp)| {
+                            Some(stamp.first_version) == first_version
+                                && Some(stamp.version) == taken_version
+                                && same_more(cached.more.as_ref(), asked_more.as_ref())
+                        });
+                    if matches {
+                        if !whole && page.more.is_none() {
+                            drop(state);
+                            // Cut short, it would play and show as whole; the next visit asks again.
+                            app.forget_page(&route);
+                        } else if whole {
+                            let next_version = state.page_stamp_seq + 1;
+                            if let Some((cached, stamp)) = state.page_cache.get_mut(&route) {
+                                *cached = Rc::clone(&page);
+                                stamp.version = next_version;
+                                state.page_stamp_seq = next_version;
+                            }
+                            drop(state);
+                            if page.more.is_none() {
+                                app.keep_on_disk(&route);
+                            }
+                        } else {
+                            drop(state);
+                        }
                     } else {
-                        false
-                    };
-                    if updated {
-                        state.page_stamp_seq = next_version;
-                    }
-                    drop(state);
-                    if updated && page.more.is_none() {
-                        app.keep_on_disk(&route);
+                        let latest =
+                            cached_ahead(&state, &route, first_version, asked_more.as_ref(), true);
+                        drop(state);
+                        if let Some(latest) = latest {
+                            page = latest;
+                            whole = true;
+                        } else if !whole && page.more.is_none() && !edited {
+                            app.forget_page(&route);
+                        }
                     }
                 }
                 if current {
@@ -3449,9 +3776,13 @@ impl App {
         // Whole-list sorting needs a redraw. Unsorted playlists can append without losing artwork.
         let redraw_when_whole = raw_page.more.is_none() && {
             let state = self.state.borrow();
-            let shown_tracks = match state.page.sections.first() {
-                Some(Section::Tracks { tracks, .. }) => tracks.len(),
-                _ => 0,
+            let shown_items = state.page.sections.first().map_or(0, Section::item_count);
+            let sorts = || {
+                sorts_locally(
+                    &route,
+                    &raw_page,
+                    wants_local_order(&route, &state.settings),
+                )
             };
             match route {
                 Route::Library
@@ -3459,17 +3790,16 @@ impl App {
                 | Route::LibraryAlbums
                 | Route::LibraryArtists
                 | Route::LibrarySongs
-                | Route::LibraryPodcasts => true,
+                | Route::LibraryPodcasts
+                | Route::Uploads(UploadList::Albums) => true,
                 Route::Podcast(_) => {
-                    sorts_locally(&route, &raw_page, &state.settings)
+                    sorts()
                         || state.settings.hides_listened
-                        || shown_tracks == 0
+                        || shown_items == 0
                         || podcast_can_sort_oldest(&state.page)
                             != podcast_can_sort_oldest(&raw_page)
                 }
-                Route::Playlist(_) => {
-                    sorts_locally(&route, &raw_page, &state.settings) || shown_tracks <= 1
-                }
+                _ if list_id(&route).is_some() => sorts() || shown_items <= 1,
                 _ => false,
             }
         };
@@ -4006,9 +4336,23 @@ mod tests {
             Card::bare(CardKind::Playlist, "LM", "Liked music"),
             Card::bare(CardKind::Playlist, "PLa", "Alpha"),
         ];
-        sort_cards(&mut playlists, LibraryList::Playlists, LibrarySort::Title);
+        sort_cards(&mut playlists, LibrarySort::Title, false);
         let ids: Vec<&str> = playlists.iter().map(|c| c.id.as_str()).collect();
         assert_eq!(ids, ["LM", "PLa", "PLz"]);
+
+        // Reversing keeps Liked music pinned first across every sort and direction.
+        sort_cards(&mut playlists, LibrarySort::Title, true);
+        let ids: Vec<&str> = playlists.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(ids, ["LM", "PLz", "PLa"]);
+
+        let mut added_rev = vec![
+            Card::bare(CardKind::Playlist, "PL1", "First"),
+            Card::bare(CardKind::Playlist, "LM", "Liked music"),
+            Card::bare(CardKind::Playlist, "PL2", "Second"),
+        ];
+        sort_cards(&mut added_rev, LibrarySort::Added, true);
+        let ids: Vec<&str> = added_rev.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(ids, ["LM", "PL2", "PL1"]);
 
         let album = |id: &str, title: &str, subtitle: &str| Card {
             subtitle: subtitle.to_owned(),
@@ -4019,14 +4363,49 @@ mod tests {
             album("none", "Undated", "Album \u{2022} A"),
             album("new_b", "Bravo", "Album \u{2022} B \u{2022} 2024"),
             album("new_a", "Alpha", "Album \u{2022} A \u{2022} 2024"),
+            album("new_a2", "Beta", "Album \u{2022} A \u{2022} 2024"),
         ];
-        sort_cards(&mut albums, LibraryList::Albums, LibrarySort::Year);
+        sort_cards(&mut albums, LibrarySort::Year, false);
         let ids: Vec<&str> = albums.iter().map(|c| c.id.as_str()).collect();
-        assert_eq!(ids, ["new_a", "new_b", "old", "none"]);
+        assert_eq!(ids, ["new_a", "new_a2", "new_b", "old", "none"]);
+        sort_cards(&mut albums, LibrarySort::Year, true);
+        let ids: Vec<&str> = albums.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(ids, ["old", "new_b", "new_a2", "new_a", "none"]);
     }
 
     #[test]
-    fn list_sorts_put_missing_values_last_and_reverse_whole() {
+    fn sorts_albums_by_artist_then_title() {
+        let card = |kind, id: &str, title: &str, subtitle: &str| Card {
+            subtitle: subtitle.to_owned(),
+            ..Card::bare(kind, id, title)
+        };
+        let album =
+            |id: &str, subtitle: &str| card(CardKind::Album, id, &format!("Album {id}"), subtitle);
+        let mut albums = vec![
+            album("c", "Album • 2015"),
+            album("d", "EP • Tame Impala • 2019"),
+            album("a", "Single • Beck"),
+            card(CardKind::Album, "j", "Vol 10", "Album • Beck"),
+            card(CardKind::Album, "i", "Vol 2", "Album • Beck"),
+            album("b", "Album • Tame Impala • 2015"),
+            album("e", "Album • air • 1998"),
+            card(CardKind::Playlist, "p", "Mix", "Playlist • Zed"),
+            card(CardKind::Album, "g", "lemonade", "Album • BEYONCE"),
+            card(CardKind::Album, "f", "Lemonade", "Album • Beyoncé • 2016"),
+            album("h", "Album • Tyler, The Creator & Kali Uchis • 2017"),
+        ];
+        sort_cards(&mut albums, LibrarySort::Artist, false);
+        let ids: Vec<&str> = albums.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            ["e", "a", "i", "j", "g", "f", "b", "d", "h", "p", "c"],
+            "by artist whatever the case or accents, then title with numbers by value, ties as \
+             they came, a stray card too, and no artist last"
+        );
+    }
+
+    #[test]
+    fn list_sorts_keep_missing_values_last_either_way() {
         let track = |id: &str, album: Option<(&str, u16)>, duration: Option<u32>| Track {
             id: id.into(),
             album: album.map(|(name, _)| (String::new(), name.into())),
@@ -4046,7 +4425,7 @@ mod tests {
         ];
         let order = |sort, reversed| {
             let mut tracks = tracks.to_vec();
-            sort_list(&mut tracks, (sort, reversed));
+            sort_tracks(&mut tracks, sort, reversed);
             tracks.iter().map(|t| t.id.as_str()).collect::<String>()
         };
         assert_eq!(order(LibrarySort::Added, false), "abcde");
@@ -4057,11 +4436,176 @@ mod tests {
             "no track number goes after the album's numbered songs"
         );
         assert_eq!(
+            order(LibrarySort::Album, true),
+            "adecb",
+            "reversed, a missing track number or album still goes last"
+        );
+        assert_eq!(
             order(LibrarySort::Duration, false),
             "cadeb",
             "ties keep the list's order"
         );
-        assert_eq!(order(LibrarySort::Duration, true), "bedac");
+        assert_eq!(
+            order(LibrarySort::Duration, true),
+            "eadcb",
+            "reversed, ties still keep the list's order and no duration stays last"
+        );
+    }
+
+    #[test]
+    fn list_ids_menus_downloads_guard_and_letter_index_cover_all_sortable_routes() {
+        assert_eq!(
+            list_id(&Route::Playlist("PL1".into())).as_deref(),
+            Some("PL1")
+        );
+        assert_eq!(
+            list_id(&Route::Album("MPREb1".into())).as_deref(),
+            Some("MPREb1")
+        );
+        assert_eq!(
+            list_id(&Route::Uploads(UploadList::Songs)).as_deref(),
+            Some("uploads")
+        );
+        assert_eq!(
+            list_id(&Route::Uploads(UploadList::Artists)).as_deref(),
+            Some("uploadedArtists")
+        );
+        assert_eq!(list_id(&Route::Downloads).as_deref(), Some("downloads"));
+        assert_eq!(list_id(&Route::LocalFiles).as_deref(), Some("yourFiles"));
+        assert_eq!(
+            list_id(&Route::LocalPlaylist("lp1".into())).as_deref(),
+            Some("local:lp1")
+        );
+        assert_eq!(
+            list_id(&Route::Folder("f1".into())).as_deref(),
+            Some("folder:f1")
+        );
+        assert_eq!(list_id(&Route::Uploads(UploadList::Albums)), None);
+        assert_eq!(
+            library_sort_list(&Route::Uploads(UploadList::Albums)),
+            Some(LibraryList::Albums)
+        );
+        assert_eq!(list_sorts_for(&Route::Folder("f1".into())), &CARD_SORTS);
+        assert_eq!(
+            list_sorts_for(&Route::Uploads(UploadList::Artists)),
+            &CARD_SORTS
+        );
+        assert_eq!(list_sorts_for(&Route::Downloads), &LIST_SORTS);
+
+        // Downloads only sorts the untitled primary downloaded-songs section with >1 track.
+        let dl_primary = Section::Tracks {
+            title: String::new(),
+            tracks: vec![Track::default(), Track::default()],
+            mode: QueueMode::Section,
+            numbered: false,
+        };
+        let dl_failed = Section::Tracks {
+            title: tr!("Couldn't download").to_owned(),
+            tracks: vec![Track::default(), Track::default()],
+            mode: QueueMode::Section,
+            numbered: false,
+        };
+        assert!(sortable_list_section(&Route::Downloads, &dl_primary));
+        assert!(!sortable_list_section(&Route::Downloads, &dl_failed));
+
+        // Sort menu appends Reverse order when allowed and labels reversed selection cleanly.
+        let labels = sort_menu_labels(&CARD_SORTS, LibrarySort::Title, true, true, true);
+        assert_eq!(labels.len(), 3);
+        assert_eq!(labels[0].as_str(), tr!("Default"));
+        assert_eq!(
+            labels[1].as_str(),
+            tr!("{} (reversed)", sort_label(LibrarySort::Title))
+        );
+        assert_eq!(labels[2].as_str(), tr!("Reverse order"));
+        let no_rev = sort_menu_labels(&CARD_SORTS, LibrarySort::Added, false, false, false);
+        assert_eq!(no_rev.len(), 2);
+        assert_eq!(no_rev[0].as_str(), sort_label(LibrarySort::Added));
+
+        // Letter index covers list-sorted tracks, album-sorted LibrarySongs, and Uploads(Albums).
+        let mut settings = crate::settings::Settings::default();
+        settings.set_list_sort("PL1", LibrarySort::Album, false);
+        let pl_page = Page {
+            sections: vec![Section::Tracks {
+                title: String::new(),
+                tracks: vec![
+                    Track {
+                        album: Some(("id1".into(), "Abbey Road".into())),
+                        ..Default::default()
+                    },
+                    Track {
+                        album: Some(("id2".into(), "Back in Black".into())),
+                        ..Default::default()
+                    },
+                ],
+                mode: QueueMode::Section,
+                numbered: false,
+            }],
+            ..Default::default()
+        };
+        assert_eq!(
+            section_letters(&Route::Playlist("PL1".into()), &pl_page, &settings),
+            vec!['A', 'B']
+        );
+        settings
+            .library_sorts
+            .insert(LibraryList::Songs, LibrarySort::Album);
+        assert_eq!(
+            section_letters(&Route::LibrarySongs, &pl_page, &settings),
+            vec!['A', 'B']
+        );
+        settings.library_reversed.insert(LibraryList::Songs);
+        assert!(sorted_here(&Route::LibrarySongs, &settings));
+    }
+
+    #[test]
+    fn cached_ahead_shares_batches_within_same_lineage_only() {
+        let mut state = State::new(
+            Default::default(),
+            crate::queue::Queue::with_seed(1),
+            Default::default(),
+        );
+        let route = Route::Playlist("PLshared".into());
+        let first_more = More::Tracks(api::MoreTracks::test_step("tok1", &[]));
+        let second_page = Rc::new(Page {
+            more: Some(More::Tracks(api::MoreTracks::test_step("tok2", &["tok1"]))),
+            ..Default::default()
+        });
+        let stamp = state.next_page_stamp(PageStamp::unix_now());
+        state
+            .page_cache
+            .insert(route.clone(), (Rc::clone(&second_page), stamp));
+
+        // Same lineage and followed token -> cache hit for both screen and queue.
+        let hit = cached_ahead(
+            &state,
+            &route,
+            Some(stamp.first_version),
+            Some(&first_more),
+            false,
+        );
+        assert!(hit.is_some_and(|p| Rc::ptr_eq(&p, &second_page)));
+
+        // Different lineage -> screen adopts newer copy, queue refuses to mix snapshots.
+        assert!(
+            cached_ahead(
+                &state,
+                &route,
+                Some(stamp.first_version + 99),
+                Some(&first_more),
+                true
+            )
+            .is_some()
+        );
+        assert!(
+            cached_ahead(
+                &state,
+                &route,
+                Some(stamp.first_version + 99),
+                Some(&first_more),
+                false
+            )
+            .is_none()
+        );
     }
 
     #[test]
@@ -4157,14 +4701,17 @@ mod tests {
             }),
             ..Default::default()
         };
+        let full = |route: &Route, page: &Page, settings: &crate::settings::Settings| {
+            needs_full_page_for(route, page, wants_local_order(route, settings))
+        };
         let pl_route = Route::Playlist("PL1".into());
-        assert!(needs_full_page_for(&pl_route, &editable_pl, &settings));
-        assert!(!needs_full_page_for(&pl_route, &plain_pl, &settings));
+        assert!(full(&pl_route, &editable_pl, &settings));
+        assert!(!full(&pl_route, &plain_pl, &settings));
 
         let show_route = Route::Podcast("PLshow".into());
-        assert!(!needs_full_page_for(&show_route, &plain_pl, &settings));
+        assert!(!full(&show_route, &plain_pl, &settings));
         settings.oldest_first_shows.insert("PLshow".into());
-        assert!(needs_full_page_for(&show_route, &plain_pl, &settings));
+        assert!(full(&show_route, &plain_pl, &settings));
         let giant_show = Page {
             header: Some(Header {
                 count: Some(600),
@@ -4172,29 +4719,17 @@ mod tests {
             }),
             ..Default::default()
         };
-        assert!(!needs_full_page_for(&show_route, &giant_show, &settings));
+        assert!(!full(&show_route, &giant_show, &settings));
 
-        assert!(!needs_full_page_for(
-            &Route::LibrarySongs,
-            &plain_pl,
-            &settings
-        ));
+        assert!(!full(&Route::LibrarySongs, &plain_pl, &settings));
         settings
             .library_sorts
             .insert(LibraryList::Songs, LibrarySort::Title);
-        assert!(!needs_full_page_for(
-            &Route::LibrarySongs,
-            &plain_pl,
-            &settings
-        ));
+        assert!(!full(&Route::LibrarySongs, &plain_pl, &settings));
         settings
             .library_sorts
             .insert(LibraryList::Songs, LibrarySort::Artist);
-        assert!(needs_full_page_for(
-            &Route::LibrarySongs,
-            &plain_pl,
-            &settings
-        ));
+        assert!(full(&Route::LibrarySongs, &plain_pl, &settings));
 
         // Grids, carousels, card lists, and song shelves all load artwork lazily.
         assert!(is_lazy(RowKind::Grid));
@@ -4354,20 +4889,23 @@ mod tests {
             }),
             ..Default::default()
         };
+        let sorts = |route: &Route, page: &Page, settings: &crate::settings::Settings| {
+            sorts_locally(route, page, wants_local_order(route, settings))
+        };
         let pl_route = Route::Playlist("PL1".into());
         // editable playlists drain for editing but do not reorder tracks locally by default
-        assert!(!sorts_locally(&pl_route, &editable_pl, &settings));
-        assert!(needs_full_page_for(&pl_route, &editable_pl, &settings));
+        assert!(!sorts(&pl_route, &editable_pl, &settings));
+        assert!(needs_full_page_for(&pl_route, &editable_pl, false));
 
         settings.set_list_sort("PL1", LibrarySort::Title, false);
-        assert!(sorts_locally(&pl_route, &editable_pl, &settings));
+        assert!(sorts(&pl_route, &editable_pl, &settings));
         settings.set_list_sort("PL1", LibrarySort::Added, true);
-        assert!(sorts_locally(&pl_route, &editable_pl, &settings));
+        assert!(sorts(&pl_route, &editable_pl, &settings));
 
         let show_route = Route::Podcast("PLshow".into());
-        assert!(!sorts_locally(&show_route, &Page::default(), &settings));
+        assert!(!sorts(&show_route, &Page::default(), &settings));
         settings.oldest_first_shows.insert("PLshow".into());
-        assert!(sorts_locally(&show_route, &Page::default(), &settings));
+        assert!(sorts(&show_route, &Page::default(), &settings));
         let giant_show = Page {
             header: Some(Header {
                 count: Some(600),
@@ -4375,21 +4913,13 @@ mod tests {
             }),
             ..Default::default()
         };
-        assert!(!sorts_locally(&show_route, &giant_show, &settings));
+        assert!(!sorts(&show_route, &giant_show, &settings));
 
-        assert!(!sorts_locally(
-            &Route::LibrarySongs,
-            &Page::default(),
-            &settings
-        ));
+        assert!(!sorts(&Route::LibrarySongs, &Page::default(), &settings));
         settings
             .library_sorts
             .insert(LibraryList::Songs, LibrarySort::Artist);
-        assert!(sorts_locally(
-            &Route::LibrarySongs,
-            &Page::default(),
-            &settings
-        ));
+        assert!(sorts(&Route::LibrarySongs, &Page::default(), &settings));
     }
 
     #[test]

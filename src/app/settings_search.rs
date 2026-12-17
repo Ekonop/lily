@@ -23,7 +23,7 @@ const CACHE_KEYWORDS: &str = "cache storage clear disk space";
 struct SearchEnv {
     signed_in: bool,
     automix: bool,
-    beat_model_present: bool,
+    automix_models_present: bool,
     crossfade: bool,
     reverb_on: bool,
     has_local_folders: bool,
@@ -87,11 +87,11 @@ const SPECS: &[SettingSpec] = &[
         visible: always,
     },
     SettingSpec {
-        id: "beat-detection",
+        id: "automix-models",
         tab: 0,
-        title: tr_noop!("Beat detection"),
-        keywords: "bpm neural model automix transitions",
-        visible: |env| env.automix || env.beat_model_present,
+        title: tr_noop!("Automix models"),
+        keywords: "beat detection bpm vocals neural model automix transitions",
+        visible: |env| env.automix || env.automix_models_present,
     },
     SettingSpec {
         id: "crossfade",
@@ -426,6 +426,13 @@ const SPECS: &[SettingSpec] = &[
         visible: always,
     },
     SettingSpec {
+        id: "shows-home-chips",
+        tab: 3,
+        title: tr_noop!("Mood pills on Home"),
+        keywords: "chips filters",
+        visible: |env| env.signed_in,
+    },
+    SettingSpec {
         id: "content-language",
         tab: 3,
         title: tr_noop!("Music language"),
@@ -703,7 +710,7 @@ impl App {
         SearchEnv {
             signed_in: state.signed_in,
             automix: settings.automix,
-            beat_model_present: ui.get_beat_model_state() != 0,
+            automix_models_present: prefs.get_automix_model_state() != 0,
             crossfade: settings.crossfade,
             reverb_on: settings.reverb != Reverb::Off,
             has_local_folders: !settings.local_folders.is_empty(),
@@ -836,7 +843,7 @@ mod tests {
         SearchEnv {
             signed_in: true,
             automix: false,
-            beat_model_present: true,
+            automix_models_present: true,
             crossfade: true,
             reverb_on: true,
             has_local_folders: true,
@@ -952,8 +959,10 @@ mod tests {
         assert!(!hit_ids("add account", &env).contains(&"add-account".to_owned()));
         assert!(!hit_ids("channel", &env).contains(&"channel".to_owned()));
         assert!(!hit_ids("skip disliked", &env).contains(&"skip-disliked".to_owned()));
+        assert!(!hit_ids("mood pills", &env).contains(&"shows-home-chips".to_owned()));
 
         env.signed_in = true;
+        assert!(hit_ids("mood pills", &env).contains(&"shows-home-chips".to_owned()));
         env.history_paused = true;
         assert!(!hit_ids("youtube history", &env).contains(&"youtube-history".to_owned()));
         env.has_channels = false;
@@ -961,14 +970,14 @@ mod tests {
         assert!(hit_ids("add account", &env).contains(&"add-account".to_owned()));
 
         env.automix = true;
-        env.beat_model_present = false;
-        assert!(hit_ids("beat detection", &env).contains(&"beat-detection".to_owned()));
+        env.automix_models_present = false;
+        assert!(hit_ids("beat detection", &env).contains(&"automix-models".to_owned()));
         assert!(!hit_ids("crossfade", &env).contains(&"crossfade".to_owned()));
         assert!(!hit_ids("crossfade curve", &env).contains(&"crossfade-curve".to_owned()));
 
         env.automix = false;
         env.crossfade = false;
-        assert!(!hit_ids("beat detection", &env).contains(&"beat-detection".to_owned()));
+        assert!(!hit_ids("beat detection", &env).contains(&"automix-models".to_owned()));
         assert!(hit_ids("crossfade", &env).contains(&"crossfade".to_owned()));
         assert!(!hit_ids("crossfade curve", &env).contains(&"crossfade-curve".to_owned()));
 

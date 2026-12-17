@@ -43,7 +43,9 @@ use crate::{
 use local_library::created_playlist_card;
 
 /// How long a song's library state is trusted before its menu asks again.
-const SONG_LIBRARY_TTL: Duration = Duration::from_secs(60);
+const SONG_LIBRARY_TTL: Duration = Duration::from_secs(600);
+/// Maximum tracks kept in Library's Songs preview shelf when patched in place.
+const LIBRARY_SONGS_PREVIEW_LIMIT: usize = 10;
 
 #[derive(Default)]
 struct PickerSession {
@@ -318,29 +320,94 @@ fn patch_cached_library(
     true
 }
 
-fn reset_rating_state(rating_generation: &mut u64, owed_rating: &mut Option<u64>) {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PatchSongs {
+    Patched,
+    Unchanged,
+    Forget,
+}
+
+/// Patches Library's 10-track Songs preview shelf in place when sorted by `Added`.
+fn patch_songs_preview_in_page(
+    page: &mut Page,
+    track: Option<&Track>,
+    id: &str,
+    added: bool,
+    can_prepend: bool,
+) -> PatchSongs {
+    let songs_title = LibraryList::Songs.title();
+    let Some(index) = page
+        .sections
+        .iter()
+        .position(|s| matches!(s, Section::Tracks { title, .. } if title == songs_title))
+    else {
+        return PatchSongs::Unchanged;
+    };
+    if !can_prepend {
+        return PatchSongs::Forget;
+    }
+    let Section::Tracks { tracks, .. } = &mut page.sections[index] else {
+        return PatchSongs::Forget;
+    };
+    if added {
+        let Some(track) = track else {
+            return PatchSongs::Forget;
+        };
+        tracks.retain(|t| t.id != track.id);
+        tracks.insert(0, track.clone());
+        tracks.truncate(LIBRARY_SONGS_PREVIEW_LIMIT);
+        return PatchSongs::Patched;
+    }
+    let before = tracks.len();
+    tracks.retain(|t| t.id != id);
+    if tracks.len() == before {
+        return PatchSongs::Unchanged;
+    }
+    if tracks.is_empty() {
+        return PatchSongs::Forget;
+    }
+    PatchSongs::Patched
+}
+
+fn reset_rating_state(
+    rating_generation: &mut u64,
+    owed_rating: &mut Option<u64>,
+    deferred_rating: &mut Option<String>,
+) {
     *rating_generation += 1;
     *owed_rating = None;
+    *deferred_rating = None;
 }
 
 fn clear_rating_state(
     ratings: &mut Ratings,
     rating_generation: &mut u64,
     owed_rating: &mut Option<u64>,
+    deferred_rating: &mut Option<String>,
 ) {
     ratings.clear();
     ratings.shrink_to_fit();
-    reset_rating_state(rating_generation, owed_rating);
+    reset_rating_state(rating_generation, owed_rating, deferred_rating);
 }
 
-/// Starts a rating fetch, saying which generation it answers for, or `None` signed out.
+/// Starts a rating fetch, deferring while offline, or returning `None` signed out.
 fn begin_rating_load(
     rating_generation: &mut u64,
     owed_rating: &mut Option<u64>,
+    deferred_rating: &mut Option<String>,
     signed_in: bool,
+    offline: bool,
+    id: &str,
 ) -> Option<u64> {
-    reset_rating_state(rating_generation, owed_rating);
-    signed_in.then_some(*rating_generation)
+    reset_rating_state(rating_generation, owed_rating, deferred_rating);
+    if !signed_in {
+        return None;
+    }
+    if offline {
+        *deferred_rating = Some(id.to_owned());
+        return None;
+    }
+    Some(*rating_generation)
 }
 
 /// Whether a confirmed rating should love or unlove the song on Last.fm. A dislike of a song
@@ -374,7 +441,11 @@ impl App {
     /// Records `id`'s rating, or forgets it for `None`, and redraws what shows it.
     fn set_rating(&self, id: &str, rating: Option<Rating>) {
         let changed = {
-            let ratings = &mut self.state.borrow_mut().ratings;
+            let mut state = self.state.borrow_mut();
+            if state.deferred_rating.as_deref() == Some(id) {
+                state.deferred_rating = None;
+            }
+            let ratings = &mut state.ratings;
             match rating {
                 Some(r) => ratings.insert(id.to_owned(), r) != Some(r),
                 None => ratings.remove(id).is_some(),
@@ -401,6 +472,7 @@ impl App {
                 &mut state.ratings,
                 &mut state.rating_generation,
                 &mut state.owed_rating,
+                &mut state.deferred_rating,
             );
         }
         self.redraw_ratings();
@@ -418,17 +490,41 @@ impl App {
     pub(super) fn reset_rating(&self) {
         let mut guard = self.state.borrow_mut();
         let state = &mut *guard;
-        reset_rating_state(&mut state.rating_generation, &mut state.owed_rating);
+        reset_rating_state(
+            &mut state.rating_generation,
+            &mut state.owed_rating,
+            &mut state.deferred_rating,
+        );
+    }
+
+    /// Runs a rating lookup deferred while offline once connectivity returns.
+    pub(in crate::app) fn flush_deferred_rating(self: &Rc<Self>) {
+        if crate::platform::network::offline() {
+            return;
+        }
+        let due = {
+            let mut state = self.state.borrow_mut();
+            let deferred = state.deferred_rating.take();
+            let current = state.queue.current().map(|t| t.id.as_str());
+            deferred.filter(|id| Some(id.as_str()) == current)
+        };
+        if let Some(id) = due {
+            self.load_rating(id);
+        }
     }
 
     pub(super) fn load_rating(self: &Rc<Self>, id: String) {
+        let offline = crate::platform::network::offline();
         let generation = {
             let mut guard = self.state.borrow_mut();
             let state = &mut *guard;
             begin_rating_load(
                 &mut state.rating_generation,
                 &mut state.owed_rating,
+                &mut state.deferred_rating,
                 state.signed_in,
+                offline,
+                &id,
             )
         };
         let Some(generation) = generation else {
@@ -605,6 +701,9 @@ impl App {
     /// Asks, as a song menu opens, whether its song is in the library, so the
     /// menu can offer to save or remove it.
     pub(super) fn ask_song_library(self: &Rc<Self>, id: String) {
+        if crate::platform::network::offline() {
+            return;
+        }
         let (generation, account) = {
             let mut state = self.state.borrow_mut();
             let account = state.account;
@@ -647,7 +746,7 @@ impl App {
     /// Saves the menu's song to the library or takes it out: shown at once,
     /// and put back should YouTube refuse.
     pub(super) fn toggle_song_library(self: &Rc<Self>, id: String) {
-        let (token, saved, account) = {
+        let (token, saved, account, track) = {
             let mut state = self.state.borrow_mut();
             let account = state.account;
             let Some((_, _, library, _)) = (state.song_library.as_ref())
@@ -659,7 +758,8 @@ impl App {
             if !state.library_edits.insert(id.clone()) {
                 return;
             }
-            (token, saved, account)
+            let track = find_song(&state, &id).cloned();
+            (token, saved, account, track)
         };
         self.show_song_library(&id, Some(!saved));
         let api = self.api.clone();
@@ -682,7 +782,7 @@ impl App {
                         state.songs_revision += 1;
                         drop(state);
                         app.forget_page(&Route::LibrarySongs);
-                        app.forget_page(&Route::Library);
+                        app.patch_library_songs_preview(track.as_ref(), &id, !saved);
                         app.drop_library_artists_disk();
                         app.toast(if saved {
                             tr!("Removed from your library")
@@ -706,6 +806,45 @@ impl App {
                 }
             },
         );
+    }
+
+    /// Patches Library's cached 10-track Songs preview in place when sorted by `Added`.
+    fn patch_library_songs_preview(self: &Rc<Self>, track: Option<&Track>, id: &str, added: bool) {
+        let (outcome, on_library) = {
+            let mut guard = self.state.borrow_mut();
+            let state = &mut *guard;
+            let can_prepend = state.settings.library_sort(LibraryList::Songs) == LibrarySort::Added;
+            let on_library = state.route == Route::Library;
+            let outcome = match state.page_cache.get_mut(&Route::Library) {
+                Some((page, stamp)) => {
+                    let result = patch_songs_preview_in_page(
+                        Rc::make_mut(page),
+                        track,
+                        id,
+                        added,
+                        can_prepend,
+                    );
+                    if result == PatchSongs::Patched {
+                        state.page_stamp_seq += 1;
+                        stamp.version = state.page_stamp_seq;
+                        *state.page_edits.entry(Route::Library).or_default() += 1;
+                    }
+                    result
+                }
+                None => PatchSongs::Unchanged,
+            };
+            (outcome, on_library)
+        };
+        match outcome {
+            PatchSongs::Patched => {
+                self.keep_on_disk(&Route::Library);
+                if on_library {
+                    self.reshow_page();
+                }
+            }
+            PatchSongs::Forget => self.forget_page(&Route::Library),
+            PatchSongs::Unchanged => {}
+        }
     }
 
     /// Removes the saved library artists, taking a save ticket so an older write cannot bring them back.
@@ -1553,6 +1692,7 @@ mod tests {
                 fetched_at: 1_000,
                 touched: 1,
                 version: 1,
+                first_version: 1,
             },
         );
         let mut seq = 1;
@@ -1658,11 +1798,17 @@ mod tests {
         let mut ratings = Ratings::from([("song-a".into(), Rating::Like)]);
         let mut rating_generation = 0;
         let mut owed_rating = None;
+        let mut deferred_rating = None;
 
         // deferring a new song bumps the generation and starts with no stale owed lookup
-        reset_rating_state(&mut rating_generation, &mut owed_rating);
+        reset_rating_state(
+            &mut rating_generation,
+            &mut owed_rating,
+            &mut deferred_rating,
+        );
         assert_eq!(rating_generation, 1);
         assert_eq!(owed_rating, None);
+        assert_eq!(deferred_rating, None);
 
         // before a manual rate() bump, the owed generation still matches the active one
         owed_rating = Some(rating_generation);
@@ -1680,32 +1826,133 @@ mod tests {
         // explicit load_rating() clears any pending owed_rating whether signed in or out
         owed_rating = Some(rating_generation);
         assert_eq!(
-            begin_rating_load(&mut rating_generation, &mut owed_rating, true),
+            begin_rating_load(
+                &mut rating_generation,
+                &mut owed_rating,
+                &mut deferred_rating,
+                true,
+                false,
+                "song-b",
+            ),
             Some(3)
         );
         assert_eq!(rating_generation, 3);
         assert_eq!(owed_rating, None);
+        assert_eq!(deferred_rating, None);
+
+        // offline signed-in load_rating defers the track ID without issuing a request
+        assert_eq!(
+            begin_rating_load(
+                &mut rating_generation,
+                &mut owed_rating,
+                &mut deferred_rating,
+                true,
+                true,
+                "song-offline",
+            ),
+            None
+        );
+        assert_eq!(deferred_rating.as_deref(), Some("song-offline"));
 
         owed_rating = Some(rating_generation);
         assert_eq!(
-            begin_rating_load(&mut rating_generation, &mut owed_rating, false),
+            begin_rating_load(
+                &mut rating_generation,
+                &mut owed_rating,
+                &mut deferred_rating,
+                false,
+                false,
+                "song-c",
+            ),
             None
         );
-        assert_eq!(rating_generation, 4);
-        assert_eq!(owed_rating, None);
-
-        // clear_ratings() wipes cached ratings, bumps the generation, and drops owed_rating
-        owed_rating = Some(rating_generation);
-        clear_rating_state(&mut ratings, &mut rating_generation, &mut owed_rating);
-        assert!(ratings.is_empty());
         assert_eq!(rating_generation, 5);
         assert_eq!(owed_rating, None);
+        assert_eq!(deferred_rating, None);
 
-        // switching songs via reset_rating() drops any leftover owed_rating too
+        // clear_ratings() wipes cached ratings, bumps the generation, and drops deferred_rating
         owed_rating = Some(rating_generation);
-        reset_rating_state(&mut rating_generation, &mut owed_rating);
+        deferred_rating = Some("song-d".into());
+        clear_rating_state(
+            &mut ratings,
+            &mut rating_generation,
+            &mut owed_rating,
+            &mut deferred_rating,
+        );
+        assert!(ratings.is_empty());
         assert_eq!(rating_generation, 6);
         assert_eq!(owed_rating, None);
+        assert_eq!(deferred_rating, None);
+
+        // switching songs via reset_rating() drops any leftover owed_rating and deferred_rating too
+        owed_rating = Some(rating_generation);
+        deferred_rating = Some("song-e".into());
+        reset_rating_state(
+            &mut rating_generation,
+            &mut owed_rating,
+            &mut deferred_rating,
+        );
+        assert_eq!(rating_generation, 7);
+        assert_eq!(owed_rating, None);
+        assert_eq!(deferred_rating, None);
+    }
+
+    #[test]
+    fn patches_library_songs_preview_shelf_in_place() {
+        use crate::api::QueueMode;
+
+        let track = |id: &str| Track {
+            id: id.into(),
+            title: id.into(),
+            ..Default::default()
+        };
+        let mut page = Page {
+            sections: vec![Section::Tracks {
+                title: LibraryList::Songs.title().to_owned(),
+                tracks: (0..LIBRARY_SONGS_PREVIEW_LIMIT)
+                    .map(|i| track(&format!("s{i}")))
+                    .collect(),
+                mode: QueueMode::Section,
+                numbered: false,
+            }],
+            ..Default::default()
+        };
+
+        // Adding prepends and caps at 10 tracks.
+        let added = track("s_new");
+        assert_eq!(
+            patch_songs_preview_in_page(&mut page, Some(&added), "s_new", true, true),
+            PatchSongs::Patched
+        );
+        let Section::Tracks { tracks, .. } = &page.sections[0] else {
+            unreachable!()
+        };
+        assert_eq!(tracks.len(), LIBRARY_SONGS_PREVIEW_LIMIT);
+        assert_eq!(tracks[0].id, "s_new");
+        assert_eq!(tracks[1].id, "s0");
+
+        // Removing takes the song out without forgetting the page.
+        assert_eq!(
+            patch_songs_preview_in_page(&mut page, None, "s_new", false, true),
+            PatchSongs::Patched
+        );
+        assert_eq!(
+            patch_songs_preview_in_page(&mut page, None, "missing", false, true),
+            PatchSongs::Unchanged
+        );
+
+        // Non-Added sort falls back to forgetting Library.
+        assert_eq!(
+            patch_songs_preview_in_page(&mut page, Some(&added), "s_new", true, false),
+            PatchSongs::Forget
+        );
+
+        // Library without a Songs shelf stays untouched.
+        let mut no_songs = Page::default();
+        assert_eq!(
+            patch_songs_preview_in_page(&mut no_songs, Some(&added), "s_new", true, true),
+            PatchSongs::Unchanged
+        );
     }
 
     #[test]

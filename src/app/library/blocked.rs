@@ -2,7 +2,7 @@
 //! plays unless chosen, and unblocking them from Settings; likewise the
 //! artists the AI music list names.
 
-use std::{cell::Cell, rc::Rc, time::Duration};
+use std::{cell::Cell, collections::HashSet, rc::Rc, time::Duration};
 
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 
@@ -55,6 +55,34 @@ fn ai_label_song<'a>(
         && !picked(&song.id)
         && !picked(&entry.id);
     asks.then_some(song)
+}
+
+/// Song IDs whose in-flight AI tag lookups stay alive: current, next and their song versions.
+fn ai_tag_keep_ids(
+    current: Option<&Track>,
+    next: Option<&Track>,
+    versions: &crate::settings::Versions,
+    song_versions: &crate::settings::SongVersionsCache,
+) -> HashSet<String> {
+    let mut keep = HashSet::with_capacity(4);
+    let mut add = |track: &Track| {
+        keep.insert(track.id.clone());
+        if track.video
+            && let Some(Some(song)) = song_versions.peek(&track.id)
+        {
+            keep.insert(song.id.clone());
+        }
+    };
+    if let Some(current) = current {
+        add(current);
+    }
+    if let Some(next) = next {
+        add(next);
+        if let Some(picked) = versions.version(&next.id) {
+            add(picked);
+        }
+    }
+    keep
 }
 
 /// "Mark {artist} as not AI", or "as AI" once spared, or empty for none.
@@ -460,6 +488,29 @@ impl App {
         false
     }
 
+    /// Cancels in-flight AI tag lookups that are neither the current track nor the next one up.
+    pub(in crate::app) fn cancel_stale_ai_tag_lookups(&self) {
+        let mut guard = self.state.borrow_mut();
+        let state = &mut *guard;
+        if state.ai_label_looking.is_empty() {
+            return;
+        }
+        let keep = ai_tag_keep_ids(
+            state.queue.current(),
+            state.queue.peek_next(),
+            &state.versions,
+            &state.song_versions,
+        );
+        state.ai_label_looking.retain(|id, (handle, _)| {
+            if keep.contains(id) {
+                true
+            } else {
+                handle.abort();
+                false
+            }
+        });
+    }
+
     /// A song row's entry sparing the artist Block AI music holds it back for.
     pub(in crate::app) fn track_spare_label(&self, section: usize, index: usize) -> SharedString {
         let state = self.state.borrow();
@@ -774,5 +825,38 @@ mod tests {
         assert_eq!(items[0].subtitle.as_str(), "M83");
         assert_eq!(items[1].title.as_str(), "Hurry Up");
         assert_eq!(items[1].subtitle.as_str(), "");
+    }
+
+    #[test]
+    fn ai_tag_keep_ids_preserves_current_next_and_song_versions() {
+        let current = Track {
+            id: "vid_cur".into(),
+            video: true,
+            ..Default::default()
+        };
+        let cur_song = Track {
+            id: "song_cur".into(),
+            ..Default::default()
+        };
+        let next = Track {
+            id: "vid_next".into(),
+            video: true,
+            ..Default::default()
+        };
+        let next_song = Track {
+            id: "song_next".into(),
+            ..Default::default()
+        };
+        let mut song_versions = crate::settings::SongVersionsCache::default();
+        song_versions.put("vid_cur".into(), Some(cur_song));
+        song_versions.put("vid_next".into(), Some(next_song));
+        let versions = crate::settings::Versions::default();
+
+        let keep = ai_tag_keep_ids(Some(&current), Some(&next), &versions, &song_versions);
+        assert!(keep.contains("vid_cur"));
+        assert!(keep.contains("song_cur"));
+        assert!(keep.contains("vid_next"));
+        assert!(keep.contains("song_next"));
+        assert!(!keep.contains("stale_id"));
     }
 }

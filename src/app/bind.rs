@@ -194,13 +194,13 @@ impl App {
             app.player.set_pause_on_unplug(value);
         });
         on!(on_set_equaliser, |app, on| app
-            .change_equaliser(true, |s| s.equaliser = on));
+            .change_equaliser(|s| s.equaliser = on));
         on!(on_set_eq_preset, |app, index| {
             let gains = (app.state.borrow().settings.eq_presets())
                 .nth(index as usize)
                 .map(|(_, gains)| *gains);
             if let Some(gains) = gains {
-                app.change_equaliser(true, |s| {
+                app.change_equaliser(|s| {
                     s.equaliser = true;
                     s.equaliser_gains = gains;
                 });
@@ -222,21 +222,7 @@ impl App {
             // Whole dB steps; saved once the slider is let go.
             // Adding 0 turns the -0 just left of centre into 0.
             let db = ((value * 2.0 - 1.0) * eq::MAX_DB).round() + 0.0;
-            // A drag sends every pointer move, most of them within the same dB.
-            let same = app
-                .state
-                .borrow()
-                .settings
-                .equaliser_gains
-                .get(band as usize)
-                == Some(&db);
-            if done || !same {
-                app.change_equaliser(done, |s| {
-                    if let Some(gain) = s.equaliser_gains.get_mut(band as usize) {
-                        *gain = db;
-                    }
-                });
-            }
+            app.set_eq_band(band as usize, db, done);
         });
         let prefs = ui.global::<SettingsExtras>();
         on!(prefs.on_set_crossfeed, |app, index| {
@@ -261,6 +247,7 @@ impl App {
                 balance,
                 done,
                 |s| &mut s.balance,
+                |ui, b| ui.set_balance(b),
                 |app, b| app.player.set_balance(b),
             );
         });
@@ -270,6 +257,7 @@ impl App {
                 mix,
                 done,
                 |s| &mut s.reverb_mix,
+                |ui, mix| ui.global::<SettingsExtras>().set_reverb_mix(mix),
                 |app, mix| app.player.set_reverb_mix(mix),
             );
         });
@@ -345,10 +333,19 @@ impl App {
         on!(import.on_close, |app| app.close_import());
         on!(import.on_closed, |app| app.import_closed());
         let story = ui.global::<ReplayStory>();
+        on!(story.on_step, |app, delta| app.step_replay_story(delta));
+        on!(story.on_jump, |app, index| app.jump_replay_story(index));
+        on!(story.on_start, |app| app.start_replay_story());
+        on!(story.on_toggle_pause, |app| app.toggle_replay_story_pause());
+        on!(story.on_toggle_mute, |app| app.toggle_replay_story_mute());
+        on!(story.on_set_held, |app, held| app
+            .set_replay_story_held(held));
+        on!(story.on_close, |app| app.close_replay_story());
         on!(story.on_save, |app| app.save_replay_card());
         on!(story.on_copy, |app| app.copy_replay_card());
         on!(story.on_closed, |app| app.replay_story_closed());
         let replay_extras = ui.global::<ReplayExtras>();
+        on!(replay_extras.on_open_story, |app| app.open_replay_story());
         on!(replay_extras.on_open_import, |app| app
             .open_history_import());
         let replay_range = ui.global::<ReplayRange>();
@@ -372,10 +369,12 @@ impl App {
         on!(history_import.on_back, |app| app.reset_history_import());
         on!(history_import.on_close, |app| app.close_history_import());
         on!(history_import.on_closed, |app| app.history_import_closed());
-        on!(prefs.on_install_beat_model, |app| app.install_beat_model());
-        on!(prefs.on_cancel_beat_model_install, |app| app
-            .cancel_beat_model_install());
-        on!(prefs.on_remove_beat_model, |app| app.remove_beat_model());
+        on!(prefs.on_install_automix_models, |app| app
+            .install_automix_models());
+        on!(prefs.on_cancel_automix_models_install, |app| app
+            .cancel_automix_models_install());
+        on!(prefs.on_remove_automix_models, |app| app
+            .remove_automix_models());
         on!(prefs.on_set_skip_silence, |app, on| app
             .set_skip_silence(on));
         on!(prefs.on_set_auto_download_updates, |app, on| app
@@ -393,6 +392,8 @@ impl App {
             .set_library_layout(index));
         on!(prefs.on_set_hides_podcasts, |app, on| app
             .set_hides_podcasts(on));
+        on!(prefs.on_set_shows_home_chips, |app, on| app
+            .set_shows_home_chips(on));
         on!(prefs.on_set_lyrics_offset, |app, value, done| {
             let max = f32::from(MAX_LYRICS_OFFSET);
             let tenths = ((value * 2.0 - 1.0) * max).round() as i8;
@@ -400,6 +401,10 @@ impl App {
                 tenths,
                 done,
                 |s| &mut s.lyrics_offset,
+                |ui, tenths| {
+                    ui.global::<SettingsExtras>()
+                        .set_lyrics_offset(tenths.into());
+                },
                 |app, _| {
                     app.show_lyric_line(f64::from(app.ui().get_np_position()));
                 },

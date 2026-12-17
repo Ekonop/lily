@@ -77,6 +77,27 @@ pub(super) struct PageStamp {
     pub(super) touched: u64,
     /// Monotonic write version so refresh/continuation replies match their baseline.
     pub(super) version: u64,
+    /// Stays constant across continuation batches; changes on fresh loads or edits.
+    pub(super) first_version: u64,
+}
+
+/// Short-lived in-memory cache for `Route::History`, keyed by play and edit counters.
+pub(super) struct HistoryCache {
+    pub(super) page: Rc<Page>,
+    pub(super) plays: u64,
+    pub(super) edits: u64,
+    pub(super) fetched_at: Instant,
+}
+
+/// Waiter callback notified on the UI thread when a coalesced page load finishes.
+pub(super) type PageWaiter = Box<dyn FnOnce(&Rc<super::App>, api::Result<Rc<Page>>)>;
+
+/// In-flight page load or refresh shared by concurrent callers for one route.
+pub(super) struct InFlightPage {
+    pub(super) account: u64,
+    pub(super) ticket: u64,
+    pub(super) abort: AbortHandle,
+    pub(super) waiters: Vec<PageWaiter>,
 }
 
 impl PageStamp {
@@ -155,6 +176,8 @@ pub(super) struct Playback {
     pub(super) playing_from_memory_copy: bool,
     // serving client chosen on mid-stream URL refresh, keyed by playback item ID
     pub(super) refreshed_clients: Arc<Mutex<HashMap<u64, Option<&'static str>>>>,
+    // music video ID already attempted for song-version substitution
+    pub(super) version_tried: Option<String>,
 }
 
 impl Playback {
@@ -342,9 +365,16 @@ pub(super) struct State {
     pub(super) forward: Vec<HistoryEntry>,
     pub(super) page: Rc<Page>,
     pub(super) page_generation: u64,
+    /// Bumped by each `show_page`, so an off-UI sort a later one supersedes drops; edits, appends
+    /// and adopted refreshes don't bump it, so that sort re-shows if `page` changed meanwhile.
+    pub(super) sort_generation: u64,
     /// Bumped by each edit to a playlist's page, by its route, so a refresh
     /// fetched from before one doesn't put back what it changed.
     pub(super) page_edits: HashMap<Route, u64>,
+    /// In-flight initial page fetches coalesced per route.
+    pub(super) page_loads: HashMap<Route, InFlightPage>,
+    /// In-flight background refreshes coalesced per route (also joined by Home reload).
+    pub(super) page_refreshes: HashMap<Route, InFlightPage>,
     pub(super) restore_scroll: Option<f32>,
     /// The page, by its generation, whose next step waits for its rows to
     /// near their end.
@@ -357,9 +387,9 @@ pub(super) struct State {
     pub(super) lyrics: now_playing::lyrics::Lyrics,
     /// Where songs are sung, for Automix; `None` while asking, untimed or
     /// failed.
-    pub(super) sung_spans: HashMap<String, Option<Vec<Range<f64>>>>,
-    /// The `sung_spans` lookups in flight, by song.
-    pub(super) sung_fetching: HashMap<String, AbortHandle>,
+    pub(super) sung_spans: HashMap<String, Option<now_playing::lyrics::FoundSung>>,
+    /// The `sung_spans` lookups in flight by song (`true` = network phase, `false` = disk phase).
+    pub(super) sung_fetching: HashMap<String, (bool, AbortHandle)>,
     /// Tracks already checked locally for sung spans while network fetch was barred.
     pub(super) sung_local_checked: HashSet<String>,
     pub(super) suggest_generation: u64,
@@ -381,6 +411,10 @@ pub(super) struct State {
     /// While History shows: the generation it was opened at, which reshowing
     /// it keeps, and whether it is the account's rather than this PC's.
     pub(super) history_shown: Option<(u64, bool)>,
+    /// Bumped on plays so `history_cache` invalidates once a new play lands.
+    pub(super) history_plays: u64,
+    /// Short-lived 60 s cache of `Route::History` across rapid tab switches.
+    pub(super) history_cache: Option<HistoryCache>,
     /// Song IDs heard this run (capped at `PLAYED_LIMIT`), so radios prefer unheard tracks.
     pub(super) played: Played,
     pub(super) searches: settings::Searches,
@@ -390,6 +424,8 @@ pub(super) struct State {
     pub(super) rating_generation: u64,
     // rating generation waiting to fetch once a deferred song actually sounds
     pub(super) owed_rating: Option<u64>,
+    // song ID whose rating lookup was deferred while offline
+    pub(super) deferred_rating: Option<String>,
     /// Ratings set or read fresh this session, ahead of what a row's list said.
     pub(super) ratings: Ratings,
     /// The song being saved to a playlist, and the playlists offered.
@@ -433,6 +469,8 @@ pub(super) struct State {
     pub(super) replay_curves: now_playing::replays::ReplayCurves,
     /// Release Radar is reading artists' pages.
     pub(super) radar_reading: bool,
+    /// When automatic Release Radar last finished, and the `artists_revision` then.
+    pub(super) radar_refreshed_at: Option<(Instant, u64)>,
     /// Replay's plays since its last save.
     pub(super) replay: settings::Plays,
     /// Replay's periods as last read, which its pills offer.
@@ -441,6 +479,11 @@ pub(super) struct State {
     pub(super) home_chips: Vec<api::HomeChip>,
     /// The year Replay last showed, which its story tells.
     pub(super) replay_story: Option<library::replay::Story>,
+    /// Cached Replay stories and artist portrait lookup state.
+    pub(super) replay_cache: library::replay::ReplayViewCache,
+    /// Active Replay Story soundtrack session and mute override.
+    pub(super) story_soundtrack: Option<playback::story::StorySoundtrack>,
+    pub(super) story_mute_override: Option<bool>,
     /// Hand-picked song versions keyed by original video ID.
     pub(super) versions: settings::Versions,
     pub(super) versions_dirty: bool,
@@ -492,7 +535,10 @@ impl State {
             forward: Vec::new(),
             page: Rc::new(Page::default()),
             page_generation: 0,
+            sort_generation: 0,
             page_edits: HashMap::new(),
+            page_loads: HashMap::new(),
+            page_refreshes: HashMap::new(),
             restore_scroll: None,
             more_paused: None,
             queue,
@@ -514,11 +560,14 @@ impl State {
             history: settings::History::default(),
             episodes: settings::Episodes::default(),
             history_shown: None,
+            history_plays: 0,
+            history_cache: None,
             played: Played::default(),
             searches: settings::Searches::default(),
             smart: playback::smart_shuffle::Smart::default(),
             rating_generation: 0,
             owed_rating: None,
+            deferred_rating: None,
             ratings: HashMap::new(),
             saving: None,
             song_library_generation: 0,
@@ -541,10 +590,14 @@ impl State {
             sleep: None,
             replay_curves: now_playing::replays::ReplayCurves::default(),
             radar_reading: false,
+            radar_refreshed_at: None,
             replay: Default::default(),
             replay_periods: Vec::new(),
             home_chips: Vec::new(),
             replay_story: None,
+            replay_cache: library::replay::ReplayViewCache::default(),
+            story_soundtrack: None,
+            story_mute_override: None,
             versions: settings::Versions::default(),
             versions_dirty: false,
             local_library: settings::LocalLibrary::default(),
@@ -570,6 +623,14 @@ impl State {
     /// Whether History is the account's YouTube history rather than this PC's.
     pub(super) fn account_history(&self) -> bool {
         self.signed_in && self.settings.youtube_history
+    }
+
+    /// True while a saved-queue Replay Story soundtrack is isolated from user playback state.
+    pub(super) fn is_playing_story_soundtrack(&self) -> bool {
+        matches!(
+            self.story_soundtrack,
+            Some(playback::story::StorySoundtrack::Saved(_))
+        )
     }
 
     // skip brand channels so plays don't land in the login's own YouTube history
@@ -622,7 +683,20 @@ impl State {
             fetched_at,
             touched: self.page_access_seq,
             version: self.page_stamp_seq,
+            first_version: self.page_stamp_seq,
         }
+    }
+
+    /// Aborts and clears all coalesced in-flight page loads and refreshes.
+    pub(super) fn drop_in_flight_pages(&mut self) {
+        for (_, task) in self.page_loads.drain() {
+            task.abort.abort();
+        }
+        for (_, task) in self.page_refreshes.drain() {
+            task.abort.abort();
+        }
+        self.page_loads.shrink_to_fit();
+        self.page_refreshes.shrink_to_fit();
     }
 
     pub(super) fn touch_page_stamp(&mut self, route: &Route) {
@@ -662,8 +736,13 @@ impl State {
         let active = self.route.clone();
         if hidden {
             self.page_cache.retain(|route, _| *route == active);
+            if active != Route::History {
+                self.history_cache = None;
+            }
         }
         self.page_cache.shrink_to_fit();
+        self.page_loads.shrink_to_fit();
+        self.page_refreshes.shrink_to_fit();
         if !matches!(active, Route::Replay(_)) {
             self.replay_story = None;
         }

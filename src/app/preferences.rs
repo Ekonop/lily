@@ -167,6 +167,7 @@ impl App {
         );
         prefs.set_library_layout(settings.library_layout.index());
         prefs.set_hides_podcasts(settings.hides_podcasts);
+        prefs.set_shows_home_chips(settings.shows_home_chips);
         prefs.set_explicit_filter(settings.explicit_filter.index());
         prefs.set_crossfade_curve(settings.crossfade_curve.index());
         prefs.set_song_notifications(settings.song_notifications);
@@ -288,18 +289,6 @@ impl App {
         });
     }
 
-    /// Changes settings shown at once, saving only once `save`, as a slider
-    /// sends every move of a drag.
-    pub(super) fn change_settings(&self, save: bool, change: impl FnOnce(&mut Settings)) {
-        if save {
-            self.update_settings(change);
-        } else {
-            self.settings_dirty.set(true);
-            change(&mut self.state.borrow_mut().settings);
-            self.apply_settings_to_ui(&self.ui());
-        }
-    }
-
     /// Drops transient caches once the Settings dialog closes.
     pub(super) fn on_settings_closed(&self) {
         if !self.ui().get_hp_open() {
@@ -307,24 +296,61 @@ impl App {
         }
     }
 
-    /// A slider's rounded `value`: taken as it moves only when that changes it,
-    /// saved once `done`, then handed to `apply`.
+    /// Updates a single slider value during a drag without rewriting all Settings UI properties.
     pub(super) fn slide<T: PartialEq + Copy>(
         self: &Rc<Self>,
         value: T,
         done: bool,
-        field: fn(&mut Settings) -> &mut T,
+        field: impl FnOnce(&mut Settings) -> &mut T,
+        update_ui: impl FnOnce(&AppWindow, T),
         apply: impl FnOnce(&Rc<Self>, T),
     ) {
-        if done || *field(&mut self.state.borrow_mut().settings) != value {
-            self.change_settings(done, |s| *field(s) = value);
+        let changed = {
+            let mut state = self.state.borrow_mut();
+            let slot = field(&mut state.settings);
+            let diff = *slot != value;
+            if !done && !diff {
+                return;
+            }
+            *slot = value;
+            diff
+        };
+        self.settings_dirty.set(true);
+        if done && !self.restoring.get() {
+            self.save_settings_async();
+        }
+        if changed {
+            update_ui(&self.ui(), value);
             apply(self, value);
         }
     }
 
-    pub(super) fn change_equaliser(&self, save: bool, change: impl FnOnce(&mut Settings)) {
-        self.change_settings(save, change);
+    pub(super) fn change_equaliser(&self, change: impl FnOnce(&mut Settings)) {
+        self.update_settings(change);
         self.apply_equaliser();
+    }
+
+    /// Updates one EQ band during a drag without running the full 65-property `apply_settings_to_ui`.
+    pub(super) fn set_eq_band(self: &Rc<Self>, band: usize, db: f32, save: bool) {
+        if band >= self.state.borrow().settings.equaliser_gains.len() {
+            return;
+        }
+        self.slide(
+            db,
+            save,
+            move |s| &mut s.equaliser_gains[band],
+            |_, _| {},
+            move |app, db| {
+                app.eq_gains.set_row_data(band, db);
+                let ui = app.ui();
+                let state = app.state.borrow();
+                let (preset, preset_name) = matching_eq_preset(&state.settings);
+                ui.set_eq_preset(preset.map_or(-1, |i| i as i32));
+                ui.set_eq_preset_name(s(preset_name));
+                drop(state);
+                app.apply_equaliser();
+            },
+        );
     }
 
     /// Lists the user's own presets, after the built-in ones; run as they change.
@@ -733,6 +759,25 @@ impl App {
         self.apply_hides_podcasts(on);
     }
 
+    pub(super) fn set_shows_home_chips(self: &Rc<Self>, on: bool) {
+        let changed = self.state.borrow().settings.shows_home_chips != on;
+        self.update_settings(|s| s.shows_home_chips = on);
+        if !changed {
+            return;
+        }
+        self.apply_shows_home_chips(on);
+    }
+
+    // Back to full Home when turning mood pills off on a picked mood, else refresh the chip bar.
+    fn apply_shows_home_chips(self: &Rc<Self>, on: bool) {
+        let route = self.state.borrow().route.clone();
+        if !on && matches!(route, Route::HomeMood(_)) {
+            self.navigate(Route::Home, false);
+        } else if route.is_home() {
+            self.show_home_chips();
+        }
+    }
+
     /// Applies podcast visibility without clearing unrelated cached pages.
     fn apply_hides_podcasts(self: &Rc<Self>, on: bool) {
         if on {
@@ -1039,14 +1084,19 @@ impl App {
             != (&old.content_language, &old.content_region);
         // one reload covers the explicit filter, the locale, podcasts, and Listen again
         if locale_changed || explicit_reload {
-            if new.hides_podcasts {
+            if new.hides_podcasts || !new.shows_home_chips {
                 let mut state = self.state.borrow_mut();
-                match &state.route {
-                    Route::LibraryPodcasts => state.route = Route::Library,
-                    Route::Search(query, Some(SearchKind::Podcasts | SearchKind::Episodes)) => {
-                        state.route = Route::Search(query.clone(), None);
+                if new.hides_podcasts {
+                    match &state.route {
+                        Route::LibraryPodcasts => state.route = Route::Library,
+                        Route::Search(query, Some(SearchKind::Podcasts | SearchKind::Episodes)) => {
+                            state.route = Route::Search(query.clone(), None);
+                        }
+                        _ => {}
                     }
-                    _ => {}
+                }
+                if !new.shows_home_chips && matches!(state.route, Route::HomeMood(_)) {
+                    state.route = Route::Home;
                 }
             }
             if locale_changed {
@@ -1054,10 +1104,15 @@ impl App {
             } else {
                 self.reload();
             }
-        } else if new.hides_podcasts != old.hides_podcasts {
-            self.apply_hides_podcasts(new.hides_podcasts);
-        } else if hidden_changed && self.state.borrow().route == Route::Home {
-            self.reshow_page();
+        } else {
+            if new.shows_home_chips != old.shows_home_chips {
+                self.apply_shows_home_chips(new.shows_home_chips);
+            }
+            if new.hides_podcasts != old.hides_podcasts {
+                self.apply_hides_podcasts(new.hides_podcasts);
+            } else if hidden_changed && self.state.borrow().route == Route::Home {
+                self.reshow_page();
+            }
         }
         if new.library_sorts != old.library_sorts {
             for route in [
@@ -1073,7 +1128,8 @@ impl App {
         }
         let mut refresh_library = new.folders != old.folders
             || new.library_layout != old.library_layout
-            || new.library_sorts != old.library_sorts;
+            || new.library_sorts != old.library_sorts
+            || new.library_reversed != old.library_reversed;
         let metered = network::metered();
         if new.quality_now(|| metered) != old.quality_now(|| metered) {
             self.quality_changed();
