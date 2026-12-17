@@ -8,13 +8,18 @@ mod blocks;
 mod download;
 
 use std::{
+    collections::HashMap,
     fs::File,
     io::{self, Read, Seek, SeekFrom},
     ops::{Deref, DerefMut},
     os::windows::fs::FileExt,
     path::{Path, PathBuf},
-    sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError},
+    sync::{
+        Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, Weak,
+        atomic::{AtomicU64, Ordering},
+    },
     thread,
+    time::{Duration, Instant},
 };
 
 use blocks::State;
@@ -29,11 +34,14 @@ const CHUNK: u64 = 1024 * 1024;
 /// Downloads to disk want the whole file, so they take fewer, larger ranges,
 /// still well under the size googlevideo throttles.
 pub(super) const FILE_CHUNK: u64 = 4 * CHUNK;
+#[cfg(test)]
 const HEAD_LEN: u64 = crate::streams::HEAD_LEN as u64;
 const INITIAL_RANGE_LEN: u64 = 256 * 1024;
 const SECOND_RANGE_LEN: u64 = 512 * 1024;
 const START_THRESHOLD: u64 = 256 * 1024;
 const PLAY_CUSHION: u64 = 1_536 * 1024;
+// Refills quantise to 4 MiB multiples past the low-water mark so radio wakes stay infrequent.
+const REFILL_LEN: u64 = 4 * CHUNK;
 const PAUSE_CUSHION: u64 = 256 * 1024;
 // Queue only as much as a fresh start. Decoding a long Automix intro can
 // still ask for the next range through the demand floor.
@@ -107,13 +115,13 @@ impl DownloadState {
         } else if base < START_THRESHOLD {
             SECOND_RANGE_LEN
         } else {
-            base.saturating_add(PLAY_CUSHION)
+            refill_end(base.saturating_add(PLAY_CUSHION), self.inner.total)
         };
         allowed.max(self.pacing.needed_byte)
     }
 
     /// Next complete block behind `pos` ready to spill to the temporary file and leave RAM.
-    pub(super) fn next_spillable(&self) -> Option<usize> {
+    pub(super) fn next_spillable(&self) -> Option<u64> {
         if !self.can_spill
             || self.inner.window
             || self.inner.cancelled
@@ -123,13 +131,16 @@ impl DownloadState {
         {
             return None;
         }
-        let from = (self.inner.pos / CHUNK) as usize;
-        let limit = from.min(self.inner.blocks.len());
-        (0..limit).find(|&b| {
-            !self.inner.is_spilled(b)
-                && !self.inner.blocks[b].is_empty()
-                && self.inner.blocks[b].len() == self.inner.block_size(b)
-        })
+        let from = self.inner.pos / CHUNK;
+        self.inner
+            .blocks
+            .range(..from)
+            .find(|&(&b, bytes)| {
+                !self.inner.is_spilled(b)
+                    && !bytes.is_empty()
+                    && bytes.len() == self.inner.block_size(b)
+            })
+            .map(|(&b, _)| b)
     }
 
     pub(super) fn should_wait(&self, start: u64) -> bool {
@@ -162,17 +173,32 @@ impl DownloadState {
     }
 }
 
-/// Exclusive end of one HTTP range starting at `start`: ramps `256 KiB -> 512 KiB -> 1 MiB`
-/// when paced (head -> 512 KiB when warmed and unpaused), or aligned 1 MiB blocks when unpaced.
+// Next 4 MiB multiple past `ahead`, merging any trailing remainder smaller than one refill.
+fn refill_end(ahead: u64, total: u64) -> u64 {
+    let end = (ahead / REFILL_LEN + 1).saturating_mul(REFILL_LEN);
+    if total > 0 && end.saturating_add(REFILL_LEN) > total {
+        total
+    } else {
+        end
+    }
+}
+
+// Exclusive end of one HTTP range starting at `start`: cold-starts 0..512 KiB when unpaused,
+// caps at 256 KiB when paused, and aligns to 1 MiB blocks thereafter without u64 overflow.
 pub(super) fn range_end(start: u64, total: u64, paced: bool, allowed: u64) -> u64 {
     if total == 0 {
         return u64::MAX;
     }
+    if start >= total {
+        return total;
+    }
     if paced && start < CHUNK {
-        let boundary = if start == HEAD_LEN && allowed >= SECOND_RANGE_LEN {
-            SECOND_RANGE_LEN
-        } else if start < INITIAL_RANGE_LEN {
-            INITIAL_RANGE_LEN
+        let boundary = if start < INITIAL_RANGE_LEN {
+            if allowed >= SECOND_RANGE_LEN {
+                SECOND_RANGE_LEN
+            } else {
+                INITIAL_RANGE_LEN
+            }
         } else if start < SECOND_RANGE_LEN {
             SECOND_RANGE_LEN
         } else {
@@ -180,7 +206,258 @@ pub(super) fn range_end(start: u64, total: u64, paced: bool, allowed: u64) -> u6
         };
         return boundary.min(total);
     }
-    ((start / CHUNK + 1) * CHUNK).min(total)
+    start.saturating_add((total - start).min(CHUNK - start % CHUNK))
+}
+
+/// Account and quality scope isolating shared live stream transfers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct TransferScope {
+    pub account_epoch: u64,
+    pub signed_in: bool,
+    pub quality: crate::settings::Quality,
+}
+
+/// Per-encode identity for sharing live transfers between playback and downloads.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct TransferKey {
+    pub video_id: String,
+    pub itag: u32,
+}
+
+#[derive(Default)]
+struct TransferPrefix {
+    source: Option<Weak<Download>>,
+    end: u64,
+    // The owner whose cold-start request is in flight.
+    opening: Option<u64>,
+}
+
+/// Shared live transfer state so concurrent playback and downloads reuse prefix bytes and redirects.
+pub struct LiveTransfer {
+    url: String,
+    headers: Vec<(String, String)>,
+    size: u64,
+    redirected_url: Mutex<Option<String>>,
+    prefix: Mutex<TransferPrefix>,
+    changed: Condvar,
+}
+
+impl LiveTransfer {
+    fn new(url: String, headers: Vec<(String, String)>, size: u64) -> Self {
+        Self {
+            url,
+            headers,
+            size,
+            redirected_url: Mutex::new(None),
+            prefix: Mutex::new(TransferPrefix::default()),
+            changed: Condvar::new(),
+        }
+    }
+
+    pub fn matches(&self, url: &str, headers: &[(String, String)], size: u64) -> bool {
+        self.size == size && self.headers == headers && download::same_file(&self.url, url)
+    }
+
+    pub fn record_redirect(&self, url: String) {
+        let mut slot = self
+            .redirected_url
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if slot.is_none() {
+            *slot = Some(url);
+        }
+    }
+
+    pub fn redirected_url(&self) -> Option<String> {
+        self.redirected_url
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    pub(super) fn publish_download(&self, dl: &Arc<Download>, end: u64) {
+        let mut prefix = self.prefix.lock().unwrap_or_else(PoisonError::into_inner);
+        if end > prefix.end {
+            prefix.source = Some(Arc::downgrade(dl));
+            prefix.end = end;
+            drop(prefix);
+            self.changed.notify_all();
+        }
+    }
+
+    // Lets a second cold start follow the first's in-flight request; with `claim`, an owner
+    // that will publish takes the opening when free.
+    pub(super) fn wait_for_start(
+        &self,
+        owner: u64,
+        start: u64,
+        deadline: Instant,
+        claim: bool,
+        cancel: &crate::streams::sabr::Cancel,
+    ) -> bool {
+        let mut prefix = self.prefix.lock().unwrap_or_else(PoisonError::into_inner);
+        if start != prefix.end {
+            return false;
+        }
+        let Some(other) = prefix.opening else {
+            if claim {
+                prefix.opening = Some(owner);
+            }
+            return false;
+        };
+        if other == owner {
+            return false;
+        }
+        let mut waited = false;
+        while !cancel.is_cancelled() && prefix.end == start && prefix.opening.is_some() {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                break;
+            }
+            waited = true;
+            let (guard, timeout) = self
+                .changed
+                .wait_timeout(prefix, rem.min(Duration::from_millis(50)))
+                .unwrap_or_else(PoisonError::into_inner);
+            prefix = guard;
+            if timeout.timed_out() && Instant::now() >= deadline {
+                break;
+            }
+        }
+        waited
+    }
+
+    pub(super) fn end_opening(&self, owner: u64) {
+        let mut prefix = self.prefix.lock().unwrap_or_else(PoisonError::into_inner);
+        if prefix.opening == Some(owner) {
+            prefix.opening = None;
+            drop(prefix);
+            self.changed.notify_all();
+        }
+    }
+
+    /// Borrows already-arrived prefix bytes `[start..]` into `dst` without network I/O.
+    pub fn read_prefix(&self, start: u64, dst: &mut [u8]) -> usize {
+        if dst.is_empty() {
+            return 0;
+        }
+        let (dl, avail) = {
+            let prefix = self.prefix.lock().unwrap_or_else(PoisonError::into_inner);
+            if start >= prefix.end {
+                return 0;
+            }
+            let Some(dl) = prefix.source.as_ref().and_then(Weak::upgrade) else {
+                return 0;
+            };
+            (dl, prefix.end - start)
+        };
+        let want = usize::try_from(avail).unwrap_or(usize::MAX).min(dst.len());
+        dl.read_held(start, &mut dst[..want])
+    }
+}
+
+struct TransferEntry {
+    transfer: Arc<LiveTransfer>,
+    readers: usize,
+}
+
+/// Registry of active live transfers scoped by `(account_epoch, signed_in, quality)`.
+#[derive(Default)]
+pub struct AudioTransfers {
+    active: Mutex<HashMap<(TransferScope, TransferKey), TransferEntry>>,
+}
+
+/// Keeps a registry slot alive until the participating download finishes or drops.
+pub struct TransferGuard {
+    registry: Arc<AudioTransfers>,
+    scope: TransferScope,
+    key: TransferKey,
+    transfer: Arc<LiveTransfer>,
+}
+
+impl TransferGuard {
+    pub fn transfer(&self) -> &Arc<LiveTransfer> {
+        &self.transfer
+    }
+}
+
+impl Drop for TransferGuard {
+    fn drop(&mut self) {
+        let mut active = self
+            .registry
+            .active
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let full_key = (self.scope, self.key.clone());
+        if let Some(entry) = active.get_mut(&full_key)
+            && Arc::ptr_eq(&entry.transfer, &self.transfer)
+        {
+            entry.readers = entry.readers.saturating_sub(1);
+            if entry.readers == 0 {
+                active.remove(&full_key);
+            }
+        }
+    }
+}
+
+impl AudioTransfers {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Drops entries from stale account or quality scopes.
+    pub fn retain_scope(&self, scope: TransferScope) {
+        let mut active = self.active.lock().unwrap_or_else(PoisonError::into_inner);
+        active.retain(|(s, _), _| *s == scope);
+    }
+
+    /// Joins or opens a live transfer slot for `(scope, key)`.
+    pub fn join(
+        self: &Arc<Self>,
+        scope: TransferScope,
+        key: TransferKey,
+        url: &str,
+        headers: &[(String, String)],
+        size: u64,
+    ) -> Option<TransferGuard> {
+        if size == 0 || url.is_empty() {
+            return None;
+        }
+        let mut active = self.active.lock().unwrap_or_else(PoisonError::into_inner);
+        let full_key = (scope, key.clone());
+        if let Some(entry) = active.get_mut(&full_key) {
+            if !entry.transfer.matches(url, headers, size) {
+                return None;
+            }
+            entry.readers += 1;
+            let transfer = Arc::clone(&entry.transfer);
+            return Some(TransferGuard {
+                registry: Arc::clone(self),
+                scope,
+                key,
+                transfer,
+            });
+        }
+        let transfer = Arc::new(LiveTransfer::new(url.to_owned(), headers.to_vec(), size));
+        active.insert(
+            full_key,
+            TransferEntry {
+                transfer: Arc::clone(&transfer),
+                readers: 1,
+            },
+        );
+        Some(TransferGuard {
+            registry: Arc::clone(self),
+            scope,
+            key,
+            transfer,
+        })
+    }
+}
+
+pub(super) fn next_transfer_owner() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
 pub struct Source {
@@ -261,6 +538,8 @@ impl Download {
         refresh: Refresh,
         keep: Option<Keep>,
         pacing: Pacing,
+        transfer: Option<TransferGuard>,
+        redirected_url: Option<String>,
     ) -> Arc<Self> {
         // Kept streams up to 64 MiB stay whole to be written out; others window past 4 MiB.
         let limit = if keep.is_some() {
@@ -286,7 +565,7 @@ impl Download {
         // for refreshes all song long.
         let head = std::mem::take(&mut source.head);
         if !head.is_empty() && head.len() <= CHUNK as usize {
-            state.blocks.push(Arc::new(head));
+            state.blocks.insert(0, Arc::new(head));
         } else {
             state.put(0, &head);
         }
@@ -294,14 +573,21 @@ impl Download {
         let worker = Arc::clone(&download);
         thread::Builder::new()
             .name("stream-download".into())
-            .spawn(move || worker.run(source, refresh, keep))
+            .spawn(move || worker.run_shared(source, refresh, keep, transfer, redirected_url))
             .expect("download thread spawns");
         download
     }
 
-    /// Starts a paced active stream download; with `keep`, written out once whole
-    /// unless windowed.
-    pub fn start(source: Source, refresh: Refresh, keep: Option<Keep>, paused: bool) -> Arc<Self> {
+    /// Starts a paced active stream download, with an optional shared `TransferGuard` and
+    /// pre-learned 302 base URL; with `keep`, written out once whole unless windowed.
+    pub fn start_shared(
+        source: Source,
+        refresh: Refresh,
+        keep: Option<Keep>,
+        paused: bool,
+        transfer: Option<TransferGuard>,
+        redirected_url: Option<String>,
+    ) -> Arc<Self> {
         Self::start_with(
             source,
             refresh,
@@ -312,6 +598,8 @@ impl Download {
                 upcoming_cap: None,
                 ..Pacing::default()
             },
+            transfer,
+            redirected_url,
         )
     }
 
@@ -333,6 +621,8 @@ impl Download {
                 upcoming_cap: Some(UPCOMING_LIMIT),
                 ..Pacing::default()
             },
+            None,
+            None,
         )
     }
 
@@ -389,14 +679,50 @@ impl Download {
         download
     }
 
-    /// Streams the whole download straight into `file` through a 256 KiB buffer.
-    pub fn fetch_to(
+    /// Streams the download straight into `file`, borrowing bytes and redirects from a live transfer.
+    pub fn fetch_to_shared(
         source: Source,
         refresh: Refresh,
         file: &mut File,
         cancel: Arc<crate::streams::sabr::Cancel>,
+        transfer: Option<TransferGuard>,
+        redirected_url: Option<String>,
     ) -> Result<(), FetchFileError> {
-        download::fetch_to(source, refresh, file, cancel)
+        download::fetch_to(source, refresh, file, cancel, transfer, redirected_url)
+    }
+
+    // Copies already-held bytes starting at `offset` into `dst` without blocking.
+    pub(super) fn read_held(&self, offset: u64, dst: &mut [u8]) -> usize {
+        if dst.is_empty() {
+            return 0;
+        }
+        let state = self.lock();
+        if state.cancelled {
+            return 0;
+        }
+        if let Some(file) = self.file.get() {
+            drop(state);
+            return file.seek_read(dst, offset).unwrap_or(0);
+        }
+        let b = offset / CHUNK;
+        if state.is_spilled(b)
+            && let Some(spill) = state.spill.clone()
+        {
+            let block_end = (b + 1).saturating_mul(CHUNK).min(state.total);
+            let avail = usize::try_from(block_end.saturating_sub(offset)).unwrap_or(usize::MAX);
+            let to_read = dst.len().min(avail);
+            drop(state);
+            return spill.seek_read(&mut dst[..to_read], offset).unwrap_or(0);
+        }
+        let Some(block) = state.blocks.get(&b) else {
+            return 0;
+        };
+        let Some(held) = block.get((offset % CHUNK) as usize..) else {
+            return 0;
+        };
+        let n = dst.len().min(held.len());
+        dst[..n].copy_from_slice(&held[..n]);
+        n
     }
 
     /// Stops the download and fails any blocked read.
@@ -507,11 +833,11 @@ impl Read for StreamReader {
                 self.pos += n as u64;
                 return Ok(n);
             }
-            let b = (self.pos / CHUNK) as usize;
+            let b = self.pos / CHUNK;
             if state.is_spilled(b)
                 && let Some(spill) = state.spill.clone()
             {
-                let block_end = ((b as u64 + 1) * CHUNK).min(state.total);
+                let block_end = (b + 1).saturating_mul(CHUNK).min(state.total);
                 let avail =
                     usize::try_from(block_end.saturating_sub(self.pos)).unwrap_or(usize::MAX);
                 let to_read = buf.len().min(avail);
@@ -529,7 +855,7 @@ impl Read for StreamReader {
                     return Ok(n);
                 }
             }
-            let block = state.blocks.get(b);
+            let block = state.blocks.get(&b);
             let held = block.and_then(|b| b.get((self.pos % CHUNK) as usize..));
             if let Some(held) = held.filter(|h| !h.is_empty()) {
                 let n = buf.len().min(held.len());
@@ -656,7 +982,7 @@ mod tests {
         let kind = download.reader().read(&mut [0; 4]).unwrap_err().kind();
         assert_ne!(kind, io::ErrorKind::Interrupted, "Symphonia would retry");
         assert_ne!(kind, io::ErrorKind::UnexpectedEof, "not the stream's end");
-        assert_eq!(download.state.lock().unwrap().blocks.capacity(), 0);
+        assert!(download.state.lock().unwrap().blocks.is_empty());
     }
 
     #[test]
@@ -681,8 +1007,8 @@ mod tests {
 
     pub(super) fn fill(state: &mut State, block: u64) {
         let len = (state.total - block * MB).min(MB) as usize;
-        let at = block * MB + state.held(block as usize) as u64;
-        let rest = len - state.held(block as usize);
+        let at = block * MB + state.held(block) as u64;
+        let rest = len - state.held(block);
         state.put(at, &vec![block as u8; rest]);
     }
 
@@ -734,10 +1060,16 @@ mod tests {
     }
 
     #[test]
-    fn paced_ranges_step_256k_512k_1m_and_clamp_to_total() {
+    fn paced_ranges_step_512k_1m_avoid_overflow_and_clamp_to_total() {
         assert_eq!(
             range_end(0, 4 * MB, true, SECOND_RANGE_LEN),
-            INITIAL_RANGE_LEN
+            SECOND_RANGE_LEN,
+            "cold unpaused start fetches 0..512 KiB in one range"
+        );
+        assert_eq!(
+            range_end(0, 4 * MB, true, PAUSE_CUSHION),
+            INITIAL_RANGE_LEN,
+            "cold paused start stops at 256 KiB"
         );
         assert_eq!(
             range_end(HEAD_LEN, 4 * MB, true, PAUSE_CUSHION),
@@ -758,12 +1090,14 @@ mod tests {
         assert_eq!(range_end(0, 100 * 1024, true, SECOND_RANGE_LEN), 100 * 1024);
         assert_eq!(range_end(0, 4 * MB, false, u64::MAX), MB);
         assert_eq!(range_end(0, 0, true, u64::MAX), u64::MAX);
+        // Near u64::MAX must never overflow.
+        let near_max = u64::MAX - 10;
+        assert_eq!(range_end(near_max, u64::MAX, false, u64::MAX), u64::MAX);
     }
 
     #[test]
-    fn paused_start_holds_at_256k_unpaused_holds_at_512k_until_start_threshold_then_widens_to_1_5m()
-    {
-        let mut state = paced_state(4 * MB, true, None);
+    fn paused_start_holds_at_256k_unpaused_holds_at_512k_then_bursts_in_4m_refills() {
+        let mut state = paced_state(16 * MB, true, None);
         assert_eq!(state.allowed_end(), PAUSE_CUSHION);
         assert!(!state.should_wait(0));
         assert!(state.should_wait(PAUSE_CUSHION));
@@ -774,10 +1108,15 @@ mod tests {
         assert!(state.should_wait(SECOND_RANGE_LEN));
 
         state.pos = START_THRESHOLD;
-        assert_eq!(state.allowed_end(), START_THRESHOLD + PLAY_CUSHION);
+        assert_eq!(state.allowed_end(), REFILL_LEN);
         assert!(!state.should_wait(SECOND_RANGE_LEN));
-        assert!(!state.should_wait(MB));
-        assert!(state.should_wait(START_THRESHOLD + PLAY_CUSHION));
+        assert!(!state.should_wait(3 * MB));
+        assert!(state.should_wait(REFILL_LEN));
+
+        // Trailing remainder under 4 MiB merges into the previous refill.
+        let mut short = paced_state(7 * MB, false, None);
+        short.pos = START_THRESHOLD;
+        assert_eq!(short.allowed_end(), 7 * MB);
     }
 
     #[test]
@@ -836,7 +1175,7 @@ mod tests {
         }
         assert_eq!(ranges, 1, "one range after a warm head");
         assert_eq!(state.run_end(0), 512 * 1024);
-        assert_eq!(state.blocks[0].capacity(), 512 * 1024);
+        assert_eq!(state.blocks[&0].capacity(), 512 * 1024);
 
         // Automix's intro scan can cross the cap, even before promotion.
         state.pacing.needed_byte = UPCOMING_LIMIT + 1;
@@ -868,7 +1207,7 @@ mod tests {
         let s = download.lock();
         assert_eq!(s.pacing.upcoming_cap, None);
         assert!(!s.pacing.paused);
-        assert_eq!(s.allowed_end(), START_THRESHOLD + PLAY_CUSHION);
+        assert_eq!(s.allowed_end(), 4 * MB);
     }
 
     #[test]
@@ -889,8 +1228,8 @@ mod tests {
         state.pos = 3 * MB;
         assert_eq!(
             state.allowed_end(),
-            3 * MB + PLAY_CUSHION,
-            "long kept stream stays paced instead of bursting whole song into RAM"
+            2 * REFILL_LEN,
+            "long kept stream stays paced in 4 MiB bursts instead of fetching all 16 MiB"
         );
         state.pacing.paused = true;
         assert_eq!(
@@ -917,8 +1256,8 @@ mod tests {
         {
             let s = download.lock();
             assert!(s.is_spilled(0) && s.is_spilled(1));
-            assert!(s.blocks[0].is_empty() && s.blocks[1].is_empty());
-            assert!(!s.is_spilled(2) && !s.blocks[2].is_empty());
+            assert!(!s.blocks.contains_key(&0) && !s.blocks.contains_key(&1));
+            assert!(!s.is_spilled(2) && s.blocks.contains_key(&2));
             assert_eq!(s.run_end(0), 4 * MB);
             assert_eq!(s.next_range(), Some(4 * MB));
         }
@@ -948,8 +1287,10 @@ mod tests {
         let mut buf = [0u8; 4];
         assert_eq!(reader.read(&mut buf).unwrap(), 4);
         let s = download.lock();
-        assert!(s.blocks[0].is_empty() && s.blocks[1].is_empty() && s.blocks[2].is_empty());
-        assert!(!s.blocks[3].is_empty() && !s.blocks[4].is_empty());
+        assert!(
+            !s.blocks.contains_key(&0) && !s.blocks.contains_key(&1) && !s.blocks.contains_key(&2)
+        );
+        assert!(s.blocks.contains_key(&3) && s.blocks.contains_key(&4));
     }
 
     #[test]
@@ -1009,23 +1350,100 @@ mod tests {
 
     #[test]
     fn advance_pos_wakes_only_on_block_change_or_unblocked_pacing() {
-        let mut state = paced_state(4 * MB, false, None);
-        fill(&mut state, 0);
-        fill(&mut state, 1);
-        state.pos = START_THRESHOLD;
-        assert_eq!(state.next_range(), Some(2 * MB));
-        assert!(state.should_wait(2 * MB));
+        let mut state = paced_state(16 * MB, false, None);
+        for b in 0..4 {
+            fill(&mut state, b);
+        }
+        state.pos = 2 * MB;
+        assert_eq!(state.next_range(), Some(4 * MB));
+        assert!(state.should_wait(4 * MB));
 
         // Sub-block reads while pacing stays blocked must not spuriously wake.
-        assert!(!state.advance_pos(START_THRESHOLD + 4_096));
-        assert!(!state.advance_pos(512 * 1024));
-        // Crossing the 1.5 MiB cushion threshold unblocks block 2 and wakes once.
-        assert!(state.advance_pos(512 * 1024 + 1));
-        assert!(!state.advance_pos(512 * 1024 + 4_096));
+        assert!(!state.advance_pos(2 * MB + 4_096));
+        assert!(!state.advance_pos(2 * MB + 512 * 1024 - 1));
+        // Crossing `2.5 MiB` pushes `pos + 1.5 MiB >= 4 MiB`, opening the next 4 MiB refill.
+        assert!(state.advance_pos(2 * MB + 512 * 1024));
+        assert!(!state.advance_pos(2 * MB + 512 * 1024 + 4_096));
         // Crossing into the next 1 MiB block wakes for window/range updates.
-        assert!(state.advance_pos(MB));
+        assert!(state.advance_pos(3 * MB));
         state.done = true;
-        assert!(!state.advance_pos(2 * MB));
+        assert!(!state.advance_pos(4 * MB));
+    }
+
+    #[test]
+    fn audio_transfers_shares_live_prefix_and_isolates_scopes() {
+        let registry = Arc::new(AudioTransfers::new());
+        let scope_a = TransferScope {
+            account_epoch: 1,
+            signed_in: true,
+            quality: crate::settings::Quality::High,
+        };
+        let scope_b = TransferScope {
+            account_epoch: 2,
+            ..scope_a
+        };
+        let key = TransferKey {
+            video_id: "dQw4w9WgXcQ".into(),
+            itag: 251,
+        };
+        let guard1 = registry
+            .join(scope_a, key.clone(), URL, &[], 4 * MB)
+            .unwrap();
+        let guard2 = registry
+            .join(scope_a, key.clone(), URL, &[], 4 * MB)
+            .unwrap();
+        assert!(Arc::ptr_eq(guard1.transfer(), guard2.transfer()));
+        let live = |scope: TransferScope| {
+            registry
+                .active
+                .lock()
+                .unwrap()
+                .contains_key(&(scope, key.clone()))
+        };
+        assert!(!live(scope_b), "different account epoch is isolated");
+
+        let dl = Arc::new(Download::sized(4 * MB));
+        dl.lock().put(0, &[0xAB; 1024]);
+        guard1.transfer().publish_download(&dl, 1024);
+        assert_eq!(guard2.transfer().prefix.lock().unwrap().end, 1024);
+        guard1
+            .transfer()
+            .record_redirect("https://rr2.googlevideo.com/videoplayback?itag=251".into());
+        assert_eq!(
+            guard2.transfer().redirected_url().as_deref(),
+            Some("https://rr2.googlevideo.com/videoplayback?itag=251")
+        );
+
+        let mut borrowed = [0u8; 512];
+        assert_eq!(guard2.transfer().read_prefix(256, &mut borrowed), 512);
+        assert_eq!(borrowed, [0xAB; 512]);
+
+        drop(guard1);
+        assert!(live(scope_a));
+        registry.retain_scope(scope_b);
+        assert!(!live(scope_a));
+        drop(guard2);
+    }
+
+    #[test]
+    fn only_a_publishing_start_claims_the_opening() {
+        let transfer = LiveTransfer::new(URL.into(), Vec::new(), 4 * MB);
+        let cancel = crate::streams::sabr::Cancel::default();
+        let now = Instant::now();
+        assert!(!transfer.wait_for_start(1, 0, now, false, &cancel));
+        assert_eq!(
+            transfer.prefix.lock().unwrap().opening,
+            None,
+            "a file sink never claims"
+        );
+        assert!(!transfer.wait_for_start(2, 0, now, true, &cancel));
+        let soon = Instant::now() + Duration::from_millis(20);
+        assert!(
+            transfer.wait_for_start(1, 0, soon, false, &cancel),
+            "a file sink follows the publisher"
+        );
+        transfer.end_opening(2);
+        assert_eq!(transfer.prefix.lock().unwrap().opening, None);
     }
 
     #[test]
@@ -1037,7 +1455,14 @@ mod tests {
             head: vec![0; PAUSE_CUSHION as usize],
             sabr: None,
         };
-        let download = Download::start(source, Box::new(|_| Err("no refresh".into())), None, true);
+        let download = Download::start_shared(
+            source,
+            Box::new(|_| Err("no refresh".into())),
+            None,
+            true,
+            None,
+            None,
+        );
         {
             let state = download.lock();
             assert!(state.pacing.paused);

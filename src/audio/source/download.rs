@@ -9,6 +9,7 @@ use std::{
     sync::{
         Arc, PoisonError,
         atomic::{AtomicU64, Ordering},
+        mpsc,
     },
     thread,
     time::{Duration, Instant},
@@ -17,16 +18,19 @@ use std::{
 use reqwest::StatusCode;
 
 use super::{
-    CHUNK, Download, DownloadState, FILE_CHUNK, KEEP_AHEAD, Keep, Refresh, Source, blocks::State,
+    CHUNK, Download, DownloadState, FILE_CHUNK, INITIAL_RANGE_LEN, KEEP_AHEAD, Keep, LiveTransfer,
+    Refresh, SECOND_RANGE_LEN, Source, TransferGuard, blocks::State, next_transfer_owner,
     range_end,
 };
 use crate::streams::{
     query_ranged_url,
     sabr::{ACTIVE_TTL, SabrError},
-    send_query_ranged,
+    send_query_ranged, strip_raw_query_param,
 };
 
 const READ_BUF: usize = 64 * 1024;
+// Bytes streamed from a cold range before opening the pipelined next range.
+const AHEAD_AFTER: u64 = 64 * 1024;
 const FILE_WRITE_BUF: usize = 256 * 1024;
 const FILE_FLAG_DELETE_ON_CLOSE: u32 = 0x0400_0000;
 const FILE_SHARE_READ: u32 = 0x0000_0001;
@@ -98,6 +102,7 @@ impl<'a> Sink<'a> {
         &mut self,
         keep: &mut Option<Keep>,
         mut sabr: Option<&crate::streams::sabr::SabrSession>,
+        ahead: &mut Option<AheadRange>,
     ) -> Option<(u64, u64, bool, u64)> {
         match self {
             Sink::Memory(dl) => {
@@ -144,6 +149,13 @@ impl<'a> Sink<'a> {
                         drop(state);
                         dl.cancel();
                         return None;
+                    }
+                    if ahead.is_some() {
+                        // A pipelined range would hold its connection through a pause or long wait.
+                        drop(state);
+                        *ahead = None;
+                        state = dl.lock();
+                        continue;
                     }
                     let idle = |s: &mut DownloadState| {
                         !s.cancelled
@@ -226,7 +238,7 @@ impl<'a> Sink<'a> {
         match self {
             Sink::Memory(dl) => {
                 let mut state = dl.lock();
-                if state.cancelled || !state.kept((at / CHUNK) as usize) {
+                if state.cancelled || !state.kept(at / CHUNK) {
                     return true;
                 }
                 state.put(at, slice);
@@ -257,6 +269,56 @@ impl<'a> Sink<'a> {
         }
     }
 
+    // Trims an unpaused cold-start range to 256 KiB if playback paused before 256 KiB arrived.
+    fn should_trim_initial(&self, at: u64, end: u64, incoming: usize, paced: bool) -> bool {
+        let Sink::Memory(dl) = self else {
+            return false;
+        };
+        if !paced
+            || at > INITIAL_RANGE_LEN
+            || end <= INITIAL_RANGE_LEN
+            || (incoming as u64) < INITIAL_RANGE_LEN - at
+        {
+            return false;
+        }
+        dl.lock().should_wait(INITIAL_RANGE_LEN)
+    }
+
+    fn next_pipelined(&self, offset: u64, end: u64, total: u64) -> Option<(u64, u64)> {
+        if total == 0 || end >= total {
+            return None;
+        }
+        match self {
+            Sink::Memory(dl) => {
+                let state = dl.lock();
+                if state.cancelled || state.pacing.paused {
+                    return None;
+                }
+                let next_start = state.next_range_after(offset, end)?;
+                if next_start >= total || state.should_wait(next_start) {
+                    return None;
+                }
+                let next_end =
+                    range_end(next_start, total, state.pacing.paced, state.allowed_end());
+                (next_end > next_start).then_some((next_start, next_end))
+            }
+            Sink::File { cancel, .. } => {
+                if cancel.is_cancelled() {
+                    return None;
+                }
+                let next_end = file_range_end(end, total);
+                (next_end > end).then_some((end, next_end))
+            }
+        }
+    }
+
+    fn available_prefix(&self) -> u64 {
+        match self {
+            Sink::Memory(dl) => dl.lock().run_end(0),
+            Sink::File { at, .. } => *at,
+        }
+    }
+
     fn sabr_end(&self, offset: u64) -> u64 {
         match self {
             Sink::Memory(dl) => {
@@ -284,7 +346,7 @@ impl<'a> Sink<'a> {
         match self {
             Sink::Memory(dl) => {
                 let mut state = dl.lock();
-                if state.cancelled || !state.kept((at / CHUNK) as usize) {
+                if state.cancelled || !state.kept(at / CHUNK) {
                     return None;
                 }
                 state.put(at, slice);
@@ -400,6 +462,98 @@ impl<'a> Sink<'a> {
     }
 }
 
+type AheadResult =
+    Result<(crate::http::SyncResponse, bool), Box<dyn std::error::Error + Send + Sync>>;
+
+// In-flight pipelined HTTP range cancelled automatically on drop (seek, pause, error, or refresh).
+// Its response shares the cancel, so it must outlive reading that response.
+struct AheadRange {
+    start: u64,
+    end: u64,
+    used_redirect: bool,
+    cancel: Arc<crate::streams::sabr::Cancel>,
+    rx: mpsc::Receiver<AheadResult>,
+}
+
+impl Drop for AheadRange {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+    }
+}
+
+fn into_send_error(err: Box<dyn std::error::Error>) -> Box<dyn std::error::Error + Send + Sync> {
+    match err.downcast::<reqwest::Error>() {
+        Ok(req) => req,
+        Err(other) => other.to_string().into(),
+    }
+}
+
+fn open_http_range(
+    active_url: &str,
+    headers: &[(String, String)],
+    offset: u64,
+    end: u64,
+    total: u64,
+    cancel: &Arc<crate::streams::sabr::Cancel>,
+) -> Result<(crate::http::SyncResponse, bool), Box<dyn std::error::Error>> {
+    let mut range_param = None;
+    let mut ranged_url = None;
+    if total > 0 {
+        let last = end - 1;
+        if let Some(url) = query_ranged_url(active_url, offset, last) {
+            range_param = Some(format!("{offset}-{last}"));
+            ranged_url = Some(url);
+        }
+    }
+    let query_ranged = ranged_url.is_some();
+    let response = if let (Some(url), Some(range)) = (ranged_url, range_param) {
+        send_query_ranged(&url, headers, &range, Some(cancel))?
+    } else {
+        let mut request = crate::http::blocking_client()
+            .get(active_url)
+            .header(reqwest::header::ACCEPT_ENCODING, "identity");
+        for (name, value) in headers {
+            request = request.header(name, value);
+        }
+        if total > 0 {
+            let last = end - 1;
+            request = request.header(reqwest::header::RANGE, format!("bytes={offset}-{last}"));
+        }
+        crate::http::send_sync_cancel(request, Arc::clone(cancel))
+            .and_then(crate::http::SyncResponse::error_for_status)
+            .map_err(reqwest::Error::without_url)?
+    };
+    Ok((response, query_ranged))
+}
+
+fn spawn_ahead(
+    source: &Source,
+    redirected_url: Option<&str>,
+    start: u64,
+    end: u64,
+    total: u64,
+) -> Option<AheadRange> {
+    let rt = crate::http::runtime()?;
+    let active_url = redirected_url.unwrap_or(&source.url).to_owned();
+    let headers = source.headers.clone();
+    let used_redirect = redirected_url.is_some();
+    let cancel = Arc::new(crate::streams::sabr::Cancel::default());
+    let worker_cancel = Arc::clone(&cancel);
+    let (tx, rx) = mpsc::sync_channel(1);
+    rt.spawn_blocking(move || {
+        let res = open_http_range(&active_url, &headers, start, end, total, &worker_cancel)
+            .map_err(into_send_error);
+        let _ = tx.send(res);
+    });
+    Some(AheadRange {
+        start,
+        end,
+        used_redirect,
+        cancel,
+        rx,
+    })
+}
+
 // streams a whole download sequentially into file without buffering blocks in RAM;
 // resumes automatically from the file's current cursor when callers reopen a `.part` file
 pub(super) fn fetch_to(
@@ -407,6 +561,8 @@ pub(super) fn fetch_to(
     refresh: Refresh,
     file: &mut File,
     cancel: Arc<crate::streams::sabr::Cancel>,
+    transfer: Option<TransferGuard>,
+    redirected_url: Option<String>,
 ) -> Result<(), FetchFileError> {
     if cancel.is_cancelled() {
         return Err(FetchFileError::Cancelled);
@@ -434,7 +590,17 @@ pub(super) fn fetch_to(
         write_err: None,
         cancel,
     };
-    let fetched = drive_download(&mut sink, source, refresh, None);
+    let shared = transfer.as_ref().map(|g| g.transfer().as_ref());
+    let fetched = drive_download(
+        &mut sink,
+        source,
+        refresh,
+        None,
+        None,
+        shared,
+        redirected_url,
+    );
+    drop(transfer);
     // stopped short means cancelled, so the caller drops the partial file
     if sink.is_cancelled() {
         return Err(FetchFileError::Cancelled);
@@ -454,29 +620,112 @@ fn drive_download(
     mut source: Source,
     mut refresh: Refresh,
     mut keep: Option<Keep>,
+    publisher: Option<&Arc<Download>>,
+    shared: Option<&LiveTransfer>,
+    initial_redirect: Option<String>,
 ) -> Result<(), FetchFileError> {
     check_host(&source.url).map_err(FetchFileError::Other)?;
+    let owner = next_transfer_owner();
     let (mut retries, mut drops, mut refreshes) = (0, 0, 0);
     let mut failing_since = None;
-    let mut redirected_url: Option<String> = None;
+    let mut redirected_url =
+        initial_redirect.or_else(|| shared.and_then(LiveTransfer::redirected_url));
+    let mut ahead: Option<AheadRange> = None;
+    let mut cold = sink.available_prefix() == 0;
+    let mut last_published = sink.available_prefix();
+    let mut wait_until: Option<Instant> = None;
+    if let (Some(dl), Some(shared)) = (publisher, shared)
+        && last_published > 0
+    {
+        shared.publish_download(dl, last_published);
+    }
     let mut buf = vec![0; READ_BUF];
     loop {
         let Some((offset, total, paced, allowed)) =
-            sink.next_job(&mut keep, source.sabr.as_deref())
+            sink.next_job(&mut keep, source.sabr.as_deref(), &mut ahead)
         else {
             return Ok(());
         };
+        if ahead.as_ref().is_some_and(|a| a.start != offset) {
+            ahead = None;
+        }
+        if let Some(shared) = shared
+            && source.sabr.is_none()
+            && total > 0
+        {
+            let planned_end = if sink.memory_download().is_none() {
+                file_range_end(offset, total)
+            } else {
+                range_end(offset, total, paced, allowed)
+            };
+            if offset < SECOND_RANGE_LEN {
+                let deadline = *wait_until.get_or_insert_with(|| {
+                    let wait = if sink.memory_download().is_none() {
+                        Duration::from_secs(1)
+                    } else {
+                        Duration::from_millis(200)
+                    };
+                    Instant::now() + wait
+                });
+                // Only a sink that publishes may claim the opening, or a follower waits for nothing.
+                let claim = publisher.is_some();
+                if shared.wait_for_start(owner, offset, deadline, claim, &sink.cancel_token()) {
+                    continue;
+                }
+            }
+            if ahead.is_none() {
+                let want = usize::try_from(planned_end.saturating_sub(offset))
+                    .unwrap_or(usize::MAX)
+                    .min(buf.len());
+                let n = shared.read_prefix(offset, &mut buf[..want]);
+                if n > 0 {
+                    shared.end_opening(owner);
+                    let mut take = n;
+                    if sink.should_trim_initial(offset, planned_end, n, paced) {
+                        take = (INITIAL_RANGE_LEN - offset) as usize;
+                    }
+                    if take > 0 {
+                        let _ = sink.put_http(offset, &buf[..take], offset, planned_end, total);
+                        if let Some(e) = sink.take_write_err() {
+                            return Err(FetchFileError::Io(e));
+                        }
+                        if let Some(dl) = publisher {
+                            let avail = sink.available_prefix();
+                            if avail > last_published {
+                                shared.publish_download(dl, avail);
+                                last_published = avail;
+                            }
+                        }
+                        cold = false;
+                        retries = 0;
+                        drops = 0;
+                        refreshes = 0;
+                        failing_since = None;
+                        continue;
+                    }
+                }
+            }
+        }
         let used_redirect = redirected_url.is_some();
-        let error = match fetch_into(
+        let res = fetch_into(
             sink,
             &source,
             &mut redirected_url,
+            &mut ahead,
+            &mut cold,
+            publisher,
+            shared,
+            &mut last_published,
             offset,
             total,
             paced,
             allowed,
             &mut buf,
-        ) {
+        );
+        if let Some(shared) = shared {
+            shared.end_opening(owner);
+        }
+        let error = match res {
             Ok(()) => {
                 if let Some(e) = sink.take_write_err() {
                     return Err(FetchFileError::Io(e));
@@ -488,6 +737,7 @@ fn drive_download(
                 continue;
             }
             Err(e) => {
+                ahead = None;
                 if let Some(e) = sink.take_write_err() {
                     return Err(FetchFileError::Io(e));
                 }
@@ -517,6 +767,7 @@ fn drive_download(
                 Ok(new) => {
                     source = new;
                     redirected_url = None;
+                    ahead = None;
                     continue;
                 }
                 // A refresh lost to the network pauses rather than failing as refused.
@@ -538,6 +789,7 @@ fn drive_download(
                 log::warn!("stream host unreachable, trying its second one: {error}");
                 source.url = url;
                 redirected_url = None;
+                ahead = None;
                 continue;
             }
             let delay = if file_sink {
@@ -568,6 +820,11 @@ fn fetch_into(
     sink: &mut Sink<'_>,
     source: &Source,
     redirected_url: &mut Option<String>,
+    ahead: &mut Option<AheadRange>,
+    cold: &mut bool,
+    publisher: Option<&Arc<Download>>,
+    shared: Option<&LiveTransfer>,
+    last_published: &mut u64,
     offset: u64,
     total: u64,
     paced: bool,
@@ -575,43 +832,56 @@ fn fetch_into(
     buf: &mut [u8],
 ) -> Result<(), Box<dyn std::error::Error>> {
     if let Some(sabr) = &source.sabr {
+        *ahead = None;
         return fetch_sabr_into(sink, sabr, offset, total, buf);
     }
     let cancel = sink.cancel_token();
-    let active_url = redirected_url.as_deref().unwrap_or(&source.url);
-    let mut end = u64::MAX;
-    let mut range_param = None;
-    let mut ranged_url = None;
-    if total > 0 {
-        end = if sink.memory_download().is_none() {
+    let mut end = if total > 0 {
+        if sink.memory_download().is_none() {
             file_range_end(offset, total)
         } else {
             range_end(offset, total, paced, allowed)
-        };
-        let last = end - 1;
-        if let Some(url) = query_ranged_url(active_url, offset, last) {
-            range_param = Some(format!("{offset}-{last}"));
-            ranged_url = Some(url);
         }
-    }
-    let query_ranged = ranged_url.is_some();
-    let mut response = if let (Some(url), Some(range)) = (ranged_url, range_param) {
-        send_query_ranged(&url, &source.headers, &range, Some(&cancel))?
     } else {
-        let mut request = crate::http::blocking_client().get(active_url);
-        for (name, value) in &source.headers {
-            request = request.header(name, value);
+        u64::MAX
+    };
+    // An unmatched pipelined range is dropped here, so it holds no connection beside the fresh one.
+    let pending = ahead.take().filter(|job| {
+        job.start == offset && job.end == end && job.used_redirect == redirected_url.is_some()
+    });
+    // `_job` lives until the body is read, as dropping it cancels its response.
+    let ((mut response, query_ranged), _job) = match pending {
+        Some(job) => {
+            let opened = loop {
+                if sink.is_cancelled() {
+                    return Ok(());
+                }
+                match job.rx.recv_timeout(CANCEL_POLL) {
+                    Ok(res) => break res.map_err(|e| e as Box<dyn std::error::Error>)?,
+                    Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => return Err(Box::new(NoBytes)),
+                }
+            };
+            (opened, Some(job))
         }
-        if total > 0 {
-            let last = end - 1;
-            request = request.header(reqwest::header::RANGE, format!("bytes={offset}-{last}"));
+        None => {
+            let active_url = redirected_url.as_deref().unwrap_or(&source.url);
+            (
+                open_http_range(active_url, &source.headers, offset, end, total, &cancel)?,
+                None,
+            )
         }
-        crate::http::send_sync_cancel(request, Arc::clone(&cancel))
-            .and_then(crate::http::SyncResponse::error_for_status)
-            .map_err(reqwest::Error::without_url)?
     };
     let final_url = response.url().clone();
     let has_range_param = query_param(final_url.as_str(), "range").is_some();
+    let content_range = (response.status() == StatusCode::PARTIAL_CONTENT)
+        .then(|| {
+            response
+                .headers()
+                .get(reqwest::header::CONTENT_RANGE)
+                .and_then(|v| v.to_str().ok())
+        })
+        .flatten();
     if !range_response_ok(
         response.status(),
         offset,
@@ -619,6 +889,7 @@ fn fetch_into(
         query_ranged,
         has_range_param,
         response.content_length(),
+        content_range,
     ) {
         return Err(Box::new(WholeFile));
     }
@@ -631,6 +902,15 @@ fn fetch_into(
         None
     };
 
+    let can_pipeline = total > 0 && end < total && end < allowed;
+    let mut defer_ahead = can_pipeline && (*cold || (paced && offset < INITIAL_RANGE_LEN));
+    if can_pipeline && !defer_ahead {
+        let base = next_redirect.as_deref().or(redirected_url.as_deref());
+        if let Some((ns, ne)) = sink.next_pipelined(offset, end, total) {
+            *ahead = spawn_ahead(source, base, ns, ne, total);
+        }
+    }
+
     let mut at = offset;
     loop {
         if at == end {
@@ -638,26 +918,58 @@ fn fetch_into(
         }
         // Never past the range, as the next block may be held already.
         let room = usize::try_from(end - at).unwrap_or(usize::MAX);
-        let n = response.read(buf)?.min(room);
+        let mut n = response.read(buf)?.min(room);
         if n == 0 {
             break;
         }
-        if sink.put_http(at, &buf[..n], offset, end, total) {
-            if let Some(base) = next_redirect.take() {
-                *redirected_url = Some(base);
+        if sink.should_trim_initial(at, end, n, paced) {
+            end = INITIAL_RANGE_LEN;
+            n = usize::try_from(end.saturating_sub(at)).unwrap_or(0).min(n);
+            *ahead = None;
+            if n == 0 {
+                break;
             }
+        }
+        *cold = false;
+        if let Some(base) = next_redirect.take() {
+            if let Some(shared) = shared {
+                shared.record_redirect(base.clone());
+            }
+            *redirected_url = Some(base);
+        }
+        let abandon = sink.put_http(at, &buf[..n], offset, end, total);
+        at += n as u64;
+        if let (Some(dl), Some(shared)) = (publisher, shared) {
+            let avail = sink.available_prefix();
+            if avail > *last_published {
+                shared.publish_download(dl, avail);
+                *last_published = avail;
+            }
+        }
+        if abandon {
+            *ahead = None;
             return Ok(());
         }
-        at += n as u64;
+        if defer_ahead && at - offset >= AHEAD_AFTER {
+            defer_ahead = false;
+            if let Some((ns, ne)) = sink.next_pipelined(offset, end, total) {
+                *ahead = spawn_ahead(source, redirected_url.as_deref(), ns, ne, total);
+            }
+        }
     }
     if sink.has_write_err() {
+        *ahead = None;
         return Ok(());
     }
     // an empty answer would be asked again forever
     if at == offset {
+        *ahead = None;
         return Err(Box::new(NoBytes));
     }
     if let Some(base) = next_redirect.take() {
+        if let Some(shared) = shared {
+            shared.record_redirect(base.clone());
+        }
         *redirected_url = Some(base);
     }
     sink.finish_unsized(at);
@@ -707,10 +1019,28 @@ fn fetch_sabr_into(
 
 impl Download {
     /// With `keep`, the stream is handed to it once whole.
-    pub(super) fn run(&self, source: Source, refresh: Refresh, keep: Option<Keep>) {
-        if let Err(e) = drive_download(&mut Sink::Memory(self), source, refresh, keep) {
+    pub(super) fn run_shared(
+        self: &Arc<Self>,
+        source: Source,
+        refresh: Refresh,
+        keep: Option<Keep>,
+        transfer: Option<TransferGuard>,
+        redirected_url: Option<String>,
+    ) {
+        let shared = transfer.as_ref().map(|g| g.transfer().as_ref());
+        let publisher = shared.is_some().then_some(self);
+        if let Err(e) = drive_download(
+            &mut Sink::Memory(self),
+            source,
+            refresh,
+            keep,
+            publisher,
+            shared,
+            redirected_url,
+        ) {
             self.fail(e.to_string());
         }
+        drop(transfer);
     }
 
     /// Spills any completed blocks behind `pos` to the delete-on-close temp file off-lock.
@@ -741,11 +1071,13 @@ impl Download {
                     continue;
                 }
                 let spill_file = Arc::clone(state.spill.as_ref().unwrap());
-                let data = std::mem::take(&mut state.blocks[b]);
+                let Some(data) = state.blocks.remove(&b) else {
+                    continue;
+                };
                 state.spilling = Some(b);
                 (b, data, spill_file)
             };
-            let wrote = write_all_at(&spill_file, &data, b as u64 * CHUNK);
+            let wrote = write_all_at(&spill_file, &data, b * CHUNK);
             let mut state = self.lock();
             state.spilling = None;
             match wrote {
@@ -767,7 +1099,7 @@ impl Download {
                     log::debug!("stream spill write failed, staying in RAM: {e}");
                     state.can_spill = false;
                     let leftover = if !state.cancelled {
-                        state.blocks[b] = data;
+                        state.blocks.insert(b, data);
                         None
                     } else {
                         Some(data)
@@ -794,7 +1126,7 @@ impl Download {
                 if state.cancelled {
                     return Err(io::Error::other("download cancelled"));
                 }
-                state.total.div_ceil(CHUNK) as usize
+                state.total.div_ceil(CHUNK)
             };
             for b in 0..total_blocks {
                 let state = self.lock();
@@ -812,14 +1144,14 @@ impl Download {
                     let mut at = 0;
                     while at < len {
                         let n = (len - at).min(scratch.len());
-                        read_exact_at(&spill, &mut scratch[..n], b as u64 * CHUNK + at as u64)?;
+                        read_exact_at(&spill, &mut scratch[..n], b * CHUNK + at as u64)?;
                         file.write_all(&scratch[..n])?;
                         at += n;
                     }
                 } else {
                     let block = state
                         .blocks
-                        .get(b)
+                        .get(&b)
                         .filter(|bytes| bytes.len() == len)
                         .cloned()
                         .ok_or_else(|| io::Error::other("incomplete audio block"))?;
@@ -905,17 +1237,23 @@ fn should_abandon_range(
 /// Where the contiguous gap from `offset` ends: next held block, window end, or file end.
 fn gap_end(state: &State, offset: u64) -> u64 {
     let limit = if state.window {
-        let from = (state.pos / CHUNK) as usize;
-        ((from + KEEP_AHEAD) as u64 * CHUNK).min(state.total)
+        let from = state.pos / CHUNK;
+        from.saturating_add(KEEP_AHEAD as u64)
+            .saturating_mul(CHUNK)
+            .min(state.total)
     } else {
         state.total
     };
-    let after = (offset / CHUNK) as usize + 1;
-    let count = state.blocks.len().max(state.spilled.len());
-    let next_held = (after..count)
-        .find(|&b| state.held(b) > 0)
-        .map_or(limit, |b| (b as u64 * CHUNK).min(limit));
-    next_held.max(((offset / CHUNK + 1) * CHUNK).min(limit))
+    let after = (offset / CHUNK).saturating_add(1);
+    let next_block = state.blocks.range(after..).next().map(|(&b, _)| b);
+    let next_spilled = state.spilled.range(after..).next().copied();
+    let next_spilling = state.spilling.filter(|&b| b >= after);
+    let next_held = [next_block, next_spilled, next_spilling]
+        .into_iter()
+        .flatten()
+        .min()
+        .map_or(limit, |b| b.saturating_mul(CHUNK).min(limit));
+    next_held.max(after.saturating_mul(CHUNK).min(limit))
 }
 
 fn create_spill_file() -> io::Result<File> {
@@ -974,48 +1312,46 @@ fn read_exact_at(file: &File, mut buf: &mut [u8], mut offset: u64) -> io::Result
     Ok(())
 }
 
-/// Removes `name=...` from a raw URL without re-encoding signed query parameters.
-fn strip_query_param(url: &str, name: &str) -> String {
-    let (without_frag, frag) = match url.split_once('#') {
-        Some((before, after)) => (before, Some(after)),
-        None => (url, None),
-    };
-    let Some((base, query)) = without_frag.split_once('?') else {
-        return url.to_owned();
-    };
-    let mut out = String::with_capacity(url.len());
-    out.push_str(base);
-    let mut first = true;
-    for part in query.split('&') {
-        if part.is_empty() {
-            continue;
-        }
-        let key = part.split_once('=').map_or(part, |(k, _)| k);
-        if key == name {
-            continue;
-        }
-        out.push(if first { '?' } else { '&' });
-        out.push_str(part);
-        first = false;
-    }
-    if let Some(frag) = frag {
-        out.push('#');
-        out.push_str(frag);
-    }
-    out
-}
-
 /// Returns a `googlevideo.com` redirected base URL (without `&range=`) if `final_url` moved off `original`.
 fn cached_redirect_base(original: &str, final_url: &reqwest::Url) -> Option<String> {
     if !crate::http::within(final_url, &["googlevideo.com"]) {
         return None;
     }
-    let stripped = strip_query_param(final_url.as_str(), "range");
-    (stripped != strip_query_param(original, "range")).then_some(stripped)
+    let stripped = strip_raw_query_param(final_url.as_str(), "range");
+    (stripped != strip_raw_query_param(original, "range")).then_some(stripped)
 }
 
-/// Accepts HTTP 206, or HTTP 200 only at byte 0 or for a bounded query-ranged
-/// response whose final URL still carries `range=`.
+// Rejects a proxy returning a different byte slice even when Content-Length happens to match.
+fn content_range_matches(header: &str, start: u64, content_length: Option<u64>) -> bool {
+    let mut fields = header.split_ascii_whitespace();
+    let (Some(unit), Some(spec), None) = (fields.next(), fields.next(), fields.next()) else {
+        return false;
+    };
+    if !unit.eq_ignore_ascii_case("bytes") {
+        return false;
+    }
+    let Some((range_part, total_part)) = spec.split_once('/') else {
+        return false;
+    };
+    let Some((first_s, last_s)) = range_part.split_once('-') else {
+        return false;
+    };
+    let (Ok(first), Ok(last)) = (first_s.parse::<u64>(), last_s.parse::<u64>()) else {
+        return false;
+    };
+    if first != start || last < start {
+        return false;
+    }
+    if let Some(len) = content_length
+        && last.checked_sub(start).and_then(|d| d.checked_add(1)) != Some(len)
+    {
+        return false;
+    }
+    total_part == "*" || total_part.parse::<u64>().is_ok_and(|total| total > last)
+}
+
+/// Accepts HTTP 206 with matching Content-Range, or HTTP 200 only at byte 0 or for a bounded
+/// query-ranged response whose final URL still carries `range=`.
 fn range_response_ok(
     status: StatusCode,
     offset: u64,
@@ -1023,9 +1359,11 @@ fn range_response_ok(
     query_ranged: bool,
     has_range_param: bool,
     content_length: Option<u64>,
+    content_range: Option<&str>,
 ) -> bool {
     if status == StatusCode::PARTIAL_CONTENT {
-        return true;
+        return content_range
+            .is_none_or(|header| content_range_matches(header, offset, content_length));
     }
     if status != StatusCode::OK {
         return false;
@@ -1121,7 +1459,12 @@ fn is_refused(error: &(dyn std::error::Error + 'static)) -> bool {
 
 /// Whether another try on the same URL could succeed.
 fn is_retryable(error: &(dyn std::error::Error + 'static)) -> bool {
-    !is_refused(error) && !error.is::<WholeFile>()
+    !is_refused(error)
+        && !error.is::<WholeFile>()
+        && error
+            .downcast_ref::<reqwest::Error>()
+            .and_then(reqwest::Error::status)
+            != Some(StatusCode::RANGE_NOT_SATISFIABLE)
 }
 
 // whether the server answered with no usable audio bytes
@@ -1187,7 +1530,7 @@ fn same_encode(old: &Source, new: &Source) -> bool {
 
 /// Whether two googlevideo URLs serve the same file: the same format, of
 /// the same length, from the same encode.
-fn same_file(a: &str, b: &str) -> bool {
+pub(super) fn same_file(a: &str, b: &str) -> bool {
     query_param(a, "itag").is_some()
         && ["itag", "clen", "lmt"]
             .iter()
@@ -1221,7 +1564,11 @@ fn second_host(url: &str) -> Option<String> {
 
 /// Exclusive end of one range of a download to disk, within one aligned `FILE_CHUNK`.
 fn file_range_end(offset: u64, total: u64) -> u64 {
-    ((offset / FILE_CHUNK + 1) * FILE_CHUNK).min(total)
+    offset.saturating_add(
+        total
+            .saturating_sub(offset)
+            .min(FILE_CHUNK - offset % FILE_CHUNK),
+    )
 }
 
 fn query_param<'a>(url: &'a str, name: &str) -> Option<&'a str> {
@@ -1322,6 +1669,10 @@ mod tests {
             io::ErrorKind::ConnectionReset
         )));
         assert!(!is_retryable(&answer(403)));
+        assert!(
+            !is_retryable(&answer(416)),
+            "416 Range Not Satisfiable never retries"
+        );
         assert!(is_retryable(&answer(503)));
         assert!(is_retryable(&*other));
         assert!(!is_retryable(&WholeFile));
@@ -1343,7 +1694,13 @@ mod tests {
         let (tx, stopped) = std::sync::mpsc::channel();
         let worker = Arc::clone(&download);
         thread::spawn(move || {
-            worker.run(source(URL, 100 * MB), refresh_to(URL, 100 * MB), None);
+            worker.run_shared(
+                source(URL, 100 * MB),
+                refresh_to(URL, 100 * MB),
+                None,
+                None,
+                None,
+            );
             let _ = tx.send(());
         });
         let wait = Duration::from_millis(200);
@@ -1384,7 +1741,14 @@ mod tests {
             head: head.clone(),
             ..source(URL, MB + 10)
         };
-        let download = Download::start(source, refresh_to(URL, MB + 10), Some(keep), false);
+        let download = Download::start_shared(
+            source,
+            refresh_to(URL, MB + 10),
+            Some(keep),
+            false,
+            None,
+            None,
+        );
         assert!(crate::audio::in_use(&path), "spared as it is written");
         kept.recv_timeout(Duration::from_secs(5)).unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), head);
@@ -1399,10 +1763,16 @@ mod tests {
             path: "a.audio".into(),
             kept: Box::new(|_| panic!("kept a stream cut off")),
         };
-        let download = Download::sized(2000);
+        let download = Arc::new(Download::sized(2000));
         download.state.lock().unwrap().put(0, &[7; 1000]);
         download.cancel();
-        download.run(source(URL, 2000), refresh_to(URL, 2000), Some(keep));
+        download.run_shared(
+            source(URL, 2000),
+            refresh_to(URL, 2000),
+            Some(keep),
+            None,
+            None,
+        );
     }
 
     #[test]
@@ -1421,7 +1791,13 @@ mod tests {
                 written
             }),
         };
-        download.run(source(URL, 1000), refresh_to(URL, 1000), Some(keep));
+        download.run_shared(
+            source(URL, 1000),
+            refresh_to(URL, 1000),
+            Some(keep),
+            None,
+            None,
+        );
         assert_eq!(failed.try_recv(), Ok(true), "the write stopped");
         assert_eq!(files(&dir), 0, "nor its temporary file");
         let _ = std::fs::remove_dir_all(&dir);
@@ -1526,22 +1902,69 @@ mod tests {
     }
 
     #[test]
-    fn accepts_http_200_past_zero_only_for_bounded_query_ranges() {
+    fn accepts_http_200_past_zero_only_for_bounded_query_ranges_and_validates_content_range() {
         assert!(range_response_ok(
             StatusCode::PARTIAL_CONTENT,
             100,
             200,
             false,
             false,
-            None
+            Some(100),
+            Some("bytes 100-199/1000"),
         ));
+        assert!(range_response_ok(
+            StatusCode::PARTIAL_CONTENT,
+            100,
+            200,
+            false,
+            false,
+            None,
+            Some("bytes 100-199/*"),
+        ));
+        assert!(
+            !range_response_ok(
+                StatusCode::PARTIAL_CONTENT,
+                100,
+                200,
+                false,
+                false,
+                Some(100),
+                Some("bytes 0-99/1000"),
+            ),
+            "mismatched start byte in Content-Range"
+        );
+        assert!(
+            !range_response_ok(
+                StatusCode::PARTIAL_CONTENT,
+                100,
+                200,
+                false,
+                false,
+                Some(50),
+                Some("bytes 100-199/1000"),
+            ),
+            "mismatched Content-Length against Content-Range"
+        );
+        assert!(
+            !range_response_ok(
+                StatusCode::PARTIAL_CONTENT,
+                100,
+                200,
+                false,
+                false,
+                Some(100),
+                Some("bytes 100-199/150"),
+            ),
+            "total smaller than last byte"
+        );
         assert!(!range_response_ok(
             StatusCode::OK,
             100,
             200,
             false,
             false,
-            Some(100)
+            Some(100),
+            None,
         ));
         assert!(range_response_ok(
             StatusCode::OK,
@@ -1549,7 +1972,8 @@ mod tests {
             200,
             false,
             false,
-            Some(500)
+            Some(500),
+            None,
         ));
         assert!(range_response_ok(
             StatusCode::OK,
@@ -1557,24 +1981,34 @@ mod tests {
             200,
             true,
             true,
-            Some(100)
+            Some(100),
+            None,
         ));
         assert!(
-            !range_response_ok(StatusCode::OK, 100, 200, true, false, Some(100)),
+            !range_response_ok(StatusCode::OK, 100, 200, true, false, Some(100), None),
             "redirect dropped range="
         );
         assert!(
-            !range_response_ok(StatusCode::OK, 100, 200, true, true, None),
+            !range_response_ok(StatusCode::OK, 100, 200, true, true, None, None),
             "chunked 200 past byte 0 cannot be trusted"
         );
-        assert!(range_response_ok(StatusCode::OK, 0, 200, true, true, None));
+        assert!(range_response_ok(
+            StatusCode::OK,
+            0,
+            200,
+            true,
+            true,
+            None,
+            None,
+        ));
         assert!(!range_response_ok(
             StatusCode::OK,
             100,
             200,
             true,
             true,
-            Some(101)
+            Some(101),
+            None,
         ));
         assert!(!range_response_ok(
             StatusCode::OK,
@@ -1582,7 +2016,8 @@ mod tests {
             200,
             true,
             true,
-            Some(201)
+            Some(201),
+            None,
         ));
     }
 
@@ -1741,10 +2176,12 @@ mod tests {
         let bytes: Vec<u8> = (0..MB + 17).map(|i| (i % 251) as u8).collect();
         let download = Arc::new(Download::sized(bytes.len() as u64));
         download.lock().put(0, &bytes);
-        download.run(
+        download.run_shared(
             source(URL, bytes.len() as u64),
             refresh_to(URL, bytes.len() as u64),
             Some(keep),
+            None,
+            None,
         );
         assert!(download.file.get().is_some(), "switched to file-backed");
         assert_eq!(download.total(), bytes.len() as u64);
@@ -1787,8 +2224,15 @@ mod tests {
                 ..source(URL, bytes.len() as u64)
             };
             crate::settings::write_atomic_parts(&path, |file| {
-                fetch_to(src, refresh_to(URL, bytes.len() as u64), file, cancel)
-                    .map_err(io::Error::other)
+                fetch_to(
+                    src,
+                    refresh_to(URL, bytes.len() as u64),
+                    file,
+                    cancel,
+                    None,
+                    None,
+                )
+                .map_err(io::Error::other)
             })
         };
         let cancel = Arc::new(crate::streams::sabr::Cancel::default());
@@ -1818,7 +2262,14 @@ mod tests {
             ..source(URL, 64)
         };
         assert!(matches!(
-            fetch_to(head_src, refresh_to(URL, 64), &mut writable, cancel),
+            fetch_to(
+                head_src,
+                refresh_to(URL, 64),
+                &mut writable,
+                cancel,
+                None,
+                None
+            ),
             Err(FetchFileError::Cancelled)
         ));
         drop(writable);
@@ -1830,7 +2281,7 @@ mod tests {
             ..source(URL, 64)
         };
         assert!(matches!(
-            fetch_to(head_src, refresh_to(URL, 64), &mut readonly, Arc::default()),
+            fetch_to(head_src, refresh_to(URL, 64), &mut readonly, Arc::default(), None, None),
             Err(FetchFileError::Io(ref e)) if e.kind() == io::ErrorKind::PermissionDenied
         ));
 
@@ -1873,7 +2324,7 @@ mod tests {
             ..source("https://rr1.googlevideo.com/videoplayback", 4)
         };
         assert!(matches!(
-            fetch_to(stream_src, refresh_to(URL, 4), &mut readonly, Arc::default()),
+            fetch_to(stream_src, refresh_to(URL, 4), &mut readonly, Arc::default(), None, None),
             Err(FetchFileError::Io(ref e)) if e.kind() == io::ErrorKind::PermissionDenied
         ));
         drop(readonly);
@@ -2011,7 +2462,14 @@ mod tests {
             ..source("https://rr1.googlevideo.com/videoplayback", 4)
         };
         let started = Instant::now();
-        let result = fetch_to(stream_src, refresh_to(URL, 4), &mut file, cancel);
+        let result = fetch_to(
+            stream_src,
+            refresh_to(URL, 4),
+            &mut file,
+            cancel,
+            None,
+            None,
+        );
         assert!(matches!(result, Err(FetchFileError::Cancelled)));
         assert!(started.elapsed() < Duration::from_millis(600));
         drop(file);
@@ -2062,13 +2520,15 @@ mod tests {
         }
         download.spill_completed();
         assert!(download.lock().is_spilled(0));
-        assert!(download.lock().blocks[0].is_empty());
-        assert!(!download.lock().blocks[1].is_empty());
+        assert!(!download.lock().blocks.contains_key(&0));
+        assert!(download.lock().blocks.contains_key(&1));
 
-        download.run(
+        download.run_shared(
             source(URL, bytes.len() as u64),
             refresh_to(URL, bytes.len() as u64),
             Some(keep),
+            None,
+            None,
         );
         assert!(download.file.get().is_some(), "handed off to cached file");
         assert!(download.lock().blocks.is_empty(), "RAM blocks freed");
@@ -2102,9 +2562,55 @@ mod tests {
             head: b"0123456789ab".to_vec(),
             ..source(URL, 12)
         };
-        fetch_to(src, refresh_to(URL, 12), &mut file, Arc::default()).unwrap();
+        fetch_to(
+            src,
+            refresh_to(URL, 12),
+            &mut file,
+            Arc::default(),
+            None,
+            None,
+        )
+        .unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), b"0123456789ab");
         drop(file);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fetch_to_borrows_live_transfer_prefix_without_network() {
+        let dir = scratch("borrow-prefix");
+        let path = dir.join("song.audio");
+        let mut file = File::create(&path).unwrap();
+        let bytes: Vec<u8> = (0..128 * 1024).map(|i| (i % 233) as u8).collect();
+        let size = bytes.len() as u64;
+
+        let registry = Arc::new(crate::audio::source::AudioTransfers::new());
+        let scope = crate::audio::source::TransferScope {
+            account_epoch: 1,
+            signed_in: false,
+            quality: crate::settings::Quality::High,
+        };
+        let key = crate::audio::source::TransferKey {
+            video_id: "dQw4w9WgXcQ".into(),
+            itag: 251,
+        };
+        let play_guard = registry.join(scope, key.clone(), URL, &[], size).unwrap();
+        let dl = Arc::new(Download::sized(size));
+        dl.lock().put(0, &bytes);
+        play_guard.transfer().publish_download(&dl, size);
+
+        let save_guard = registry.join(scope, key, URL, &[], size).unwrap();
+        Download::fetch_to_shared(
+            source(URL, size),
+            refresh_to(URL, size),
+            &mut file,
+            Arc::default(),
+            Some(save_guard),
+            None,
+        )
+        .unwrap();
+        drop(file);
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

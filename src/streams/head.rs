@@ -5,7 +5,7 @@ use std::{io::Read, sync::Arc};
 
 use reqwest::{
     StatusCode,
-    header::{CONTENT_RANGE, LOCATION, RANGE},
+    header::{ACCEPT_ENCODING, CONTENT_RANGE, LOCATION, RANGE},
 };
 use url::Url;
 
@@ -35,7 +35,10 @@ pub fn warm(stream: &ResolvedStream) {
     }
     let still_wanted = || Arc::strong_count(&stream.head) > 1;
     match first_bytes_with(&stream.url, &stream.headers, still_wanted) {
-        Ok(bytes) if head_fits(bytes.len(), stream.size) => {
+        Ok((bytes, redirected)) if head_fits(bytes.len(), stream.size) => {
+            if let Some(target) = redirected {
+                let _ = stream.redirected_url.set(target);
+            }
             let _ = stream.head.set(bytes);
         }
         Ok(_) => log::debug!("the next stream's first bytes do not fit its length"),
@@ -100,17 +103,47 @@ pub(crate) enum HopError {
     Refused(String),
 }
 
-/// Sends `request(url)` and follows the redirects `follows` accepts by hand,
-/// so each hop is checked; `range` is put back on every hop when given, and
-/// `cancel` aborts both in-flight sends and streaming body reads promptly.
-pub(crate) fn follow_googlevideo(
+/// Removes `name=...` from a raw URL query string without re-encoding signed params.
+pub(crate) fn strip_raw_query_param(url: &str, name: &str) -> String {
+    let (without_frag, frag) = match url.split_once('#') {
+        Some((before, after)) => (before, Some(after)),
+        None => (url, None),
+    };
+    let Some((base, query)) = without_frag.split_once('?') else {
+        return url.to_owned();
+    };
+    let mut out = String::with_capacity(url.len());
+    out.push_str(base);
+    let mut first = true;
+    for part in query.split('&') {
+        if part.is_empty() {
+            continue;
+        }
+        let key = part.split_once('=').map_or(part, |(k, _)| k);
+        if key == name {
+            continue;
+        }
+        out.push(if first { '?' } else { '&' });
+        out.push_str(part);
+        first = false;
+    }
+    if let Some(frag) = frag {
+        out.push('#');
+        out.push_str(frag);
+    }
+    out
+}
+
+/// Follows googlevideo redirects manually, returning the final response and any learned hop URL.
+fn follow_googlevideo_with_target(
     url: &str,
     request: impl Fn(&str) -> reqwest::RequestBuilder,
     follows: impl Fn(StatusCode) -> bool,
     range: Option<&str>,
     cancel: Option<&Arc<Cancel>>,
-) -> Result<SyncResponse, HopError> {
+) -> Result<(SyncResponse, Option<String>), HopError> {
     let mut current = url.to_owned();
+    let mut redirected = false;
     for _ in 0..=MAX_REDIRECTS {
         if cancel.is_some_and(|c| c.is_cancelled()) {
             return Err(HopError::Refused("download cancelled".into()));
@@ -121,7 +154,14 @@ pub(crate) fn follow_googlevideo(
         }
         .map_err(|e| HopError::Send(e.without_url()))?;
         if !follows(response.status()) {
-            return Ok(response);
+            let learned = redirected.then(|| {
+                if range.is_some() {
+                    strip_raw_query_param(&current, "range")
+                } else {
+                    current
+                }
+            });
+            return Ok((response, learned));
         }
         let location = response
             .headers()
@@ -133,8 +173,53 @@ pub(crate) fn follow_googlevideo(
             None => googlevideo_hop(&current, location).map(String::from),
         }
         .map_err(HopError::Refused)?;
+        redirected = true;
     }
     Err(HopError::Refused("too many redirects".into()))
+}
+
+/// Sends `request(url)` checking each accepted redirect hop and re-applying `range`.
+/// Aborts both in-flight sends and streaming body reads promptly when `cancel` fires.
+pub(crate) fn follow_googlevideo(
+    url: &str,
+    request: impl Fn(&str) -> reqwest::RequestBuilder,
+    follows: impl Fn(StatusCode) -> bool,
+    range: Option<&str>,
+    cancel: Option<&Arc<Cancel>>,
+) -> Result<SyncResponse, HopError> {
+    follow_googlevideo_with_target(url, request, follows, range, cancel).map(|(r, _)| r)
+}
+
+/// Sends a query-ranged `googlevideo.com` request, returning any learned redirect base URL.
+pub(crate) fn send_query_ranged_redirect(
+    url: &str,
+    headers: &[(String, String)],
+    range: &str,
+    cancel: Option<&Arc<Cancel>>,
+) -> Result<(SyncResponse, Option<String>), Box<dyn std::error::Error>> {
+    let request = |url: &str| {
+        let mut request = crate::http::googlevideo_client()
+            .get(url)
+            .header(ACCEPT_ENCODING, "identity");
+        for (name, value) in headers {
+            if !name.eq_ignore_ascii_case("range") && !name.eq_ignore_ascii_case("accept-encoding")
+            {
+                request = request.header(name, value);
+            }
+        }
+        request
+    };
+    match follow_googlevideo_with_target(url, request, |s| s.is_redirection(), Some(range), cancel)
+    {
+        Ok((response, target)) => Ok((
+            response
+                .error_for_status()
+                .map_err(reqwest::Error::without_url)?,
+            target,
+        )),
+        Err(HopError::Send(e)) => Err(e.into()),
+        Err(HopError::Refused(e)) => Err(e.into()),
+    }
 }
 
 /// Sends a query-ranged `googlevideo.com` request, preserving `&range=` on every hop.
@@ -144,22 +229,7 @@ pub(crate) fn send_query_ranged(
     range: &str,
     cancel: Option<&Arc<Cancel>>,
 ) -> Result<SyncResponse, Box<dyn std::error::Error>> {
-    let request = |url: &str| {
-        let mut request = crate::http::googlevideo_client().get(url);
-        for (name, value) in headers {
-            if !name.eq_ignore_ascii_case("range") {
-                request = request.header(name, value);
-            }
-        }
-        request
-    };
-    match follow_googlevideo(url, request, |s| s.is_redirection(), Some(range), cancel) {
-        Ok(response) => Ok(response
-            .error_for_status()
-            .map_err(reqwest::Error::without_url)?),
-        Err(HopError::Send(e)) => Err(e.into()),
-        Err(HopError::Refused(e)) => Err(e.into()),
-    }
+    send_query_ranged_redirect(url, headers, range, cancel).map(|(r, _)| r)
 }
 
 fn head_response_ok(
@@ -245,34 +315,36 @@ fn read_head(
 /// Blocking, so never call it on Tokio.
 #[cfg(test)]
 pub(super) fn first_bytes(url: &str, headers: &[(String, String)]) -> Result<Vec<u8>, String> {
-    first_bytes_with(url, headers, || true)
+    first_bytes_with(url, headers, || true).map(|(bytes, _)| bytes)
 }
 
 fn first_bytes_with(
     url: &str,
     headers: &[(String, String)],
     still_wanted: impl FnMut() -> bool,
-) -> Result<Vec<u8>, String> {
+) -> Result<(Vec<u8>, Option<String>), String> {
     let last = HEAD_LEN as u64 - 1;
     let range = format!("0-{last}");
-    let (response, query_ranged) = if let Some(ranged) = query_ranged_url(url, 0, last) {
-        (
-            send_query_ranged(&ranged, headers, &range, None).map_err(|e| e.to_string())?,
-            true,
-        )
+    let (response, query_ranged, redirected) = if let Some(ranged) = query_ranged_url(url, 0, last)
+    {
+        let (resp, target) = send_query_ranged_redirect(&ranged, headers, &range, None)
+            .map_err(|e| e.to_string())?;
+        (resp, true, target)
     } else {
         let mut request = crate::http::blocking_client()
             .get(url)
-            .header(RANGE, format!("bytes={range}"));
+            .header(RANGE, format!("bytes={range}"))
+            .header(ACCEPT_ENCODING, "identity");
         for (name, value) in headers {
-            if !name.eq_ignore_ascii_case("range") {
+            if !name.eq_ignore_ascii_case("range") && !name.eq_ignore_ascii_case("accept-encoding")
+            {
                 request = request.header(name, value);
             }
         }
         let response = crate::http::send_sync(request)
             .and_then(SyncResponse::error_for_status)
             .map_err(|e| e.without_url().to_string())?;
-        (response, false)
+        (response, false, None)
     };
     // Anything else may be the whole song, too much to read for a warm-up.
     let content_length = response.content_length();
@@ -288,7 +360,8 @@ fn first_bytes_with(
     if !ok {
         return Err("the answer is not the stream's first bytes".into());
     }
-    read_head(response, content_length, still_wanted)
+    let bytes = read_head(response, content_length, still_wanted)?;
+    Ok((bytes, redirected))
 }
 
 #[cfg(test)]
@@ -340,6 +413,21 @@ mod tests {
         assert!(
             next_ranged_redirect(&ranged, "https://www.youtube.com/watch", &range).is_err(),
             "off-domain redirect rejected"
+        );
+        assert!(
+            googlevideo_hop(&ranged, "https://user:pass@rr2.googlevideo.com/v").is_err(),
+            "userinfo rejected"
+        );
+        assert!(
+            googlevideo_hop(&ranged, "https://rr2.googlevideo.com:8443/v").is_err(),
+            "non-443 port rejected"
+        );
+        assert_eq!(
+            strip_raw_query_param(
+                "https://rr2.googlevideo.com/v?sparams=a%2Cb&range=0-32767&sig=1",
+                "range"
+            ),
+            "https://rr2.googlevideo.com/v?sparams=a%2Cb&sig=1"
         );
 
         assert!(head_response_ok(

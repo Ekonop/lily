@@ -17,7 +17,7 @@ use std::{
 
 use rquickjs::{Context, Ctx, Function, Object, Runtime, Value};
 use serde::{Deserialize, Serialize};
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
 
 use super::{WEB_USER_AGENT, diag, trim};
 use crate::{
@@ -27,6 +27,8 @@ use crate::{
 
 const IFRAME_API: &str = "https://www.youtube.com/iframe_api";
 const IFRAME_API_LIMIT: usize = 512 * 1024;
+/// Caps player script downloads at 16 MiB so hostile answers cannot exhaust RAM.
+const PLAYER_SCRIPT_LIMIT: usize = 16 << 20;
 /// Well under the 2 MB solver thread and 8 MB runtime threads it runs on, so
 /// deep recursion throws in QuickJS instead of aborting the app.
 const QUICKJS_STACK: usize = 1024 * 1024;
@@ -153,10 +155,25 @@ fn signature_timestamp(player: &str) -> Option<u32> {
 }
 
 async fn text(url: &str) -> Result<String, FetchError> {
-    let request = crate::http::client()
+    let response = crate::http::client()
         .get(url)
-        .header(reqwest::header::USER_AGENT, WEB_USER_AGENT);
-    crate::http::text(request, "could not fetch the player").await
+        .header(reqwest::header::USER_AGENT, WEB_USER_AGENT)
+        .send()
+        .await
+        .and_then(reqwest::Response::error_for_status)
+        .map_err(|e| {
+            let e = e.without_url();
+            FetchError {
+                message: format!("could not fetch the player: {e}"),
+                ..FetchError::from(e)
+            }
+        })?;
+    crate::http::read_text(response, PLAYER_SCRIPT_LIMIT)
+        .await
+        .map_err(|e| FetchError {
+            message: format!("could not fetch the player: {e}"),
+            ..e
+        })
 }
 
 enum IframeVersion {
@@ -310,10 +327,29 @@ struct CheckTiming {
     last_check: Option<Instant>,
 }
 
+type PlayerWaiter = watch::Receiver<Option<Result<Arc<Player>, FetchError>>>;
+
+// Frees the in-flight slot when its load ends, even by a panic, unless a newer load took it.
+struct ClearInflight {
+    slot: &'static Mutex<Option<PlayerWaiter>>,
+    rx: PlayerWaiter,
+}
+
+impl Drop for ClearInflight {
+    fn drop(&mut self) {
+        let mut slot = lock(self.slot);
+        if slot.as_ref().is_some_and(|rx| rx.same_channel(&self.rx)) {
+            *slot = None;
+        }
+    }
+}
+
 /// One shared player cache for both signed-in Premium and signed-out token paths,
 /// rechecked every 24 h or sooner after a stream refusal.
 struct PlayerCache {
     player: tokio::sync::Mutex<Option<Arc<Player>>>,
+    /// Cancel-safe fan-out for cold loads and awaited refreshes.
+    inflight: Mutex<Option<PlayerWaiter>>,
     timing: Mutex<CheckTiming>,
     suspect: AtomicBool,
     from_disk: AtomicBool,
@@ -332,6 +368,7 @@ impl PlayerCache {
         let now = Instant::now();
         Self {
             player: tokio::sync::Mutex::new(None),
+            inflight: Mutex::new(None),
             timing: Mutex::new(CheckTiming {
                 next_check: now + PLAYER_RECHECK,
                 last_check: Some(now),
@@ -414,52 +451,128 @@ impl PlayerCache {
         }
     }
 
-    async fn get(&'static self) -> Result<Arc<Player>, FetchError> {
-        let mut slot = self.player.lock().await;
-        if let Some(player) = slot.as_ref() {
-            if self.take_check(Instant::now()) {
-                self.check_behind(player, false);
+    async fn await_waiter(mut rx: PlayerWaiter) -> Result<Arc<Player>, FetchError> {
+        loop {
+            if let Some(result) = rx.borrow().clone() {
+                return result;
             }
-            return Ok(Arc::clone(player));
+            if rx.changed().await.is_err() {
+                return Err(FetchError::from("player load cancelled"));
+            }
+        }
+    }
+
+    /// Runs `work` on a detached task so cancelling one caller never cancels waiting callers.
+    async fn fan_out<F, Fut>(&'static self, work: F) -> Result<Arc<Player>, FetchError>
+    where
+        F: FnOnce() -> Fut + Send + 'static,
+        Fut: Future<Output = Result<Arc<Player>, FetchError>> + Send,
+    {
+        let rx = {
+            let mut slot = lock(&self.inflight);
+            if let Some(existing) = slot.as_ref() {
+                existing.clone()
+            } else {
+                let (tx, rx) = watch::channel(None);
+                *slot = Some(rx.clone());
+                let own = rx.clone();
+                // Built inside the task, as a runtime shutting down drops it while we hold the lock.
+                tokio::spawn(async move {
+                    let _clear = ClearInflight {
+                        slot: &self.inflight,
+                        rx: own,
+                    };
+                    let result = work().await;
+                    let _ = tx.send(Some(result));
+                });
+                rx
+            }
+        };
+        Self::await_waiter(rx).await
+    }
+
+    async fn get(&'static self, await_fresh: bool) -> Result<Arc<Player>, FetchError> {
+        {
+            let slot = self.player.lock().await;
+            if let Some(player) = slot.as_ref() {
+                let held = Arc::clone(player);
+                drop(slot);
+                if self.take_check(Instant::now()) {
+                    if await_fresh {
+                        let res = self
+                            .fan_out(move || async move {
+                                let _ = self.recheck(&held).await;
+                                let current = self.player.lock().await;
+                                Ok(current.clone().unwrap_or(held))
+                            })
+                            .await;
+                        return res;
+                    }
+                    self.check_behind(&held, false);
+                } else if await_fresh {
+                    let waiter = lock(&self.inflight).clone();
+                    if let Some(rx) = waiter {
+                        return Self::await_waiter(rx).await;
+                    }
+                }
+                return Ok(held);
+            }
         }
         if lock(&self.load_failed).is_some_and(|at| at.elapsed() < LOAD_BACKOFF) {
             return Err(FetchError::from(
                 "waiting before preparing the player again",
             ));
         }
-        // At launch a fresh saved player plays right away with zero network checks.
-        if let Some(saved) = saved_player().await {
-            let now = Instant::now();
-            let due = self.load_from_disk_timing(saved.checked_at, now, super::unix_secs());
-            let saved = Arc::new(saved);
-            *slot = Some(Arc::clone(&saved));
-            if due && self.take_check(now) {
-                self.check_behind(&saved, true);
+        self.fan_out(move || async move {
+            {
+                let slot = self.player.lock().await;
+                if let Some(player) = slot.as_ref() {
+                    return Ok(Arc::clone(player));
+                }
             }
-            return Ok(saved);
-        }
-        match self.fetch_current().await {
-            Ok(player) => {
-                let player = Arc::new(player);
+            // At launch a fresh saved player plays right away with zero network checks.
+            if let Some(saved) = saved_player().await {
                 let now = Instant::now();
-                *slot = Some(Arc::clone(&player));
-                {
-                    let mut timing = lock(&self.timing);
-                    timing.next_check = now + PLAYER_RECHECK;
-                    timing.last_check = Some(now);
+                let due = self.load_from_disk_timing(saved.checked_at, now, super::unix_secs());
+                let saved = Arc::new(saved);
+                *self.player.lock().await = Some(Arc::clone(&saved));
+                if due && self.take_check(now) {
+                    if await_fresh {
+                        if let Err(e) = self.recheck(&saved).await {
+                            self.suspect();
+                            diag(format!("could not check the player: {e}"));
+                        }
+                        let current = self.player.lock().await;
+                        return Ok(current.clone().unwrap_or(saved));
+                    }
+                    self.check_behind(&saved, true);
                 }
-                self.suspect.store(false, Ordering::Relaxed);
-                self.from_disk.store(false, Ordering::Relaxed);
-                *lock(&self.load_failed) = None;
-                Ok(player)
+                return Ok(saved);
             }
-            Err(e) => {
-                if !e.offline {
-                    *lock(&self.load_failed) = Some(Instant::now());
+            match self.fetch_current().await {
+                Ok(player) => {
+                    let player = Arc::new(player);
+                    let now = Instant::now();
+                    *self.player.lock().await = Some(Arc::clone(&player));
+                    {
+                        let mut timing = lock(&self.timing);
+                        timing.next_check = now + PLAYER_RECHECK;
+                        timing.last_check = Some(now);
+                    }
+                    self.suspect.store(false, Ordering::Relaxed);
+                    self.from_disk.store(false, Ordering::Relaxed);
+                    *lock(&self.load_failed) = None;
+                    Ok(player)
                 }
-                Err(e)
+                Err(e) => {
+                    if !e.offline {
+                        *lock(&self.load_failed) = Some(Instant::now());
+                    }
+                    Err(e)
+                }
             }
-        }
+        })
+        .await
     }
 
     // Updates the cached player only if the slot wasn't evicted while rechecking.
@@ -531,9 +644,10 @@ impl PlayerCache {
     }
 }
 
-/// The cached trimmed player, loaded from `player.json` or fetched on demand.
-pub(crate) async fn cached_player() -> Result<Arc<Player>, FetchError> {
-    PlayerCache::shared().get().await
+/// The cached trimmed player, loaded from `player.json` or fetched on demand;
+/// with `await_fresh`, waits for any due refresh.
+pub(crate) async fn cached_player(await_fresh: bool) -> Result<Arc<Player>, FetchError> {
+    PlayerCache::shared().get(await_fresh).await
 }
 
 // Clears the cached trimmed player so it reloads lazily from disk next time.
@@ -1402,5 +1516,66 @@ mod tests {
         // 200 with valid ETag stores it.
         apply_etag_update(&mut player, Some("\"fresh\"".into()), false, 400);
         assert_eq!(player.iframe_etag.as_deref(), Some("\"fresh\""));
+    }
+
+    #[tokio::test]
+    async fn player_cache_fan_out_is_cancel_safe_and_script_cap_is_16_mib() {
+        use std::sync::atomic::AtomicUsize;
+        use tokio::sync::Notify;
+
+        assert_eq!(PLAYER_SCRIPT_LIMIT, 16 * 1024 * 1024);
+
+        let cache: &'static PlayerCache = Box::leak(Box::new(PlayerCache::with_unreadable_path(
+            std::env::temp_dir().join(format!("lily-fanout-{}.json", std::process::id())),
+        )));
+        let started = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let runs = Arc::new(AtomicUsize::new(0));
+        let expected = Arc::new(Player {
+            id: "fanout1".into(),
+            sts: 123,
+            code: Arc::from(""),
+            checked_at: None,
+            iframe_etag: None,
+            code_hash: OnceLock::new(),
+        });
+
+        let (s1, r1, c1, e1) = (
+            Arc::clone(&started),
+            Arc::clone(&release),
+            Arc::clone(&runs),
+            Arc::clone(&expected),
+        );
+        let first = tokio::spawn(async move {
+            cache
+                .fan_out(move || async move {
+                    c1.fetch_add(1, Ordering::Relaxed);
+                    s1.notify_one();
+                    r1.notified().await;
+                    Ok(e1)
+                })
+                .await
+        });
+        started.notified().await;
+
+        let c2 = Arc::clone(&runs);
+        let second = tokio::spawn(async move {
+            cache
+                .fan_out(move || async move {
+                    c2.fetch_add(1, Ordering::Relaxed);
+                    panic!("second caller should wait on in-flight task");
+                })
+                .await
+        });
+        tokio::task::yield_now().await;
+
+        first.abort();
+        assert!(first.await.err().is_some_and(|e| e.is_cancelled()));
+        release.notify_waiters();
+        let Ok(got) = second.await.unwrap() else {
+            panic!("second caller should receive shared player");
+        };
+        assert_eq!(got.id, "fanout1");
+        assert_eq!(runs.load(Ordering::Relaxed), 1);
     }
 }

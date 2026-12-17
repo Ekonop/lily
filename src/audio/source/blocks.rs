@@ -1,19 +1,21 @@
 //! The bytes held, by 1 MB block, and which range the download fetches next,
 //! so a long stream can keep only the blocks around the read position.
 
-use std::sync::Arc;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 
 use super::{CHUNK, INITIAL_RANGE_LEN, KEEP_AHEAD, KEEP_BEHIND, SECOND_RANGE_LEN};
 
 #[derive(Default)]
 pub(super) struct State {
-    /// Shared only when complete, so the cache can write one block off-lock
-    /// while readers still play it and cancellation can free all the others.
-    pub(super) blocks: Vec<Arc<Vec<u8>>>,
+    /// Sparse block map keyed by 1 MiB block index so seeking on huge totals never OOMs.
+    pub(super) blocks: BTreeMap<u64, Arc<Vec<u8>>>,
     /// Complete blocks spilled to the temporary spill file and freed from `blocks`.
-    pub(super) spilled: Vec<bool>,
+    pub(super) spilled: BTreeSet<u64>,
     /// Block currently being written to the spill file off-lock.
-    pub(super) spilling: Option<usize>,
+    pub(super) spilling: Option<u64>,
     pub(super) total: u64,
     /// Where the reader last read, which the download serves first.
     pub(super) pos: u64,
@@ -31,39 +33,39 @@ pub(super) struct State {
 }
 
 impl State {
-    pub(super) fn block_size(&self, block: usize) -> usize {
+    pub(super) fn block_size(&self, block: u64) -> usize {
         match self.total {
             0 => CHUNK as usize,
-            total => total.saturating_sub(block as u64 * CHUNK).min(CHUNK) as usize,
+            total => total.saturating_sub(block.saturating_mul(CHUNK)).min(CHUNK) as usize,
         }
     }
 
-    pub(super) fn is_spilled(&self, block: usize) -> bool {
-        self.spilled.get(block).copied().unwrap_or(false)
+    pub(super) fn is_spilled(&self, block: u64) -> bool {
+        self.spilled.contains(&block)
     }
 
-    pub(super) fn mark_spilled(&mut self, block: usize) {
-        if self.spilled.len() <= block {
-            self.spilled.resize(block + 1, false);
-        }
-        self.spilled[block] = true;
+    pub(super) fn mark_spilled(&mut self, block: u64) {
+        self.spilled.insert(block);
     }
 
-    pub(super) fn held(&self, block: usize) -> usize {
+    pub(super) fn held(&self, block: u64) -> usize {
         if self.is_spilled(block) || self.spilling == Some(block) {
             self.block_size(block)
         } else {
-            self.blocks.get(block).map_or(0, |bytes| bytes.len())
+            self.blocks.get(&block).map_or(0, |bytes| bytes.len())
         }
     }
 
     /// The end of the bytes held unbroken from `pos`, or `pos` if its byte is missing.
     pub(super) fn run_end(&self, pos: u64) -> u64 {
-        let mut block = (pos / CHUNK) as usize;
+        let mut block = pos / CHUNK;
         while self.held(block) == CHUNK as usize {
-            block += 1;
+            block = block.saturating_add(1);
         }
-        (block as u64 * CHUNK + self.held(block) as u64).max(pos)
+        block
+            .saturating_mul(CHUNK)
+            .saturating_add(self.held(block) as u64)
+            .max(pos)
     }
 
     /// Where the next range starts: the read position's block and on from it,
@@ -72,19 +74,41 @@ impl State {
         if self.total == 0 {
             return Some(self.run_end(0));
         }
-        let count = self.total.div_ceil(CHUNK) as usize;
-        let from = ((self.pos / CHUNK) as usize).min(count - 1);
-        let (ahead, behind) = if self.window {
-            ((from + KEEP_AHEAD).min(count), 0)
-        } else {
-            (count, from)
-        };
-        let missing =
-            |&b: &usize| (self.held(b) as u64) < (self.total - b as u64 * CHUNK).min(CHUNK);
-        (from..ahead)
-            .chain(0..behind)
-            .find(missing)
-            .map(|b| b as u64 * CHUNK + self.held(b) as u64)
+        let from = (self.pos / CHUNK).min(self.total.div_ceil(CHUNK) - 1);
+        self.within_reach(self.run_end(from.saturating_mul(CHUNK)), u64::MAX)
+    }
+
+    /// Predicts the next range after `filled_start..filled_end` finishes, for pipelining.
+    pub(super) fn next_range_after(&self, filled_start: u64, filled_end: u64) -> Option<u64> {
+        let pending = self.next_range()?;
+        if !(filled_start..filled_end).contains(&pending) {
+            return Some(pending);
+        }
+        let next = self.run_end(filled_end);
+        if self.total == 0 {
+            return Some(next);
+        }
+        self.within_reach(next, filled_start)
+    }
+
+    // `next` while the window or stream still takes it, else the first gap from the start
+    // when that lies before `wrap_before`. Needs a known total.
+    fn within_reach(&self, next: u64, wrap_before: u64) -> Option<u64> {
+        if self.window {
+            let count = self.total.div_ceil(CHUNK);
+            let from = (self.pos / CHUNK).min(count - 1);
+            let ahead_limit = from
+                .saturating_add(KEEP_AHEAD as u64)
+                .min(count)
+                .saturating_mul(CHUNK)
+                .min(self.total);
+            return (next < ahead_limit).then_some(next);
+        }
+        if next < self.total {
+            return Some(next);
+        }
+        let prefix = self.run_end(0);
+        (prefix < wrap_before && prefix < self.total).then_some(prefix)
     }
 
     /// Detaches a window's blocks away from the read position so callers can free them outside the lock.
@@ -93,9 +117,17 @@ impl State {
         if !self.window {
             return freed;
         }
-        for b in 0..self.blocks.len() {
-            if !self.kept(b) && !self.blocks[b].is_empty() {
-                freed.push(std::mem::take(&mut self.blocks[b]));
+        let keys: Vec<u64> = self
+            .blocks
+            .keys()
+            .copied()
+            .filter(|&b| !self.kept(b))
+            .collect();
+        for b in keys {
+            if let Some(block) = self.blocks.remove(&b)
+                && !block.is_empty()
+            {
+                freed.push(block);
             }
         }
         freed
@@ -108,15 +140,17 @@ impl State {
     }
 
     /// Whether block `b` is within the window around the read position.
-    pub(super) fn kept(&self, b: usize) -> bool {
-        let from = (self.pos / CHUNK) as usize;
-        !self.window || (b + KEEP_BEHIND >= from && b < from + KEEP_AHEAD)
+    pub(super) fn kept(&self, b: u64) -> bool {
+        let from = self.pos / CHUNK;
+        !self.window
+            || (b.saturating_add(KEEP_BEHIND as u64) >= from
+                && b < from.saturating_add(KEEP_AHEAD as u64))
     }
 
     /// Adds `bytes` at `at`, which follows what its block holds.
     pub(super) fn put(&mut self, mut at: u64, mut bytes: &[u8]) {
         while !bytes.is_empty() {
-            let b = (at / CHUNK) as usize;
+            let b = at / CHUNK;
             let size = self.block_size(b);
             if self.is_spilled(b) || self.spilling == Some(b) {
                 let skip = bytes.len().min(CHUNK as usize - (at % CHUNK) as usize);
@@ -124,11 +158,9 @@ impl State {
                 at += skip as u64;
                 continue;
             }
-            if self.blocks.len() <= b {
-                self.blocks.resize(b + 1, Arc::default());
-            }
-            let block = Arc::make_mut(&mut self.blocks[b]);
-            debug_assert_eq!(at, b as u64 * CHUNK + block.len() as u64);
+            let entry = self.blocks.entry(b).or_default();
+            let block = Arc::make_mut(entry);
+            debug_assert_eq!(at, b * CHUNK + block.len() as u64);
             let n = bytes.len().min(CHUNK as usize - block.len());
             let new_len = block.len() + n;
             // Reserve no more than the next possible pause or queue boundary.
@@ -212,8 +244,11 @@ mod tests {
         }
         state.pos = at as u64 * MB;
         state.evict();
-        let held: Vec<_> = (0..100).filter(|&b| state.held(b) > 0).collect();
-        assert_eq!(held, (at - KEEP_BEHIND..at + half).collect::<Vec<_>>());
+        let held: Vec<_> = (0..100u64).filter(|&b| state.held(b) > 0).collect();
+        assert_eq!(
+            held,
+            ((at - KEEP_BEHIND) as u64..(at + half) as u64).collect::<Vec<_>>()
+        );
         assert_eq!(
             state.next_range(),
             Some((at + half) as u64 * MB),
@@ -228,9 +263,9 @@ mod tests {
         assert!(
             state
                 .blocks
-                .iter()
-                .skip(5 + KEEP_AHEAD)
-                .all(|b| b.is_empty()),
+                .range((5 + KEEP_AHEAD) as u64..)
+                .next()
+                .is_none(),
             "dropped ahead too"
         );
         assert_eq!(
@@ -262,14 +297,30 @@ mod tests {
     fn block_zero_avoids_eager_one_mib_reservation_for_small_puts() {
         let mut state = sized(4 * MB);
         state.put(0, &[1; 64 * 1024]);
-        assert_eq!(state.blocks[0].capacity(), 64 * 1024);
+        assert_eq!(state.blocks[&0].capacity(), 64 * 1024);
         state.put(64 * 1024, &[2; 192 * 1024]);
-        assert_eq!(state.blocks[0].capacity(), 256 * 1024);
+        assert_eq!(state.blocks[&0].capacity(), 256 * 1024);
         for at in (256 * 1024..512 * 1024).step_by(64 * 1024) {
             state.put(at, &[3; 64 * 1024]);
         }
-        assert_eq!(state.blocks[0].capacity(), 512 * 1024);
+        assert_eq!(state.blocks[&0].capacity(), 512 * 1024);
         state.put(512 * 1024, &[4; 64 * 1024]);
-        assert_eq!(state.blocks[0].capacity(), MB as usize);
+        assert_eq!(state.blocks[&0].capacity(), MB as usize);
+    }
+
+    #[test]
+    fn sparse_storage_handles_huge_seek_offsets_and_pipelined_prediction() {
+        // 1 TiB total with a seek near the end allocates only one map entry.
+        let total = 1024 * 1024 * MB;
+        let mut state = sized(total);
+        let far = total - 2 * MB;
+        state.pos = far;
+        assert_eq!(state.next_range(), Some(far));
+        state.put(far, &[9; 1024]);
+        assert_eq!(state.blocks.len(), 1);
+        assert_eq!(state.next_range(), Some(far + 1024));
+        assert_eq!(state.next_range_after(far + 1024, far + MB), Some(far + MB));
+        // Finishing the final tail wraps around to byte 0.
+        assert_eq!(state.next_range_after(far + 1024, total), Some(0));
     }
 }

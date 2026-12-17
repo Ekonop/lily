@@ -9,7 +9,7 @@ use std::{
     io::{self, Seek, SeekFrom},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, PoisonError},
-    time::{Duration, SystemTime},
+    time::SystemTime,
 };
 
 use bytes::Bytes;
@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     api::{Lyrics, Track},
-    audio::{self, FetchFileError, Refresh, Source},
+    audio::{self, FetchFileError, Refresh, Source, TransferGuard},
     audio_cache::AudioCache,
     i18n::tr,
     settings,
@@ -205,6 +205,7 @@ fn open_resumable_part(
 }
 
 /// Downloads `source` into `dest` via a resumable `.part` file on the same volume.
+#[allow(clippy::too_many_arguments)]
 fn fetch_resumable_in(
     base: &Path,
     id: &str,
@@ -212,12 +213,15 @@ fn fetch_resumable_in(
     source: Source,
     refresh: Refresh,
     cancel: Arc<Cancel>,
+    transfer: Option<TransferGuard>,
+    redirected_url: Option<String>,
 ) -> Result<(), DownloadError> {
     let dest = audio_path_in(base, id, &stream.mime);
     let part = part_path_in(base, id);
     let meta = part_meta_path_in(base, id);
     let mut file = open_resumable_part(&part, &meta, stream)?;
-    let fetched = audio::fetch_to(source, refresh, &mut file, cancel);
+    let fetched =
+        audio::fetch_to_shared(source, refresh, &mut file, cancel, transfer, redirected_url);
     let written_len = file.metadata().map_or(0, |m| m.len());
     drop(file);
     match fetched {
@@ -392,13 +396,15 @@ impl Saved {
     }
 
     /// Moves `track`'s stream from the audio cache if it holds that file, else downloads
-    /// it, then saves its cover. Blocking; `cancel` stops it, leaving nothing behind.
-    pub fn fetch(
+    /// it (borrowing live bytes from `transfer` when active), then saves its cover.
+    pub fn fetch_shared(
         track: Track,
         stream: ResolvedStream,
         source: Source,
         refresh: Refresh,
         cancel: Arc<Cancel>,
+        transfer: Option<TransferGuard>,
+        redirected_url: Option<String>,
     ) -> Result<Self, DownloadError> {
         if cancel.is_cancelled() {
             return Err(DownloadError::Cancelled);
@@ -424,7 +430,16 @@ impl Saved {
                 .is_ok()
         });
         if !moved {
-            fetch_resumable_in(&base, &track.id, &stream, source, refresh, cancel)?;
+            fetch_resumable_in(
+                &base,
+                &track.id,
+                &stream,
+                source,
+                refresh,
+                cancel,
+                transfer,
+                redirected_url,
+            )?;
         }
         // Without its cover it still plays, with the cover online.
         let cover = commit_cover_in(&base, &track.id, cover_url.as_deref(), cover);
@@ -584,7 +599,9 @@ fn prepare_cover_in(base: &Path, id: &str, url: &str) -> Option<PreparedCover> {
     {
         return Some(PreparedCover::Bytes(Bytes::from(bytes)));
     }
-    fetch_cover(url).map(PreparedCover::Bytes)
+    crate::images::fetch_or_join_bytes(url)
+        .map(Bytes::from)
+        .map(PreparedCover::Bytes)
 }
 
 fn hard_link_over(existing: &Path, dest: &Path) -> bool {
@@ -625,8 +642,8 @@ fn commit_cover_in(
                         forget_saved_cover(u, &existing);
                         crate::images::read_cached(u)
                             .filter(|b| !b.is_empty())
+                            .or_else(|| crate::images::fetch_or_join_bytes(u))
                             .map(Bytes::from)
-                            .or_else(|| fetch_cover(u))
                     })
                     .is_some_and(|bytes| write_cover_bytes(&dest, &bytes))
         }
@@ -635,22 +652,10 @@ fn commit_cover_in(
     };
     if saved && let Some(url) = url {
         remember_saved_cover(url.to_owned(), dest);
+        // Drop the duplicate artwork cache file now that the download owns its cover.
+        crate::images::evict_disk_entry(url);
     }
     saved
-}
-
-fn fetch_cover(url: &str) -> Option<Bytes> {
-    if !crate::http::allowed(url) {
-        return None;
-    }
-    let request = crate::http::blocking_client()
-        .get(url)
-        .timeout(Duration::from_secs(20));
-    let response = crate::http::send_sync(request)
-        .and_then(crate::http::SyncResponse::error_for_status)
-        .map_err(|e| log::debug!("could not fetch a cover: {}", e.without_url()))
-        .ok()?;
-    response.bytes().ok()
 }
 
 /// Way past any real index, at a couple of KB a song.
@@ -659,12 +664,33 @@ const INDEX_MAX: u64 = 64 << 20;
 /// Keeps saves off an index that's there but wouldn't open, so its songs aren't orphaned.
 static KEEP_INDEX: settings::SaveHold = settings::SaveHold::new();
 
+#[derive(Default)]
+struct DownloadOrder {
+    /// Cached newest-first track IDs, rebuilt on demand after invalidation.
+    ordered_ids: Option<Vec<String>>,
+    /// Timestamp of the newest entry represented in `ordered_ids` + `arrivals`.
+    latest: Option<SystemTime>,
+    /// Monotonically newer IDs inserted since `ordered_ids` was last materialised.
+    arrivals: Vec<String>,
+}
+
+impl DownloadOrder {
+    fn invalidate(&mut self) {
+        self.ordered_ids = None;
+        self.latest = None;
+        self.arrivals.clear();
+    }
+}
+
 #[derive(Default, Serialize, Deserialize)]
 pub struct Downloads {
     songs: HashMap<String, Saved>,
     /// Files no song names may be in the folder, from a set-aside index or a failed Remove all.
     #[serde(skip)]
     leftovers: bool,
+    /// Cached newest-first listing; `Mutex` keeps `Downloads: Send` for background rereads.
+    #[serde(skip)]
+    order: Mutex<DownloadOrder>,
 }
 
 /// Whether the index was there at launch but wouldn't open, so nothing may download
@@ -756,6 +782,7 @@ impl Downloads {
             Self {
                 songs: HashMap::new(),
                 leftovers: true,
+                order: Mutex::default(),
             },
         );
         taken.songs.values().for_each(|s| s.show_cover(false));
@@ -819,11 +846,39 @@ impl Downloads {
         self.songs.values().map(|s| &s.track)
     }
 
-    /// Newest first.
+    /// Newest first, with deterministic `(Reverse(added), id)` tie-break.
     pub fn tracks(&self) -> Vec<Track> {
-        let mut saved: Vec<&Saved> = self.songs.values().collect();
-        saved.sort_unstable_by_key(|s| std::cmp::Reverse(s.added));
-        saved.into_iter().map(|s| s.track.clone()).collect()
+        let mut guard = self.order.lock().unwrap_or_else(PoisonError::into_inner);
+        let order = &mut *guard;
+        if let Some(ref mut ids) = order.ordered_ids {
+            if !order.arrivals.is_empty() {
+                let mut merged = Vec::with_capacity(order.arrivals.len() + ids.len());
+                merged.extend(order.arrivals.drain(..).rev());
+                merged.append(ids);
+                *ids = merged;
+            }
+            return ids
+                .iter()
+                .filter_map(|id| self.songs.get(id).map(|s| s.track.clone()))
+                .collect();
+        }
+        let mut entries: Vec<(&str, SystemTime)> = self
+            .songs
+            .iter()
+            .map(|(id, saved)| (id.as_str(), saved.added))
+            .collect();
+        entries.sort_unstable_by(|(id_a, added_a), (id_b, added_b)| {
+            added_b.cmp(added_a).then_with(|| id_a.cmp(id_b))
+        });
+        order.latest = entries.first().map(|&(_, added)| added);
+        let ids: Vec<String> = entries.iter().map(|&(id, _)| id.to_owned()).collect();
+        let out: Vec<Track> = entries
+            .into_iter()
+            .filter_map(|(id, _)| self.songs.get(id).map(|s| s.track.clone()))
+            .collect();
+        order.ordered_ids = Some(ids);
+        order.arrivals.clear();
+        out
     }
 
     pub fn insert(&mut self, saved: Saved) {
@@ -833,7 +888,21 @@ impl Downloads {
         {
             remember_saved_cover(url, cover_path(&saved.track.id));
         }
-        self.songs.insert(saved.track.id.clone(), saved);
+        let id = saved.track.id.clone();
+        let added = saved.added;
+        let replaced = self.songs.insert(id.clone(), saved).is_some();
+        let order = self.order.get_mut().unwrap_or_else(PoisonError::into_inner);
+        if replaced {
+            order.invalidate();
+        } else if order.ordered_ids.is_some() {
+            // Only strictly newer timestamps stay O(1); ties or clock jumps rebuild cleanly.
+            if order.latest.is_some_and(|latest| added <= latest) {
+                order.invalidate();
+            } else {
+                order.latest = Some(added);
+                order.arrivals.push(id);
+            }
+        }
     }
 
     /// Deletes lyrics saved for `id` should it have been removed meanwhile.
@@ -851,6 +920,10 @@ impl Downloads {
     /// Forgets `id` but leaves its files, for the caller to delete off the UI thread.
     pub fn take(&mut self, id: &str) -> Option<Saved> {
         let saved = self.songs.remove(id)?;
+        self.order
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner)
+            .invalidate();
         saved.show_cover(false);
         if saved.cover
             && let Some(url) = saved.track.large_thumb()
@@ -1219,6 +1292,8 @@ mod tests {
             src,
             Box::new(|_| Err("no refresh".into())),
             Arc::default(),
+            None,
+            None,
         )
         .unwrap();
         assert_eq!(
@@ -1244,11 +1319,79 @@ mod tests {
             },
             Box::new(|_| Err("no refresh".into())),
             cancel,
+            None,
+            None,
         )
         .unwrap_err();
         assert_eq!(err, DownloadError::Cancelled);
         assert!(!part.exists() && !meta.exists());
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn tracks_orders_newest_first_with_deterministic_id_tie_break() {
+        use std::time::{Duration, UNIX_EPOCH};
+
+        let saved_at = |id: &str, secs: u64| Saved {
+            track: Track {
+                id: id.into(),
+                ..Default::default()
+            },
+            stream: ResolvedStream::default(),
+            added: UNIX_EPOCH + Duration::from_secs(secs),
+            cover: false,
+        };
+        let ids = |d: &Downloads| d.tracks().into_iter().map(|t| t.id).collect::<Vec<_>>();
+
+        let mut downloads = Downloads::default();
+        downloads.insert(saved_at("c", 100));
+        downloads.insert(saved_at("a", 100));
+        downloads.insert(saved_at("b", 100));
+        assert_eq!(ids(&downloads), ["a", "b", "c"]);
+
+        // Monotonic newer insertions use the O(1) arrivals fast path.
+        downloads.insert(saved_at("d", 105));
+        downloads.insert(saved_at("e", 110));
+        assert_eq!(downloads.order.lock().unwrap().arrivals, ["d", "e"]);
+        assert_eq!(ids(&downloads), ["e", "d", "a", "b", "c"]);
+
+        // Equal timestamp invalidates the cache so tie-breaking stays deterministic.
+        downloads.insert(saved_at("0", 110));
+        assert!(downloads.order.lock().unwrap().ordered_ids.is_none());
+        assert_eq!(ids(&downloads), ["0", "e", "d", "a", "b", "c"]);
+
+        // Replacing an existing entry invalidates and re-sorts cleanly.
+        downloads.insert(saved_at("c", 120));
+        assert_eq!(ids(&downloads), ["c", "0", "e", "d", "a", "b"]);
+
+        // Removing an entry invalidates and drops it from the listing.
+        assert!(downloads.take("d").is_some());
+        assert_eq!(ids(&downloads), ["c", "0", "e", "a", "b"]);
+    }
+
+    #[test]
+    fn tracks_stays_newest_first_after_clock_moves_back() {
+        use std::time::{Duration, UNIX_EPOCH};
+
+        let saved_at = |id: &str, secs: u64| Saved {
+            track: Track {
+                id: id.into(),
+                ..Default::default()
+            },
+            stream: ResolvedStream::default(),
+            added: UNIX_EPOCH + Duration::from_secs(secs),
+            cover: false,
+        };
+        let ids = |d: &Downloads| d.tracks().into_iter().map(|t| t.id).collect::<Vec<_>>();
+
+        let mut downloads = Downloads::default();
+        downloads.insert(saved_at("future", 2_000_000_000));
+        assert_eq!(ids(&downloads), ["future"]);
+
+        // A clock jump backwards produces an earlier timestamp and must rebuild the listing.
+        downloads.insert(saved_at("earlier", 1_700_000_000));
+        assert!(downloads.order.lock().unwrap().ordered_ids.is_none());
+        assert_eq!(ids(&downloads), ["future", "earlier"]);
     }
 }

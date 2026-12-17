@@ -215,6 +215,7 @@ impl Default for AudioCache {
     }
 }
 
+// Only ever a `settings` scan filter, which already skips all but plain files.
 fn is_song(path: &Path) -> bool {
     path.extension().is_some_and(|x| x == "audio")
 }
@@ -243,15 +244,19 @@ impl AudioCache {
         if failed().copies.iter().any(|(p, _)| *p == audio) {
             return None;
         }
+        if !std::fs::symlink_metadata(&sidecar).is_ok_and(|m| m.file_type().is_file()) {
+            return None;
+        }
         let entry: Entry = settings::read_json(&sidecar)?;
         if entry.id != id {
             return None;
         }
         let size = entry.stream.size;
-        match std::fs::metadata(&audio) {
-            Ok(meta) if size > 0 && meta.len() == size => {
+        match std::fs::symlink_metadata(&audio) {
+            Ok(meta) if meta.file_type().is_file() && size > 0 && meta.len() == size => {
                 Some((entry, audio, meta.modified().ok()))
             }
+            Ok(meta) if !meta.file_type().is_file() => None,
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => None,
             // One in use may be a new copy whose sidecar is still to come.
             _ if audio::in_use(&audio) => None,
@@ -317,7 +322,11 @@ impl AudioCache {
         };
         entries
             .filter_map(|e| {
-                let path = e.ok()?.path();
+                let e = e.ok()?;
+                if !e.file_type().ok()?.is_file() {
+                    return None;
+                }
+                let path = e.path();
                 if path.extension().and_then(|x| x.to_str()) != Some("json") {
                     return None;
                 }
@@ -378,12 +387,13 @@ impl AudioCache {
             .is_some_and(|age| age < TOUCH_STALE);
         if !fresh {
             settings::touch(&audio);
-            if let Some(index) = &self.index {
-                index
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .touch(id, now);
-            }
+        }
+        // Keep in-memory LRU accurate even while disk mtime updates are throttled hourly.
+        if let Some(index) = &self.index {
+            index
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .touch(id, now);
         }
         let mut stream = entry.stream;
         // Legacy web/Premium sidecars kept `-7 LKFS` loudness even on free itags.
@@ -508,8 +518,60 @@ impl AudioCache {
         self.prune_to(target);
     }
 
+    // Drops externally deleted entries from the ready index while keeping in-memory LRU times.
+    fn reconcile_index(&self, index: &IndexSlot) {
+        let present: HashMap<String, u64> = match std::fs::read_dir(&self.dir) {
+            Ok(entries) => entries
+                .flatten()
+                .filter_map(|entry| {
+                    if !entry.file_type().ok()?.is_file() {
+                        return None;
+                    }
+                    let path = entry.path();
+                    if path.extension().and_then(|x| x.to_str()) != Some("audio") {
+                        return None;
+                    }
+                    let stem = path.file_stem()?.to_str()?;
+                    let len = entry.metadata().ok()?.len();
+                    Some((stem.to_ascii_lowercase(), len))
+                })
+                .collect(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => HashMap::new(),
+            Err(_) => return,
+        };
+        let mut guard = index.lock().unwrap_or_else(PoisonError::into_inner);
+        if let CacheIndex::Ready {
+            entries,
+            total_bytes,
+        } = &mut *guard
+        {
+            entries.retain(|id, meta| {
+                present
+                    .get(&id.to_ascii_lowercase())
+                    .is_some_and(|&len| len == meta.size)
+            });
+            *total_bytes = entries.values().map(|m| m.size).sum();
+        }
+    }
+
     fn prune_to(&self, budget: u64) {
         if let Some(index) = &self.index {
+            let needs_reconcile = {
+                let guard = index.lock().unwrap_or_else(PoisonError::into_inner);
+                match &*guard {
+                    CacheIndex::Ready { total_bytes, .. } => {
+                        if *total_bytes <= budget {
+                            return;
+                        }
+                        true
+                    }
+                    CacheIndex::Pending { .. } => false,
+                }
+            };
+            if needs_reconcile {
+                // Reconcile external deletions before evicting valid cached songs.
+                self.reconcile_index(index);
+            }
             let plan: Option<Vec<(SystemTime, u64, String)>> = {
                 let guard = index.lock().unwrap_or_else(PoisonError::into_inner);
                 match &*guard {
@@ -587,6 +649,9 @@ impl AudioCache {
         let mut json_files: HashMap<String, (String, PathBuf)> = HashMap::new();
         let mut tmp_files: Vec<PathBuf> = Vec::new();
         for entry in entries.flatten() {
+            if !entry.file_type().is_ok_and(|ft| ft.is_file()) {
+                continue;
+            }
             let path = entry.path();
             match path.extension().and_then(|x| x.to_str()) {
                 Some("tmp") => tmp_files.push(path),
@@ -680,11 +745,21 @@ impl AudioCache {
     }
 
     fn remove_paths(&self, id: &str, audio: &Path, sidecar: &Path) -> bool {
-        match std::fs::remove_file(audio) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return false,
-            _ => {}
+        match std::fs::symlink_metadata(audio) {
+            Ok(meta) if !meta.file_type().is_file() => return false,
+            Ok(_) => {
+                if let Err(e) = std::fs::remove_file(audio)
+                    && e.kind() != std::io::ErrorKind::NotFound
+                {
+                    return false;
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return false,
         }
-        let _ = std::fs::remove_file(sidecar);
+        if std::fs::symlink_metadata(sidecar).is_ok_and(|m| m.file_type().is_file()) {
+            let _ = std::fs::remove_file(sidecar);
+        }
         if let Some(index) = &self.index {
             index
                 .lock()
@@ -1190,6 +1265,85 @@ mod tests {
         std::fs::remove_file(&moved_audio).unwrap();
         assert!(cache.remove("aaaaaaaaaaa"), "gone counts as removed");
         assert!(!moved_sidecar.exists() && !cache.may_hold("aaaaaaaaaaa"));
+        let _ = std::fs::remove_dir_all(&cache.dir);
+    }
+
+    #[test]
+    fn find_updates_in_memory_lru_within_hourly_touch_window() {
+        let cache = indexed_cache("lru-touch");
+        cache.sweep();
+        kept_as(&cache, "older111111", &[1; 10], FREE);
+        kept_as(&cache, "newer222222", &[2; 10], FREE);
+        // Age `older111111` in memory by 5 minutes (still inside the 1-hour disk touch window).
+        let now = SystemTime::now();
+        {
+            let mut guard = cache.index.as_ref().unwrap().lock().unwrap();
+            guard.touch("older111111", now - Duration::from_secs(300));
+            guard.touch("newer222222", now - Duration::from_secs(60));
+        }
+        // Playing `older111111` must refresh its in-memory LRU timestamp even when disk touch skips.
+        assert!(cache.find("older111111", Quality::High, false).is_some());
+        cache.prune_to(10);
+        assert!(
+            cache.find("older111111", Quality::High, false).is_some(),
+            "just-played song stays"
+        );
+        assert!(
+            cache.find("newer222222", Quality::High, false).is_none(),
+            "unplayed song is evicted first"
+        );
+        let _ = std::fs::remove_dir_all(&cache.dir);
+    }
+
+    #[test]
+    fn sweep_whole_and_clear_ignore_directories() {
+        let cache = indexed_cache("regular-only");
+        std::fs::create_dir_all(&cache.dir).unwrap();
+        let dir_audio = cache.dir.join("aaaaaaaaaaa.audio");
+        let dir_json = cache.dir.join("bbbbbbbbbbb.json");
+        let dir_tmp = cache.dir.join("ccccccccccc.1.tmp");
+        std::fs::create_dir(&dir_audio).unwrap();
+        std::fs::create_dir(&dir_json).unwrap();
+        std::fs::create_dir(&dir_tmp).unwrap();
+        // Matching sidecar beside a directory named like an audio file must not trigger removal.
+        let sidecar = cache.dir.join("aaaaaaaaaaa.json");
+        let entry = Entry {
+            id: "aaaaaaaaaaa".into(),
+            stream: stream(10, FREE),
+            quality: Quality::High,
+            premium_path: false,
+        };
+        assert!(settings::save_json(&sidecar, &entry, "dir test"));
+        assert!(cache.whole("aaaaaaaaaaa").is_none());
+        assert!(dir_audio.is_dir() && sidecar.exists());
+
+        kept(&cache, &[1; 10], FREE);
+        cache.sweep();
+        assert!(dir_audio.is_dir() && dir_json.is_dir() && dir_tmp.is_dir());
+        assert_eq!(cache.size(), 10);
+
+        cache.clear();
+        assert_eq!(cache.size(), 0);
+        assert!(dir_audio.is_dir() && dir_json.is_dir() && dir_tmp.is_dir());
+        let _ = std::fs::remove_dir_all(&cache.dir);
+    }
+
+    #[test]
+    fn prune_reconciles_external_deletions_before_evicting_valid_songs() {
+        let cache = indexed_cache("reconcile");
+        cache.sweep();
+        kept_as(&cache, "song1111111", &[1; 10], FREE);
+        kept_as(&cache, "song2222222", &[2; 10], FREE);
+        kept_as(&cache, "song3333333", &[3; 10], FREE);
+        assert_eq!(cache.size(), 30);
+
+        // External deletion frees 10 bytes without notifying the in-memory index.
+        std::fs::remove_file(cache.dir.join("song3333333.audio")).unwrap();
+        cache.prune_to(20);
+
+        assert_eq!(cache.size(), 20);
+        assert!(cache.find("song1111111", Quality::High, false).is_some());
+        assert!(cache.find("song2222222", Quality::High, false).is_some());
         let _ = std::fs::remove_dir_all(&cache.dir);
     }
 }

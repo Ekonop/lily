@@ -431,6 +431,10 @@ pub async fn resolve(
             Ok(response) => response,
             Err(e) => {
                 diag(format!("{video_id}: {} failed: {e}", client.name));
+                // A lone timeout or reset still tries the next client; only a dead link stops.
+                if e.offline && crate::platform::network::offline() {
+                    return Err(e);
+                }
                 all_offline &= e.offline;
                 all_lasting &= e.lasting;
                 last_error = e.message;

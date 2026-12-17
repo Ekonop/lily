@@ -18,10 +18,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::task::JoinSet;
 
-#[cfg(test)]
-pub(crate) use head::next_ranged_redirect;
 pub use head::warm;
-pub(crate) use head::{HEAD_LEN, query_ranged_url, send_query_ranged};
+#[cfg(test)]
+pub(crate) use head::{HEAD_LEN, next_ranged_redirect};
+pub(crate) use head::{query_ranged_url, send_query_ranged, strip_raw_query_param};
 pub(crate) use response::{Format, PlayerResponse, best_audio, best_audio_where, parse_response};
 use response::{parse, same_format};
 
@@ -106,7 +106,7 @@ pub fn cut_off(client: &str) {
         log::warn!("{client} streams are cut off here; asking other clients first from now on");
         if let Ok(rt) = tokio::runtime::Handle::try_current() {
             rt.spawn(async move {
-                let _ = premium::cached_player().await;
+                let _ = premium::cached_player(false).await;
                 if all_open_cut {
                     po_token::prepare();
                 }
@@ -334,6 +334,9 @@ pub struct ResolvedStream {
     /// Its first bytes, once `warm` has them, for its download to start from.
     #[serde(skip)]
     pub head: Arc<OnceLock<Vec<u8>>>,
+    /// Learned 302 redirect target base URL from `warm`, skipping a redirect hop on download.
+    #[serde(skip)]
+    pub redirected_url: Arc<OnceLock<String>>,
     /// The quality it was resolved at and whether the Premium path settled
     /// it, which a copy kept to play again is filed under.
     #[serde(skip)]
@@ -480,7 +483,8 @@ where
     Tok: FnMut() -> TokFut,
     TokFut: Future<Output = Result<ResolvedStream, FetchError>>,
 {
-    let mut errors = Vec::new();
+    let mut client_errors = Vec::new();
+    let mut token_internal_failure: Option<FetchError> = None;
     if !token_first && !open.is_empty() {
         match ask(open).await {
             Ok(stream) => {
@@ -490,7 +494,7 @@ where
                 });
             }
             Err(e) if e.offline => return Err(e),
-            Err(e) => errors.push(e),
+            Err(e) => client_errors.push(e),
         }
     }
     match token().await {
@@ -503,7 +507,12 @@ where
         Err(e) if e.offline => return Err(e),
         Err(e) => {
             log::info!("token path failed: {e}");
-            errors.push(e);
+            // Keep non-lasting token-path errors separate so they never mask unanimous client refusals.
+            if e.lasting {
+                client_errors.push(e);
+            } else {
+                token_internal_failure = Some(e);
+            }
         }
     }
     if token_first && !open.is_empty() {
@@ -515,7 +524,7 @@ where
                 });
             }
             Err(e) if e.offline => return Err(e),
-            Err(e) => errors.push(e),
+            Err(e) => client_errors.push(e),
         }
     }
     if !later.is_empty() {
@@ -526,10 +535,14 @@ where
                     token_first: None,
                 });
             }
-            Err(e) => errors.push(e),
+            Err(e) => client_errors.push(e),
         }
     }
-    Err(combine_errors(&errors))
+    if !client_errors.is_empty() {
+        Err(combine_errors(&client_errors))
+    } else {
+        Err(token_internal_failure.unwrap_or_else(|| "no clients".into()))
+    }
 }
 
 /// Races clients in `order`, starting the next after `hedge_after` silence or
@@ -695,7 +708,7 @@ async fn resolve_token_inner(
             po_token::warm_token(&token_id).await
         }
     }));
-    let player = premium::cached_player().await?;
+    let player = premium::cached_player(false).await?;
     let response = premium::web_remix_player(video_id, visitor_data, player.sts).await?;
     let sabr_config = response.sabr_config();
     let over_sabr = response.sabr_address().is_some() && sabr_config.is_some();
@@ -1325,6 +1338,32 @@ mod tests {
             .err()
             .unwrap();
         assert!(err.offline);
+
+        // Non-lasting token failure never masks unanimous lasting client refusals.
+        let err = rt
+            .block_on(in_stages(
+                &[0],
+                &[1],
+                false,
+                |_| async {
+                    Err(FetchError {
+                        message: "private video".into(),
+                        offline: false,
+                        lasting: true,
+                    })
+                },
+                || async {
+                    Err(FetchError {
+                        message: "no playable audio stream".into(),
+                        offline: false,
+                        lasting: false,
+                    })
+                },
+            ))
+            .err()
+            .unwrap();
+        assert!(err.lasting);
+        assert_eq!(err.message, "private video");
     }
 
     #[test]

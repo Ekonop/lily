@@ -1009,7 +1009,14 @@ impl SabrSession {
             let (run, run_byte_end) = if let Some(active) = &parked {
                 (active.run.clone(), active.run_byte_end)
             } else if state.delivery_id == my_id
-                && let Some(cont) = state.continuation.as_ref().filter(|c| c.byte_end == at)
+                && let Some(cont) = state.continuation.as_ref().filter(|c| {
+                    c.byte_end == at
+                        || (c.byte_end < at
+                            && state
+                                .segments
+                                .get(&c.byte_end)
+                                .is_some_and(|seg| at < c.byte_end.saturating_add(seg.length)))
+                })
             {
                 (Some(cont.run.clone()), Some(cont.byte_end))
             } else {
@@ -1103,7 +1110,7 @@ impl SabrSession {
                     }
                     continue;
                 }
-                Err(SabrError::Status(403)) if reloads == 0 => answer.reload = true,
+                Err(SabrError::Status(403)) if reloads < 2 => answer.reload = true,
                 Err(SabrError::Status(code)) if is_transient_status(code) => {
                     answer.backoff_ms = (1000u64 << stalls.min(4)).min(MAX_BACKOFF_MS);
                 }
@@ -1200,7 +1207,12 @@ impl SabrSession {
                     return Ok(());
                 }
             }
-            stalls = if answer.progressed { 0 } else { stalls + 1 };
+            if answer.progressed {
+                stalls = 0;
+                reloads = 0;
+            } else {
+                stalls += 1;
+            }
             if stalls > MAX_STALLS {
                 return Err(SabrError::Stalled);
             }
@@ -1311,7 +1323,17 @@ impl SabrSession {
                 let n = match stream.read(buf) {
                     Ok(n) => n,
                     Err(_) if cancel.is_cancelled() => return Err(SabrError::Cancelled),
-                    Err(e) => return Err(SabrError::Io(e)),
+                    Err(e) => {
+                        self.save_state(
+                            run.clone(),
+                            *run_byte_end,
+                            leftover,
+                            None,
+                            delivery_id,
+                            cancel,
+                        );
+                        return Err(SabrError::Io(e));
+                    }
                 };
                 if n == 0 {
                     break;
@@ -1624,6 +1646,14 @@ impl SabrSession {
             return Ok(());
         }
         if !ump.is_at_part_boundary() {
+            self.save_state(
+                run.clone(),
+                *run_byte_end,
+                leftover,
+                None,
+                delivery_id,
+                cancel,
+            );
             return Err(SabrError::Io(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
                 "SABR stream ended mid-part",
@@ -2923,5 +2953,125 @@ mod tests {
             )
             .unwrap();
         (out2, calls.load(Ordering::Relaxed))
+    }
+
+    #[test]
+    fn mid_segment_resume_preserves_continuation_and_resets_reloads_after_progress() {
+        // Mid-segment resume when `at` falls inside the next recorded segment after `cont.byte_end`.
+        let mut wire1 = Vec::new();
+        write_segment(
+            &mut wire1,
+            &MediaHeader {
+                id: 1,
+                itag: 251,
+                is_init: false,
+                sequence: Some(1),
+                start: 0,
+                length: 6,
+                start_ms: 0,
+                duration_ms: 1000,
+            },
+            &[b"ABCDEF"],
+            true,
+        );
+        write_segment(
+            &mut wire1,
+            &MediaHeader {
+                id: 2,
+                itag: 251,
+                is_init: false,
+                sequence: Some(2),
+                start: 6,
+                length: 6,
+                start_ms: 1000,
+                duration_ms: 1000,
+            },
+            &[b"GHIJKL"],
+            true,
+        );
+
+        let seen_runs = Arc::new(Mutex::new(Vec::<Option<Run>>::new()));
+        let seen_cb = Arc::clone(&seen_runs);
+        let step = Arc::new(AtomicUsize::new(0));
+        let step_cb = Arc::clone(&step);
+        let reloads = Arc::new(AtomicUsize::new(0));
+        let reloads_cb = Arc::clone(&reloads);
+        let session = SabrSession::with_transport(
+            "https://rr1.googlevideo.com/videoplayback".into(),
+            251,
+            12,
+            "ua".into(),
+            details(),
+            Box::new(move |_, _, body| {
+                let n = step_cb.fetch_add(1, Ordering::Relaxed);
+                // Record whether the client carried a buffered range (field 3 in SabrRequest).
+                let has_buffered =
+                    iter_fields(&body).any(|f| matches!(f, Ok((3, PbValue::Bytes(_)))));
+                seen_cb.lock().unwrap().push(has_buffered.then_some(Run {
+                    first: 1,
+                    last: 1,
+                    start_ms: 0,
+                    end_ms: 1000,
+                }));
+                match n {
+                    0 => Ok((403, Box::new(io::Cursor::new(Vec::new())))),
+                    1 => Ok((403, Box::new(io::Cursor::new(Vec::new())))),
+                    _ => Ok((200, Box::new(io::Cursor::new(wire1.clone())))),
+                }
+            }),
+            TokenHooks {
+                token: Box::new(|_, _| Some("AQID".into())),
+                discard: Box::new(|| {}),
+            },
+            Box::new(move |_| {
+                reloads_cb.fetch_add(1, Ordering::Relaxed);
+                Ok((
+                    "https://rr2.googlevideo.com/videoplayback".into(),
+                    details(),
+                ))
+            }),
+        );
+        let cancel = Arc::new(Cancel::default());
+        let mut buf = [0u8; 64];
+        let mut out = Vec::new();
+        // Two 403s trigger two reloads before succeeding on attempt 3.
+        session
+            .fetch_range(
+                0,
+                6,
+                &cancel,
+                &mut buf,
+                |_, s| {
+                    out.extend_from_slice(s);
+                    true
+                },
+                |_| true,
+            )
+            .unwrap();
+        assert_eq!(out, b"ABCDEF");
+        assert_eq!(reloads.load(Ordering::Relaxed), 2);
+
+        // Drop parked stream, record segment 2, and seek mid-segment (byte 8 inside [6, 12)).
+        session.drop_parked();
+        session.lock().record_segment(6, 6, 1000);
+        let mut out2 = Vec::new();
+        session
+            .fetch_range(
+                8,
+                12,
+                &cancel,
+                &mut buf,
+                |_, s| {
+                    out2.extend_from_slice(s);
+                    true
+                },
+                |_| true,
+            )
+            .unwrap();
+        assert_eq!(out2, b"IJKL");
+        assert!(
+            seen_runs.lock().unwrap().last().unwrap().is_some(),
+            "mid-segment seek kept continuation run"
+        );
     }
 }

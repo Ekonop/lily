@@ -436,17 +436,23 @@ pub(super) fn prune_total(
     total
 }
 
-/// Deletes all but the newest `max` files in `dir` that `counts` takes.
-pub fn prune_count(dir: &Path, max: usize, counts: impl Fn(&Path) -> bool) {
+/// Deletes all but the newest `max` files in `dir` that `counts` takes,
+/// returning whether every excess file was removed.
+pub fn prune_count(dir: &Path, max: usize, counts: impl Fn(&Path) -> bool) -> bool {
     let mut files: Vec<_> = scan(dir, counts).collect();
-    if files.len() <= max {
-        return;
+    let Some(excess) = files.len().checked_sub(max).filter(|&n| n > 0) else {
+        return true;
+    };
+    files.select_nth_unstable_by_key(excess - 1, |(modified, ..)| *modified);
+    let mut all_removed = true;
+    for (.., path) in &files[..excess] {
+        if let Err(e) = std::fs::remove_file(path)
+            && e.kind() != io::ErrorKind::NotFound
+        {
+            all_removed = false;
+        }
     }
-    files.sort_unstable_by_key(|(modified, ..)| *modified);
-    let excess = files.len() - max;
-    for (.., path) in files.into_iter().take(excess) {
-        let _ = std::fs::remove_file(path);
-    }
+    all_removed
 }
 
 /// The bytes the files in `dir` that `counts` takes hold. Blocking.
@@ -461,6 +467,10 @@ fn scan(
     let entries = std::fs::read_dir(dir).into_iter().flatten();
     entries.filter_map(move |e| {
         let e = e.ok()?;
+        // Skip directories and reparse points so prunes never follow links or count folders.
+        if !e.file_type().is_ok_and(|t| t.is_file()) {
+            return None;
+        }
         let path = e.path();
         if !counts(&path) {
             return None;
@@ -768,6 +778,53 @@ mod tests {
         // UTF-8 BOM on plain JSON still reads cleanly.
         std::fs::write(&path, b"\xEF\xBB\xBF[1,2,3]").unwrap();
         assert_eq!(read_json::<Vec<u8>>(&path), Some(vec![1, 2, 3]));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prune_count_skips_directories_removes_oldest_and_reports_locked_victims() {
+        use std::{os::windows::fs::OpenOptionsExt, time::UNIX_EPOCH};
+
+        let dir = std::env::temp_dir().join(format!("lily-prune-count-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("folder.json")).unwrap();
+
+        let make = |name: &str, secs: u64| {
+            let p = dir.join(name);
+            std::fs::write(&p, b"x").unwrap();
+            let file = std::fs::File::options().write(true).open(&p).unwrap();
+            file.set_modified(UNIX_EPOCH + Duration::from_secs(secs))
+                .unwrap();
+            p
+        };
+        let f1 = make("1.json", 1_700_000_010);
+        let f2 = make("2.json", 1_700_000_020);
+        let f3 = make("3.json", 1_700_000_030);
+        let f4 = make("4.json", 1_700_000_040);
+        let is_json = |p: &Path| p.extension().is_some_and(|e| e == "json");
+
+        assert_eq!(scan(&dir, is_json).count(), 4, "directories are skipped");
+
+        // excess == 1 takes the O(N) min_by_key fast path.
+        assert!(prune_count(&dir, 3, is_json));
+        assert!(!f1.exists());
+        assert!(f2.exists() && f3.exists() && f4.exists());
+        assert!(dir.join("folder.json").is_dir());
+
+        // Lock f2 exclusively without FILE_SHARE_DELETE so excess == 2 deletes f3 and returns false.
+        let lock = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&f2)
+            .unwrap();
+        assert!(!prune_count(&dir, 1, is_json));
+        assert!(f2.exists(), "locked victim stayed");
+        assert!(!f3.exists(), "unlocked victim still deleted");
+        assert!(f4.exists(), "newest kept");
+
+        drop(lock);
+        assert!(prune_count(&dir, 1, is_json));
+        assert!(!f2.exists() && f4.exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

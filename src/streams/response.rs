@@ -531,7 +531,8 @@ impl PlayerResponse {
                 .approx_duration_ms
                 .as_deref()
                 .and_then(|ms| ms.parse::<f64>().ok())
-                .map(|ms| ms / 1000.0),
+                .map(|ms| ms / 1000.0)
+                .filter(|secs| secs.is_finite() && (0.0..=86_400.0).contains(secs)),
             loudness_db: format
                 .loudness_db
                 .or_else(|| self.loudness_db())
@@ -543,6 +544,7 @@ impl PlayerResponse {
             client: None,
             web_client: None,
             head: Arc::default(),
+            redirected_url: Arc::default(),
             asked: None,
             sabr: None,
         }
@@ -1043,5 +1045,29 @@ mod tests {
             parse(odd, UA, None, None).unwrap_err().lasting,
             "read leniently"
         );
+    }
+
+    #[test]
+    fn filters_out_of_range_and_non_finite_approx_durations() {
+        let make = |ms: &str| {
+            format!(
+                r#"{{"playabilityStatus":{{"status":"OK"}},"streamingData":{{"adaptiveFormats":[{{"itag":251,"url":"https://rr1.googlevideo.com/v","mimeType":"audio/webm; codecs=\"opus\"","bitrate":128000,"approxDurationMs":"{ms}"}}]}}}}"#
+            )
+        };
+        assert_eq!(
+            parse(&make("215000"), UA, None, None).unwrap().duration,
+            Some(215.0)
+        );
+        assert_eq!(
+            parse(&make("86400000"), UA, None, None).unwrap().duration,
+            Some(86_400.0)
+        );
+        for bad in ["-1000", "86400001", "NaN", "inf", "1e309"] {
+            assert_eq!(
+                parse(&make(bad), UA, None, None).unwrap().duration,
+                None,
+                "{bad}"
+            );
+        }
     }
 }
