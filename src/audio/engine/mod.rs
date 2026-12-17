@@ -6,9 +6,11 @@ mod beat_mel;
 mod device;
 mod fft;
 mod gapless;
+mod music_cues;
 mod resample;
 mod stretch;
 mod tone;
+mod vocal_spectrum;
 
 pub use automix::{AutomixAnalyses, BeatTracking, Seed, seed as automix_seed};
 pub(super) use automix::{
@@ -20,6 +22,7 @@ pub(crate) use resample::has_avx2_fma;
 #[cfg(target_arch = "x86_64")]
 pub(crate) use resample::hsum_f32x8_avx2;
 pub(super) use stretch::Stretch;
+pub use vocal_spectrum::VocalTracking;
 
 use std::{
     sync::{
@@ -32,6 +35,7 @@ use std::{
 
 use gapless::{Fade, HeldPcm, IncomingDeck, Next, PlannedAutomix};
 use resample::PlaybackResampler;
+use vocal_spectrum::SingingReader;
 
 use super::{
     AutomixKey, AutomixStore, Command, Opening, PlayerEvent, Shared, TrackFormat,
@@ -41,18 +45,22 @@ use super::{
     source::Download,
 };
 
-const BUFFER_AHEAD_SECS: f64 = 2.0;
+const BUFFER_AHEAD_SECS: f64 = 2.5;
 /// Steady playback sleeps until the queue drains to this, then tops it up in one go.
 const REFILL_SECS: f64 = 1.5;
 /// Decoded frames batched into `scratch` per `shared.output` push during steady playback.
-const DECODE_BATCH_FRAMES: usize = 8_192;
+const DECODE_BATCH_FRAMES: usize = 16_384;
 const IDLE_POLL: Duration = Duration::from_millis(20);
 /// Drop a prepared silent stream if nothing loads in time.
 const PREPARE_IDLE: Duration = Duration::from_secs(8);
 // Drop an idle WASAPI stream shortly after stopping so reverb can fade out cleanly.
 const STOP_CLOSE_AFTER: Duration = Duration::from_secs(2);
+// Close an already-silent stopped stream promptly instead of holding the audio device for 2 s.
+const STOP_CLOSE_QUICK: Duration = Duration::from_millis(50);
 // Unload the Beat This! weights and worker pool once no beat task has run for 15 s.
 const BEAT_MODEL_IDLE: Duration = Duration::from_secs(15);
+// Unload vocal event and refinement weights after 15 s idle.
+const VOCAL_MODEL_IDLE: Duration = Duration::from_secs(15);
 /// About -60 dBFS: quieter than this, a frame counts as silence.
 const SILENCE: f32 = 0.001;
 
@@ -311,6 +319,7 @@ pub(super) struct Engine {
     prepare_until: Option<Instant>,
     close_stream_at: Option<Instant>,
     beat_model_unload_at: Option<Instant>,
+    vocal_model_unload_at: Option<Instant>,
     fallback_since: Option<Instant>,
     chosen_since: Option<Instant>,
     chosen_failures: u32,
@@ -323,6 +332,8 @@ pub(super) struct Engine {
     skip_silence: bool,
     /// Optional neural beat tracker for seeding Automix beat grids.
     beat_tracker: Option<Arc<dyn BeatTracking>>,
+    /// Optional neural vocal tracker for Automix vocal boundaries and cues.
+    vocal_reader: Option<Arc<SingingReader>>,
     /// Optional persistent store for cached Automix analyses.
     automix_store: Option<Arc<dyn AutomixStore>>,
     /// Active Automix plan awaiting blend start (for live replanning) or in-flight beat tasks.
@@ -359,6 +370,7 @@ impl Engine {
             prepare_until: None,
             close_stream_at: None,
             beat_model_unload_at: None,
+            vocal_model_unload_at: None,
             fallback_since: None,
             chosen_since: None,
             chosen_failures: 0,
@@ -370,6 +382,7 @@ impl Engine {
             speed: 1.0,
             skip_silence: false,
             beat_tracker: None,
+            vocal_reader: None,
             automix_store: None,
             planned_automix: None,
             ab_loop: None,
@@ -440,8 +453,10 @@ impl Engine {
                 Some(Command::Prepare) => self.prepare(),
                 Some(Command::Retire) => self.retiring = true,
                 Some(Command::BeatTracker(tracker)) => self.set_beat_tracker(tracker),
+                Some(Command::VocalTracker(tracker)) => self.set_vocal_tracker(tracker),
                 Some(Command::AutomixStore(store)) => self.automix_store = store,
                 Some(Command::UpdateNextSung(sung)) => self.update_next_sung(sung),
+                Some(Command::ReplanAutomix) => self.replan_automix(),
                 Some(Command::TrimIdle) => self.trim_idle(),
                 // `reopen_lost_device` above already handled it.
                 Some(Command::Wake) => {}
@@ -451,6 +466,7 @@ impl Engine {
                     self.pause_when_due();
                     self.close_idle_stream_if_due();
                     self.expire_beat_model();
+                    self.expire_vocal_model();
                     let had_hold = self.hold() > 0;
                     self.poll_next();
                     self.poll_beats();
@@ -492,6 +508,13 @@ impl Engine {
             || self.next.as_ref().is_some_and(Next::beats_pending)
     }
 
+    fn vocals_pending(&self) -> bool {
+        self.planned_automix
+            .as_ref()
+            .is_some_and(PlannedAutomix::vocals_pending)
+            || self.next.as_ref().is_some_and(Next::vocals_pending)
+    }
+
     pub(super) fn sync_download_paused(&self, paused: bool) {
         if let Some(track) = &self.track {
             track.download.set_paused(paused);
@@ -512,6 +535,7 @@ impl Engine {
             && self.prepare_until.is_none()
             && self.close_stream_at.is_none()
             && self.beat_model_unload_at.is_none()
+            && self.vocal_model_unload_at.is_none()
             && !retry_pending
             && !retiring
             && (stopped || self.shared.paused.load(Ordering::Relaxed))
@@ -540,6 +564,9 @@ impl Engine {
         }
         if self.beat_tracker.is_some() {
             consider(self.beat_model_unload_at);
+        }
+        if self.vocal_reader.is_some() {
+            consider(self.vocal_model_unload_at);
         }
         if let Some(at) = earliest {
             let wait = at.saturating_duration_since(now);
@@ -657,11 +684,27 @@ impl Engine {
             output.reverb.release()
         };
         drop(freed);
+        self.free_scratch();
     }
 
     fn arm_stop_stream_close(&mut self) {
         if self.stream.is_some() && self.track.is_none() && self.previous.is_none() {
-            self.close_stream_at = Some(Instant::now() + STOP_CLOSE_AFTER);
+            // Drain quickly when nothing is queued or ringing in reverb.
+            // Only ask: `close` would ramp the reverb out before its tail rings.
+            let draining = {
+                let output = self
+                    .shared
+                    .output
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                !output.samples.is_empty() || !output.reverb.dry()
+            };
+            let delay = if draining {
+                STOP_CLOSE_AFTER
+            } else {
+                STOP_CLOSE_QUICK
+            };
+            self.close_stream_at = Some(Instant::now() + delay);
         }
     }
 
@@ -738,6 +781,41 @@ impl Engine {
         }
     }
 
+    pub(super) fn unload_vocal_model(&mut self) {
+        self.vocal_model_unload_at = None;
+        if let Some(reader) = &self.vocal_reader {
+            reader.unload();
+        }
+    }
+
+    pub(super) fn note_vocal_ask_started(&mut self) {
+        self.vocal_model_unload_at = None;
+    }
+
+    pub(super) fn note_vocal_ask_finished(&mut self) {
+        if self.vocal_reader.is_some() && !self.vocals_pending() {
+            self.vocal_model_unload_at = Some(Instant::now() + VOCAL_MODEL_IDLE);
+        }
+    }
+
+    fn expire_vocal_model(&mut self) {
+        let Some(at) = self.vocal_model_unload_at else {
+            return;
+        };
+        if self.vocals_pending() {
+            self.vocal_model_unload_at = None;
+            return;
+        }
+        let now = Instant::now();
+        if now >= at {
+            self.vocal_model_unload_at = self
+                .vocal_reader
+                .as_ref()
+                .and_then(|reader| reader.unload_if_idle(now, VOCAL_MODEL_IDLE, VOCAL_MODEL_IDLE))
+                .map(|rem| now + rem);
+        }
+    }
+
     fn free_scratch(&mut self) {
         self.scratch = Vec::new();
         self.raw_scratch = Vec::new();
@@ -747,6 +825,9 @@ impl Engine {
     fn trim_idle(&mut self) {
         if !self.beats_pending() {
             self.unload_beat_model();
+        }
+        if !self.vocals_pending() {
+            self.unload_vocal_model();
         }
         let stopped = self.track.is_none() && self.previous.is_none();
         let paused = self.shared.paused.load(Ordering::Relaxed);
@@ -787,6 +868,7 @@ impl Engine {
 
     fn clear(&mut self) {
         let had_beats = self.beats_pending();
+        let had_vocals = self.vocals_pending();
         self.prepare_until = None;
         self.drop_tracks();
         // Swap out the output sample buffer under lock and free its heap allocation outside.
@@ -803,6 +885,10 @@ impl Engine {
         self.unload_beat_model();
         if had_beats && self.beat_tracker.is_some() {
             self.beat_model_unload_at = Some(Instant::now() + BEAT_MODEL_IDLE);
+        }
+        self.unload_vocal_model();
+        if had_vocals && self.vocal_reader.is_some() {
+            self.vocal_model_unload_at = Some(Instant::now() + VOCAL_MODEL_IDLE);
         }
         self.arm_stop_stream_close();
     }

@@ -47,8 +47,11 @@ impl TryFrom<RawTone> for Tone {
             .chroma
             .try_into()
             .map_err(|_| "chroma must hold 12 pitch classes")?;
-        if !raw.cents.is_finite() || !chroma.iter().all(|v| v.is_finite()) {
-            return Err("tone values must be finite");
+        if !raw.cents.is_finite()
+            || raw.cents.abs() > 100.0
+            || !chroma.iter().all(|&v| v.is_finite() && v >= 0.0)
+        {
+            return Err("tone values must be finite and in range");
         }
         Ok(Self {
             chroma,
@@ -116,7 +119,10 @@ impl Tone {
 
     /// Best of the 24 keys by Pearson correlation with the profiles, or `None` if malformed.
     pub fn key(&self) -> Option<Key> {
-        if !self.cents.is_finite() || !self.chroma.iter().all(|v| v.is_finite()) {
+        if !self.cents.is_finite()
+            || self.cents.abs() > 100.0
+            || !self.chroma.iter().all(|&v| v.is_finite() && v >= 0.0)
+        {
             return None;
         }
         // Correlation ignores flatness, so noise would still pick a key without a spread check.
@@ -663,6 +669,16 @@ pub(super) mod tests {
     #[test]
     fn rejects_malformed_tone_on_deserialise() {
         assert!(serde_json::from_str::<Tone>(r#"{"chroma":[1,2],"cents":0}"#).is_err());
+        assert!(
+            serde_json::from_str::<Tone>(r#"{"chroma":[-0.1,0,0,0,0,0,0,0,0,0,0,0],"cents":0}"#)
+                .is_err(),
+            "negative chroma rejected"
+        );
+        assert!(
+            serde_json::from_str::<Tone>(r#"{"chroma":[1,0,0,0,0,0,0,0,0,0,0,0],"cents":100.5}"#)
+                .is_err(),
+            "out-of-range cents rejected"
+        );
         assert!(
             serde_json::from_str::<Tone>(
                 &serde_json::to_string(&key_tone(0, false, 12.0)).unwrap()

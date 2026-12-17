@@ -138,6 +138,8 @@ pub(super) struct Equaliser {
     /// Remaining ring-out frames per band after returning to 0 dB; a flat
     /// band at 0 is skipped completely.
     band_ringing: [usize; BANDS.len()],
+    // True once flat and ring-out finished, skipping per-callback checks and clears.
+    resting: bool,
 }
 
 impl Default for Equaliser {
@@ -154,6 +156,7 @@ impl Default for Equaliser {
             preamp: 0.0,
             ringing: 0,
             band_ringing: [0; BANDS.len()],
+            resting: true,
         }
     }
 }
@@ -164,6 +167,7 @@ impl Equaliser {
         self.target = gains.map_or([0.0; BANDS.len()], |g| {
             g.map(|db| db.clamp(-MAX_DB, MAX_DB))
         });
+        self.resting = false;
     }
 
     /// Glided to flat, or never moved from it.
@@ -172,11 +176,14 @@ impl Equaliser {
     }
 
     pub(super) fn process(&mut self, samples: &mut [f32], rate: u32, channels: usize) {
-        // Idle filters are kept at rest, as resuming with stale music in
-        // their memory thumps.
-        if self.flat() && self.ringing == 0 || rate == 0 || channels == 0 {
+        if self.resting || samples.is_empty() {
+            return;
+        }
+        // Clear idle filter state once; resuming with stale music in memory would thump.
+        if self.ringing == 0 && self.flat() || rate == 0 || channels == 0 {
             self.memory.fill([0.0; 2]);
             self.band_ringing = [0; BANDS.len()];
+            self.resting = rate != 0 && channels != 0;
             return;
         }
         if rate != self.rate || channels != self.channels {
@@ -1220,5 +1227,30 @@ mod tests {
             .map(|w| (w[1] - w[0]).abs())
             .fold(0.0, f32::max);
         assert!(largest < 0.006, "no click: {largest}");
+    }
+
+    #[test]
+    fn enters_resting_fast_path_once_flat_and_wakes_on_set() {
+        let mut eq = Equaliser::default();
+        assert!(eq.resting);
+        let mut samples = [0.5f32; 8];
+        eq.process(&mut samples, 48_000, 2);
+        assert_eq!(samples, [0.5; 8]);
+        assert!(eq.resting);
+
+        let mut boost = FLAT;
+        boost[0] = 6.0;
+        eq.set(Some(boost));
+        assert!(!eq.resting);
+        eq.process(&mut [], 48_000, 2);
+        assert!(!eq.resting, "empty slice leaves state untouched");
+
+        let mut buf = vec![0.5f32; 9_600];
+        eq.process(&mut buf, 48_000, 2);
+        eq.set(None);
+        eq.process(&mut buf, 48_000, 2);
+        eq.process(&mut buf, 48_000, 2);
+        eq.process(&mut samples, 48_000, 2);
+        assert!(eq.resting, "back at rest after ring-out");
     }
 }

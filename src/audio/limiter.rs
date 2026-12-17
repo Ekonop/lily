@@ -9,6 +9,8 @@ const RELEASE_SECS: f32 = 0.1;
 /// Released towards a touch past 1, so it lands exactly on 1 rather than
 /// creeping up on it forever.
 const RELEASE_TO: f32 = 1.001;
+// Chunk large buffers so a single peak stays local to one 256-frame sub-block.
+const SUB_BLOCK_FRAMES: usize = 256;
 
 /// Sized for the device in `prepare`, so the callback never allocates.
 #[derive(Default)]
@@ -47,10 +49,14 @@ fn wrap_inc(i: usize, len: usize) -> usize {
     if next == len { 0 } else { next }
 }
 
-/// Bitwise AND lets the compiler check a whole block in parallel. The ordered
-/// comparison also rejects NaNs and infinities for the sanitising slow path.
+// Checks 64 stereo frames at a time for early exit; ordered compare rejects NaN and Inf too.
 fn below_ceiling(samples: &[f32]) -> bool {
-    samples.iter().fold(true, |ok, s| ok & (s.abs() <= CEILING))
+    for chunk in samples.chunks(128) {
+        if !chunk.iter().fold(true, |ok, s| ok & (s.abs() <= CEILING)) {
+            return false;
+        }
+    }
+    true
 }
 
 impl Limiter {
@@ -93,7 +99,13 @@ impl Limiter {
             let at = idx * channels;
             idx = wrap_inc(idx, held);
             let frame = &mut self.delay[at..][..channels];
-            let peak = frame.iter().fold(0f32, |m, s| m.max(s.abs()));
+            let mut peak = 0f32;
+            for s in frame.iter_mut() {
+                if !s.is_finite() {
+                    *s = 0.0;
+                }
+                peak = peak.max(s.abs());
+            }
             // A peak caught mid-attack still gets its own turn-down.
             let want = if peak > CEILING { CEILING / peak } else { 1.0 };
             let scale = gain.min(want) * (held - played) as f32 / (held + 1) as f32;
@@ -131,16 +143,57 @@ impl Limiter {
         let samples = &mut samples[..whole];
         let frames = whole / channels;
         let held = window - 1;
-        if self.since_peak >= window && below_ceiling(samples) {
-            // Nothing to turn down: only the delay runs.
-            self.low_len = 0;
-            self.since_sound = match samples.iter().rposition(|&s| s != 0.0) {
-                Some(last) => frames - 1 - last / channels,
-                None => self.since_sound.saturating_add(frames),
-            };
-            self.delay_block(samples, channels, held, frames);
+        if self.low_len == 0 && below_ceiling(samples) {
+            self.process_quiet(samples, channels, held, window);
             return;
         }
+        if frames <= SUB_BLOCK_FRAMES {
+            self.process_active(samples, channels, held, window);
+            return;
+        }
+        for sub in samples.chunks_mut(SUB_BLOCK_FRAMES * channels) {
+            if self.low_len == 0 && below_ceiling(sub) {
+                self.process_quiet(sub, channels, held, window);
+            } else {
+                self.process_active(sub, channels, held, window);
+            }
+        }
+    }
+
+    // Fast path when no peaks sit in the window: bulk delay plus any remaining release tail.
+    fn process_quiet(&mut self, samples: &mut [f32], channels: usize, held: usize, window: usize) {
+        let frames = samples.len() / channels;
+        self.since_sound = match samples.iter().rposition(|&s| s != 0.0) {
+            Some(last) => frames - 1 - last / channels,
+            None => self.since_sound.saturating_add(frames),
+        };
+        self.delay_block(samples, channels, held, frames);
+        if self.since_peak >= window {
+            return;
+        }
+        if channels == 2 {
+            for frame in samples.as_chunks_mut::<2>().0 {
+                let gain = self.step_envelope(1.0, window);
+                if self.since_peak >= window {
+                    break;
+                }
+                frame[0] *= gain;
+                frame[1] *= gain;
+            }
+        } else {
+            for frame in samples.chunks_exact_mut(channels) {
+                let gain = self.step_envelope(1.0, window);
+                if self.since_peak >= window {
+                    break;
+                }
+                for s in frame {
+                    *s *= gain;
+                }
+            }
+        }
+    }
+
+    fn process_active(&mut self, samples: &mut [f32], channels: usize, held: usize, window: usize) {
         if channels == 2 {
             for frame in samples.as_chunks_mut::<2>().0 {
                 let l = if frame[0].is_finite() { frame[0] } else { 0.0 };
@@ -181,6 +234,32 @@ impl Limiter {
     }
 
     #[inline(always)]
+    fn step_envelope(&mut self, low: f32, window: usize) -> f32 {
+        // Down at once to the window's lowest, back up over `RELEASE_SECS`.
+        self.release = (self.release + (RELEASE_TO - self.release) * self.coef)
+            .min(1.0)
+            .min(low);
+        self.since_peak = if self.release < 1.0 {
+            0
+        } else {
+            self.since_peak.saturating_add(1)
+        };
+        // Averaged over the window, every gain it holds is at most the
+        // want of the frame now leaving the delay, so it reaches it in time.
+        let slot = &mut self.gains[self.gain_at];
+        self.sum += f64::from(self.release) - f64::from(*slot);
+        *slot = self.release;
+        self.gain_at = wrap_inc(self.gain_at, window);
+        if self.since_peak >= window {
+            // Snapped back, so rounding leaves nothing below 1 once idle.
+            self.sum = window as f64;
+            1.0
+        } else {
+            (self.sum * self.inv_window) as f32
+        }
+    }
+
+    #[inline(always)]
     fn step_gain(&mut self, peak: f32, window: usize) -> f32 {
         self.since_sound = if peak > 0.0 {
             0
@@ -216,28 +295,7 @@ impl Limiter {
         } else {
             self.lows[self.low_head].1
         };
-        // Down at once to the window's lowest, back up over `RELEASE_SECS`.
-        self.release = (self.release + (RELEASE_TO - self.release) * self.coef)
-            .min(1.0)
-            .min(low);
-        self.since_peak = if self.release < 1.0 {
-            0
-        } else {
-            self.since_peak.saturating_add(1)
-        };
-        // Averaged over the window, every gain it holds is at most the
-        // want of the frame now leaving the delay, so it reaches it in time.
-        let slot = &mut self.gains[self.gain_at];
-        self.sum += f64::from(self.release) - f64::from(*slot);
-        *slot = self.release;
-        self.gain_at = wrap_inc(self.gain_at, window);
-        if self.since_peak >= window {
-            // Snapped back, so rounding leaves nothing below 1 once idle.
-            self.sum = window as f64;
-            1.0
-        } else {
-            (self.sum * self.inv_window) as f32
-        }
+        self.step_envelope(low, window)
     }
 
     /// Delays an entire idle buffer in bulk, normalizing `delay_at` to 0 when
@@ -477,6 +535,50 @@ mod tests {
         let mut flush = vec![0.0; held * 2];
         limiter.process(&mut flush, RATE, 2);
         assert!(flush.iter().all(|s| s.is_finite() && s.abs() <= 1.0));
+    }
+
+    #[test]
+    fn cut_sanitises_non_finite_delay_samples() {
+        let mut limiter = limiter(2);
+        limiter.delay[0] = f32::NAN;
+        limiter.delay[1] = f32::INFINITY;
+        limiter.delay[2] = f32::NEG_INFINITY;
+        limiter.delay[3] = 0.5;
+        limiter.cut();
+        assert!(
+            limiter
+                .delay
+                .iter()
+                .all(|s| s.is_finite() && s.abs() <= 1.0)
+        );
+        assert!(!limiter.drained());
+    }
+
+    #[test]
+    fn release_tail_and_sub_block_chunking_match_single_frame_processing() {
+        let mut chunked = limiter(2);
+        let mut single = limiter(2);
+        // Trigger a peak, let it leave the window, then process a long quiet buffer in one call.
+        let mut block: Vec<f32> = (0..4_096).map(|i| (i as f32 * 0.17).sin() * 0.5).collect();
+        block[40] = 3.0;
+        let mut single_block = block.clone();
+        chunked.process(&mut block, RATE, 2);
+        for frame in single_block.as_chunks_mut::<2>().0 {
+            single.process(frame, RATE, 2);
+        }
+        assert_eq!(block, single_block);
+        assert_eq!(chunked.since_sound, single.since_sound);
+        assert_eq!(chunked.since_peak, single.since_peak);
+
+        // Drain into silence during the release tail so `process_quiet` updates `since_sound`.
+        let mut silence = vec![0.0; 2_048];
+        let mut single_silence = silence.clone();
+        chunked.process(&mut silence, RATE, 2);
+        for frame in single_silence.as_chunks_mut::<2>().0 {
+            single.process(frame, RATE, 2);
+        }
+        assert_eq!(silence, single_silence);
+        assert_eq!(chunked.drained(), single.drained());
     }
 }
 

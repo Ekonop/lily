@@ -241,8 +241,14 @@ pub(super) fn fill(shared: &Shared, data: &mut [f32], device_rate: u32) {
     };
     let n = n - n % channels;
     let rests = output.reverb.rests(silenced, n > 0);
-    if silenced && rests && output.limiter.drained() {
+    if n == 0 && rests && output.limiter.drained() {
         data.fill(0.0);
+        if !silenced {
+            if !data.is_empty() {
+                output.gain = 0.0;
+            }
+            output.underrun = !data.is_empty() && output.loaded && output.rate > 0;
+        }
         return;
     }
     let target = shared.gain();
@@ -401,6 +407,7 @@ mod tests {
             next_download: Mutex::new(None),
             device: Mutex::new(None),
             beat_tracker: Mutex::new(None),
+            vocal_tracker: Mutex::new(None),
             wake: std::sync::Weak::new(),
         }
     }
@@ -694,5 +701,27 @@ mod tests {
             shared.output.lock().unwrap().underrun,
             "loaded track running dry still flags underrun"
         );
+        assert_eq!(
+            shared.output.lock().unwrap().gain,
+            0.0,
+            "dry queue resets gain so recovery fades in"
+        );
+    }
+
+    #[test]
+    fn empty_queue_silence_fast_path_clears_buffer_and_resets_gain() {
+        let shared = shared(1.0);
+        {
+            let mut out = shared.output.lock().unwrap();
+            out.samples.clear();
+            out.loaded = false;
+            out.gain = 0.75;
+        }
+        let mut data = [0.5; 12];
+        fill(&shared, &mut data, 48_000);
+        assert_eq!(data, [0.0; 12]);
+        let out = shared.output.lock().unwrap();
+        assert_eq!(out.gain, 0.0);
+        assert!(!out.underrun);
     }
 }

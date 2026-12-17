@@ -5,15 +5,19 @@ use std::{
     collections::HashSet,
     f32::consts::{FRAC_PI_2, TAU},
     f64::consts::SQRT_2,
-    ops::RangeInclusive,
+    ops::{Range, RangeInclusive},
     sync::atomic::AtomicBool,
     time::{Duration, Instant},
 };
 
-use serde::{Deserialize, Serialize};
+use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use super::{
+    SILENCE,
     beat_mel::BeatMel,
+    gapless::SEEK_FADE_SECS,
+    music_cues::{CueDetail, MusicCues},
     stretch::{self, Stretch},
     tone::{Harmony, Key, Tone, harmony},
 };
@@ -184,7 +188,10 @@ impl Lows {
     #[inline(always)]
     fn flush(&mut self) {
         for c in 0..2 {
-            if self.a[c].abs() < DENORMAL && self.b[c].abs() < DENORMAL {
+            let a = self.a[c].abs();
+            let b = self.b[c].abs();
+            // Clear denormals and non-finite states before they poison downstream audio.
+            if !(a.is_finite() && b.is_finite()) || (a < DENORMAL && b < DENORMAL) {
                 self.a[c] = 0.0;
                 self.b[c] = 0.0;
             }
@@ -197,6 +204,20 @@ impl Lows {
         self.flush();
         out
     }
+}
+
+#[inline(always)]
+fn sanitise_pair(x: [f32; 2]) -> [f32; 2] {
+    [
+        if x[0].is_finite() { x[0] } else { 0.0 },
+        if x[1].is_finite() { x[1] } else { 0.0 },
+    ]
+}
+
+#[inline(always)]
+fn ulp(x: f64) -> f64 {
+    let a = x.abs();
+    a.next_up() - a
 }
 
 /// Stereo TPT state-variable stage in f64, unconditionally stable through fast cutoff sweeps.
@@ -227,7 +248,9 @@ impl Stage {
             v2[c] = z1[c] + self.a2 * z0[c] + self.a3 * v3;
             z0[c] = 2.0 * v1[c] - z0[c];
             z1[c] = 2.0 * v2[c] - z1[c];
-            if z0[c].abs() < limit && z1[c].abs() < limit {
+            let a0 = z0[c].abs();
+            let a1 = z1[c].abs();
+            if !(a0.is_finite() && a1.is_finite()) || (a0 < limit && a1 < limit) {
                 z0[c] = 0.0;
                 z1[c] = 0.0;
             }
@@ -338,6 +361,26 @@ impl Filter4 {
     }
 
     #[inline(always)]
+    fn high(&mut self, x: [f32; 2]) -> [f32; 2] {
+        let s1 = self.stage.step_high(
+            [f64::from(x[0]), f64::from(x[1])],
+            &mut self.z0a,
+            &mut self.z1a,
+        );
+        let s2 = self.stage.step_high(s1, &mut self.z0b, &mut self.z1b);
+        [s2[0] as f32, s2[1] as f32]
+    }
+
+    #[inline(always)]
+    fn lift_gains(fade: f32) -> (f64, f64) {
+        if fade <= 1.0 / MAX_BASS_LIFT {
+            return (2.0, 2.0);
+        }
+        let gain = f64::from(1.0 / fade).sqrt();
+        (gain, gain.sqrt() * BUTTERWORTH_K)
+    }
+
+    #[inline(always)]
     fn shelf_gains(bass: f64) -> (f64, f64) {
         if bass <= 0.0 {
             return (0.0, 0.0);
@@ -369,11 +412,23 @@ impl Filter4 {
     }
 }
 
+/// Tracks which beat estimator produced a grid so stronger clocks win on merge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BeatSource {
+    #[default]
+    Onsets = 0,
+    Music = 1,
+    BeatThis = 2,
+}
+
 #[derive(Deserialize)]
 struct RawBeats {
     period: f64,
     first: f64,
     downbeat: Option<f64>,
+    #[serde(default)]
+    source: BeatSource,
 }
 
 /// Steady beat in frames: period, first beat, and first downbeat of a 4-beat bar if clear.
@@ -384,6 +439,8 @@ pub struct Beats {
     pub first: f64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub downbeat: Option<f64>,
+    #[serde(default)]
+    pub source: BeatSource,
 }
 
 impl TryFrom<RawBeats> for Beats {
@@ -405,21 +462,109 @@ impl TryFrom<RawBeats> for Beats {
             period: raw.period,
             first: raw.first,
             downbeat: raw.downbeat,
+            source: raw.source,
         })
     }
 }
 
 impl Beats {
     /// Normalises any `beat` back to the first at or past 0, and `downbeat` to its first bar.
-    pub(super) fn from_beat(period: f64, beat: f64, downbeat: Option<f64>) -> Self {
+    pub(super) fn from_beat(
+        period: f64,
+        beat: f64,
+        downbeat: Option<f64>,
+        source: BeatSource,
+    ) -> Self {
         let (_, first) = first_beat((period, beat));
-        let bar = downbeat.map(|d| ((d - first) / period).round() as i64);
+        let bar = downbeat.and_then(|d| {
+            let rounded = ((d - first) / period).round();
+            (rounded.is_finite() && rounded >= i64::MIN as f64 && rounded < i64::MAX as f64)
+                .then_some(rounded as i64)
+        });
         Self {
             period,
             first,
             downbeat: bar.map(|b| first + b.rem_euclid(4) as f64 * period),
+            source,
         }
     }
+
+    /// Borrows a missing downbeat from another tracker only when both clocks agree across `frames`.
+    pub(super) fn combining(self, previous: Option<Self>, frames: usize) -> Self {
+        let Some(previous) = previous else {
+            return self;
+        };
+        if self.source == previous.source
+            && self.period == previous.period
+            && self.first == previous.first
+            && self.downbeat.is_none()
+        {
+            return previous;
+        }
+        let (best, other) = if self.source >= previous.source {
+            (self, previous)
+        } else {
+            (previous, self)
+        };
+        if best.source != BeatSource::BeatThis
+            || best.downbeat.is_some()
+            || other.source != BeatSource::Music
+        {
+            return best;
+        }
+        let Some(bar) = other.downbeat else {
+            return best;
+        };
+        let folded = fold(other.period, best.period);
+        // Never fold a faster double-time bar grid up onto a slower bar grid (beat 1 vs 3 is ambiguous).
+        if folded > other.period * 1.5 {
+            return best;
+        }
+        let drift = (1.0 / best.period - 1.0 / folded).abs() * frames as f64;
+        let offset = (bar - best.first) / best.period;
+        let nearest = offset.round();
+        if (offset - nearest).abs() + drift > MAX_DRIFT {
+            return best;
+        }
+        let phase = nearest % BAR_BEATS;
+        let phase = if phase < 0.0 {
+            phase + BAR_BEATS
+        } else {
+            phase
+        };
+        Self {
+            period: best.period,
+            first: best.first,
+            downbeat: Some(best.first + phase * best.period),
+            source: best.source,
+        }
+    }
+}
+
+pub(super) fn needs_rhythm(grid: Option<Beats>) -> bool {
+    grid.is_none_or(|b| b.source != BeatSource::BeatThis || b.downbeat.is_none())
+}
+
+fn serialize_energy<S: Serializer>(
+    energy: &Option<Vec<u8>>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    match energy {
+        Some(bytes) => serializer.serialize_str(&BASE64.encode(bytes)),
+        None => serializer.serialize_none(),
+    }
+}
+
+fn deserialize_energy<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Vec<u8>>, D::Error> {
+    let Some(encoded) = Option::<String>::deserialize(deserializer)? else {
+        return Ok(None);
+    };
+    BASE64
+        .decode(encoded.as_bytes())
+        .map(Some)
+        .map_err(|_| serde::de::Error::custom("invalid energy base64"))
 }
 
 /// Frames from a window's start to where singing first begins and last ends.
@@ -440,6 +585,12 @@ struct RawAnalysis {
     voice: Option<Voice>,
     #[serde(default)]
     tone: Option<Tone>,
+    #[serde(default)]
+    cues: Option<MusicCues>,
+    #[serde(default, deserialize_with = "deserialize_energy")]
+    energy: Option<Vec<u8>>,
+    #[serde(default, alias = "loudDB")]
+    loud_db: Option<f32>,
     outro: f64,
     build: f64,
     #[serde(alias = "endsLoud")]
@@ -458,6 +609,16 @@ pub struct Analysis {
     pub voice: Option<Voice>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tone: Option<Tone>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cues: Option<MusicCues>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "serialize_energy"
+    )]
+    pub energy: Option<Vec<u8>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loud_db: Option<f32>,
     outro: f64,
     build: f64,
     ends_loud: bool,
@@ -473,6 +634,11 @@ impl TryFrom<RawAnalysis> for Analysis {
                 first.is_finite() && last.is_finite() && first >= 0.0 && last >= first
             }
         };
+        if let Some(energy) = &raw.energy
+            && (raw.frames == 0 || !(1..=Self::MAX_CELLS).contains(&energy.len()))
+        {
+            return Err("invalid energy envelope");
+        }
         if raw.frames > Self::MAX_FRAMES
             || !raw.outro.is_finite()
             || raw.outro < 0.0
@@ -482,12 +648,21 @@ impl TryFrom<RawAnalysis> for Analysis {
         {
             return Err("invalid analysis");
         }
+        let loud_db = if raw.energy.is_none() {
+            None
+        } else {
+            raw.loud_db
+                .filter(|&db| db.is_finite() && (-120.0..=24.0).contains(&db))
+        };
         Ok(Self {
             frames: raw.frames,
             beats: raw.beats,
             bass: raw.bass,
             voice: raw.voice,
             tone: raw.tone,
+            cues: raw.cues,
+            energy: raw.energy,
+            loud_db,
             outro: raw.outro,
             build: raw.build,
             ends_loud: raw.ends_loud,
@@ -498,6 +673,56 @@ impl TryFrom<RawAnalysis> for Analysis {
 impl Analysis {
     /// Upper bound on persisted frame counts so cross-rate scaling never overflows.
     pub const MAX_FRAMES: usize = 100_000_000;
+    const MAX_CELLS: usize = 120;
+
+    pub(super) fn has_energy(&self) -> bool {
+        self.energy.is_some()
+    }
+
+    pub(super) fn energy_interval(&self) -> f64 {
+        match &self.energy {
+            Some(cells) if !cells.is_empty() => self.frames as f64 / cells.len() as f64,
+            _ => 0.0,
+        }
+    }
+
+    /// Keeps the best beat and vocal evidence independently as models finish out of order.
+    pub(super) fn update(
+        &mut self,
+        beats: Option<Beats>,
+        voice: Option<Voice>,
+        cues: Option<MusicCues>,
+    ) {
+        if let Some(cues) = cues
+            && cues.detail
+                >= self
+                    .cues
+                    .as_ref()
+                    .map_or(CueDetail::Provisional, |c| c.detail)
+        {
+            self.cues = Some(cues);
+            self.voice = voice;
+        } else if self.cues.is_none()
+            && let Some(voice) = voice
+        {
+            self.voice = Some(voice);
+        }
+        if let Some(beats) = beats {
+            self.beats = Some(beats.combining(self.beats, self.frames));
+        }
+    }
+
+    /// Fills missing energy and tone from another scan of the same window and keeps the richer cues and beats.
+    pub(super) fn absorb(&mut self, new: Self) {
+        if !self.has_energy() || (self.loud_db.is_none() && new.loud_db.is_some()) {
+            self.energy = new.energy;
+            self.loud_db = new.loud_db;
+        }
+        if self.tone.is_none() {
+            self.tone = new.tone;
+        }
+        self.update(new.beats, new.voice, new.cues);
+    }
 
     /// Scales frame counts and positions by `ratio` for matching another sample rate.
     pub fn scaled(&self, ratio: f64) -> Self {
@@ -523,6 +748,7 @@ impl Analysis {
                 period,
                 first,
                 downbeat,
+                source: b.source,
             })
         });
         let voice = self.voice.map(|v| match v {
@@ -538,10 +764,45 @@ impl Analysis {
             bass: self.bass,
             voice,
             tone: self.tone.clone(),
+            cues: self.cues.clone(),
+            energy: if scaled_frames > 0 {
+                self.energy.clone()
+            } else {
+                None
+            },
+            loud_db: if scaled_frames > 0 {
+                self.loud_db
+            } else {
+                None
+            },
             outro: (self.outro * ratio).clamp(0.0, limit),
             build: (self.build * ratio).clamp(0.0, limit),
             ends_loud: self.ends_loud,
         }
+    }
+
+    /// Samples smoothed loudness every quarter second in half-dB steps relative to `loud_db`.
+    fn envelope_from_power(power: &[f32], loud_db: f32) -> Option<(Vec<u8>, f32)> {
+        let silence_db = 20.0 * SILENCE.log10();
+        if power.is_empty() || !loud_db.is_finite() || loud_db <= silence_db {
+            return None;
+        }
+        let width = (HOPS_PER_SEC / 4) as usize;
+        let count = Self::MAX_CELLS.min(power.len().div_ceil(width));
+        let mut cells = Vec::with_capacity(count);
+        for i in 0..count {
+            let centre = (2 * i + 1) * power.len() / (2 * count);
+            let delta = 10.0 * power[centre].log10() - loud_db;
+            if !delta.is_finite() {
+                return None;
+            }
+            cells.push(
+                ((delta + 100.0) * 2.0)
+                    .clamp(0.0, f32::from(u8::MAX))
+                    .round() as u8,
+            );
+        }
+        Some((cells, loud_db))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -555,10 +816,14 @@ impl Analysis {
         voice: Option<Voice>,
         tone: Option<Tone>,
     ) -> Self {
-        let loud = if power.is_empty() {
+        let loud_db = if power.is_empty() {
             0.0
         } else {
             10.0 * loud(power).log10()
+        };
+        let (energy, env_loud_db) = match Self::envelope_from_power(power, loud_db) {
+            Some((cells, db)) => (Some(cells), Some(db)),
+            None => (None, None),
         };
         let intro_hops = (SHORT_INTRO_SECS * second_hops as f64) as usize;
         let intro_max = power[..power.len().min(intro_hops)]
@@ -573,7 +838,7 @@ impl Analysis {
             }
             None => (f32::MIN, f32::MIN),
         };
-        let outro = fade_out(power, loud, hop, second_hops);
+        let outro = fade_out(power, loud_db, hop, second_hops);
         let build = power
             .iter()
             .position(|&p| p >= quiet_gate && 10.0 * p.log10() >= quiet)
@@ -583,25 +848,186 @@ impl Analysis {
             .iter()
             .copied()
             .reduce(f32::max)
-            .is_some_and(|p| 10.0 * p.log10() >= loud - HARD_DB);
+            .is_some_and(|p| 10.0 * p.log10() >= loud_db - HARD_DB);
         Self {
             frames,
             beats,
             bass,
             voice,
             tone,
+            cues: None,
+            energy,
+            loud_db: env_loud_db,
             outro,
             build,
             ends_loud,
         }
     }
 
+    pub(super) fn relative_db(&self, frame: f64) -> Option<f64> {
+        let cells = self.energy.as_deref()?;
+        Self::relative_db_in(cells, frame, self.energy_interval())
+    }
+
+    /// Interpolates half-dB samples relative to this window's loud level.
+    fn relative_db_in(cells: &[u8], frame: f64, interval: f64) -> Option<f64> {
+        if cells.is_empty() || interval <= 0.0 || !frame.is_finite() {
+            return None;
+        }
+        let position = (frame / interval - 0.5).clamp(0.0, (cells.len() - 1) as f64);
+        let cell = position as usize;
+        let a = f64::from(cells[cell]);
+        let b = f64::from(cells[(cell + 1).min(cells.len() - 1)]);
+        Some((a + (b - a) * (position - cell as f64)) * 0.5 - 100.0)
+    }
+
+    /// Counts only consecutive quiet cells so a dip before a final accent cannot hide it.
+    pub(super) fn quiet_edge(&self, below_db: f64, ending: bool, protect_swells: bool) -> f64 {
+        let Some(cells) = self.energy.as_deref() else {
+            return 0.0;
+        };
+        let threshold = (below_db + 100.0) * 2.0;
+        let interval = self.energy_interval();
+        let mut peak = 0.0f64;
+        let mut peak_offset = 0usize;
+        for offset in 0..cells.len() {
+            let index = if ending {
+                cells.len() - 1 - offset
+            } else {
+                offset
+            };
+            let value = f64::from(cells[index]);
+            if value > threshold {
+                return offset as f64 * interval;
+            }
+            if protect_swells {
+                // Stop after a rise over 6 dB that emerges above the usual -25 dB trim floor.
+                if peak > 150.0 && value < peak - 12.0 {
+                    return peak_offset as f64 * interval;
+                }
+                if value > peak {
+                    peak = value;
+                    peak_offset = offset;
+                }
+            }
+        }
+        self.frames as f64
+    }
+
+    pub(super) fn level_change(&self, intro: &Self, gain_ratio: f32) -> Option<f64> {
+        let (loud, next) = (self.loud_db?, intro.loud_db?);
+        if !(gain_ratio > 0.0 && gain_ratio.is_finite()) {
+            return None;
+        }
+        Some(f64::from(next) - f64::from(loud) + 20.0 * f64::from(gain_ratio).log10())
+    }
+
+    /// Compares a 300 ms vocal entrance at successively quieter points in an unsung decay.
+    fn pickup_advance(
+        &self,
+        intro: &Self,
+        rate: f64,
+        gain_ratio: f32,
+        quiet: f64,
+        limit: f64,
+    ) -> f64 {
+        let (Some(delta), Some(cells), Some(first), Some(second)) = (
+            self.level_change(intro, gain_ratio),
+            self.energy.as_deref(),
+            intro.relative_db(rate / 4.0),
+            intro.relative_db(0.75 * rate),
+        ) else {
+            return quiet;
+        };
+        let opening = first + delta;
+        let earliest = limit.min(self.quiet_edge((-9.0f64).min(opening - 3.0), true, true));
+        let interval = self.energy_interval();
+        if earliest <= quiet || earliest < 2.0 * interval {
+            return quiet;
+        }
+        let frames_f = self.frames as f64;
+        let steps = |advance: f64| -> Option<(f64, f64)> {
+            let start = frames_f - advance - 0.3 * rate;
+            let previous = Self::relative_db_in(cells, start - 0.75 * rate, interval)?;
+            let before = Self::relative_db_in(cells, start - rate / 4.0, interval)?;
+            let during = Self::relative_db_in(cells, start + rate / 10.0, interval)?;
+            if advance > quiet && during > (-3.0f64).min(opening + 6.0) {
+                return None;
+            }
+            // Equal-power gains over the first 0.5 s give 30% outgoing and 70% incoming power.
+            let mixed = combined_db(during - 5.23, opening - 1.55);
+            let entry = (before - mixed).abs();
+            let worst = (previous - before)
+                .abs()
+                .max(entry)
+                .max((mixed - (second + delta)).abs());
+            Some((entry, worst))
+        };
+        let Some((cur_entry, cur_worst)) = steps(quiet) else {
+            return quiet;
+        };
+        if cur_entry <= 3.0 {
+            return quiet;
+        }
+        let mut best = quiet;
+        let mut cost = cur_worst - 3.0;
+        let mut previous = f64::INFINITY;
+        for step in 0..=4 {
+            let threshold = -9.0 - 3.0 * step as f64;
+            let candidate = if step == 0 {
+                earliest
+            } else {
+                earliest.min(self.quiet_edge(threshold, true, false))
+            };
+            if candidate <= quiet || candidate < 2.0 * interval {
+                break;
+            }
+            if candidate == previous {
+                continue;
+            }
+            previous = candidate;
+            if let Some((entry, worst)) = steps(candidate)
+                && entry < cur_entry - 3.0
+                && worst < cost
+            {
+                best = candidate;
+                cost = worst;
+            }
+        }
+        best
+    }
+
+    /// Trims instrument-cue ranges that linger deep into a quiet fade, keeping one cell of padding.
+    fn vocal_boundary(&self, rate: f64, ending: bool) -> Option<f64> {
+        let cues = self.cues.as_ref()?;
+        if cues.detail < CueDetail::Instruments {
+            return None;
+        }
+        let step = self.energy_interval();
+        if step <= 0.0 {
+            return None;
+        }
+        let end = self.frames as f64;
+        let quiet = self.quiet_edge(-45.0, ending, false);
+        if quiet < rate || quiet >= end {
+            return None;
+        }
+        Some(if ending {
+            end - quiet + step
+        } else {
+            quiet - step
+        })
+    }
+
     /// Echo-out length (2 to `ECHO_BEATS` beats) and beat period for a hard-ending beat track.
-    fn echo(&self, longest: f64) -> Option<(f64, f64)> {
-        if self.outro != 0.0 || !self.ends_loud {
+    fn echo(&self, longest: f64, rate: f64) -> Option<(f64, f64)> {
+        if !rate.is_finite() || rate <= 0.0 || self.outro != 0.0 || !self.ends_loud {
             return None;
         }
         let beats = self.beats?;
+        if !sane_period(rate).contains(&beats.period) {
+            return None;
+        }
         let end = self.frames as f64;
         let target = (ECHO_BEATS * beats.period).min(longest);
         let k = ((end - target - beats.first) / beats.period)
@@ -663,7 +1089,7 @@ fn is_zero_u8(v: &u8) -> bool {
     *v == 0
 }
 
-fn serialize_modelled<S: serde::Serializer>(mask: &u8, serializer: S) -> Result<S::Ok, S::Error> {
+fn serialize_modelled<S: Serializer>(mask: &u8, serializer: S) -> Result<S::Ok, S::Error> {
     use serde::ser::SerializeSeq;
     let len = usize::from(mask & MODELLED_INTRO != 0) + usize::from(mask & MODELLED_TAIL != 0);
     let mut seq = serializer.serialize_seq(Some(len))?;
@@ -676,7 +1102,7 @@ fn serialize_modelled<S: serde::Serializer>(mask: &u8, serializer: S) -> Result<
     seq.end()
 }
 
-fn deserialize_modelled<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<u8, D::Error> {
+fn deserialize_modelled<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u8, D::Error> {
     struct MaskVisitor;
     impl<'de> serde::de::Visitor<'de> for MaskVisitor {
         type Value = u8;
@@ -693,10 +1119,7 @@ fn deserialize_modelled<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Re
             Ok(0)
         }
 
-        fn visit_some<D2: serde::Deserializer<'de>>(
-            self,
-            deserializer: D2,
-        ) -> Result<u8, D2::Error> {
+        fn visit_some<D2: Deserializer<'de>>(self, deserializer: D2) -> Result<u8, D2::Error> {
             deserializer.deserialize_seq(self)
         }
 
@@ -742,7 +1165,7 @@ impl Default for AutomixAnalyses {
 
 impl AutomixAnalyses {
     /// Bumped whenever the analysis format changes so stale entries are rebuilt.
-    pub const CURRENT: u32 = 5;
+    pub const CURRENT: u32 = 9;
 
     pub fn mark(&mut self, window: Window, modelled: bool) {
         let bit = window_bit(window);
@@ -753,54 +1176,347 @@ impl AutomixAnalyses {
         }
     }
 
-    fn is_modelled(&self, window: Window) -> bool {
+    pub fn predicted(&self, window: Window) -> bool {
         self.modelled & window_bit(window) != 0
     }
 
-    /// `None` for older versions; while `modelling`, clears windows not yet beat-modelled.
-    pub fn fresh(&self, modelling: bool) -> Option<Self> {
-        if self.version != Self::CURRENT {
+    pub fn discard(&mut self, window: Window) {
+        match window {
+            Window::Intro => self.intro = None,
+            Window::Tail => self.tail = None,
+        }
+        self.mark(window, false);
+    }
+
+    /// Migrates v6..=v9 entries to `CURRENT`, dropping invalid tail ends and stale cues.
+    pub fn compatible(&self) -> Option<Self> {
+        if !(6..=Self::CURRENT).contains(&self.version) {
             return None;
         }
-        let mut fresh = self.clone();
-        if modelling && !self.is_modelled(Window::Intro) {
+        let mut result = self.clone();
+        if let Some(tail) = &result.tail
+            && (tail.end == 0 || tail.end < tail.analysis.frames as u64)
+        {
+            result.discard(Window::Tail);
+        }
+        if result.version == Self::CURRENT {
+            return Some(result);
+        }
+        let from_version = result.version;
+        let migrate = |mut analysis: Analysis| -> Analysis {
+            if from_version == 8 {
+                // Retry ambiguous grids once when v8 saved phrases without asking for rhythm.
+                if analysis
+                    .cues
+                    .as_ref()
+                    .is_some_and(|c| c.detail == CueDetail::Phrases)
+                    && analysis.beats.is_none_or(|b| b.source != BeatSource::Music)
+                    && needs_rhythm(analysis.beats)
+                    && let Some(cues) = &mut analysis.cues
+                {
+                    cues.detail = CueDetail::Instruments;
+                }
+                return analysis;
+            }
+            if analysis
+                .cues
+                .as_ref()
+                .is_some_and(|c| c.detail > CueDetail::Singing)
+            {
+                return analysis;
+            }
+            if from_version == 7 {
+                if matches!(analysis.voice, Some(Voice::Sung { .. }))
+                    && let Some(cues) = &mut analysis.cues
+                {
+                    cues.detail = CueDetail::Provisional;
+                }
+            } else {
+                analysis.cues = None;
+                analysis.voice = None;
+            }
+            analysis
+        };
+        result.version = Self::CURRENT;
+        result.intro = result.intro.map(migrate);
+        result.tail = result.tail.map(|t| TailAnalysis {
+            end: t.end,
+            analysis: migrate(t.analysis),
+        });
+        Some(result)
+    }
+
+    /// `None` for incompatible versions; while `modelling`, clears windows not yet beat-modelled.
+    pub fn fresh(&self, modelling: bool) -> Option<Self> {
+        let mut fresh = self.compatible()?;
+        if modelling && !fresh.predicted(Window::Intro) {
             fresh.intro = None;
         }
-        if modelling && !self.is_modelled(Window::Tail) {
+        if modelling && !fresh.predicted(Window::Tail) {
             fresh.tail = None;
         }
         Some(fresh)
     }
 
-    /// Fills missing or unmodelled windows from `older` so beat-modelled work is never downgraded.
+    /// Merges richer vocal/music cues, energy envelopes, and beat grids across separate plays.
     pub fn merged(&self, older: &Self) -> Self {
-        if self.version != Self::CURRENT {
-            return if older.version == Self::CURRENT {
-                older.clone()
-            } else {
-                self.clone()
+        let Some(newer) = self.compatible() else {
+            return older.compatible().unwrap_or_else(|| self.clone());
+        };
+        let Some(older) = older.compatible() else {
+            return newer;
+        };
+        if newer == older {
+            return newer;
+        }
+        // Each merged window replaces the newer one, so take it rather than clone it.
+        let mut combined = newer;
+        let merge_window = |combined: &mut Self,
+                            window: Window,
+                            new: Option<Analysis>,
+                            old: &Analysis|
+         -> Analysis {
+            let had_beat = older.predicted(window);
+            let Some(new) = new else {
+                combined.mark(window, had_beat);
+                return old.clone();
             };
+            if new.frames != old.frames {
+                return new;
+            }
+            if had_beat {
+                combined.mark(window, true);
+            }
+            if new == *old {
+                return new;
+            }
+            let mut best = old.clone();
+            best.absorb(new);
+            best
+        };
+        if let Some(intro) = &older.intro {
+            let new = combined.intro.take();
+            combined.intro = Some(merge_window(&mut combined, Window::Intro, new, intro));
         }
-        if older.version != Self::CURRENT {
-            return self.clone();
-        }
-        let mut combined = self.clone();
-        let keep_older =
-            |combined: &Self, w: Window| older.is_modelled(w) && !combined.is_modelled(w);
-        if let Some(intro) = &older.intro
-            && (combined.intro.is_none() || keep_older(&combined, Window::Intro))
-        {
-            combined.intro = Some(intro.clone());
-            combined.mark(Window::Intro, older.is_modelled(Window::Intro));
-        }
+        // A different measured end invalidates the old tail grid even if Beat This! made it.
         if let Some(tail) = &older.tail
-            && (combined.tail.is_none() || keep_older(&combined, Window::Tail))
+            && combined.tail.as_ref().is_none_or(|t| t.end == tail.end)
         {
-            combined.tail = Some(tail.clone());
-            combined.mark(Window::Tail, older.is_modelled(Window::Tail));
+            let new = combined.tail.take().map(|t| t.analysis);
+            let merged_tail = merge_window(&mut combined, Window::Tail, new, &tail.analysis);
+            combined.tail = Some(TailAnalysis {
+                end: tail.end,
+                analysis: merged_tail,
+            });
         }
         combined
     }
+}
+
+// Equal-power gain in dB at sixteenths of the overlap, excluding the two unmixed endpoints.
+const GAIN_DB: [f64; 15] = [
+    -20.2, -14.2, -10.7, -8.3, -6.5, -5.1, -4.0, -3.0, -2.2, -1.6, -1.1, -0.7, -0.4, -0.2, -0.04,
+];
+
+/// Quieter deck adds at most 3 dB, tapering to zero once levels are 10 dB apart.
+fn combined_db(a: f64, b: f64) -> f64 {
+    a.max(b) + (3.0 - 0.3 * (a - b).abs()).max(0.0)
+}
+
+/// Estimates loudness dips on the playback clock without rendering candidate decks.
+pub(super) fn energy_cost(
+    tail: &Analysis,
+    intro: &Analysis,
+    start: usize,
+    frames: usize,
+    decks: Option<&Decks>,
+) -> f64 {
+    if frames == 0 {
+        return 0.0;
+    }
+    let (Some(out_cells), Some(in_cells)) = (tail.energy.as_deref(), intro.energy.as_deref())
+    else {
+        return 0.0;
+    };
+    let (out_step, in_step) = (tail.energy_interval(), intro.energy_interval());
+    let end = decks.map_or(frames as f64, |d| d.incoming.song_frames(frames as f64));
+    let (Some(opening), Some(closing)) = (
+        Analysis::relative_db_in(out_cells, start as f64, out_step),
+        Analysis::relative_db_in(in_cells, end, in_step),
+    ) else {
+        return 0.0;
+    };
+    // Either deck plays alone at its endpoint; a late entry leaves a fade-out uncovered.
+    let mut worst = -opening.min(closing);
+    let step = if (frames as f64) < 24.0 * out_step {
+        2
+    } else {
+        1
+    };
+    let mut i = step - 1;
+    while i < GAIN_DB.len() {
+        let t = frames as f64 * (i + 1) as f64 / 16.0;
+        let out = start as f64 + decks.map_or(t, |d| d.outgoing.song_frames(t));
+        let into = decks.map_or(t, |d| d.incoming.song_frames(t));
+        let (Some(a), Some(b)) = (
+            Analysis::relative_db_in(out_cells, out, out_step),
+            Analysis::relative_db_in(in_cells, into, in_step),
+        ) else {
+            return 0.0;
+        };
+        let outgoing = a + GAIN_DB[GAIN_DB.len() - 1 - i];
+        let incoming = b + GAIN_DB[i];
+        worst = worst.max(-combined_db(outgoing, incoming));
+        i += step;
+    }
+    ((worst - 9.0) / 12.0).clamp(0.0, 3.0)
+}
+
+/// Extends an unsynced overlap only when extra time together materially fills a loudness dip.
+fn overlap(
+    target: f64,
+    limit: f64,
+    tail: &Analysis,
+    intro: &Analysis,
+    voices: &Voices,
+    rate: f64,
+) -> f64 {
+    let (Some(after), Some(before)) = (voices.quiet_tail, voices.first_sung()) else {
+        return target;
+    };
+    if !voices.known() || !tail.has_energy() || !intro.has_energy() {
+        return target;
+    }
+    // Keep each singer above half gain and preserve safe space between their words.
+    let maximum = limit.min(target * 2.0).min(3.0 * after.min(before));
+    if target + rate > maximum {
+        return target;
+    }
+    let cost = |length: f64| {
+        let count = length as usize;
+        energy_cost(tail, intro, tail.frames.saturating_sub(count), count, None)
+    };
+    let original = cost(target);
+    if original <= 0.25 {
+        return target;
+    }
+    let middle = maximum.min(target * 1.5);
+    let penalty = cost(middle);
+    if maximum > middle && penalty > 0.0 && cost(maximum) < penalty.min(original - 0.25) {
+        return maximum;
+    }
+    if penalty < original - 0.25 {
+        middle
+    } else {
+        target
+    }
+}
+
+/// Keeps a plain fade if either deck lacks audible bass at the chosen handover bar.
+pub(super) fn bass_trade(
+    trade: (usize, usize),
+    tail: &Analysis,
+    intro: &Analysis,
+    start: usize,
+    frames: usize,
+    rate: f64,
+    decks: Option<&Decks>,
+) -> Option<(usize, usize)> {
+    if !tail.bass || !intro.bass {
+        return None;
+    }
+    let time = (trade.0 + trade.1) as f64;
+    let before = trade.0 as f64;
+    let after = (frames as f64).min(time + trade.1 as f64);
+    let carries_bass = |window: &Analysis, frame: f64| -> bool {
+        if let Some(cues) = &window.cues
+            && cues.detail > CueDetail::Singing
+            && !cues.bass(frame / rate)
+        {
+            return false;
+        }
+        window.relative_db(frame).unwrap_or(0.0) > -20.0
+    };
+    let out_at = start as f64 + decks.map_or(before, |d| d.outgoing.song_frames(before));
+    let in_at = decks.map_or(after, |d| d.incoming.song_frames(after));
+    (carries_bass(tail, out_at) && carries_bass(intro, in_at)).then_some(trade)
+}
+
+/// Shifts the bass trade by up to two bars if cues reveal a cleaner handover nearby.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn handoff(
+    preferred: usize,
+    bars: usize,
+    multiple: usize,
+    ramp: Option<RangeInclusive<usize>>,
+    outgoing: Option<&MusicCues>,
+    incoming: Option<&MusicCues>,
+    landing: f64,
+    pickup: f64,
+    out_period: f64,
+    in_period: f64,
+    fade_start: f64,
+) -> usize {
+    if bars <= 2
+        || multiple == 0
+        || (outgoing.map_or(CueDetail::Singing, |c| c.detail) <= CueDetail::Singing
+            && incoming.map_or(CueDetail::Singing, |c| c.detail) <= CueDetail::Singing)
+    {
+        return preferred;
+    }
+    let score = |cues: Option<&MusicCues>, time: f64, towards: f64| -> Option<i32> {
+        let cues = cues.filter(|c| c.detail > CueDetail::Singing)?;
+        let (wanted, other) = (time + towards / 2.0, time - towards / 2.0);
+        if !cues.bass(wanted) {
+            return None;
+        }
+        let opposite = cues.bass(other);
+        let mut points = if opposite { 6 } else { 10 };
+        if cues.drums(wanted) != cues.drums(other) {
+            points += 2;
+        }
+        if cues.phrase(time, towards.abs() / 2.0) {
+            points += 2;
+        }
+        Some(points)
+    };
+    let score_or_zero = |cues: Option<&MusicCues>, time: f64, towards: f64| -> Option<i32> {
+        if cues.is_none_or(|c| c.detail <= CueDetail::Singing) {
+            return Some(0);
+        }
+        score(cues, time, towards)
+    };
+    let fit = |bar: usize| -> Option<i32> {
+        let beats = bar as f64 * BAR_BEATS;
+        let out = score_or_zero(outgoing, landing + beats * out_period, -out_period)?;
+        let into = score_or_zero(incoming, pickup + beats * in_period, in_period)?;
+        let fading = landing + (beats - 0.5) * out_period >= fade_start;
+        Some(out + into - if fading { 2 } else { 0 })
+    };
+    // A lone drum change or phrase marker is not enough to move the trade.
+    let mut chosen = preferred;
+    let mut best = fit(preferred).unwrap_or(-1) + 1;
+    for bar in 1..bars {
+        if bar == preferred
+            || !bar.is_multiple_of(multiple)
+            || ramp.as_ref().is_some_and(|r| !r.contains(&bar))
+        {
+            continue;
+        }
+        let distance = bar.abs_diff(preferred);
+        if distance > 2 {
+            continue;
+        }
+        let Some(quality) = fit(bar) else {
+            continue;
+        };
+        let points = quality - distance as i32;
+        if points > best {
+            chosen = bar;
+            best = points;
+        }
+    }
+    chosen
 }
 
 /// Incremental hop-energy meter so analysis never needs a second copy of decoded PCM.
@@ -883,9 +1599,24 @@ impl Meter {
                 let last_a = *self.all.last().unwrap();
                 let last_l = *self.low.last().unwrap();
                 let last_h = *self.high.last().unwrap();
-                self.all.push(last_a + f64::from(sums.0 * inv_hop));
-                self.low.push(last_l + f64::from(sums.1 * inv_hop));
-                self.high.push(last_h + f64::from(sums.2 * inv_hop));
+                let da = if sums.0.is_finite() {
+                    f64::from(sums.0 * inv_hop)
+                } else {
+                    0.0
+                };
+                let dl = if sums.1.is_finite() {
+                    f64::from(sums.1 * inv_hop)
+                } else {
+                    0.0
+                };
+                let dh = if sums.2.is_finite() {
+                    f64::from(sums.2 * inv_hop)
+                } else {
+                    0.0
+                };
+                self.all.push(last_a + da);
+                self.low.push(last_l + dl);
+                self.high.push(last_h + dh);
                 sums = (0.0, 0.0, 0.0);
                 in_hop = 0;
             }
@@ -913,14 +1644,16 @@ impl Meter {
             self.hop,
             second_hops,
             &power,
-            self.beats(hops, seed),
+            self.beats(frames, seed),
             self.low[hops] > BASS_SHARE * self.all[hops],
             voice,
             tone,
         )
     }
 
-    fn beats(&self, hops: usize, seed: Option<Beats>) -> Option<Beats> {
+    /// Snaps `seed` onto attacks or detects onsets alone.
+    fn beats(&self, frames: usize, seed: Option<Beats>) -> Option<Beats> {
+        let hops = frames.min(self.frames) / self.hop;
         let (onsets, hits) =
             onsets_and_hits(&self.all, &self.low, &self.high, hops, seed.is_none());
         let h = self.hop as f64;
@@ -931,12 +1664,14 @@ impl Meter {
                 seed.period,
                 seed.first + moved,
                 seed.downbeat.map(|d| d + moved),
+                seed.source,
             ));
         }
         beats(&onsets, &hits, f64::from(self.rate) / h, self.speed).map(|b| Beats {
             period: b.0 * h,
             first: b.1 * h,
             downbeat: downbeat(&hits, b).map(|d| d * h),
+            source: BeatSource::Onsets,
         })
     }
 }
@@ -978,7 +1713,7 @@ impl Seed {
             })
             .collect();
         let g = grid_from_times(&filtered, &self.downbeats, self.gap, false)?;
-        if g.offset > MAX_OFFSET {
+        if g.drift > MAX_STRAY || g.offset > MAX_OFFSET {
             return None;
         }
         let (&first, &last) = (g.times.first()?, g.times.last()?);
@@ -989,6 +1724,7 @@ impl Seed {
             g.period * rate,
             from + g.beat * rate,
             g.downbeat.map(|d| from + d * rate),
+            BeatSource::BeatThis,
         ))
     }
 }
@@ -1013,13 +1749,20 @@ pub fn seed(beats: &[f32], downbeats: &[f32]) -> Option<Seed> {
         .into_iter()
         .map(|p| p / BeatMel::FRAMES_PER_SEC)
         .collect();
-    let whole = grid_from_times(&found, &downs, None, false);
+    seed_from_times(&found, &downs)
+}
+
+/// Validates a steady beat grid from timestamp lists before decks can stretch to it.
+pub fn seed_from_times(found: &[f64], downs: &[f64]) -> Option<Seed> {
+    let whole = grid_from_times(found, downs, None, false);
     if found.len() < MIN_BEATS || whole.as_ref().is_some_and(|w| w.drift > MAX_STRAY) {
         return None;
     }
     Some(Seed {
-        times: whole.as_ref().map_or(found, |w| w.times.clone()),
-        downbeats: downs,
+        times: whole
+            .as_ref()
+            .map_or_else(|| found.to_vec(), |w| w.times.clone()),
+        downbeats: downs.to_vec(),
         gap: whole.map(|w| w.gap),
     })
 }
@@ -1031,7 +1774,9 @@ fn grid_from_times(
     gap: Option<f64>,
     halved_from_fast: bool,
 ) -> Option<SeedGrid> {
-    if found.len() < MIN_BEATS {
+    let (&first, &last) = (found.first()?, found.last()?);
+    if found.len() < MIN_BEATS || !(first >= 0.0 && last <= MusicCues::MAX_SECONDS && first < last)
+    {
         return None;
     }
     let gaps: Vec<f64> = found.windows(2).map(|w| w[1] - w[0]).collect();
@@ -1040,36 +1785,52 @@ fn grid_from_times(
         None => {
             let mut sorted = gaps.clone();
             sorted.sort_by(f64::total_cmp);
-            sorted[sorted.len() / 2]
+            // Average the two middle gaps so subtle swing centres between long and short beats.
+            (sorted[(sorted.len() - 1) / 2] + sorted[sorted.len() / 2]) / 2.0
         }
     };
-    let span_of = |g: f64, med: f64| -> Option<f64> {
-        let step = (g / med).round();
-        (step > 0.0 && (g - step * med).abs() <= GAP_SPREAD * med).then_some(step)
-    };
+    if !median.is_finite() || median < 0.001 {
+        return None;
+    }
     if gap.is_none() {
-        let mut single: Vec<f64> = gaps
-            .iter()
-            .copied()
-            .filter(|&g| span_of(g, median) == Some(1.0))
-            .collect();
-        if single.is_empty() {
+        let band = 0.25 * median;
+        let (mut sum, mut count) = (0.0f64, 0usize);
+        for &g in &gaps {
+            if (g - median).abs() <= band {
+                sum += g;
+                count += 1;
+            }
+        }
+        if count == 0 {
             return None;
         }
-        single.sort_by(f64::total_cmp);
-        median = single[single.len() / 2];
+        median = sum / count as f64;
     }
-    let spans: Vec<Option<f64>> = gaps.iter().map(|&g| span_of(g, median)).collect();
-    let steady = spans.iter().filter(|s| s.is_some()).count();
+    let mut spanned = vec![false; gaps.len()];
+    let (mut steady, mut singles) = (0usize, 0usize);
+    let tolerance = GAP_SPREAD * median;
+    for (i, &g) in gaps.iter().enumerate() {
+        let step = (g / median).round();
+        if step > 0.0 && (g - step * median).abs() <= tolerance {
+            spanned[i] = true;
+            steady += 1;
+            if step == 1.0 {
+                singles += 1;
+            }
+        }
+    }
     if (steady as f64) < STEADY_GAPS * gaps.len() as f64 {
         return None;
     }
 
-    let spanned = |i: isize| i >= 0 && (i as usize) < spans.len() && spans[i as usize].is_some();
-    let (mut times, mut numbers): (Vec<f64>, Vec<f64>) = (Vec::new(), Vec::new());
+    let is_spanned = |i: isize| i >= 0 && (i as usize) < spanned.len() && spanned[i as usize];
+    let mut times: Vec<f64> = Vec::with_capacity(found.len());
+    let mut numbers: Vec<f64> = Vec::with_capacity(found.len());
     for (idx, &time) in found.iter().enumerate() {
         let i = idx as isize;
-        if !(spanned(i - 1) && (spanned(i - 2) || spanned(i)) || spanned(i) && spanned(i + 1)) {
+        if !(is_spanned(i - 1) && (is_spanned(i - 2) || is_spanned(i))
+            || is_spanned(i) && is_spanned(i + 1))
+        {
             continue;
         }
         let step = times
@@ -1085,11 +1846,13 @@ fn grid_from_times(
         return None;
     }
     let (mut period, beat) = fit(times.len(), |i| (numbers[i], times[i], 1.0))?;
+    if !period.is_finite() || period < 0.001 || !beat.is_finite() {
+        return None;
+    }
 
     // Off-beats heard often or tempo past max BPM: halve by keeping the downbeat parity.
-    let single_count = spans.iter().filter(|&&s| s == Some(1.0)).count();
     let fast = period < 60.0 / MAX_BPM;
-    if (single_count as f64) < SINGLE_GAPS * steady as f64 || fast {
+    if (singles as f64) < SINGLE_GAPS * steady as f64 || fast {
         let mut parity = [0usize; 2];
         let lo = times[0] - period / 2.0;
         let hi = times[times.len() - 1] + period / 2.0;
@@ -1105,12 +1868,12 @@ fn grid_from_times(
             }
         }
         let kept = usize::from(parity[1] > parity[0]);
-        let kept_times: Vec<f64> = times
-            .iter()
-            .zip(&numbers)
-            .filter(|&(_, &n)| (n as i64).rem_euclid(2) as usize == kept)
-            .map(|(&t, _)| t)
-            .collect();
+        let mut kept_times = Vec::with_capacity(times.len() / 2 + 1);
+        for (&t, &n) in times.iter().zip(&numbers) {
+            if (n as i64).rem_euclid(2) as usize == kept {
+                kept_times.push(t);
+            }
+        }
         let mut halved = grid_from_times(&kept_times, downbeats, None, fast)?;
         halved.times = times;
         halved.gap = median;
@@ -1558,16 +2321,30 @@ fn beats(onsets: &[f32], hits: &[f32], hops_per_sec: f64, speed: f64) -> Option<
     }
     let mut beat = grid(onsets, &blurred, lag as f64)?;
     let mut on = near(onsets, beat, 0.0);
+    // Switch to the finer grid if it carries more bass; else keep the beat when bass anchors off thirds.
+    let mut bass_on = None;
     if near(onsets, beat, 1.0 / 3.0).min(near(onsets, beat, 2.0 / 3.0)) >= THIRDS * on {
-        let fine = finer(onsets, &blurred, beat.0 * 2.0 / 3.0, min_lag)?;
-        let per_beat = |g: (f64, f64)| near(hits, g, 0.0) * g.0;
-        if per_beat(fine) <= per_beat(beat) {
-            return None;
+        let current_bass = near(hits, beat, 0.0);
+        if let Some(fine) = finer(onsets, &blurred, beat.0 * 2.0 / 3.0, min_lag) {
+            let fine_bass = near(hits, fine, 0.0);
+            if fine_bass * fine.0 > current_bass * beat.0 {
+                beat = fine;
+                on = near(onsets, beat, 0.0);
+                bass_on = Some(fine_bass);
+            }
         }
-        beat = fine;
-        on = near(onsets, beat, 0.0);
+        if bass_on.is_none() {
+            if current_bass <= 0.0
+                || near(hits, beat, 1.0 / 3.0).min(near(hits, beat, 2.0 / 3.0))
+                    >= THIRDS * current_bass
+            {
+                return None;
+            }
+            bass_on = Some(current_bass);
+        }
     }
-    if near(onsets, beat, 0.5) >= HALF * on && near(hits, beat, 0.5) >= HALF * near(hits, beat, 0.0)
+    if near(onsets, beat, 0.5) >= HALF * on
+        && near(hits, beat, 0.5) >= HALF * bass_on.unwrap_or_else(|| near(hits, beat, 0.0))
     {
         beat = finer(onsets, &blurred, beat.0 / 2.0, min_lag)?;
     }
@@ -1581,10 +2358,33 @@ fn finer(onsets: &[f32], blurred: &[f32], lag: f64, min_lag: usize) -> Option<(f
 }
 
 fn near(of: &[f32], (period, anchor): (f64, f64), shift: f64) -> f64 {
-    centres(of, (period, anchor + shift * period))
-        .into_iter()
-        .map(|t| t.mass)
-        .sum()
+    if of.is_empty() || !(period > 0.0 && period.is_finite() && anchor.is_finite()) {
+        return 0.0;
+    }
+    let last = of.len() as f64 - 1.0;
+    let anchor = anchor + shift * period;
+    let from = (-anchor / period).ceil();
+    let to = ((last - anchor) / period).floor();
+    if from > to || to - from > last {
+        return 0.0;
+    }
+    let mut sum = 0.0;
+    for k in from as i64..=to as i64 {
+        let beat = anchor + k as f64 * period;
+        let first = (beat - CENTRE_HOPS).ceil().max(0.0) as usize;
+        let final_hop = (beat + CENTRE_HOPS).floor().min(last) as usize;
+        if first > final_hop {
+            continue;
+        }
+        let mut mass = 0.0;
+        for &v in &of[first..=final_hop] {
+            mass += f64::from(v);
+        }
+        if mass > 0.0 {
+            sum += mass;
+        }
+    }
+    sum
 }
 
 fn total(x: &[f32]) -> f64 {
@@ -1724,27 +2524,23 @@ fn comb_range(onsets: &[f32], period: f64, anchors: RangeInclusive<i32>, scores:
     }
     let base = *anchors.start();
     let upper = *anchors.end();
-    let mut k = (-f64::from(upper) / period).ceil();
+    let mut k = ((-f64::from(upper) - 0.5) / period).ceil();
     loop {
-        let raw = f64::from(base) + k * period;
-        // `(raw + 0.5).floor()` stays exact under integer shift even at half-integers.
-        let at0 = (raw + 0.5).floor() as isize;
-        if at0 >= n as isize {
+        let shifted = f64::from(base) + k * period + 0.5;
+        if shifted >= n as f64 {
             return;
         }
-        let d_min = if raw < 0.0 { (-raw).ceil() as usize } else { 0 };
-        let max_shift = n as isize - 1 - at0;
-        if max_shift >= 0 {
-            let d_max = (width - 1).min(max_shift as usize);
-            if d_min <= d_max && at0 + d_min as isize >= 0 {
-                let src_start = (at0 + d_min as isize) as usize;
-                let len = d_max - d_min + 1;
-                for (dst, &src) in scores[d_min..d_min + len]
-                    .iter_mut()
-                    .zip(&onsets[src_start..src_start + len])
-                {
-                    *dst += src;
-                }
+        let at0 = shifted.floor() as isize;
+        let d_min = (isize::from(shifted == at0 as f64) - at0).max(0) as usize;
+        let d_max = (width - 1).min((n as isize - 1 - at0) as usize);
+        if d_min <= d_max {
+            let src_start = (at0 + d_min as isize) as usize;
+            let len = d_max - d_min + 1;
+            for (dst, &src) in scores[d_min..d_min + len]
+                .iter_mut()
+                .zip(&onsets[src_start..src_start + len])
+            {
+                *dst += src;
             }
         }
         k += 1.0;
@@ -2000,16 +2796,81 @@ pub(super) struct Synced {
     pub(super) trade: (usize, usize),
 }
 
-/// Vocal boundaries around a blend, in frames from each edge, plus whether timed lyrics gave `last`.
-#[derive(Debug, Clone, Copy, Default)]
+/// All sung stretches in both scans, before tempo decks change speed.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct Singing {
+    pub(super) out: Vec<Range<f64>>,
+    pub(super) into: Vec<Range<f64>>,
+    pub(super) intro: f64,
+}
+
+impl Singing {
+    /// Positions on the gain curves of the final outgoing word and first incoming word.
+    fn boundaries(&self, start: f64, frames: f64, decks: Option<&Decks>) -> (f64, f64) {
+        let end = self.out.last().map_or(0.0, |s| s.end) - start;
+        let begin = self.into.first().map_or(self.intro, |s| s.start);
+        let last = decks.map_or(end, |d| d.outgoing.played_frames(end)) / frames;
+        let first = decks.map_or(begin, |d| d.incoming.played_frames(begin)) / frames;
+        (last, first)
+    }
+
+    /// Walks both span lists in played time so pickups or tempo ramps cannot hide a clash.
+    fn clash(&self, start: f64, frames: f64, decks: Option<&Decks>) -> bool {
+        let (mut i, mut j) = (0usize, 0usize);
+        while i < self.out.len() && self.out[i].end <= start {
+            i += 1;
+        }
+        if i >= self.out.len() || j >= self.into.len() {
+            return false;
+        }
+        let map_out = |f: f64| decks.map_or(f, |d| d.outgoing.played_frames(f));
+        let map_in = |f: f64| decks.map_or(f, |d| d.incoming.played_frames(f));
+        let mut first = map_in(self.into[j].start);
+        let mut out_end = map_out(self.out[i].end - start);
+        loop {
+            if first >= frames {
+                return false;
+            }
+            if out_end <= first {
+                i += 1;
+                while i < self.out.len() && self.out[i].end <= start {
+                    i += 1;
+                }
+                if i >= self.out.len() {
+                    return false;
+                }
+                out_end = map_out(self.out[i].end - start);
+                continue;
+            }
+            let from = map_out(self.out[i].start - start);
+            if from >= frames {
+                return false;
+            }
+            if map_in(self.into[j].end) > from {
+                return true;
+            }
+            j += 1;
+            if j >= self.into.len() {
+                return false;
+            }
+            first = map_in(self.into[j].start);
+        }
+    }
+}
+
+/// Vocal boundaries around a blend, in frames from each edge, plus multi-span cues if available.
+#[derive(Debug, Clone, Default)]
 pub(super) struct Voices {
     pub(super) last: Option<f64>,
     pub(super) first: Option<f64>,
     pub(super) timed: bool,
+    pub(super) pickup: bool,
+    pub(super) singing: Option<Singing>,
+    pub(super) quiet_tail: Option<f64>,
 }
 
 impl Voices {
-    /// Reads vocal positions from timed lyrics first, falling back to analysed `Voice` spans.
+    /// Reads vocal positions from timed lyrics and `MusicCues`, falling back to `Voice` spans.
     pub(super) fn new(
         sung: &Sung,
         tail: &Analysis,
@@ -2018,61 +2879,226 @@ impl Voices {
         intro_start: f64,
         rate: f64,
     ) -> Self {
-        let lyric = sung.current.as_ref().and_then(|spans| {
-            let end = spans.iter().map(|s| s.end).reduce(f64::max)?;
-            Some(((tail_end - end) * rate).max(0.0))
+        let picked = sung.current.as_ref().and_then(|spans| {
+            spans
+                .iter()
+                .enumerate()
+                .filter(|(_, s)| s.start < tail_end)
+                .max_by(|a, b| a.1.end.total_cmp(&b.1.end))
         });
-        let timed = lyric.is_some();
-        let last = lyric.or_else(|| {
-            tail.voice.map(|v| match v {
-                Voice::Unsung => tail.frames as f64,
-                Voice::Sung { last, .. } => (tail.frames as f64 - last).max(0.0),
-            })
-        });
-        let first = sung
-            .next
+        let line = picked.map(|(_, s)| s.clone());
+        let lyric = line
             .as_ref()
-            .and_then(|spans| {
-                let start = spans
-                    .iter()
-                    .filter(|s| s.end > intro_start)
-                    .map(|s| s.start)
-                    .reduce(f64::min)?;
-                Some(((start - intro_start) * rate).max(0.0))
-            })
-            .or_else(|| {
-                intro.voice.map(|v| match v {
-                    Voice::Unsung => intro.frames as f64,
-                    Voice::Sung { first, .. } => first.max(0.0),
-                })
-            });
-        Self { last, first, timed }
+            .map(|s| ((tail_end - s.end) * rate).round().max(0.0));
+        let exact_end = picked
+            .and_then(|(i, _)| sung.current_exact_ends.as_ref()?.get(i).copied())
+            .unwrap_or(false);
+        // Only held line-timed endings get slack, and never enough to swallow a short word.
+        let mut timed = !exact_end
+            && line
+                .as_ref()
+                .is_some_and(|s| s.end.min(tail_end) - s.start.max(0.0) > SUNG_SLACK_SECS);
+        let end = tail.frames as f64;
+        let after = tail.voice.map(|v| match v {
+            Voice::Unsung => end,
+            Voice::Sung { last, .. } => (end - last).max(0.0),
+        });
+        let mut last = lyric.or(after);
+        let opening = sung.next.as_ref().and_then(|spans| {
+            let start = spans
+                .iter()
+                .filter(|s| s.end > intro_start)
+                .map(|s| s.start)
+                .reduce(f64::min)?;
+            Some(((start - intro_start) * rate).round().max(0.0))
+        });
+        let mut before = intro.voice.map(|v| match v {
+            Voice::Unsung => intro.frames as f64,
+            Voice::Sung { first, .. } => first.max(0.0),
+        });
+        let mut first = opening.or(before);
+        let tick = rate / MusicCues::TICKS;
+        let mut pickup = opening.unwrap_or(f64::INFINITY) <= tick
+            || intro
+                .cues
+                .as_ref()
+                .is_some_and(MusicCues::opens_with_singing);
+        let mut quiet_tail = last.map(|l| l.min(after.unwrap_or(l)));
+
+        let mut incoming = Vec::new();
+        if let Some(intro_cues) = &intro.cues {
+            let boundary = if tail.cues.is_none() {
+                intro.vocal_boundary(rate, false)
+            } else {
+                None
+            };
+            if tail.cues.is_some() || boundary.is_some() {
+                incoming = intro_cues.vocals(rate, intro.frames, sung.next.as_deref(), intro_start);
+                if let Some(span) = incoming.first_mut()
+                    && let Some(start) = boundary.or_else(|| intro.vocal_boundary(rate, false))
+                    && opening.unwrap_or(f64::INFINITY) >= start
+                    && span.start < start
+                    && start + intro.energy_interval() < span.end
+                {
+                    span.start = start;
+                    before = Some(start);
+                    first = Some(start);
+                    pickup = false;
+                }
+            }
+        }
+
+        let mut spans = Vec::new();
+        if let Some(tail_cues) = &tail.cues {
+            // Trim a held lyric line only when audio detection heard the last word inside it.
+            let mut words = sung.current.clone();
+            if timed
+                && let (Some(line), Some(after), Some(Voice::Sung { .. }), Some((i, _))) =
+                    (&line, after, tail.voice, picked)
+            {
+                let heard_end = tail_end - after / rate;
+                if line.start < heard_end
+                    && heard_end < line.end
+                    && let Some(w) = words.as_mut().and_then(|v| v.get_mut(i))
+                {
+                    w.end = heard_end.max(tail_end.min(line.end) - SUNG_SLACK_SECS);
+                }
+            }
+            spans = tail_cues.vocals(rate, tail.frames, words.as_deref(), tail_end - end / rate);
+            if let Some(span) = spans.last_mut()
+                && let Some(stop) = tail.vocal_boundary(rate, true)
+                && line
+                    .as_ref()
+                    .is_none_or(|l| l.end <= tail_end - (end - stop) / rate)
+                && span.start < stop - tail.energy_interval()
+                && stop < span.end
+            {
+                span.end = stop;
+                last = Some(lyric.unwrap_or(f64::INFINITY).min(end - stop));
+            }
+            quiet_tail = Some(end - spans.last().map_or(0.0, |s| s.end));
+        }
+
+        if tail.cues.is_none() || intro.cues.is_none() {
+            // A late scan must not let incomplete lyrics hide the singer on the other deck.
+            if tail.cues.is_some() {
+                last = quiet_tail;
+                timed = false;
+            }
+            if intro.cues.is_some()
+                && let (Some(opening), Some(before)) = (opening, before)
+            {
+                first = Some(opening.min(before));
+            }
+            return Self {
+                last,
+                first,
+                timed,
+                pickup,
+                singing: None,
+                quiet_tail,
+            };
+        }
+
+        Self {
+            last,
+            first,
+            timed,
+            pickup,
+            singing: Some(Singing {
+                out: spans,
+                into: incoming,
+                intro: intro.frames as f64,
+            }),
+            quiet_tail,
+        }
     }
 
-    pub(super) fn known(self) -> bool {
+    pub(super) fn known(&self) -> bool {
         self.first.is_some() && self.last.is_some()
     }
 
-    pub(super) fn longest(self, rate: f64) -> Option<f64> {
-        Some(self.first? + self.last? + self.slack(rate))
+    pub(super) fn first_sung(&self) -> Option<f64> {
+        self.singing
+            .as_ref()
+            .and_then(|s| s.into.first().map(|r| r.start))
+            .or(self.first)
+    }
+
+    pub(super) fn longest(&self, rate: f64) -> Option<f64> {
+        let room = self.first? + self.last? + self.slack(rate);
+        let (Some(singing), Some(quiet_tail)) = (&self.singing, self.quiet_tail) else {
+            return Some(room);
+        };
+        let into_first = singing.into.first().map_or(singing.intro, |r| r.start);
+        Some(room.min(quiet_tail + into_first))
     }
 
     /// True if incoming singing begins no earlier than outgoing singing ends within `frames`.
     pub(super) fn apart(
-        self,
+        &self,
         tail: f64,
         frames: f64,
-        out: impl FnOnce(f64) -> f64,
+        out: impl Fn(f64) -> f64,
         into: impl FnOnce(f64) -> f64,
         rate: f64,
     ) -> bool {
         let (Some(first), Some(last)) = (self.first, self.last) else {
             return true;
         };
-        into(first) >= (out(tail - last) - self.slack(rate)).min(frames)
+        let end = tail - last;
+        let played = out(end);
+        if !self.timed {
+            return into(first) >= played.min(frames);
+        }
+        // Limit a held line in both clocks so a tempo ramp cannot hide a whole word.
+        let allowance = self.slack(rate);
+        into(first) >= (played - allowance).max(out(end - allowance)).min(frames)
     }
 
-    fn slack(self, rate: f64) -> f64 {
+    /// Keeps words on the louder deck where possible; returns `None` on a vocal clash.
+    pub(super) fn cost(
+        &self,
+        tail: f64,
+        start: f64,
+        frames: f64,
+        decks: Option<&Decks>,
+        rate: f64,
+    ) -> Option<f64> {
+        if let Some(quiet_tail) = self.quiet_tail {
+            let used = decks
+                .map_or(frames, |d| d.outgoing.song_frames(frames))
+                .round();
+            if tail - quiet_tail > start + used {
+                return None;
+            }
+        }
+        let Some(singing) = &self.singing else {
+            return self
+                .apart(
+                    tail,
+                    frames,
+                    |f| decks.map_or(f - start, |d| d.outgoing.played_frames(f - start)),
+                    |f| decks.map_or(f, |d| d.incoming.played_frames(f)),
+                    rate,
+                )
+                .then_some(0.0);
+        };
+        if frames <= 0.0 {
+            return None;
+        }
+        let (last_word, first_word) = singing.boundaries(start, frames, decks);
+        // Reject blends that bury either singer in the quiet quarter of the crossfade.
+        if last_word > first_word && (last_word > 0.75 || first_word < 0.25) {
+            return None;
+        }
+        if last_word >= first_word && singing.clash(start, frames, decks) {
+            return None;
+        }
+        Some((last_word - 0.5).max(0.0) + (0.5 - first_word).max(0.0))
+    }
+
+    fn slack(&self, rate: f64) -> f64 {
         if self.timed {
             SUNG_SLACK_SECS * rate
         } else {
@@ -2081,128 +3107,247 @@ impl Voices {
     }
 }
 
+fn sane_period(rate: f64) -> RangeInclusive<f64> {
+    (60.0 * rate / 600.0)..=(60.0 * rate / 15.0)
+}
+
 /// Plans a blend within `room` frames before `tail`'s end, song-second rate `rate`.
 pub(super) fn plan(
     tail: &Analysis,
     intro: &Analysis,
     rate: f64,
     room: usize,
-    voices: Voices,
+    voices: &Voices,
     can_stretch: bool,
+    gain_ratio: f32,
 ) -> Mix {
     let (from, to) = (
         tail.tone.as_ref().and_then(Tone::key),
         intro.tone.as_ref().and_then(Tone::key),
     );
-    let heard = harmony(from, to);
-    let (frames, start, decks, style, how, shape) =
-        if let Some(s) = synced(tail, intro, rate, room, voices, heard, can_stretch) {
-            let Layout { lead, ramp, settle } = s.layout;
-            let style = Style::Blend {
-                trade: (tail.bass && intro.bass).then_some(s.trade),
-            };
-            let total = lead + ramp + settle;
-            let shape = match &s.stretched {
+    let heard = if !voices.pickup {
+        harmony(from, to)
+    } else {
+        Harmony::Unknown
+    };
+    let longest = (MAX_SECS * rate)
+        .min(room as f64)
+        .min(half(tail.frames as f64, SHORT_TAIL_SECS, rate))
+        .min(half(intro.frames as f64, SHORT_INTRO_SECS, rate))
+        .max(0.0);
+    let (frames, start, decks, style, how, shape) = if !voices.pickup
+        && let Some(s) = synced(
+            tail,
+            intro,
+            rate,
+            room,
+            voices,
+            heard,
+            can_stretch,
+            gain_ratio,
+        ) {
+        let decks = s.stretched.as_ref().map(|(_, d)| d);
+        // Check a plain fade when a short sync starts deep into a long fade-out.
+        let natural = longest.min(tail.outro);
+        if natural > (tail.frames.saturating_sub(s.start)) as f64 + rate
+            && tail.relative_db(s.start as f64).unwrap_or(0.0) < -15.0
+            && let Some(sung) = voices.longest(rate)
+            && sung >= natural
+            && voices.first_sung().unwrap_or(0.0) >= natural / 2.0
+        {
+            let count = natural as usize;
+            let late = energy_cost(tail, intro, s.start, s.frames, decks);
+            let early = energy_cost(tail, intro, tail.frames.saturating_sub(count), count, None);
+            if late > early + 0.5 {
+                return Mix {
+                    frames: count,
+                    start: tail.frames.saturating_sub(count),
+                    decks: None,
+                    style: Style::CROSSFADE,
+                };
+            }
+        }
+        let Layout { lead, ramp, settle } = s.layout;
+        let trade = bass_trade(s.trade, tail, intro, s.start, s.frames, rate, decks);
+        let style = Style::Blend { trade };
+        let total = lead + ramp + settle;
+        let shape = if log::log_enabled!(log::Level::Debug) {
+            match &s.stretched {
                 Some((clock, _)) => format!(
                     "{lead}+{ramp}+{settle} bars, speeds {:.3} to {:.3}",
                     clock.in_period / clock.out_period,
                     clock.out_period / clock.in_period
                 ),
                 None => format!("{total} {} as is", if total == 1 { "bar" } else { "bars" }),
-            };
-            (
-                s.frames,
-                s.start,
-                s.stretched.map(|(_, d)| d),
-                style,
-                s.landing.label(),
-                shape,
-            )
+            }
         } else {
-            let longest = (MAX_SECS * rate)
-                .min(room as f64)
-                .min(half(tail.frames as f64, SHORT_TAIL_SECS, rate))
-                .min(half(intro.frames as f64, SHORT_INTRO_SECS, rate))
-                .max(0.0);
-            let shortest = (MIN_SECS * rate).min(longest);
-            let sung = voices.longest(rate).unwrap_or(f64::INFINITY);
-            let (length, style, how) = if let Some((found, beat)) = tail.echo(longest.min(sung)) {
-                (
-                    found,
-                    Style::Echo {
-                        beat: beat.round() as usize,
-                    },
-                    "echoed out",
-                )
-            } else if shortest <= sung {
-                let beatless = tail.beats.is_none() || intro.beats.is_none();
-                // A beaten sweep runs over two bars up to 8 s rather than collapsing to 3 s.
-                let sweep_aim = if beatless || heard == Harmony::Detuned {
-                    0.0
-                } else {
-                    (2.0 * BAR_BEATS * tail.beats.map_or(0.0, |b| b.period)).min(8.0 * rate)
-                };
-                let build = if heard == Harmony::Detuned {
-                    0.0
-                } else {
-                    intro.build
-                };
-                let len = tail
-                    .outro
-                    .max(build)
-                    .max(sweep_aim)
-                    .max(shortest)
-                    .min(longest)
-                    .min(sung);
-                let style = if beatless {
-                    Style::Blend {
-                        trade: (tail.bass && intro.bass).then(|| trade_unsynced(intro, len, rate)),
-                    }
-                } else {
-                    Style::Sweep { skew: false }
-                };
-                (len, style, "not aligned")
-            } else {
-                (shortest, Style::Sweep { skew: true }, "sung over")
-            };
-            let frames = length as usize;
-            let start = tail.frames.saturating_sub(frames);
-            (frames, start, None, style, how, "unsynced".to_owned())
+            String::new()
         };
+        (
+            s.frames,
+            s.start,
+            s.stretched.map(|(_, d)| d),
+            style,
+            s.landing.label(),
+            shape,
+        )
+    } else {
+        let shortest = (MIN_SECS * rate).min(longest);
+        let sung = voices.longest(rate).unwrap_or(f64::INFINITY);
+        let after = voices.quiet_tail.unwrap_or(f64::INFINITY);
+        let before = voices.first_sung().unwrap_or(f64::INFINITY);
+        let (length, style, how) = if !voices.pickup
+            && let Some((found, beat)) = tail.echo(longest.min(sung).min(after), rate)
+        {
+            (
+                found,
+                Style::Echo {
+                    beat: beat.round() as usize,
+                },
+                "echoed out",
+            )
+        } else if voices.pickup
+            || (after.is_finite()
+                && sung < shortest
+                && after.min(before) < shortest * f64::from(1.0 - SKEW))
+        {
+            // Keep the first sung tick audible on an equal-power fade reaching half gain at 1/3.
+            let opening = if voices.pickup {
+                3.0 * rate / MusicCues::TICKS
+            } else {
+                before
+            };
+            let length = shortest.min((SEEK_FADE_SECS * rate).max(after.min(opening)));
+            let trim = if voices.pickup {
+                tail.outro + (tail.outro / 2.0).min(3.0 * rate)
+            } else {
+                tail.outro.min(3.0 * rate)
+            };
+            let limit = (voices.quiet_tail.unwrap_or(0.0) - length)
+                .min(trim)
+                .min(longest - length)
+                .max(0.0);
+            let mut advance = 0.0;
+            if limit > 0.0 {
+                let interval = tail.energy_interval();
+                let tail_quiet =
+                    tail.quiet_edge(if voices.pickup { -25.0 } else { -30.0 }, true, false);
+                let decaying = !voices.pickup
+                    && before <= rate / MusicCues::TICKS
+                    && intro.build <= shortest
+                    && tail_quiet < rate
+                    && tail.quiet_edge(-f64::from(FADED_DB), true, false) >= 3.0 * interval;
+                let minimum = if voices.pickup || decaying {
+                    2.0 * interval
+                } else {
+                    rate
+                };
+                if tail_quiet >= minimum {
+                    advance = limit.min(tail_quiet);
+                }
+                if voices.pickup && length == opening && limit > advance && limit >= minimum {
+                    let admissible = limit
+                        .min(tail.outro + rate)
+                        .max(0.0)
+                        .min(tail.outro.max(tail.quiet_edge(-12.0, true, false)));
+                    advance = tail.pickup_advance(intro, rate, gain_ratio, advance, admissible);
+                }
+            }
+            let from = tail.frames.saturating_sub((length + advance) as usize);
+            return Mix {
+                frames: length as usize,
+                start: from,
+                decks: None,
+                style: Style::CROSSFADE,
+            };
+        } else if shortest <= sung {
+            let beatless = tail.beats.is_none() || intro.beats.is_none();
+            // A beaten sweep runs over two bars up to 8 s rather than collapsing to 3 s.
+            let sweep_aim = if beatless || heard == Harmony::Detuned {
+                0.0
+            } else {
+                (2.0 * BAR_BEATS * tail.beats.map_or(0.0, |b| b.period)).min(8.0 * rate)
+            };
+            let build = if heard == Harmony::Detuned {
+                0.0
+            } else {
+                intro.build
+            };
+            let target = tail
+                .outro
+                .max(build)
+                .max(sweep_aim)
+                .max(shortest)
+                .min(longest)
+                .min(sung);
+            let limit = if heard == Harmony::Detuned {
+                target
+            } else {
+                longest.min(sung)
+            };
+            let len = overlap(target, limit, tail, intro, voices, rate);
+            let style = if beatless {
+                // Singing-only cues carry no bass marks, so `bass_trade` checks them only when richer.
+                let count = len as usize;
+                Style::Blend {
+                    trade: bass_trade(
+                        trade_unsynced(intro, len, rate),
+                        tail,
+                        intro,
+                        tail.frames.saturating_sub(count),
+                        count,
+                        rate,
+                        None,
+                    ),
+                }
+            } else {
+                Style::Sweep { skew: false }
+            };
+            (len, style, "not aligned")
+        } else {
+            let len = shortest.min((SEEK_FADE_SECS * rate).max(sung));
+            (len, Style::Sweep { skew: true }, "sung over")
+        };
+        let frames = length as usize;
+        let start = tail.frames.saturating_sub(frames);
+        (frames, start, None, style, how, "unsynced".to_owned())
+    };
 
-    let tempo_text = |period: f64| format!("{:.1}", 60.0 * rate / period);
-    let bpm = |b: Option<Beats>, folded: Option<f64>| {
-        b.map_or("no".to_owned(), |b| {
-            let extra = folded
-                .filter(|&f| (f - b.period).abs() > 1e-6)
-                .map_or(String::new(), |f| format!(" ({})", tempo_text(f)));
-            let bars = if b.downbeat.is_some() { " in bars" } else { "" };
-            format!("{}{extra}{bars}", tempo_text(b.period))
-        })
-    };
-    let folded_in = tail
-        .beats
-        .and_then(|out| intro.beats.map(|next| fold(next.period, out.period)));
-    let mixed = match style {
-        Style::Blend { trade: None } => "blend",
-        Style::Blend { trade: Some(_) } => "blend, bass traded",
-        Style::Sweep { skew: false } => "sweep",
-        Style::Sweep { skew: true } => "skewed sweep",
-        Style::Echo { .. } => "echo out",
-        Style::Fade(_) => "crossfade",
-    };
-    let voices_note = voices
-        .longest(rate)
-        .map_or("unknown".to_owned(), |l| format!("{:.1} s", l / rate));
-    let note = format!(
-        "Automix: {mixed}, {} BPM into {} BPM, {how}, {shape}, {} into {} {heard}, room {:.1} s, voices fit {voices_note}",
-        bpm(tail.beats, None),
-        bpm(intro.beats, folded_in),
-        Key::name(from),
-        Key::name(to),
-        room as f64 / rate
-    );
-    log::debug!("{:.1} s {note}", frames as f64 / rate);
+    if log::log_enabled!(log::Level::Debug) {
+        let tempo_text = |period: f64| format!("{:.1}", 60.0 * rate / period);
+        let bpm = |b: Option<Beats>, folded: Option<f64>| {
+            b.map_or("no".to_owned(), |b| {
+                let extra = folded
+                    .filter(|&f| (f - b.period).abs() > 1e-6)
+                    .map_or(String::new(), |f| format!(" ({})", tempo_text(f)));
+                let bars = if b.downbeat.is_some() { " in bars" } else { "" };
+                format!("{}{extra}{bars}", tempo_text(b.period))
+            })
+        };
+        let folded_in = tail
+            .beats
+            .and_then(|out| intro.beats.map(|next| fold(next.period, out.period)));
+        let mixed = match style {
+            Style::Blend { trade: None } => "blend",
+            Style::Blend { trade: Some(_) } => "blend, bass traded",
+            Style::Sweep { skew: false } => "sweep",
+            Style::Sweep { skew: true } => "skewed sweep",
+            Style::Echo { .. } => "echo out",
+            Style::Fade(_) => "crossfade",
+        };
+        let voices_note = voices
+            .longest(rate)
+            .map_or("unknown".to_owned(), |l| format!("{:.1} s", l / rate));
+        log::debug!(
+            "{:.1} s Automix: {mixed}, {} BPM into {} BPM, {how}, {shape}, {} into {} {heard}, room {:.1} s, voices fit {voices_note}",
+            frames as f64 / rate,
+            bpm(tail.beats, None),
+            bpm(intro.beats, folded_in),
+            Key::name(from),
+            Key::name(to),
+            room as f64 / rate
+        );
+    }
     Mix {
         frames,
         start,
@@ -2211,28 +3356,31 @@ pub(super) fn plan(
     }
 }
 
-/// Finds the first bar/beat layout fitting room, windows, and vocals within `MAX_GAP`.
+/// Finds the best bar/beat layout fitting room, windows, phrases, energy, and vocals within `MAX_GAP`.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn synced(
     tail: &Analysis,
     intro: &Analysis,
     rate: f64,
     room: usize,
-    voices: Voices,
+    voices: &Voices,
     heard: Harmony,
     can_stretch: bool,
+    gain_ratio: f32,
 ) -> Option<Synced> {
     if !rate.is_finite() || rate <= 0.0 {
         return None;
     }
     let (out, next) = (tail.beats?, intro.beats?);
     let (po, end) = (out.period, tail.frames as f64);
-    // Guard against corrupt persisted periods outside plausible tempi before dividing.
-    let sane_period = (60.0 * rate / 600.0)..=(60.0 * rate / 15.0);
-    if !sane_period.contains(&po) || !sane_period.contains(&next.period) {
+    let sane = sane_period(rate);
+    if !sane.contains(&po) || !sane.contains(&next.period) {
         return None;
     }
     let pi = fold(next.period, po);
-    if (po / pi).max(pi / po) > 1.0 + MAX_GAP {
+    // Resampling and BPM conversion can round an exact ratio limit up by a few ULPs.
+    let ratio = (po / pi).max(pi / po);
+    if ratio > 1.0 + MAX_GAP + 4.0 * ulp(ratio) {
         return None;
     }
     let span = SPAN_SECS * rate;
@@ -2247,106 +3395,306 @@ pub(super) fn synced(
     } else {
         1
     };
+    let (out_bpm, in_bpm) = (60.0 * rate / po, 60.0 * rate / pi);
+    let gap = ((out_bpm - in_bpm).abs() - 4.0 * ulp(out_bpm.max(in_bpm))).max(0.0);
     let most = if voices.known() && heard != Harmony::Apart {
         PHRASES[0]
     } else {
         UNSUNG_BARS
     };
     let candidates = layouts(
-        (60.0 * rate / po - 60.0 * rate / pi).abs(),
+        gap,
         most,
         heard == Harmony::Detuned,
         tail.outro.min(MAX_SECS * rate) / (BAR_BEATS * po),
     );
+    let tail_has_phrases = tail.cues.as_ref().is_some_and(MusicCues::has_phrases);
+    let intro_has_phrases = intro.cues.as_ref().is_some_and(MusicCues::has_phrases);
+    let best_possible = f64::from(u8::from(tail_has_phrases) + u8::from(intro_has_phrases));
+    let earliest = 0.0f64.max(end - room as f64).max(end - span);
+    let mut trim = tail
+        .outro
+        .min(voices.quiet_tail.unwrap_or(0.0))
+        .min(3.0 * rate);
+    if trim > 0.0 {
+        trim = trim.min(tail.quiet_edge(-f64::from(FADED_DB), true, false));
+    }
+    // Giving up the final bar must buy at least half a phrase marker's worth of improvement.
+    let earlier_cost = 0.5;
+    let accent_edge = if tail.outro > 0.0 && tail.has_energy() {
+        tail.quiet_edge(-9.0, true, false) + po / 2.0
+    } else {
+        f64::INFINITY
+    };
+    let skips_accent = |ending: f64| {
+        let skipped = end - ending;
+        skipped > po && skipped > accent_edge
+    };
 
-    let fit = |o0: f64, step: f64, d: f64, barred: bool, trying: &[Layout]| -> Option<Synced> {
-        let mut failed_as_is = HashSet::new();
-        let mut attempt = |layout: Layout, as_is_only: bool| -> Option<Synced> {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Attempt {
+        Normal,
+        AsIsOnly,
+        Recovery,
+        Marked,
+    }
+
+    struct FitState {
+        best: Option<Synced>,
+        best_score: f64,
+        matched: f64,
+        best_dip: f64,
+        minimum_start_db: f64,
+        tried_as_is: u64,
+    }
+
+    let fit = |o0: f64,
+               step: f64,
+               d: f64,
+               barred: bool,
+               trying: &[Layout]|
+     -> (Option<Synced>, f64) {
+        let mut st = FitState {
+            best: None,
+            best_score: f64::NEG_INFINITY,
+            matched: 0.0,
+            best_dip: 0.0,
+            minimum_start_db: f64::NEG_INFINITY,
+            tried_as_is: 0,
+        };
+
+        let ranked_plan = |best: Option<Synced>, best_score: f64| -> (Option<Synced>, f64) {
+            if !barred {
+                return (best, best_score);
+            }
+            let Some(plan) = best else {
+                return (None, best_score);
+            };
+            let used = plan
+                .stretched
+                .as_ref()
+                .map_or(plan.frames as f64, |(_, d)| {
+                    d.outgoing.song_frames(plan.frames as f64)
+                });
+            let score = if skips_accent(plan.start as f64 + used) {
+                best_score - 2.0
+            } else {
+                best_score
+            };
+            (Some(plan), score)
+        };
+
+        let consider = |st: &mut FitState,
+                        layout: Layout,
+                        attempt: Attempt,
+                        trim_limit: Option<f64>| {
+            let earlier = trim_limit.is_some();
             let bars = layout.lead + layout.ramp + layout.settle;
             if barred && bar_multiple > 1 && !bars.is_multiple_of(bar_multiple) {
-                return None;
+                return;
             }
             let beats = BAR_BEATS * bars as f64;
-            let as_is = (1.0 / po - 1.0 / pi).abs() * (d + beats * po) <= MAX_DRIFT;
-            if (as_is_only || !can_stretch) && !as_is {
-                return None;
+            let as_is = gap * (d + beats * po) <= MAX_DRIFT * 60.0 * rate;
+            if !as_is && (!can_stretch || attempt == Attempt::AsIsOnly) {
+                return;
             }
-            if as_is && failed_as_is.contains(&bars) {
-                return None;
-            }
-            let k = ((end - beats * po - o0) / step).floor();
-            if k < 0.0 {
-                if as_is {
-                    failed_as_is.insert(bars);
+            if as_is {
+                let shift = 2 * bars + usize::from(earlier);
+                if shift < 64 {
+                    let bit = 1u64 << shift;
+                    if st.tried_as_is & bit != 0 {
+                        return;
+                    }
+                    st.tried_as_is |= bit;
                 }
-                return None;
+            }
+            // Decide on the decoder's sample grid so a rescaled downbeat never steps past `end`.
+            let closest = ((end - beats * po - o0) / step).round();
+            let past_end = (o0 + closest * step + beats * po).round() > end;
+            let k = closest - if past_end { 1.0 } else { 0.0 } - if earlier { 1.0 } else { 0.0 };
+            if k < 0.0 {
+                return;
             }
             let landing = o0 + k * step;
-            let last = landing + beats * po;
-            let (start, stretched) = if as_is {
-                ((landing - d).round() as isize, None)
+            let last = (landing + beats * po).round();
+            // Centre native-speed drift at equal gain; folded tempi keep beat 1 exact.
+            let drift = if pi == next.period {
+                beats * (pi - po) / 2.0
             } else {
-                let start = (landing - d / pi * po).round() as isize;
+                0.0
+            };
+            let pickup = if as_is { d + drift } else { d / pi * po };
+            let s = (landing - pickup).round();
+            if s < earliest || last - s > out_span {
+                return;
+            }
+            let start = s as usize;
+            if attempt == Attempt::Marked
+                && let Some(prev) = &st.best
+                && (prev.stretched.is_none() != as_is || skips_accent(last))
+            {
+                return;
+            }
+            let tolerance = if attempt == Attempt::Marked {
+                1.0 / MusicCues::TICKS
+            } else {
+                f64::INFINITY
+            };
+            let entry = tail_has_phrases
+                && tail
+                    .cues
+                    .as_ref()
+                    .is_some_and(|c| c.phrase(landing / rate, tolerance.min(po / (2.0 * rate))));
+            let max_edges = f64::from(u8::from(entry) + u8::from(intro_has_phrases));
+            if max_edges - if earlier { earlier_cost } else { 0.0 } <= st.best_score {
+                return;
+            }
+            if attempt == Attempt::Marked && (!entry || st.matched > 0.0) {
+                if (!entry && st.matched > 0.0) || !intro_has_phrases {
+                    return;
+                }
+                let expected = if as_is {
+                    last - s
+                } else {
+                    (beats + (landing - s) / po) * pi
+                };
+                if !intro
+                    .cues
+                    .as_ref()
+                    .is_some_and(|c| c.phrase(expected / rate, tolerance + 1.0 / rate))
+                {
+                    return;
+                }
+            }
+            let stretched = if as_is {
+                None
+            } else {
+                if (layout.settle as f64) * BAR_BEATS * pi < stretch::SETTLE_LENGTH as f64 {
+                    return;
+                }
                 let clock = TempoClock {
-                    first: (start as f64 - landing) / po,
+                    first: (s - landing) / po,
                     out_period: po,
                     in_period: pi,
                     ramp_from: BAR_BEATS * layout.lead as f64,
                     ramp_to: BAR_BEATS * (layout.lead + layout.ramp) as f64,
                     end: beats,
                 };
-                let decks = clock.decks()?;
-                (start, Some((clock, decks)))
+                let Some(decks) = clock.decks() else {
+                    return;
+                };
+                Some((clock, decks))
             };
-            if start < 0 {
-                if as_is {
-                    failed_as_is.insert(bars);
-                }
-                return None;
-            }
-            let start = start as usize;
-            let s = start as f64;
+            let decks = stretched.as_ref().map(|(_, d)| d);
             let frames = stretched
                 .as_ref()
                 .map_or(last - s, |(clock, _)| clock.frames())
                 .round() as usize;
-            let in_song = stretched.as_ref().map_or(frames as f64, |(_, decks)| {
-                decks.incoming.song_frames(frames as f64)
-            });
-            if s < end - room as f64
-                || s < end - span
-                || last - s > out_span
-                || in_song > in_span
-                || !voices.apart(
-                    end,
-                    frames as f64,
-                    |f| {
-                        stretched
-                            .as_ref()
-                            .map_or(f - s, |(_, decks)| decks.outgoing.played_frames(f - s))
-                    },
-                    |f| {
-                        stretched
-                            .as_ref()
-                            .map_or(f, |(_, decks)| decks.incoming.played_frames(f))
-                    },
-                    rate,
-                )
-            {
-                if as_is {
-                    failed_as_is.insert(bars);
+            if let Some(trim_limit) = trim_limit {
+                let song_used = decks.map_or(frames as f64, |d| {
+                    d.outgoing.song_at(frames as isize) as f64
+                });
+                if end - s - song_used > trim_limit {
+                    return;
                 }
-                return None;
             }
-            // A 1-bar blend trades mid-bar rather than at its final frame.
+            let played_intro =
+                decks.map_or(frames as f64, |d| d.incoming.song_frames(frames as f64));
+            if played_intro.round() > in_span {
+                return;
+            }
+            let Some(cost) = voices.cost(end, s, frames as f64, decks, rate) else {
+                return;
+            };
+            let exit = intro_has_phrases
+                && intro.cues.as_ref().is_some_and(|c| {
+                    c.phrase(played_intro / rate, tolerance.min(pi / (2.0 * rate)))
+                });
+            let edges = f64::from(u8::from(entry) + u8::from(exit));
+            if attempt == Attempt::Marked
+                && (edges <= st.matched || cost > 1.0 / 6.0 || played_intro < intro.build)
+            {
+                return;
+            }
+            let score = edges - 6.0 * cost - if earlier { earlier_cost } else { 0.0 };
+            if score <= st.best_score {
+                return;
+            }
+            let dip = energy_cost(tail, intro, start, frames, decks);
+            if st.best.is_some() && bars < PHRASES[2] && (played_intro < intro.build || dip > 1.0) {
+                return;
+            }
+            if attempt == Attempt::Marked
+                && let (Some(prev), Some(singing)) = (&st.best, &voices.singing)
+            {
+                if earlier && dip > 0.5 {
+                    return;
+                }
+                if dip > st.best_dip
+                    || (start > prev.start
+                        && dip >= st.best_dip - 0.25
+                        && played_intro < intro.build + tail.outro)
+                {
+                    return;
+                }
+                let prev_bounds = singing.boundaries(
+                    prev.start as f64,
+                    prev.frames as f64,
+                    prev.stretched.as_ref().map(|(_, d)| d),
+                );
+                let next_bounds = singing.boundaries(s, frames as f64, decks);
+                if next_bounds.0 > prev_bounds.0.max(0.0) || next_bounds.1 < prev_bounds.1.min(1.0)
+                {
+                    return;
+                }
+                if let (Some(old_db), Some(new_db)) =
+                    (tail.relative_db(prev.start as f64), tail.relative_db(s))
+                {
+                    st.minimum_start_db = st.minimum_start_db.max(old_db - 3.0);
+                    if new_db < st.minimum_start_db {
+                        return;
+                    }
+                }
+            }
+            let ranked = score - dip;
+            if ranked <= st.best_score || (attempt == Attempt::Recovery && ranked < edges - 1.0) {
+                return;
+            }
+            st.best_score = ranked;
+            st.matched = edges;
+            st.best_dip = dip;
+            let mut bar = traded_bar(layout, bars, as_is, barred, bar_multiple);
+            if barred && tail.bass && intro.bass {
+                let instrumental = voices.quiet_tail.unwrap_or(0.0) >= end - s
+                    && voices.first_sung().unwrap_or(0.0) >= played_intro;
+                let ramp_range = (!as_is).then_some(layout.lead..=(layout.lead + layout.ramp));
+                let fade_start = if instrumental {
+                    (end - tail.outro) / rate
+                } else {
+                    f64::INFINITY
+                };
+                bar = handoff(
+                    bar,
+                    bars,
+                    bar_multiple,
+                    ramp_range,
+                    tail.cues.as_ref(),
+                    intro.cues.as_ref(),
+                    landing / rate,
+                    d / rate,
+                    po / rate,
+                    pi / rate,
+                    fade_start,
+                );
+            }
             let traded = if bars == 1 {
                 BAR_BEATS / 2.0
             } else {
-                BAR_BEATS * traded_bar(layout, bars, as_is, barred, bar_multiple) as f64
+                BAR_BEATS * bar as f64
             };
             let at = stretched
                 .as_ref()
-                .map_or(d + traded * po, |(clock, _)| clock.frame_at(traded));
+                .map_or(pickup + traded * po, |(clock, _)| clock.frame_at(traded));
             let over = stretched
                 .as_ref()
                 .map_or(po, |(clock, _)| clock.period_at(at))
@@ -2360,38 +3708,143 @@ pub(super) fn synced(
             } else {
                 Landing::Beat
             };
-            Some(Synced {
+            st.best = Some(Synced {
                 layout,
                 landing: landed,
                 start,
                 frames,
                 stretched,
                 trade: trade_ending(at, over, frames as f64),
-            })
+            });
         };
+
         for &layout in trying {
-            if let Some(found) = attempt(layout, false) {
-                return Some(found);
+            // Try two bars if a full phrase would bury a word or leave a deep loudness dip.
+            if st.best_score >= -1.0 && layout.lead + layout.ramp + layout.settle < PHRASES[2] {
+                break;
+            }
+            consider(&mut st, layout, Attempt::Normal, None);
+            if st.best_score == best_possible
+                || (heard == Harmony::Detuned && st.best_score >= -1.0)
+            {
+                break;
+            }
+            if heard != Harmony::Detuned
+                && trim >= step
+                && st.best_score < best_possible - earlier_cost
+            {
+                consider(&mut st, layout, Attempt::Normal, Some(trim));
+            }
+        }
+        // If eight bars don't fit, settle on a steep 4-bar recovery ramp at once unless it leaves a dip.
+        // A dipping one stays the plan for the marked pass to beat, ahead of the 1-bar fallback.
+        let steep = heard != Harmony::Detuned && gap > 2.0 * STEEP_SLOPE;
+        if st.best.is_none()
+            && barred
+            && steep
+            && gap <= 3.0 * STEEP_SLOPE
+            && out.source != BeatSource::Onsets
+            && next.source != BeatSource::Onsets
+            && voices.singing.is_some()
+        {
+            consider(
+                &mut st,
+                Layout {
+                    lead: 0,
+                    ramp: 3,
+                    settle: 1,
+                },
+                Attempt::Recovery,
+                None,
+            );
+            if st.best.is_some() && st.best_dip <= 0.25 {
+                return ranked_plan(st.best, st.best_score);
+            }
+        }
+        let conflicting = heard == Harmony::Apart || heard == Harmony::Detuned;
+        let mut beat_baseline = None;
+        if barred
+            && (st.best_score >= -1.0 || (heard != Harmony::Detuned && st.best_dip == 0.0))
+            && best_possible > st.matched
+            && voices.singing.is_some()
+            && tail.has_energy()
+            && intro.has_energy()
+            && ((!conflicting && intro.build == 0.0)
+                || tail.quiet_edge(-45.0, true, false) < BAR_BEATS * po)
+            && let Some(found) = &st.best
+        {
+            let count = found.layout.lead + found.layout.ramp + found.layout.settle;
+            let fixed = conflicting || (found.stretched.is_none() && gap > 0.0);
+            let limit = if fixed { count } else { PHRASES[0] };
+            let needed = ((gap / SLOPE).ceil() as usize)
+                .min(found.layout.ramp)
+                .max(1);
+            if !steep && st.best_score < -1.0 {
+                let used = found
+                    .stretched
+                    .as_ref()
+                    .map_or(found.frames as f64, |(_, d)| {
+                        d.outgoing.song_frames(found.frames as f64)
+                    });
+                beat_baseline = Some(if skips_accent(found.start as f64 + used) {
+                    st.best_score - 2.0
+                } else {
+                    st.best_score
+                });
+            }
+            let can_shorten = tail
+                .level_change(intro, gain_ratio)
+                .unwrap_or(f64::NEG_INFINITY)
+                >= -f64::from(QUIET_DB);
+            let quiet = if trim >= step {
+                trim.min(tail.quiet_edge(-30.0, true, false))
+            } else {
+                0.0
+            };
+            for bars in (needed + 1)..=limit {
+                if bars < count && !can_shorten {
+                    continue;
+                }
+                let ramp = needed.max(bars.saturating_sub(2));
+                let Some(lead) = bars.checked_sub(ramp + 1) else {
+                    continue;
+                };
+                let layout = Layout {
+                    lead,
+                    ramp,
+                    settle: 1,
+                };
+                if bars != count {
+                    consider(&mut st, layout, Attempt::Marked, None);
+                }
+                if quiet >= step && st.best_score < best_possible - earlier_cost {
+                    consider(&mut st, layout, Attempt::Marked, Some(quiet));
+                }
+                if st.matched == best_possible {
+                    break;
+                }
             }
         }
         // Slow tempi with tight voices still sync cleanly over one bar when tempi already agree.
-        if bar_multiple == 1
-            && BAR_BEATS * po >= 2.0 * rate
-            && let Some(found) = attempt(
+        if st.best.is_none() && bar_multiple == 1 && BAR_BEATS * po >= 2.0 * rate {
+            consider(
+                &mut st,
                 Layout {
                     lead: 0,
                     ramp: 0,
                     settle: 1,
                 },
-                true,
-            )
-        {
-            return Some(found);
+                Attempt::AsIsOnly,
+                None,
+            );
         }
-        None
+        if let Some(baseline) = beat_baseline {
+            return (st.best, baseline);
+        }
+        ranked_plan(st.best, st.best_score)
     };
 
-    // Preserve strong-beat parity on beat alignment for both double-time and half-time folds.
+    // Keep strong beats lined up across both double-time and half-time folds.
     let in_beat = next
         .downbeat
         .filter(|_| pi > 1.5 * next.period)
@@ -2404,18 +3857,24 @@ pub(super) fn synced(
                 (bar.rem_euclid(stride), stride)
             });
     if let (Some(out_bar), Some(in_bar)) = (out.downbeat, next.downbeat) {
-        if let Some(found) = fit(out_bar, BAR_BEATS * po, in_bar, true, &candidates) {
-            return Some(found);
+        let (bar_plan, bar_score) = fit(out_bar, BAR_BEATS * po, in_bar, true, &candidates);
+        if bar_score >= -1.0 {
+            return bar_plan;
         }
-        // Bar alignment can miss voices or room by a pickup or trailing bar, so retry short blends on the beat.
+        // Stick with the bar unless a short beat-aligned landing makes the handover cleaner.
         let short: Vec<Layout> = candidates
             .iter()
             .copied()
             .filter(|l| l.lead + l.ramp + l.settle <= PHRASES[2])
             .collect();
-        return fit(out_beat, out_step, in_beat, false, &short);
+        let (beat_plan, beat_score) = fit(out_beat, out_step, in_beat, false, &short);
+        return if beat_score > bar_score + earlier_cost {
+            beat_plan
+        } else {
+            bar_plan
+        };
     }
-    fit(out_beat, out_step, in_beat, false, &candidates)
+    fit(out_beat, out_step, in_beat, false, &candidates).0
 }
 
 /// Bar where bass trades: near the ramp's centre, snapped onto an interior incoming bar on half-time folds.
@@ -2566,16 +4025,17 @@ pub(super) fn layouts(gap: f64, most: usize, detuned: bool, outro_bars: f64) -> 
 }
 
 fn trade_unsynced(intro: &Analysis, len: f64, rate: f64) -> (usize, usize) {
+    let valid_beats = intro
+        .beats
+        .filter(|b| rate.is_finite() && rate > 0.0 && sane_period(rate).contains(&b.period));
     let (trade_len, trade_end) =
-        intro
-            .beats
-            .map_or((TRADE_SECS * rate, (len + TRADE_SECS * rate) / 2.0), |b| {
-                let (first, step) = b
-                    .downbeat
-                    .map_or((b.first, b.period), |d| (d, BAR_BEATS * b.period));
-                let k = ((len / 2.0 - first) / step).round().max(0.0);
-                (b.period / 2.0, first + k * step)
-            });
+        valid_beats.map_or((TRADE_SECS * rate, (len + TRADE_SECS * rate) / 2.0), |b| {
+            let (first, step) = b
+                .downbeat
+                .map_or((b.first, b.period), |d| (d, BAR_BEATS * b.period));
+            let k = ((len / 2.0 - first) / step).round().max(0.0);
+            (b.period / 2.0, first + k * step)
+        });
     trade_ending(trade_end, trade_len, len)
 }
 
@@ -2631,6 +4091,7 @@ pub(super) fn equal_power(t: f32) -> (f32, f32) {
 }
 
 /// A plain fade's (rise, fall) at `t` along `curve`.
+#[inline(always)]
 fn faded(curve: FadeCurve, t: f32) -> (f32, f32) {
     match curve {
         FadeCurve::EqualPower => equal_power(t),
@@ -2699,6 +4160,8 @@ fn open_hz(rate: u32) -> f64 {
     OPEN_HZ.min(0.45 * f64::from(rate))
 }
 
+const MIX_CHUNK: usize = 256;
+
 /// Mixes a blend in its planned style for mono or stereo interleaved buffers.
 pub(super) struct Mixer {
     step: f32,
@@ -2714,6 +4177,19 @@ enum Styled {
     Echo(Echo),
 }
 
+fn fill_curve(
+    curve: FadeCurve,
+    first: usize,
+    step: f32,
+    count: usize,
+    rise: &mut [f32; MIX_CHUNK],
+    fall: &mut [f32; MIX_CHUNK],
+) {
+    for i in 0..count {
+        (rise[i], fall[i]) = faded(curve, (first + i) as f32 * step);
+    }
+}
+
 impl Mixer {
     pub(super) fn new(frames: usize, style: Style, rate: u32, channels: usize) -> Self {
         let rate_f64 = f64::from(rate);
@@ -2723,18 +4199,10 @@ impl Mixer {
             Style::Blend {
                 trade: Some((at, len)),
             } => Styled::Trade(Trade {
-                frames,
                 at,
                 len,
                 incoming_bass: Filter4::new(f64::from(BASS_HZ), rate_f64),
                 outgoing_filter: Filter4::new(f64::from(BASS_HZ), rate_f64),
-                in_shelf: (0.0, 0.0),
-                out_shelf: (0.0, 0.0),
-                r0: 0.0,
-                f0: 1.0,
-                dr: 0.0,
-                df: 0.0,
-                exact_fade: false,
             }),
             Style::Sweep { skew } => {
                 let sweep_open_hz = open_hz(rate);
@@ -2784,16 +4252,49 @@ impl Mixer {
         let step = self.step;
         match &mut self.style {
             Styled::Plain(curve) => {
-                for ((new_f, old_f), frame) in new
-                    .chunks_exact_mut(self.channels)
-                    .zip(old.chunks_exact(self.channels))
-                    .zip(first..)
-                {
-                    let (fade_in, fade_out) = faded(*curve, frame as f32 * step);
-                    let fade_out = fade_out * old_gain;
-                    for (sample, &old) in new_f.iter_mut().zip(old_f) {
-                        *sample = *sample * fade_in + old * fade_out;
+                let mut rise = [0.0f32; MIX_CHUNK];
+                let mut fall = [0.0f32; MIX_CHUNK];
+                let ch = self.channels;
+                let mut offset = 0;
+                while offset < count {
+                    let run = (count - offset).min(MIX_CHUNK);
+                    fill_curve(*curve, first + offset, step, run, &mut rise, &mut fall);
+                    for g in &mut fall[..run] {
+                        *g *= old_gain;
                     }
+                    let ns = &mut new[offset * ch..(offset + run) * ch];
+                    let os = &old[offset * ch..(offset + run) * ch];
+                    if ch == 2 {
+                        for (((nf, of), &r), &f) in ns
+                            .as_chunks_mut::<2>()
+                            .0
+                            .iter_mut()
+                            .zip(os.as_chunks::<2>().0)
+                            .zip(&rise[..run])
+                            .zip(&fall[..run])
+                        {
+                            nf[0] = nf[0] * r + of[0] * f;
+                            nf[1] = nf[1] * r + of[1] * f;
+                        }
+                    } else if ch == 1 {
+                        for (((n, &o), &r), &f) in
+                            ns.iter_mut().zip(os).zip(&rise[..run]).zip(&fall[..run])
+                        {
+                            *n = *n * r + o * f;
+                        }
+                    } else {
+                        for (((nf, of), &r), &f) in ns
+                            .chunks_exact_mut(ch)
+                            .zip(os.chunks_exact(ch))
+                            .zip(&rise[..run])
+                            .zip(&fall[..run])
+                        {
+                            for (sample, &o) in nf.iter_mut().zip(of) {
+                                *sample = *sample * r + o * f;
+                            }
+                        }
+                    }
+                    offset += run;
                 }
             }
             Styled::Trade(trade) => trade.mix(new, old, self.channels, first, step, old_gain),
@@ -2804,22 +4305,14 @@ impl Mixer {
 }
 
 struct Trade {
-    frames: usize,
     at: usize,
     len: usize,
     incoming_bass: Filter4,
     outgoing_filter: Filter4,
-    in_shelf: (f64, f64),
-    out_shelf: (f64, f64),
-    r0: f32,
-    f0: f32,
-    dr: f32,
-    df: f32,
-    exact_fade: bool,
 }
 
 impl Trade {
-    /// Equal-power fade with a 160 Hz 24 dB/oct low-shelf trade keeping bass whole on the carrying deck.
+    /// Equal-power fade with a 160 Hz 24 dB/oct low-shelf trade split into three branchless phases.
     fn mix(
         &mut self,
         new: &mut [f32],
@@ -2829,62 +4322,86 @@ impl Trade {
         step: f32,
         old_gain: f32,
     ) {
+        let count = (new.len() / channels).min(old.len() / channels);
         let len = self.len.max(1);
         let inv_len = 1.0 / len as f32;
-        let inv_retune = 1.0 / RETUNE_FRAMES as f32;
         let end = self.at + len;
-        for ((new_f, old_f), frame) in new
-            .chunks_exact_mut(channels)
-            .zip(old.chunks_exact(channels))
-            .zip(first..)
-        {
-            if frame.is_multiple_of(RETUNE_FRAMES) {
-                let (r0, f0) = equal_power(frame as f32 * step);
-                self.r0 = r0;
-                self.f0 = f0;
-                if frame + RETUNE_FRAMES <= self.frames {
-                    let (r1, f1) = equal_power((frame + RETUNE_FRAMES) as f32 * step);
-                    self.dr = (r1 - r0) * inv_retune;
-                    self.df = (f1 - f0) * inv_retune;
-                    self.exact_fade = false;
-                } else {
-                    self.exact_fade = true;
-                }
-                if frame < self.at {
-                    self.in_shelf = (0.0, 0.0);
-                    self.out_shelf = Filter4::shelf_gains(f64::from(lift(f0)));
-                } else if frame < end {
-                    // Linear swap so in-phase kicks still sum to one right through the trade.
-                    let s = ease((frame - self.at) as f32 * inv_len);
-                    self.in_shelf = Filter4::shelf_gains(f64::from(s * lift(r0)));
-                    self.out_shelf = Filter4::shelf_gains(f64::from((1.0 - s) * lift(f0)));
-                } else {
-                    self.in_shelf = Filter4::shelf_gains(f64::from(lift(r0)));
-                    self.out_shelf = (0.0, 0.0);
-                }
-            }
-            let (rise, fall) = if self.exact_fade {
-                equal_power(frame as f32 * step)
-            } else {
-                let sub = (frame & (RETUNE_FRAMES - 1)) as f32;
-                (self.r0 + self.dr * sub, self.f0 + self.df * sub)
-            };
-            let mut new_p = read_pair(new_f);
-            let mut old_p = read_pair(old_f);
-            new_p = self
-                .incoming_bass
-                .shelf_with(new_p, self.in_shelf.0, self.in_shelf.1);
-            old_p = self
-                .outgoing_filter
-                .shelf_with(old_p, self.out_shelf.0, self.out_shelf.1);
-            let out_gain = fall * old_gain;
-            write_pair(
-                new_f,
-                [
-                    new_p[0] * rise + old_p[0] * out_gain,
-                    new_p[1] * rise + old_p[1] * out_gain,
-                ],
+        let mut rise = [0.0f32; MIX_CHUNK];
+        let mut fall = [0.0f32; MIX_CHUNK];
+        let mut offset = 0;
+        while offset < count {
+            let run = (count - offset).min(MIX_CHUNK);
+            let chunk_frame = first + offset;
+            fill_curve(
+                FadeCurve::EqualPower,
+                chunk_frame,
+                step,
+                run,
+                &mut rise,
+                &mut fall,
             );
+            let pre_end = self.at.saturating_sub(chunk_frame).min(run);
+            let mid_end = end.saturating_sub(chunk_frame).clamp(pre_end, run);
+            let ns = &mut new[offset * channels..(offset + run) * channels];
+            let os = &old[offset * channels..(offset + run) * channels];
+            for j in 0..pre_end {
+                let s = j * channels;
+                let new_p = self.incoming_bass.high(read_pair(&ns[s..s + channels]));
+                let (gain, band_gain) = Filter4::lift_gains(fall[j]);
+                let old_p = self.outgoing_filter.shelf_with(
+                    read_pair(&os[s..s + channels]),
+                    gain,
+                    band_gain,
+                );
+                let out_g = fall[j] * old_gain;
+                write_pair(
+                    &mut ns[s..s + channels],
+                    [
+                        new_p[0] * rise[j] + old_p[0] * out_g,
+                        new_p[1] * rise[j] + old_p[1] * out_g,
+                    ],
+                );
+            }
+            for j in pre_end..mid_end {
+                let s = j * channels;
+                // Linear swap so in-phase kicks still sum to one right through the trade.
+                let t = ease((chunk_frame + j - self.at) as f32 * inv_len);
+                let (in_g, in_b) = Filter4::shelf_gains(f64::from(t * lift(rise[j])));
+                let (out_g_s, out_b) = Filter4::shelf_gains(f64::from((1.0 - t) * lift(fall[j])));
+                let new_p =
+                    self.incoming_bass
+                        .shelf_with(read_pair(&ns[s..s + channels]), in_g, in_b);
+                let old_p = self.outgoing_filter.shelf_with(
+                    read_pair(&os[s..s + channels]),
+                    out_g_s,
+                    out_b,
+                );
+                let out_g = fall[j] * old_gain;
+                write_pair(
+                    &mut ns[s..s + channels],
+                    [
+                        new_p[0] * rise[j] + old_p[0] * out_g,
+                        new_p[1] * rise[j] + old_p[1] * out_g,
+                    ],
+                );
+            }
+            for j in mid_end..run {
+                let s = j * channels;
+                let (gain, band_gain) = Filter4::lift_gains(rise[j]);
+                let new_p =
+                    self.incoming_bass
+                        .shelf_with(read_pair(&ns[s..s + channels]), gain, band_gain);
+                let old_p = self.outgoing_filter.high(read_pair(&os[s..s + channels]));
+                let out_g = fall[j] * old_gain;
+                write_pair(
+                    &mut ns[s..s + channels],
+                    [
+                        new_p[0] * rise[j] + old_p[0] * out_g,
+                        new_p[1] * rise[j] + old_p[1] * out_g,
+                    ],
+                );
+            }
+            offset += run;
         }
     }
 }
@@ -3037,14 +4554,13 @@ impl Echo {
             };
             let mut new_p = read_pair(new_f);
             if frame < open_start {
-                new_p = self.incoming_bass.shelf(new_p, 0.0);
+                new_p = self.incoming_bass.high(new_p);
             } else if frame < open_end {
                 let s = ease((frame - open_start) as f32 * inv_open);
                 new_p = self
                     .incoming_bass
                     .shelf(new_p, f64::from((s * FRAC_PI_2).sin()));
             }
-            let old_p = read_pair(old_f);
             let left = len.saturating_sub(frame);
             let ring = FEEDBACK
                 * if left < beat {
@@ -3053,12 +4569,27 @@ impl Echo {
                     1.0
                 };
             let echoed = read_pair(&self.line[cursor..cursor + channels]);
-            let fed = self.damp_low.run([
-                old_p[0] * send + echoed[0] * FEEDBACK,
-                old_p[1] * send + echoed[1] * FEEDBACK,
-            ]);
+            let (input, out_mix) = if send != 0.0 || dry != 0.0 {
+                let old_p = sanitise_pair(read_pair(old_f));
+                (
+                    sanitise_pair([
+                        old_p[0] * send + echoed[0] * FEEDBACK,
+                        old_p[1] * send + echoed[1] * FEEDBACK,
+                    ]),
+                    [
+                        old_p[0] * dry + echoed[0] * ring,
+                        old_p[1] * dry + echoed[1] * ring,
+                    ],
+                )
+            } else {
+                (
+                    sanitise_pair([echoed[0] * FEEDBACK, echoed[1] * FEEDBACK]),
+                    [echoed[0] * ring, echoed[1] * ring],
+                )
+            };
+            let fed = self.damp_low.run(input);
             let damp_hi = self.damp_high.run(fed);
-            let next_echo = [fed[0] - damp_hi[0], fed[1] - damp_hi[1]];
+            let next_echo = sanitise_pair([fed[0] - damp_hi[0], fed[1] - damp_hi[1]]);
             write_pair(&mut self.line[cursor..cursor + channels], next_echo);
             cursor += channels;
             if cursor == line_len {
@@ -3067,8 +4598,8 @@ impl Echo {
             write_pair(
                 new_f,
                 [
-                    new_p[0] * fade_in + (old_p[0] * dry + echoed[0] * ring) * old_gain,
-                    new_p[1] * fade_in + (old_p[1] * dry + echoed[1] * ring) * old_gain,
+                    new_p[0] * fade_in + out_mix[0] * old_gain,
+                    new_p[1] * fade_in + out_mix[1] * old_gain,
                 ],
             );
         }
@@ -3171,7 +4702,7 @@ pub(super) mod tests {
     }
 
     fn plan_v(tail: &Analysis, intro: &Analysis, voices: Voices) -> Mix {
-        super::plan(tail, intro, f64::from(RATE), usize::MAX, voices, true)
+        super::plan(tail, intro, f64::from(RATE), usize::MAX, &voices, true, 1.0)
     }
 
     fn plan(tail: &Analysis, intro: &Analysis) -> Mix {
@@ -3188,9 +4719,10 @@ pub(super) mod tests {
             intro,
             f64::from(RATE),
             usize::MAX,
-            voices,
+            &voices,
             heard,
             true,
+            1.0,
         )
     }
 
@@ -3238,6 +4770,7 @@ pub(super) mod tests {
             last: Some(last * rate),
             first: Some(first * rate),
             timed: true,
+            ..Voices::default()
         }
     }
 
@@ -3247,6 +4780,7 @@ pub(super) mod tests {
             period: 60.0 / bpm * f64::from(RATE),
             first,
             downbeat: bars.then_some(first),
+            source: BeatSource::Onsets,
         }
     }
 
@@ -3587,6 +5121,30 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn comb_range_matches_a_comb_per_anchor() {
+        let onsets: Vec<f32> = (0..40).map(|i| (i * 37 % 11) as f32 * 0.1 + 0.05).collect();
+        // Beats round half away from zero, so -0.25 lands on hop 0 and -0.5 falls outside.
+        let naive = |period: f64, anchor: i32| -> f32 {
+            (-64..64)
+                .map(|k| (f64::from(anchor) + f64::from(k) * period).round())
+                .filter(|&at| (0.0..onsets.len() as f64).contains(&at))
+                .map(|at| onsets[at as usize])
+                .sum()
+        };
+        let mut scores = [0.0f32; 21];
+        for period in [3.25, 4.5, 4.75, 7.2, 10.0] {
+            comb_range(&onsets, period, -12..=8, &mut scores);
+            for (d, &score) in scores.iter().enumerate() {
+                let want = naive(period, d as i32 - 12);
+                assert!(
+                    (score - want).abs() < 1e-5,
+                    "{period} {d}: {score} vs {want}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn seeds_a_grid_from_steady_beats_bars_and_missed_beats() {
         let mut bf = beat_frames(25, 7, 0..60, &[11]);
         bf.push(772);
@@ -3807,6 +5365,7 @@ pub(super) mod tests {
                 period: 1.0,
                 first: 0.0,
                 downbeat: Some(2.0),
+                source: BeatSource::Onsets,
             }
         );
 
@@ -3818,6 +5377,7 @@ pub(super) mod tests {
             period,
             first: first + 0.025 * rate,
             downbeat: Some(first + 0.025 * rate + 2.0 * period),
+            source: BeatSource::BeatThis,
         };
         let b = analysed_with(&samples, Some(late), None, None)
             .beats
@@ -3836,6 +5396,7 @@ pub(super) mod tests {
             period,
             first: first + period / 2.0,
             downbeat: None,
+            source: BeatSource::BeatThis,
         };
         assert_eq!(
             analysed_with(&samples, Some(off), None, None).beats,
@@ -3847,6 +5408,7 @@ pub(super) mod tests {
             period,
             first: 0.02 * rate,
             downbeat: Some(0.02 * rate + 2.0 * period),
+            source: BeatSource::BeatThis,
         };
         let wrapped = analysed_with(
             &clicks(124.0, period / rate - 0.005, 20.0),
@@ -4001,9 +5563,10 @@ pub(super) mod tests {
                 &intro,
                 f64::from(RATE),
                 usize::MAX,
-                voices(30.0, 30.0),
+                &voices(30.0, 30.0),
                 Harmony::Unknown,
                 false,
+                1.0,
             )
             .is_some()
         );
@@ -4083,7 +5646,15 @@ pub(super) mod tests {
             .into_iter()
             .map(|limit| {
                 let room = (limit * f64::from(RATE)) as usize;
-                let m = super::plan(&t, &i, f64::from(RATE), room, voices(30.0, 30.0), true);
+                let m = super::plan(
+                    &t,
+                    &i,
+                    f64::from(RATE),
+                    room,
+                    &voices(30.0, 30.0),
+                    true,
+                    1.0,
+                );
                 assert!(m.start >= t.frames.saturating_sub(room));
                 if m.decks.is_some() {
                     (m.frames as f64 / (2.0 * f64::from(RATE))).round() as usize
@@ -4100,8 +5671,9 @@ pub(super) mod tests {
             &i,
             f64::from(RATE),
             usize::MAX,
-            voices(30.0, 30.0),
+            &voices(30.0, 30.0),
             false,
+            1.0,
         );
         assert!(
             no_stretch.decks.is_none()
@@ -4135,6 +5707,7 @@ pub(super) mod tests {
             &Sung {
                 current: Some(vec![10.0..12.0, 170.0..176.0]),
                 next: Some(vec![0.2..0.5, 2.0..3.0]),
+                current_exact_ends: None,
             },
             &sung_over,
             &sung_over,
@@ -4158,6 +5731,7 @@ pub(super) mod tests {
             &Sung {
                 current: Some(Vec::new()),
                 next: Some(vec![0.2..0.5]),
+                current_exact_ends: None,
             },
             &unsung,
             &unsung,
@@ -4191,6 +5765,7 @@ pub(super) mod tests {
                         period: in_period,
                         first,
                         downbeat: Some(first + phase as f64 * in_period),
+                        source: BeatSource::Onsets,
                     }),
                     None,
                     None,
@@ -4213,9 +5788,9 @@ pub(super) mod tests {
                     tail.tone.as_ref().and_then(Tone::key),
                     intro.tone.as_ref().and_then(Tone::key),
                 );
-                let found = super::synced(&tail, intro, rate, room, tight, heard, true)
+                let found = super::synced(&tail, intro, rate, room, &tight, heard, true, 1.0)
                     .unwrap_or_else(|| panic!("{length} s, phase {phase}"));
-                let mix = super::plan(&tail, intro, rate, room, tight, true);
+                let mix = super::plan(&tail, intro, rate, room, &tight, true, 1.0);
                 let Style::Blend { trade: Some(trade) } = mix.style else {
                     panic!("{length} s, phase {phase}: {mix:?}");
                 };
@@ -4287,7 +5862,7 @@ pub(super) mod tests {
             let next = intro.beats.unwrap();
             let in_downbeat = next.downbeat.unwrap();
             let in_bar = 4.0 * secs(next.period);
-            let found = synced_v(&tail, &intro, budget).unwrap();
+            let found = synced_v(&tail, &intro, budget.clone()).unwrap();
             assert!(
                 found.landing != Landing::Beat && bars_run(&found).is_multiple_of(2),
                 "{in_bpm}: {found:?}"
@@ -4335,6 +5910,7 @@ pub(super) mod tests {
             last: Some(0.2 * rate),
             first: Some(5.8 * rate),
             timed: false,
+            ..Voices::default()
         };
         assert!(cut.apart(10.0 * rate, 5.5 * rate, |f| f - 2.0 * rate, |f| f, rate));
         assert!(!cut.apart(10.0 * rate, f64::INFINITY, |f| f - 2.0 * rate, |f| f, rate));
@@ -4374,6 +5950,7 @@ pub(super) mod tests {
                 period: in_period,
                 first,
                 downbeat: Some(first + 3.0 * in_period),
+                source: BeatSource::Onsets,
             }),
             None,
             None,
@@ -4382,6 +5959,7 @@ pub(super) mod tests {
             last: Some(0.5 * rate),
             first: Some(4.5 * rate),
             timed: false,
+            ..Voices::default()
         };
         let found = synced_v(&tail, &intro, tight).unwrap();
         assert!(
@@ -4449,6 +6027,7 @@ pub(super) mod tests {
             period: 60.0 / 120.0 * src_f,
             first: 0.13 * src_f,
             downbeat: Some(0.63 * src_f),
+            source: BeatSource::Onsets,
         };
         let src = measure(
             20.0,
@@ -4485,14 +6064,23 @@ pub(super) mod tests {
 
         let loud = measure(12.0, None, None, None, &|_| 1.0);
         let faded = measure(20.0, None, None, None, &fade_out_gain);
-        let fade44 = super::plan(&faded, &loud, src_f, usize::MAX, Voices::default(), true);
+        let fade44 = super::plan(
+            &faded,
+            &loud,
+            src_f,
+            usize::MAX,
+            &Voices::default(),
+            true,
+            1.0,
+        );
         let fade48 = super::plan(
             &faded.scaled(ratio),
             &loud.scaled(ratio),
             dst_f,
             usize::MAX,
-            Voices::default(),
+            &Voices::default(),
             true,
+            1.0,
         );
         assert!(
             fade48.frames as f64 / dst_f > 8.0
@@ -4501,14 +6089,23 @@ pub(super) mod tests {
 
         let hard = measure(20.0, None, None, None, &|_| 1.0);
         let build = measure(12.0, None, None, None, &|t| if t < 7.0 { 0.1 } else { 1.0 });
-        let build44 = super::plan(&hard, &build, src_f, usize::MAX, Voices::default(), true);
+        let build44 = super::plan(
+            &hard,
+            &build,
+            src_f,
+            usize::MAX,
+            &Voices::default(),
+            true,
+            1.0,
+        );
         let build48 = super::plan(
             &hard.scaled(ratio),
             &build.scaled(ratio),
             dst_f,
             usize::MAX,
-            Voices::default(),
+            &Voices::default(),
             true,
+            1.0,
         );
         assert!(
             build48.frames as f64 / dst_f > 6.0
@@ -4525,8 +6122,9 @@ pub(super) mod tests {
             ),
             dst_f,
             usize::MAX,
-            Voices::default(),
+            &Voices::default(),
             true,
+            1.0,
         );
         let Style::Echo { beat } = distant.style else {
             panic!("expected echo out, got {distant:?}");
@@ -4567,12 +6165,14 @@ pub(super) mod tests {
             last: Some(0.0),
             first: Some(1.5 * rate),
             timed: true,
+            ..Voices::default()
         };
         assert!(!active.apart(10.0 * rate, 3.0 * rate, |f| f, |f| f, rate));
         let finishing = Voices {
             last: Some(7.2 * rate),
             first: Some(1.5 * rate),
             timed: true,
+            ..Voices::default()
         };
         assert!(finishing.apart(10.0 * rate, 3.0 * rate, |f| f, |f| f, rate));
     }
@@ -4594,6 +6194,7 @@ pub(super) mod tests {
                 period: in_period,
                 first,
                 downbeat: Some(first + 3.0 * in_period),
+                source: BeatSource::Onsets,
             }),
             None,
             None,
@@ -4632,6 +6233,7 @@ pub(super) mod tests {
             last: Some(1.2 * rate),
             first: Some(1.3 * rate),
             timed: false,
+            ..Voices::default()
         };
         let mix = plan_v(&tail, &intro, untimed);
         let Style::Echo { beat } = mix.style else {
@@ -4670,6 +6272,7 @@ pub(super) mod tests {
                     period,
                     first: 0.1 * rate_f,
                     downbeat: Some(0.1 * rate_f),
+                    source: BeatSource::Onsets,
                 }),
                 Some(Voice::Unsung),
                 None,
@@ -4683,9 +6286,10 @@ pub(super) mod tests {
                 &make(126.0),
                 rate_f,
                 usize::MAX,
-                Voices::default(),
+                &Voices::default(),
                 Harmony::Unknown,
                 can_stretch,
+                1.0,
             )
             .is_none()
         );
@@ -4696,9 +6300,10 @@ pub(super) mod tests {
                 &make(120.0),
                 rate_f,
                 usize::MAX,
-                Voices::default(),
+                &Voices::default(),
                 Harmony::Unknown,
                 can_stretch,
+                1.0,
             )
             .is_some()
         );
@@ -4714,6 +6319,7 @@ pub(super) mod tests {
                 period: out_period,
                 first: 0.0,
                 downbeat: Some(0.0),
+                source: BeatSource::Onsets,
             }),
             None,
             None,
@@ -4724,6 +6330,7 @@ pub(super) mod tests {
                 period: 60.0 / 89.0 * rate,
                 first: 0.1 * rate,
                 downbeat: None,
+                source: BeatSource::Onsets,
             }),
             None,
             None,
@@ -5268,10 +6875,167 @@ pub(super) mod tests {
         assert!(both_read.fresh(true).unwrap().intro.is_some());
         assert!(both_read.fresh(true).unwrap().tail.is_some());
         let null_mod: AutomixAnalyses =
-            serde_json::from_str(r#"{"version":5,"modelled":null}"#).unwrap();
+            serde_json::from_str(r#"{"version":9,"modelled":null}"#).unwrap();
         assert_eq!(null_mod, AutomixAnalyses::default());
         kept.mark(Window::Tail, false);
         assert!(kept.fresh(true).unwrap().tail.is_none());
+    }
+
+    #[test]
+    fn v6_to_v9_migrations_energy_envelope_handoff_and_nan_sanitisation_work() {
+        let rate = f64::from(RATE);
+
+        // v6 drops singing cues, v7 marks sung cues provisional, v8 downgrades ambiguous phrases.
+        let mut base = analysed_with(&clicks(120.0, 0.0, 12.0), None, None, None);
+        base.cues = MusicCues::from_singing(&[true; 20], false);
+        base.voice = Some(Voice::Sung {
+            first: 0.0,
+            last: 2.0 * rate,
+        });
+        let v6_json = format!(
+            r#"{{"version":6,"intro":{}}}"#,
+            serde_json::to_string(&base).unwrap()
+        );
+        let v6: AutomixAnalyses = serde_json::from_str(&v6_json).unwrap();
+        let migrated_v6 = v6.compatible().unwrap();
+        assert_eq!(migrated_v6.version, AutomixAnalyses::CURRENT);
+        assert!(migrated_v6.intro.as_ref().unwrap().cues.is_none());
+        assert!(migrated_v6.intro.as_ref().unwrap().voice.is_none());
+
+        let v7_json = format!(
+            r#"{{"version":7,"intro":{}}}"#,
+            serde_json::to_string(&base).unwrap()
+        );
+        let v7: AutomixAnalyses = serde_json::from_str(&v7_json).unwrap();
+        let migrated_v7 = v7.compatible().unwrap();
+        assert_eq!(
+            migrated_v7
+                .intro
+                .as_ref()
+                .unwrap()
+                .cues
+                .as_ref()
+                .unwrap()
+                .detail,
+            CueDetail::Provisional
+        );
+
+        let mut phrased = base.clone();
+        phrased.cues = MusicCues::from_ranges(
+            12.0,
+            &[],
+            &[0.0..12.0],
+            &[0.0..12.0],
+            &[4.0, 8.0],
+            CueDetail::Phrases,
+            false,
+        );
+        let v8_json = format!(
+            r#"{{"version":8,"intro":{}}}"#,
+            serde_json::to_string(&phrased).unwrap()
+        );
+        let v8: AutomixAnalyses = serde_json::from_str(&v8_json).unwrap();
+        let migrated_v8 = v8.compatible().unwrap();
+        assert_eq!(
+            migrated_v8
+                .intro
+                .as_ref()
+                .unwrap()
+                .cues
+                .as_ref()
+                .unwrap()
+                .detail,
+            CueDetail::Instruments
+        );
+
+        // Energy envelope populates quarter-second cells and relative_db tracks fade-outs.
+        let faded = analysed(&noise(20.0, fade_out_gain));
+        assert!(faded.has_energy() && faded.loud_db.is_some());
+        assert!(faded.relative_db(2.0 * rate).unwrap() > -3.0);
+        assert!(faded.relative_db(19.5 * rate).unwrap() < -15.0);
+        assert!(faded.quiet_edge(-15.0, true, false) > 1.0 * rate);
+
+        // Multi-span Voices detects vocal clashes and rejects overlapping words.
+        let tail_cues = MusicCues::from_ranges(
+            12.0,
+            &[1.0..3.0, 7.0..9.0],
+            &[],
+            &[],
+            &[],
+            CueDetail::Singing,
+            false,
+        )
+        .unwrap();
+        let intro_cues =
+            MusicCues::from_ranges(12.0, &[2.0..4.0], &[], &[], &[], CueDetail::Singing, false)
+                .unwrap();
+        let mut tail_v = analysed(&noise(12.0, |_| 1.0));
+        let mut intro_v = analysed(&noise(12.0, |_| 1.0));
+        tail_v.voice = Some(tail_cues.voice(rate, tail_v.frames));
+        intro_v.voice = Some(intro_cues.voice(rate, intro_v.frames));
+        tail_v.cues = Some(tail_cues);
+        intro_v.cues = Some(intro_cues);
+        let v = Voices::new(&Sung::default(), &tail_v, &intro_v, 12.0, 0.0, rate);
+        assert!(v.singing.is_some());
+        // Starting at 6.0 s puts tail singing at 1..3 s overlapping intro singing at 2..4 s.
+        assert!(
+            v.cost(12.0 * rate, 6.0 * rate, 6.0 * rate, None, rate)
+                .is_none()
+        );
+        // Starting at 9.0 s leaves tail clear so intro singing at 2..4 s has no clash.
+        assert!(
+            v.cost(12.0 * rate, 9.0 * rate, 3.0 * rate, None, rate)
+                .is_some()
+        );
+
+        // Bass handoff shifts onto a bar where outgoing bass drops and incoming bass enters.
+        let out_cues = MusicCues::from_ranges(
+            20.0,
+            &[],
+            &[0.0..6.0],
+            &[0.0..6.0],
+            &[6.0],
+            CueDetail::Phrases,
+            false,
+        )
+        .unwrap();
+        let in_cues = MusicCues::from_ranges(
+            20.0,
+            &[],
+            &[6.0..18.0],
+            &[6.0..18.0],
+            &[6.0],
+            CueDetail::Phrases,
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            handoff(
+                4,
+                8,
+                1,
+                None,
+                Some(&out_cues),
+                Some(&in_cues),
+                0.0,
+                0.0,
+                0.5,
+                0.5,
+                f64::INFINITY
+            ),
+            3
+        );
+
+        // Echo mixer sanitises non-finite input without poisoning subsequent repeats.
+        let beat = 2_400;
+        let frames = 3 * beat;
+        let mut new_buf = vec![0.25f32; frames * 2];
+        let mut old_buf = vec![0.1f32; frames * 2];
+        old_buf[10] = f32::NAN;
+        old_buf[11] = f32::INFINITY;
+        let mut mixer = Mixer::new(frames, Style::Echo { beat }, RATE, 2);
+        mixer.mix(&mut new_buf, &old_buf, 1.0);
+        assert!(new_buf.iter().all(|s| s.is_finite()));
     }
 
     #[test]

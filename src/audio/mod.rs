@@ -34,14 +34,17 @@ use engine::Engine;
 pub(crate) use engine::has_avx2_fma;
 #[cfg(target_arch = "x86_64")]
 pub(crate) use engine::hsum_f32x8_avx2;
-pub use engine::{AutomixAnalyses, BeatTracking, Seed, automix_seed};
+pub use engine::{AutomixAnalyses, BeatTracking, Seed, VocalTracking, automix_seed};
 use output::Output;
 pub use output::SLEEP_FADE;
 pub use reverb::Reverb;
 use source::Download;
 #[cfg(test)]
 pub(crate) use source::InUse;
-pub use source::{FetchFileError, Refresh, Source, in_use};
+pub use source::{
+    AudioTransfers, FetchFileError, Refresh, Source, TransferGuard, TransferKey, TransferScope,
+    in_use,
+};
 pub use stereo::Crossfeed;
 
 pub const MIN_SPEED: f32 = 0.5;
@@ -132,10 +135,17 @@ pub struct StreamSpec {
     pub opening: Opening,
 }
 
+/// Downloaded stream payload sharing live prefix bytes and redirects with concurrent downloads.
+pub struct StreamInput {
+    pub source: Source,
+    pub refresh: Refresh,
+    pub keep: Option<Keep>,
+    pub transfer: Option<TransferGuard>,
+    pub redirected_url: Option<String>,
+}
+
 pub enum Input {
-    /// Downloaded, with how to ask for it again should googlevideo refuse
-    /// the URL, and where to keep it once whole, if anywhere.
-    Stream(Source, Refresh, Option<Keep>),
+    Stream(Box<StreamInput>),
     File(PathBuf),
 }
 
@@ -177,6 +187,29 @@ pub struct Opening {
 pub struct Sung {
     pub current: Option<Vec<Range<f64>>>,
     pub next: Option<Vec<Range<f64>>>,
+    pub current_exact_ends: Option<Vec<bool>>,
+}
+
+impl Sung {
+    pub fn new(
+        current: Option<Vec<Range<f64>>>,
+        next: Option<Vec<Range<f64>>>,
+        current_exact_ends: Option<Vec<bool>>,
+    ) -> Self {
+        let current_exact_ends = current
+            .as_ref()
+            .and_then(|spans| Self::normalised_exact_ends(current_exact_ends, spans.len()));
+        Self {
+            current,
+            next,
+            current_exact_ends,
+        }
+    }
+
+    pub fn normalised_exact_ends(flags: Option<Vec<bool>>, count: usize) -> Option<Vec<bool>> {
+        let flags = flags?;
+        (flags.len() == count && flags.iter().any(|&exact| exact)).then_some(flags)
+    }
 }
 
 /// The output devices plugged in, as cpal ID and name, and the default's ID.
@@ -200,15 +233,17 @@ pub fn output_devices() -> (Vec<(String, String)>, Option<String>) {
     (devices, default)
 }
 
-/// Streams the whole download straight into `file` on this thread, which may block;
-/// fails once `cancel` fires.
-pub fn fetch_to(
+/// Streams the whole download straight into `file` on this thread, borrowing live bytes
+/// and redirects from `transfer` when active; fails once `cancel` fires.
+pub fn fetch_to_shared(
     source: Source,
     refresh: Refresh,
     file: &mut File,
     cancel: Arc<crate::streams::sabr::Cancel>,
+    transfer: Option<TransferGuard>,
+    redirected_url: Option<String>,
 ) -> Result<(), FetchFileError> {
-    Download::fetch_to(source, refresh, file, cancel)
+    Download::fetch_to_shared(source, refresh, file, cancel, transfer, redirected_url)
 }
 
 #[derive(Debug)]
@@ -264,10 +299,14 @@ enum Command {
     Retire,
     /// Installs or removes the neural beat tracker for Automix.
     BeatTracker(Option<Arc<dyn BeatTracking>>),
+    /// Installs or removes the neural vocal tracker for Automix.
+    VocalTracker(Option<Arc<dyn VocalTracking>>),
     /// Installs or removes the Automix analysis cache store.
     AutomixStore(Option<Arc<dyn AutomixStore>>),
     /// Refreshes sung spans so an unstarted Automix blend can replan.
     UpdateNextSung(Sung),
+    /// Replans an unstarted Automix blend after normalisation changes gain ratio.
+    ReplanAutomix,
     // Drops idle audio device stream, beat model, and scratch buffers when paused or stopped.
     TrimIdle,
     /// Wakes the engine from a long wait to see `Shared::device_lost`.
@@ -287,6 +326,29 @@ fn cancel(slot: &Mutex<Option<Arc<Download>>>, other: &Mutex<Option<Arc<Download
     {
         download.cancel();
     }
+}
+
+/// Puts `tracker` in `slot`, returning the one it replaced unless that is the same tracker.
+fn swap_tracker<T: ?Sized>(
+    slot: &Mutex<Option<Arc<T>>>,
+    tracker: &Option<Arc<T>>,
+) -> Option<Arc<T>> {
+    let prev = std::mem::replace(
+        &mut *slot.lock().unwrap_or_else(PoisonError::into_inner),
+        tracker.clone(),
+    );
+    if same_tracker(&prev, tracker) {
+        None
+    } else {
+        prev
+    }
+}
+
+// Compares addresses only: vtables can differ for one tracker across codegen units.
+fn same_tracker<T: ?Sized>(a: &Option<Arc<T>>, b: &Option<Arc<T>>) -> bool {
+    a.as_ref()
+        .zip(b.as_ref())
+        .is_some_and(|(a, b)| std::ptr::addr_eq(Arc::as_ptr(a), Arc::as_ptr(b)))
 }
 
 /// The gain that brings a track to YouTube's reference loudness, before the
@@ -392,8 +454,9 @@ struct Shared {
     next_download: Mutex<Option<Arc<Download>>>,
     /// The chosen output device's cpal ID, or `None` for the default.
     device: Mutex<Option<String>>,
-    // Keeps the active beat tracker so callers can detach and retire it off-thread.
+    // Keeps the active trackers so callers can detach and retire them off-thread.
     beat_tracker: Mutex<Option<Arc<dyn BeatTracking>>>,
+    vocal_tracker: Mutex<Option<Arc<dyn VocalTracking>>>,
     /// The players' sender, weak so the engine still ends when they all drop.
     wake: Weak<Sender<Command>>,
 }
@@ -420,6 +483,7 @@ impl Default for Shared {
             next_download: Mutex::new(None),
             device: Mutex::new(None),
             beat_tracker: Mutex::new(None),
+            vocal_tracker: Mutex::new(None),
             wake: Weak::new(),
         }
     }
@@ -522,19 +586,19 @@ impl Player {
         &self,
         tracker: Option<Arc<dyn BeatTracking>>,
     ) -> Option<Arc<dyn BeatTracking>> {
-        let prev = std::mem::replace(
-            &mut *self
-                .shared
-                .beat_tracker
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner),
-            tracker.clone(),
-        );
-        let same = prev.as_ref().zip(tracker.as_ref()).is_some_and(|(a, b)| {
-            std::ptr::addr_eq(Arc::as_ptr(a).cast::<()>(), Arc::as_ptr(b).cast::<()>())
-        });
+        let prev = swap_tracker(&self.shared.beat_tracker, &tracker);
         let _ = self.tx.send(Command::BeatTracker(tracker));
-        if same { None } else { prev }
+        prev
+    }
+
+    // Swaps the active vocal tracker, notifies the engine, and returns any replaced tracker.
+    pub fn set_vocal_tracker(
+        &self,
+        tracker: Option<Arc<dyn VocalTracking>>,
+    ) -> Option<Arc<dyn VocalTracking>> {
+        let prev = swap_tracker(&self.shared.vocal_tracker, &tracker);
+        let _ = self.tx.send(Command::VocalTracker(tracker));
+        prev
     }
 
     /// Sets or clears the persistent store for cached Automix analyses.
@@ -547,28 +611,58 @@ impl Player {
     fn start(&self, mut spec: StreamSpec, upcoming: bool) -> (Arc<Download>, Opening) {
         let paused = self.is_paused();
         let download = match spec.input {
-            Input::Stream(source, refresh, keep) => match self.held(&source.url) {
-                Some(download) => {
-                    spec.opening.from_copy = true;
-                    download
-                }
-                None => {
-                    if !upcoming && let Some(download) = self.queued_next(&source.url) {
-                        if download.whole(&source.url) {
-                            spec.opening.from_copy = true;
-                        }
-                        download.promote_from_upcoming(paused);
-                        download
-                    } else if upcoming {
-                        Download::start_upcoming(source, refresh, keep, paused)
-                    } else {
-                        Download::start(source, refresh, keep, paused)
-                    }
-                }
-            },
+            Input::Stream(stream) => {
+                let StreamInput {
+                    source,
+                    refresh,
+                    keep,
+                    transfer,
+                    redirected_url,
+                } = *stream;
+                self.start_stream(
+                    source,
+                    refresh,
+                    keep,
+                    transfer,
+                    redirected_url,
+                    upcoming,
+                    paused,
+                    &mut spec.opening,
+                )
+            }
             Input::File(path) => Download::open(path),
         };
         (download, spec.opening)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn start_stream(
+        &self,
+        source: Source,
+        refresh: Refresh,
+        keep: Option<Keep>,
+        transfer: Option<TransferGuard>,
+        redirected_url: Option<String>,
+        upcoming: bool,
+        paused: bool,
+        opening: &mut Opening,
+    ) -> Arc<Download> {
+        if let Some(download) = self.held(&source.url) {
+            opening.from_copy = true;
+            return download;
+        }
+        if !upcoming && let Some(download) = self.queued_next(&source.url) {
+            if download.whole(&source.url) {
+                opening.from_copy = true;
+            }
+            download.promote_from_upcoming(paused);
+            return download;
+        }
+        if upcoming {
+            Download::start_upcoming(source, refresh, keep, paused)
+        } else {
+            Download::start_shared(source, refresh, keep, paused, transfer, redirected_url)
+        }
     }
 
     fn held(&self, url: &str) -> Option<Arc<Download>> {
@@ -743,9 +837,13 @@ impl Player {
     }
 
     pub fn set_normalise(&self, normalise: Normalise) {
-        self.shared
+        let prev = self
+            .shared
             .normalise
-            .store(normalise as u8, Ordering::Relaxed);
+            .swap(normalise as u8, Ordering::Relaxed);
+        if prev != normalise as u8 {
+            let _ = self.tx.send(Command::ReplanAutomix);
+        }
     }
 
     pub fn position(&self) -> f64 {
@@ -902,6 +1000,33 @@ mod tests {
         assert_eq!(spy.unloads.load(Ordering::Relaxed), 1);
         assert_eq!(spy.retires.load(Ordering::Relaxed), 1);
         assert!(player.set_beat_tracker(None).is_none());
+    }
+
+    #[test]
+    fn sung_normalises_exact_ends_and_normalise_triggers_replan() {
+        assert_eq!(Sung::normalised_exact_ends(None, 2), None);
+        assert_eq!(
+            Sung::normalised_exact_ends(Some(vec![false, false]), 2),
+            None
+        );
+        assert_eq!(Sung::normalised_exact_ends(Some(vec![true]), 2), None);
+        assert_eq!(
+            Sung::normalised_exact_ends(Some(vec![false, true]), 2),
+            Some(vec![false, true])
+        );
+        let sung = Sung::new(Some(vec![1.0..2.0]), None, Some(vec![true]));
+        assert_eq!(sung.current_exact_ends, Some(vec![true]));
+
+        let (tx, rx) = mpsc::channel();
+        let player = Player {
+            tx: Arc::new(tx),
+            shared: Arc::new(Shared::default()),
+        };
+        // Default is Normal, so setting Normal again doesn't emit a redundant ReplanAutomix.
+        player.set_normalise(Normalise::Normal);
+        assert!(rx.try_recv().is_err());
+        player.set_normalise(Normalise::Quiet);
+        assert!(matches!(rx.try_recv(), Ok(Command::ReplanAutomix)));
     }
 
     #[test]

@@ -33,6 +33,7 @@ pub struct BeatMel {
     imag: [f32; HALF],
     magnitudes: [f32; HALF + 1],
     use_avx2: bool,
+    finished: bool,
 }
 
 impl BeatMel {
@@ -65,6 +66,7 @@ impl BeatMel {
             imag: [0.0; HALF],
             magnitudes: [0.0; HALF + 1],
             use_avx2: has_avx2_fma(),
+            finished: false,
         })
     }
 
@@ -98,7 +100,7 @@ impl BeatMel {
 
     /// Feeds pre-mixed mono samples at the input rate so callers only downmix once.
     pub fn add_mono(&mut self, mono: &[f32]) {
-        if mono.is_empty() {
+        if self.finished || mono.is_empty() {
             return;
         }
         if let Some(mut resampler) = self.resampler.take() {
@@ -111,17 +113,21 @@ impl BeatMel {
 
     /// Flushes the resampler and emits final frames reflected past the end.
     pub fn finish(&mut self) {
-        if let Some(mut resampler) = self.resampler.take() {
-            resampler.finish(|chunk| self.take(chunk));
-            self.resampler = Some(resampler);
-        }
-        if self.count == 0 {
+        if self.finished {
             return;
         }
-        while self.next <= self.count / HOP {
-            self.transform(self.next);
-            self.next += 1;
+        self.finished = true;
+        if let Some(mut resampler) = self.resampler.take() {
+            resampler.finish(|chunk| self.take(chunk));
         }
+        if self.count > 0 {
+            while self.next <= self.count / HOP {
+                self.transform(self.next);
+                self.next += 1;
+            }
+        }
+        // Release intermediate sample memory once all STFT frames have been produced.
+        self.samples = Vec::new();
     }
 
     /// The model's 1,500 frames from `first`, zero-padded outside the audio.
@@ -457,42 +463,66 @@ const RESAMPLE_CHUNK: usize = 4_096;
 
 static KERNEL_48K: OnceLock<Kernel> = OnceLock::new();
 static KERNEL_44K1: OnceLock<Kernel> = OnceLock::new();
+static KERNEL_48K_16K: OnceLock<Kernel> = OnceLock::new();
+static KERNEL_44K1_16K: OnceLock<Kernel> = OnceLock::new();
+static KERNEL_48K_44K1: OnceLock<Kernel> = OnceLock::new();
 
 impl Resampler {
     pub(super) fn new(from: f64, to: f64) -> Option<Self> {
         if !from.is_finite() || !to.is_finite() || from <= 0.0 || to <= 0.0 {
             return None;
         }
+        let exact = |kernel: &'static Kernel, num: usize, den: usize| {
+            let cursor = PhaseCursor {
+                pos_whole: 0,
+                phase: 0,
+                step_whole: num / den,
+                step_phase: num % den,
+                phases: den,
+            };
+            (ResamplerMode::Exact { kernel, cursor }, kernel.taps)
+        };
         let (mode, taps) = if (to - RATE).abs() < 1e-9 && (from - 48_000.0).abs() < 1e-9 {
             let kernel = KERNEL_48K.get_or_init(|| {
                 let ratio = 48_000.0 / RATE;
                 let cutoff = 0.95 * (RATE / 48_000.0);
-                let half_width = (16.0 * ratio).ceil() as usize;
+                let half_width = (16.0_f64 * ratio).ceil() as usize;
                 // 48,000 / 22,050 = 320 / 147 exact rational phases.
                 Kernel::new_exact(147, 7.0, half_width, cutoff)
             });
-            let cursor = PhaseCursor {
-                pos_whole: 0,
-                phase: 0,
-                step_whole: 320 / 147,
-                step_phase: 320 % 147,
-                phases: 147,
-            };
-            (ResamplerMode::Exact { kernel, cursor }, kernel.taps)
+            exact(kernel, 320, 147)
         } else if (to - RATE).abs() < 1e-9 && (from - 44_100.0).abs() < 1e-9 {
             let kernel = KERNEL_44K1.get_or_init(|| {
                 let cutoff = 0.95 * (RATE / 44_100.0);
                 // 44,100 / 22,050 = 2 / 1: single symmetric phase (half_width = 16 * 2 = 32).
                 Kernel::new_exact(1, 7.0, 32, cutoff)
             });
-            let cursor = PhaseCursor {
-                pos_whole: 0,
-                phase: 0,
-                step_whole: 2,
-                step_phase: 0,
-                phases: 1,
-            };
-            (ResamplerMode::Exact { kernel, cursor }, kernel.taps)
+            exact(kernel, 2, 1)
+        } else if (to - 16_000.0).abs() < 1e-9 && (from - 48_000.0).abs() < 1e-9 {
+            let kernel = KERNEL_48K_16K.get_or_init(|| {
+                let cutoff = 0.95 * (16_000.0 / 48_000.0);
+                // 48,000 / 16,000 = 3 / 1 exact decimation.
+                Kernel::new_exact(1, 7.0, 48, cutoff)
+            });
+            exact(kernel, 3, 1)
+        } else if (to - 16_000.0).abs() < 1e-9 && (from - 44_100.0).abs() < 1e-9 {
+            let kernel = KERNEL_44K1_16K.get_or_init(|| {
+                let ratio = 44_100.0 / 16_000.0;
+                let cutoff = 0.95 * (16_000.0 / 44_100.0);
+                let half_width = (16.0_f64 * ratio).ceil() as usize;
+                // 44,100 / 16,000 = 441 / 160 exact rational phases.
+                Kernel::new_exact(160, 7.0, half_width, cutoff)
+            });
+            exact(kernel, 441, 160)
+        } else if (to - 44_100.0).abs() < 1e-9 && (from - 48_000.0).abs() < 1e-9 {
+            let kernel = KERNEL_48K_44K1.get_or_init(|| {
+                let ratio = 48_000.0 / 44_100.0;
+                let cutoff = 0.95 * (44_100.0 / 48_000.0);
+                let half_width = (16.0_f64 * ratio).ceil() as usize;
+                // 48,000 / 44,100 = 160 / 147 exact rational phases.
+                Kernel::new_exact(147, 7.0, half_width, cutoff)
+            });
+            exact(kernel, 160, 147)
         } else {
             let ratio = from / to;
             let cutoff = 0.95 * (to / from).min(1.0);
@@ -735,11 +765,17 @@ mod tests {
     #[test]
     fn resamples_with_no_delay() {
         let clicks = [0.1, 0.35, 0.6, 0.85];
-        for rate in [44_100.0, 48_000.0] {
-            let mut resampler = Resampler::new(rate, 22_050.0).unwrap();
-            let mut input = vec![0.0f32; rate as usize];
+        for (from, to) in [
+            (44_100.0, 22_050.0),
+            (48_000.0, 22_050.0),
+            (48_000.0, 16_000.0),
+            (44_100.0, 16_000.0),
+            (48_000.0, 44_100.0),
+        ] {
+            let mut resampler = Resampler::new(from, to).unwrap();
+            let mut input = vec![0.0f32; from as usize];
             for t in clicks {
-                input[(t * rate).round() as usize] = 1.0;
+                input[(t * from).round() as usize] = 1.0;
             }
             let mut output = Vec::new();
             for chunk in input.chunks(1_001) {
@@ -747,18 +783,18 @@ mod tests {
             }
             resampler.finish(|run| output.extend_from_slice(run));
             assert!(
-                output.len() > 22_050 * 9 / 10,
-                "{rate} Hz: {} out",
+                output.len() > (to as usize) * 9 / 10,
+                "{from}->{to} Hz: {} out",
                 output.len()
             );
             for t in clicks {
-                let at = (t * 22_050.0).round() as usize;
+                let at = (t * to).round() as usize;
                 let peak = (at - 20..=at + 20)
                     .max_by(|&a, &b| output[a].abs().total_cmp(&output[b].abs()))
                     .unwrap();
                 assert!(
                     peak.abs_diff(at) <= 1,
-                    "{rate} Hz: click at {t} s peaks at {peak}, not {at}"
+                    "{from}->{to} Hz: click at {t} s peaks at {peak}, not {at}"
                 );
             }
         }
@@ -815,5 +851,17 @@ mod tests {
             .max_by(|&a, &b| output[a].abs().total_cmp(&output[b].abs()))
             .unwrap();
         assert!(peak.abs_diff(at) <= 2, "click peaked at {peak}, not {at}");
+    }
+
+    #[test]
+    fn finish_releases_sample_buffer_and_ignores_late_audio() {
+        let mut bm = BeatMel::new(22_050.0, 1.0).unwrap();
+        bm.add_mono(&vec![0.25; 4_410]);
+        bm.finish();
+        let frames = bm.frames();
+        assert_eq!(bm.samples.capacity(), 0);
+        bm.add_mono(&vec![0.5; 4_410]);
+        bm.finish();
+        assert_eq!(bm.frames(), frames);
     }
 }

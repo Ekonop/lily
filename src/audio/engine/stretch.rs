@@ -43,14 +43,20 @@ impl Stretch {
         frames[0] = Self::on_grid(first.0);
         speeds[0] = first.1;
         songs[0] = Self::on_grid(frames[0] * speeds[0]);
+        if !frames[0].is_finite() || !songs[0].is_finite() {
+            return None;
+        }
         for i in 1..n {
             frames[i] = Self::on_grid(points[i].0);
             speeds[i] = points[i].1;
             let span = frames[i] - frames[i - 1];
-            if span <= 0.0 {
+            if !frames[i].is_finite() || span <= 0.0 {
                 return None;
             }
             songs[i] = Self::on_grid(songs[i - 1] + span * (speeds[i - 1] + speeds[i]) / 2.0);
+            if !songs[i].is_finite() {
+                return None;
+            }
             slopes[i - 1] = (speeds[i] - speeds[i - 1]) / span;
         }
         Some(Self {
@@ -507,6 +513,8 @@ const VOCODER_SIZE: usize = 2_048;
 const VOCODER_HALF: usize = VOCODER_SIZE / 2;
 const VOCODER_EASE: usize = 4;
 const SETTLE_FRAMES: usize = 16;
+// Leave a full synthesis window for the last rotated phases to drain.
+pub(super) const SETTLE_LENGTH: usize = SETTLE_FRAMES * VOCODER_HOP + VOCODER_SIZE;
 const VOCODER_REACH: usize = VOCODER_HALF + VOCODER_HOP * (1 + VOCODER_EASE);
 const TRANSIENT_RISE: f32 = 4.0;
 /// Steeper rise needed below `reset_bin` so kicks reset while sustained bass stays smooth.
@@ -565,7 +573,6 @@ struct Vocoder {
     sine: Vec<f32>,
     power: Vec<f32>,
     after_power: Vec<f32>,
-    cur_power: Vec<f32>,
     peak_theta: Vec<f32>,
     peaks: Vec<usize>,
     sum_left: Vec<f32>,
@@ -608,7 +615,6 @@ impl Vocoder {
             sine: vec![0.0; VOCODER_HALF],
             power: vec![0.0; VOCODER_HALF],
             after_power: vec![0.0; VOCODER_HALF],
-            cur_power: vec![0.0; VOCODER_HALF],
             peak_theta: vec![0.0; VOCODER_HALF],
             peaks: vec![0; VOCODER_HALF],
             sum_left: vec![0.0; VOCODER_SIZE],
@@ -704,6 +710,7 @@ impl Vocoder {
         self.dry_from = None;
         self.primed = false;
         self.clean_since = None;
+        self.last_lock = None;
         self.onsets
             .restart(self.curve.song_at(y - VOCODER_REACH as isize) - 1);
     }
@@ -917,23 +924,25 @@ impl Vocoder {
             self.reset_bin,
             BASS_TRANSIENT_RISE,
         );
-        stereo_power(&self.current, &mut self.cur_power);
-
-        let count = find_peaks(&self.cur_power, &mut self.peaks);
-        let mut start = 1usize;
+        // Split regions from the attack spectrum already in `after_power` instead of pre-onset.
+        let count = find_peaks(&self.after_power, &mut self.peaks);
+        let mut start = self.reset_bin;
         for i in 0..count.max(1) {
-            let end = region_end(i, count, &self.peaks, &self.cur_power);
-            if count == 0 || self.peaks[i] >= self.reset_bin {
+            if i + 1 < count && self.peaks[i + 1] <= self.reset_bin {
+                continue;
+            }
+            let end = region_end(i, count, &self.peaks, &self.after_power);
+            if end > start {
                 reset_if_transient(
                     &mut self.theta,
                     &self.power,
                     &self.after_power,
-                    start.max(self.reset_bin),
+                    start,
                     end,
                     TRANSIENT_RISE,
                 );
+                start = end;
             }
-            start = end;
         }
     }
 
@@ -990,8 +999,19 @@ fn reset_if_transient(
     if end <= low {
         return;
     }
-    let (mut before, mut after) = (0.0f32, 0.0f32);
-    for (&b, &a) in power[low..end].iter().zip(&after_power[low..end]) {
+    let (b_chunks, b_rem) = power[low..end].as_chunks::<4>();
+    let (a_chunks, a_rem) = after_power[low..end].as_chunks::<4>();
+    let mut vb = [0.0f32; 4];
+    let mut va = [0.0f32; 4];
+    for (bc, ac) in b_chunks.iter().zip(a_chunks) {
+        for lane in 0..4 {
+            vb[lane] += bc[lane];
+            va[lane] += ac[lane];
+        }
+    }
+    let mut before = (vb[0] + vb[1]) + (vb[2] + vb[3]);
+    let mut after = (va[0] + va[1]) + (va[2] + va[3]);
+    for (&b, &a) in b_rem.iter().zip(a_rem) {
         before += b;
         after += a;
     }
@@ -1043,12 +1063,28 @@ fn stereo_power(spectra: &Spectra, out: &mut [f32]) {
 }
 
 fn find_peaks(power: &[f32], peaks: &mut [usize]) -> usize {
+    let end = VOCODER_HALF - 1;
     let mut count = 0;
-    for k in 2..(VOCODER_HALF - 1) {
-        let v = power[k];
-        if v > PEAK_FLOOR && v > power[k - 1] && v >= power[k + 1] {
-            peaks[count] = k;
-            count += 1;
+    let mut k = 2;
+    let mut prev = power[1];
+    let mut curr = power[2];
+    while k < end {
+        let next = power[k + 1];
+        if curr >= next {
+            if curr > PEAK_FLOOR && curr > prev {
+                peaks[count] = k;
+                count += 1;
+            }
+            // `k + 1` cannot exceed `k`, so jump directly to `k + 2`.
+            k += 2;
+            if k < end {
+                prev = next;
+                curr = power[k];
+            }
+        } else {
+            prev = curr;
+            curr = next;
+            k += 1;
         }
     }
     count
@@ -1059,9 +1095,12 @@ fn region_end(i: usize, count: usize, peaks: &[usize], power: &[f32]) -> usize {
         return VOCODER_HALF;
     }
     let mut low = peaks[i] + 1;
-    for j in (peaks[i] + 1)..peaks[i + 1] {
-        if power[j] < power[low] {
+    let mut low_power = power[low];
+    let next_peak = peaks[i + 1];
+    for (j, &v) in power[..next_peak].iter().enumerate().skip(low + 1) {
+        if v < low_power {
             low = j;
+            low_power = v;
         }
     }
     low + 1
@@ -2128,5 +2167,31 @@ mod tests {
             reader.consume(ready);
         }
         assert!(saw_mid_batch_flip, "expected dry flip mid-batch");
+    }
+
+    #[test]
+    fn rejects_curve_whose_song_frames_overflow() {
+        assert!(Stretch::new(&[(1e308, 1.2)]).is_none());
+        assert!(Stretch::new(&[(0.0, 1.0), (1e308, 1.1)]).is_none());
+    }
+
+    #[test]
+    fn fast_peak_finder_matches_naive_scan() {
+        let mut power = vec![0.0f32; VOCODER_HALF];
+        for (i, slot) in power.iter_mut().enumerate() {
+            *slot = ((i as f32 * 0.37).sin().abs() + (i as f32 * 1.13).cos().abs()) * 0.5;
+        }
+        // Include a flat plateau and sub-floor values.
+        power[10] = 0.9;
+        power[11] = 0.9;
+        power[20] = PEAK_FLOOR * 0.5;
+        let mut fast = vec![0usize; VOCODER_HALF];
+        let count = find_peaks(&power, &mut fast);
+        let naive: Vec<usize> = (2..VOCODER_HALF - 1)
+            .filter(|&k| {
+                power[k] > PEAK_FLOOR && power[k] > power[k - 1] && power[k] >= power[k + 1]
+            })
+            .collect();
+        assert_eq!(&fast[..count], naive.as_slice());
     }
 }

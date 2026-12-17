@@ -153,6 +153,11 @@ impl Stage {
     /// cutting the tail; whether it has.
     pub(super) fn close(&mut self) -> bool {
         self.closing = true;
+        self.dry()
+    }
+
+    /// Whether no reverb is mixed in, so closing would cut no tail.
+    pub(super) fn dry(&self) -> bool {
         self.wet == 0.0
     }
 

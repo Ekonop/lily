@@ -897,7 +897,7 @@ fn physical_core_count() -> Option<usize> {
     (cores > 0).then_some(cores)
 }
 
-fn worker_count() -> usize {
+pub(super) fn worker_count() -> usize {
     physical_core_count()
         .or_else(|| thread::available_parallelism().ok().map(usize::from))
         .unwrap_or(4)
@@ -928,7 +928,7 @@ mod simd {
 }
 
 #[derive(Clone, Copy)]
-struct SendMutPtr(*mut f32);
+pub(super) struct SendMutPtr(pub(super) *mut f32);
 
 // SAFETY: callers partition indices into strictly disjoint ranges per worker and keep the
 // backing slice alive until `WorkerPool::parallel_range` finishes.
@@ -938,7 +938,7 @@ unsafe impl Sync for SendMutPtr {}
 
 impl SendMutPtr {
     #[inline]
-    fn as_ptr(self) -> *mut f32 {
+    pub(super) fn as_ptr(self) -> *mut f32 {
         self.0
     }
 }
@@ -1010,7 +1010,7 @@ impl Drop for WaitAll<'_> {
 }
 
 /// Reusable lowered-priority worker pool for scoped parallel chunk work.
-struct WorkerPool {
+pub(super) struct WorkerPool {
     dispatch: Mutex<()>,
     shared: Arc<PoolSync>,
     workers: Vec<thread::JoinHandle<()>>,
@@ -1018,7 +1018,7 @@ struct WorkerPool {
 }
 
 impl WorkerPool {
-    fn new(threads: usize) -> Self {
+    pub(super) fn new(threads: usize) -> Self {
         let shared: Arc<PoolSync> = Arc::new((
             Mutex::new(PoolState {
                 shutdown: false,
@@ -1050,7 +1050,7 @@ impl WorkerPool {
     }
 
     /// Splits `out` (in units of `row_stride`) evenly across the calling thread and pool workers.
-    fn parallel_chunks<F>(&self, out: &mut [f32], row_stride: usize, f: F)
+    pub(super) fn parallel_chunks<F>(&self, out: &mut [f32], row_stride: usize, f: F)
     where
         F: Fn(usize, &mut [f32]) + Sync,
     {
@@ -1109,7 +1109,7 @@ impl WorkerPool {
     }
 
     /// Splits `0..total_items` evenly across the calling thread and pool workers.
-    fn parallel_range<F>(&self, total_items: usize, f: F)
+    pub(super) fn parallel_range<F>(&self, total_items: usize, f: F)
     where
         F: Fn(usize, usize) + Sync,
     {
@@ -3647,7 +3647,7 @@ pub(super) mod tests {
     pub(in crate::beat_model) fn real_weights() -> std::path::PathBuf {
         let path = std::env::var_os("LILY_BEAT_MODEL_PATH")
             .map(std::path::PathBuf::from)
-            .or_else(crate::beat_model::installed)
+            .or_else(|| crate::beat_model::AutomixModels::installed().beats)
             .expect("set LILY_BEAT_MODEL_PATH or install the beat model");
         assert!(path.is_file(), "no beat model at {}", path.display());
         path

@@ -15,13 +15,15 @@ use super::{
     BUFFER_AHEAD_SECS, Engine, SILENCE, Skip, Track,
     automix::{
         self, Analysis, AutomixAnalyses, BeatTracking, Meter, Mixer, Seed, Style, TailAnalysis,
-        Voices, Window, equal_power,
+        Voice, Voices, Window, equal_power,
     },
     beat_mel::BeatMel,
     downmix_mono,
+    music_cues::{MusicCues, MusicSamples, VocalAudio},
     resample::PlaybackResampler,
     stretch::{self, Stretch},
     tone::{Tone, ToneMeter},
+    vocal_spectrum::{SingingReader, VocalError, VocalTracking},
 };
 use crate::audio::{
     AutomixKey, AutomixStore, Command, FadeCurve, Opening, PlayerEvent, SILENCE_TRIM_SECS, Sung,
@@ -395,6 +397,68 @@ impl BeatAsk {
     }
 }
 
+/// In-flight vocal cue scan for one window, cancelling automatically when dropped.
+pub(super) struct VocalAsk {
+    frames: usize,
+    rx: Receiver<Result<MusicCues, VocalError>>,
+    cancel: Arc<AtomicBool>,
+    sound_end: Option<u64>,
+    saveable: bool,
+}
+
+impl Drop for VocalAsk {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+}
+
+impl VocalAsk {
+    /// Returns `Some(Some((voice, cues)))` on success, `Some(None)` on error, or `None` if pending.
+    fn try_finish(&mut self, rate: u32) -> Option<Option<(Voice, MusicCues)>> {
+        match self.rx.try_recv() {
+            Ok(Ok(cues)) => {
+                let voice = cues.voice(f64::from(rate), self.frames);
+                Some(Some((voice, cues)))
+            }
+            Ok(Err(e)) => {
+                log::debug!("vocal model skipped window: {e:?}");
+                Some(None)
+            }
+            Err(mpsc::TryRecvError::Disconnected) => Some(None),
+            Err(mpsc::TryRecvError::Empty) => None,
+        }
+    }
+}
+
+fn spawn_vocal_ask(
+    reader: Arc<SingingReader>,
+    audio: VocalAudio,
+    frames: usize,
+    sound_end: Option<u64>,
+    saveable: bool,
+    name: &str,
+    wake: Weak<Sender<Command>>,
+) -> Option<VocalAsk> {
+    let (tx, rx) = mpsc::channel();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let worker_cancel = Arc::clone(&cancel);
+    if let Err(e) = thread::Builder::new().name(name.into()).spawn(move || {
+        let result = reader.read(&audio, &worker_cancel);
+        let _ = tx.send(result);
+        wake_engine(&wake);
+    }) {
+        log::warn!("could not start {name}: {e}");
+        return None;
+    }
+    Some(VocalAsk {
+        frames,
+        rx,
+        cancel,
+        sound_end,
+        saveable,
+    })
+}
+
 fn wake_engine(wake: &Weak<Sender<Command>>) {
     if let Some(tx) = wake.upgrade() {
         let _ = tx.send(Command::Wake);
@@ -463,10 +527,25 @@ fn save_window(
     store.put(&key.key, key.bytes, partial);
 }
 
-fn poll_intro_ask(next: &mut Next, rate: u32, store: Option<&Arc<dyn AutomixStore>>) -> bool {
+fn merge_analysis_into(slot: &mut Option<Analysis>, incoming: Analysis) {
+    match slot {
+        Some(existing) if existing.frames == incoming.frames => existing.absorb(incoming),
+        _ => *slot = Some(incoming),
+    }
+}
+
+fn poll_intro_ask(
+    next: &mut Next,
+    rate: u32,
+    store: Option<&Arc<dyn AutomixStore>>,
+) -> (bool, bool) {
+    let mut beat_done = false;
     if let Some(ask) = &mut next.intro_ask
-        && let Some((analysis, _, modelled)) = ask.try_finish(rate)
+        && let Some((mut analysis, _, modelled)) = ask.try_finish(rate)
     {
+        if let Some((voice, cues)) = next.intro_vocals.take() {
+            analysis.update(None, Some(voice), Some(cues));
+        }
         if ask.saveable {
             save_window(
                 store,
@@ -477,37 +556,93 @@ fn poll_intro_ask(next: &mut Next, rate: u32, store: Option<&Arc<dyn AutomixStor
                 modelled,
             );
         }
-        next.intro_analysis = Some(analysis);
-        next.intro_modelled = modelled;
+        merge_analysis_into(&mut next.intro_analysis, analysis);
+        next.intro_modelled |= modelled;
         next.intro_ask = None;
-        return true;
+        beat_done = true;
     }
-    false
+    let vocal_done = take_vocals(
+        &mut next.intro_vocal_ask,
+        rate,
+        next.intro_analysis.as_mut(),
+        |vocals| next.intro_vocals = Some(vocals),
+        |analysis, _| {
+            save_window(
+                store,
+                next.cache_key.as_ref(),
+                Window::Intro,
+                analysis,
+                None,
+                next.intro_modelled,
+            );
+        },
+    )
+    .is_some();
+    (beat_done, vocal_done)
+}
+
+/// Moves a finished vocal scan into `analysis`, saving it when the ask allows, or into `stash`
+/// while there is no analysis yet. `None` while pending, else whether the scan found cues.
+fn take_vocals(
+    slot: &mut Option<VocalAsk>,
+    rate: u32,
+    analysis: Option<&mut Analysis>,
+    stash: impl FnOnce((Voice, MusicCues)),
+    save: impl FnOnce(&Analysis, Option<u64>),
+) -> Option<bool> {
+    let ask = slot.as_mut()?;
+    let found = ask.try_finish(rate)?;
+    let (saveable, sound_end) = (ask.saveable, ask.sound_end);
+    *slot = None;
+    let Some((voice, cues)) = found else {
+        return Some(false);
+    };
+    match analysis {
+        Some(analysis) => {
+            analysis.update(None, Some(voice), Some(cues));
+            if saveable {
+                save(analysis, sound_end);
+            }
+        }
+        None => stash((voice, cues)),
+    }
+    Some(true)
 }
 
 fn feed_mono_chunk(
-    mono: &[f32],
+    audible: &[f32],
     meter: &mut Meter,
     tone: &mut Option<ToneMeter>,
     mel: &mut Option<BeatMel>,
 ) {
-    meter.add_mono(mono);
+    meter.add_mono(audible);
     if let Some(tm) = tone.as_mut() {
-        tm.add_mono(mono);
+        tm.add_mono(audible);
     }
     if let Some(bm) = mel.as_mut() {
-        bm.add_mono(mono);
+        bm.add_mono(audible);
     }
 }
 
-/// Feeds interleaved audio to `meter`, `tone`, and `mel` through one shared mono scratch pass.
+/// Splits interleaved stereo into its mid (`mono`) and left channels.
+fn split_stereo(src: &[f32], mono: &mut [f32], left: &mut [f32]) {
+    for ((m, l), frame) in mono.iter_mut().zip(left).zip(src.as_chunks::<2>().0) {
+        *l = frame[0];
+        *m = 0.5 * (frame[0] + frame[1]);
+    }
+}
+
+/// Feeds interleaved audio to `meter`, `tone`, `mel`, and `music`, protecting phase-inverted stereo.
+#[allow(clippy::too_many_arguments)]
 fn feed_meters(
     samples: &[f32],
     channels: usize,
     mono: &mut Vec<f32>,
+    left: &mut Vec<f32>,
     meter: &mut Meter,
     tone: &mut Option<ToneMeter>,
     mel: &mut Option<BeatMel>,
+    music: &mut Option<MusicSamples>,
 ) {
     let ch = channels.max(1);
     let total_frames = samples.len() / ch;
@@ -516,52 +651,87 @@ fn feed_meters(
     }
     if ch == 1 {
         feed_mono_chunk(samples, meter, tone, mel);
+        if let Some(m) = music.as_mut() {
+            m.add(samples, None);
+        }
         return;
     }
     let chunk_frames = total_frames.min(MONO_CHUNK_FRAMES);
     if mono.len() < chunk_frames {
         mono.resize(chunk_frames, 0.0);
     }
+    if ch == 2 && left.len() < chunk_frames {
+        left.resize(chunk_frames, 0.0);
+    }
     for chunk in samples[..total_frames * ch].chunks(MONO_CHUNK_FRAMES * ch) {
         let frames = chunk.len() / ch;
         let dst = &mut mono[..frames];
-        downmix_mono(chunk, ch, dst);
-        feed_mono_chunk(dst, meter, tone, mel);
+        if ch == 2 {
+            let left_dst = &mut left[..frames];
+            split_stereo(chunk, dst, left_dst);
+            let audible = VocalAudio::audible_mix(dst, left_dst);
+            feed_mono_chunk(audible, meter, tone, mel);
+            if let Some(m) = music.as_mut() {
+                m.add(dst, Some(audible));
+                m.add_side(left_dst, dst);
+            }
+        } else {
+            downmix_mono(chunk, ch, dst);
+            feed_mono_chunk(dst, meter, tone, mel);
+            if let Some(m) = music.as_mut() {
+                m.add(dst, None);
+            }
+        }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn feed_mono_chunk_with_mel_skip(
-    mono: &[f32],
+    mono: &mut [f32],
+    left: Option<&[f32]>,
     fed_frames: &mut usize,
     mel_skip: usize,
     meter: &mut Meter,
     tone: &mut Option<ToneMeter>,
     mel: &mut Option<BeatMel>,
+    music: &mut Option<MusicSamples>,
 ) {
-    meter.add_mono(mono);
+    let audible = match left {
+        Some(l) => VocalAudio::audible_mix(mono, l),
+        None => &*mono,
+    };
+    meter.add_mono(audible);
     if let Some(tm) = tone.as_mut() {
-        tm.add_mono(mono);
+        tm.add_mono(audible);
     }
     if let Some(bm) = mel.as_mut() {
-        let end = *fed_frames + mono.len();
+        let end = *fed_frames + audible.len();
         if end > mel_skip {
             let off = mel_skip.saturating_sub(*fed_frames);
-            bm.add_mono(&mono[off..]);
+            bm.add_mono(&audible[off..]);
+        }
+    }
+    if let Some(m) = music.as_mut() {
+        m.add(mono, Some(audible));
+        if let Some(l) = left {
+            m.add_side(l, mono);
         }
     }
     *fed_frames += mono.len();
 }
 
-// Streams held PCM blocks into Meter, ToneMeter, and BeatMel using contiguous slices,
-// skipping the first `mel_skip` frames for `BeatMel` so discarded lead audio is never STFT'd.
+// Streams held PCM blocks into Meter, ToneMeter, BeatMel, and MusicSamples in one L1-hot pass.
+#[allow(clippy::too_many_arguments)]
 fn feed_meters_held(
     held: &HeldPcm,
     channels: usize,
     mel_skip: usize,
     mono: &mut Vec<f32>,
+    left: &mut Vec<f32>,
     meter: &mut Meter,
     tone: &mut Option<ToneMeter>,
     mel: &mut Option<BeatMel>,
+    music: &mut Option<MusicSamples>,
 ) {
     let ch = channels.max(1);
     let total_frames = held.len() / ch;
@@ -571,8 +741,13 @@ fn feed_meters_held(
     let chunk_frames = total_frames.min(MONO_CHUNK_FRAMES);
     mono.clear();
     mono.reserve(chunk_frames);
+    left.clear();
+    if ch == 2 {
+        left.reserve(chunk_frames);
+    }
     let inv_ch = 1.0 / ch as f32;
     let mut carry_sum = 0.0f32;
+    let mut carry_left = 0.0f32;
     let mut carry_ch = 0usize;
     let mut fed_frames = 0usize;
 
@@ -586,18 +761,26 @@ fn feed_meters_held(
             slice = &slice[take..];
             if carry_ch == ch {
                 mono.push(carry_sum * inv_ch);
+                if ch == 2 {
+                    left.push(carry_left);
+                }
                 carry_sum = 0.0;
+                carry_left = 0.0;
                 carry_ch = 0;
                 if mono.len() == MONO_CHUNK_FRAMES {
+                    let l = (ch == 2).then_some(left.as_slice());
                     feed_mono_chunk_with_mel_skip(
                         mono,
+                        l,
                         &mut fed_frames,
                         mel_skip,
                         meter,
                         tone,
                         mel,
+                        music,
                     );
                     mono.clear();
+                    left.clear();
                 }
             }
         }
@@ -608,23 +791,60 @@ fn feed_meters_held(
             let take = (whole_frames - off).min(room);
             let start = mono.len();
             mono.resize(start + take, 0.0);
-            downmix_mono(&slice[off * ch..(off + take) * ch], ch, &mut mono[start..]);
+            if ch == 2 {
+                left.resize(start + take, 0.0);
+                let src = &slice[off * 2..(off + take) * 2];
+                split_stereo(src, &mut mono[start..], &mut left[start..]);
+            } else {
+                downmix_mono(&slice[off * ch..(off + take) * ch], ch, &mut mono[start..]);
+            }
             off += take;
             if mono.len() == MONO_CHUNK_FRAMES {
-                feed_mono_chunk_with_mel_skip(mono, &mut fed_frames, mel_skip, meter, tone, mel);
+                let l = (ch == 2).then_some(left.as_slice());
+                feed_mono_chunk_with_mel_skip(
+                    mono,
+                    l,
+                    &mut fed_frames,
+                    mel_skip,
+                    meter,
+                    tone,
+                    mel,
+                    music,
+                );
                 mono.clear();
+                left.clear();
             }
         }
         let rem = &slice[whole_frames * ch..];
         if !rem.is_empty() {
+            if ch == 2 {
+                carry_left = rem[0];
+            }
             carry_sum += rem.iter().sum::<f32>();
             carry_ch = rem.len();
         }
     }
     if !mono.is_empty() {
-        feed_mono_chunk_with_mel_skip(mono, &mut fed_frames, mel_skip, meter, tone, mel);
+        let l = (ch == 2).then_some(left.as_slice());
+        feed_mono_chunk_with_mel_skip(mono, l, &mut fed_frames, mel_skip, meter, tone, mel, music);
         mono.clear();
+        left.clear();
     }
+}
+
+struct CollectedIntro {
+    meter: Meter,
+    tone: Option<Tone>,
+    mel: Option<BeatMel>,
+    music: Option<VocalAudio>,
+    frames: usize,
+}
+
+struct ScannedIntro {
+    analysis: Option<Analysis>,
+    beat_ask: Option<BeatAsk>,
+    vocal_ask: Option<VocalAsk>,
+    frames: usize,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -636,20 +856,27 @@ fn collect_intro(
     channels: usize,
     speed: f64,
     want_mel: bool,
+    want_music: Option<bool>,
     cancel: Option<&AtomicBool>,
-) -> Result<(Meter, Option<Tone>, Option<BeatMel>, usize), String> {
+) -> Result<CollectedIntro, String> {
     let ch = channels.max(1);
     let wanted = samples_in(automix::INTRO_SECS / speed, rate, ch);
-    let mut meter = Meter::new(rate, wanted / ch, speed);
+    let wanted_frames = wanted / ch;
+    let mut meter = Meter::new(rate, wanted_frames, speed);
     let mut tone = ToneMeter::new(f64::from(rate));
     let mut mel = want_mel
         .then(|| BeatMel::new(f64::from(rate), automix::INTRO_SECS))
         .flatten();
+    let mut music = want_music
+        .and_then(|stereo| MusicSamples::new(f64::from(rate), wanted_frames, stereo && ch == 2));
     let mut mono = Vec::new();
+    let mut left = Vec::new();
     let mut total_samples = 0usize;
     if !scratch.is_empty() {
         total_samples += scratch.len();
-        feed_meters(scratch, ch, &mut mono, &mut meter, &mut tone, &mut mel);
+        feed_meters(
+            scratch, ch, &mut mono, &mut left, &mut meter, &mut tone, &mut mel, &mut music,
+        );
         scratch.clear();
     }
     while !eof && total_samples < wanted {
@@ -660,17 +887,27 @@ fn collect_intro(
         let decoded = decoder.decode_next(scratch)?;
         if !scratch.is_empty() {
             total_samples += scratch.len();
-            feed_meters(scratch, ch, &mut mono, &mut meter, &mut tone, &mut mel);
+            feed_meters(
+                scratch, ch, &mut mono, &mut left, &mut meter, &mut tone, &mut mel, &mut music,
+            );
         }
         if matches!(decoded, Decoded::EndOfStream) {
             eof = true;
         }
     }
     let frames = total_samples / ch;
-    Ok((meter, tone.and_then(|tm| tm.tone()), mel, frames))
+    // Decoding stops on a packet boundary past the window, which MusicSamples never holds.
+    let music = music.and_then(|m| m.finish(frames.min(wanted_frames)));
+    Ok(CollectedIntro {
+        meter,
+        tone: tone.and_then(|tm| tm.tone()),
+        mel,
+        music,
+        frames,
+    })
 }
 
-// Streams up to 30 s through `scratch` into Meter, ToneMeter, and BeatMel with no PCM buffer.
+// Streams up to 30 s through `scratch` into Meter, ToneMeter, BeatMel, and MusicSamples.
 #[allow(clippy::too_many_arguments)]
 fn scan_intro(
     decoder: &mut Decoder,
@@ -680,10 +917,20 @@ fn scan_intro(
     channels: usize,
     speed: f64,
     tracker: Option<Arc<dyn BeatTracking>>,
+    vocal_reader: Option<Arc<SingingReader>>,
     wake: Weak<Sender<Command>>,
-) -> Result<(Option<Analysis>, Option<BeatAsk>, usize), String> {
+) -> Result<ScannedIntro, String> {
     let want_model = speed == 1.0;
-    let (meter, tone, mel, frames) = collect_intro(
+    let want_music = want_model
+        .then(|| vocal_reader.as_ref().map(|r| r.wants_stereo()))
+        .flatten();
+    let CollectedIntro {
+        meter,
+        tone,
+        mel,
+        music,
+        frames,
+    } = collect_intro(
         decoder,
         scratch,
         eof,
@@ -691,9 +938,24 @@ fn scan_intro(
         channels,
         speed,
         want_model && tracker.is_some(),
+        want_music,
         None,
     )?;
     let modelling = want_model && frames > 0;
+    let reader = vocal_reader.filter(|_| modelling);
+    let vocal_ask = if let (Some(reader), Some(audio)) = (reader, music) {
+        spawn_vocal_ask(
+            reader,
+            audio,
+            frames,
+            None,
+            true,
+            "vocal-intro",
+            wake.clone(),
+        )
+    } else {
+        None
+    };
     if let (Some(tracker), Some(mut mel)) = (tracker.filter(|_| modelling), mel) {
         mel.finish();
         match spawn_beat_ask(
@@ -708,11 +970,30 @@ fn scan_intro(
             "beat-intro",
             wake,
         ) {
-            Ok(ask) => return Ok((None, Some(ask), frames)),
-            Err(analysis) => return Ok((Some(*analysis), None, frames)),
+            Ok(ask) => {
+                return Ok(ScannedIntro {
+                    analysis: None,
+                    beat_ask: Some(ask),
+                    vocal_ask,
+                    frames,
+                });
+            }
+            Err(analysis) => {
+                return Ok(ScannedIntro {
+                    analysis: Some(*analysis),
+                    beat_ask: None,
+                    vocal_ask,
+                    frames,
+                });
+            }
         }
     }
-    Ok((Some(meter.analysis(frames, None, None, tone)), None, frames))
+    Ok(ScannedIntro {
+        analysis: Some(meter.analysis(frames, None, None, tone)),
+        beat_ask: None,
+        vocal_ask,
+        frames,
+    })
 }
 
 fn scan_intro_worker(
@@ -749,7 +1030,13 @@ fn scan_intro_worker(
             eof = true;
         }
     }
-    let (meter, tone, mel, frames) = collect_intro(
+    let CollectedIntro {
+        meter,
+        tone,
+        mel,
+        frames,
+        ..
+    } = collect_intro(
         &mut decoder,
         &mut scratch,
         eof,
@@ -757,6 +1044,7 @@ fn scan_intro_worker(
         channels,
         speed,
         true,
+        None,
         Some(cancel),
     )?;
     let Some(mut mel) = mel.filter(|_| frames > 0) else {
@@ -888,10 +1176,14 @@ pub(super) struct Next {
     intro_analysis: Option<Analysis>,
     intro_modelled: bool,
     intro_ask: Option<BeatAsk>,
+    intro_vocal_ask: Option<VocalAsk>,
+    intro_vocals: Option<(Voice, MusicCues)>,
     tail_trimmed: bool,
     tail_analysis: Option<Analysis>,
     tail_modelled: bool,
     tail_ask: Option<BeatAsk>,
+    tail_vocal_ask: Option<VocalAsk>,
+    tail_vocals: Option<(Voice, MusicCues)>,
     /// Offset in `held` where `tail_analysis` frame 0 sits (decrements as `held` spills).
     tail_start_in_held: isize,
     /// Native frame index where the outgoing track's sound ends.
@@ -901,6 +1193,10 @@ pub(super) struct Next {
 impl Next {
     pub(super) fn beats_pending(&self) -> bool {
         self.intro_ask.is_some() || self.tail_ask.is_some()
+    }
+
+    pub(super) fn vocals_pending(&self) -> bool {
+        self.intro_vocal_ask.is_some() || self.tail_vocal_ask.is_some()
     }
 
     pub(super) fn format_info(&self, opened: &Opened) -> TrackFormat {
@@ -925,22 +1221,28 @@ pub(super) struct Opened {
     intro: Option<Analysis>,
     intro_modelled: bool,
     intro_ask: Option<BeatAsk>,
+    intro_vocal_ask: Option<VocalAsk>,
     intro_complete: bool,
 }
 
-/// Active Automix plan awaiting blend start (for live replanning) or in-flight beat tasks.
+/// Active Automix plan awaiting blend start (for live replanning) or in-flight beat/vocal tasks.
 pub(super) struct PlannedAutomix {
     tail_ask: Option<BeatAsk>,
+    tail_vocal_ask: Option<VocalAsk>,
     tail_key: Option<AutomixKey>,
     /// Outgoing tail analysis at `out_rate`.
     tail_analysis: Analysis,
+    tail_modelled: bool,
+    tail_sound_end: Option<u64>,
     /// Offset in `held` where `tail_analysis` frame 0 sits while pre-blend audio spills.
     tail_start_in_held: isize,
     tail_native_rate: u32,
     intro_ask: Option<BeatAsk>,
+    intro_vocal_ask: Option<VocalAsk>,
     intro_key: Option<AutomixKey>,
     /// Incoming intro analysis at `intro_native_rate`.
     intro_analysis: Analysis,
+    intro_modelled: bool,
     intro_native_rate: u32,
     sung: Sung,
     skipped_secs: f64,
@@ -956,6 +1258,10 @@ pub(super) struct PlannedAutomix {
 impl PlannedAutomix {
     pub(super) fn beats_pending(&self) -> bool {
         self.tail_ask.is_some() || self.intro_ask.is_some()
+    }
+
+    pub(super) fn vocals_pending(&self) -> bool {
+        self.tail_vocal_ask.is_some() || self.intro_vocal_ask.is_some()
     }
 }
 
@@ -1284,6 +1590,7 @@ fn open_next(
     skip_silence: bool,
     cached_intro: Option<(Analysis, bool)>,
     tracker: Option<Arc<dyn BeatTracking>>,
+    vocal_reader: Option<Arc<SingingReader>>,
     store: Option<Arc<dyn AutomixStore>>,
     cache_key: Option<AutomixKey>,
     wake: Weak<Sender<Command>>,
@@ -1311,6 +1618,7 @@ fn open_next(
             intro,
             intro_modelled,
             intro_ask: None,
+            intro_vocal_ask: None,
             intro_complete: false,
         });
     }
@@ -1324,38 +1632,45 @@ fn open_next(
         skipped_frames = skipped_frames.saturating_sub(1);
         skipped_secs = skipped_frames as f64 * speed / f64::from(rate);
     }
-    let (intro, intro_ask, intro_modelled, intro_complete) = if transition == Transition::Automix {
-        if let Some((cached, modelled)) = cached_intro {
-            (Some(cached), None, modelled, false)
-        } else {
-            let (analysis, ask, frames) = scan_intro(
-                &mut decoder,
-                &mut scratch,
-                scan_eof,
-                rate,
-                channels,
-                speed,
-                tracker,
-                wake,
-            )?;
-            let modelling = speed == 1.0 && frames > 0;
-            if let Some(ref a) = analysis
-                && modelling
-            {
-                save_window(
-                    store.as_ref(),
-                    cache_key.as_ref(),
-                    Window::Intro,
-                    a,
-                    None,
-                    false,
-                );
+    let (intro, intro_ask, intro_vocal_ask, intro_modelled, intro_complete) =
+        if transition == Transition::Automix {
+            if let Some((cached, modelled)) = cached_intro {
+                (Some(cached), None, None, modelled, false)
+            } else {
+                let ScannedIntro {
+                    analysis,
+                    beat_ask: ask,
+                    vocal_ask,
+                    frames,
+                } = scan_intro(
+                    &mut decoder,
+                    &mut scratch,
+                    scan_eof,
+                    rate,
+                    channels,
+                    speed,
+                    tracker,
+                    vocal_reader,
+                    wake,
+                )?;
+                let modelling = speed == 1.0 && frames > 0;
+                if let Some(ref a) = analysis
+                    && modelling
+                {
+                    save_window(
+                        store.as_ref(),
+                        cache_key.as_ref(),
+                        Window::Intro,
+                        a,
+                        None,
+                        false,
+                    );
+                }
+                (analysis, ask, vocal_ask, false, frames > 0)
             }
-            (analysis, ask, false, frames > 0)
-        }
-    } else {
-        (None, None, false, false)
-    };
+        } else {
+            (None, None, None, false, false)
+        };
     // Only reopen when `scan_intro` consumed up to 30 s; otherwise keep the live decoder
     // and drain the 1-packet `lead` residual first to avoid re-probing and re-decoding silence.
     let (decoder, skip_frames, lead, lead_eof) = if need_intro {
@@ -1385,11 +1700,33 @@ fn open_next(
         intro,
         intro_modelled,
         intro_ask,
+        intro_vocal_ask,
         intro_complete,
     })
 }
 
+fn needs_vocal_scan(analysis: &Analysis, reader: Option<&Arc<SingingReader>>) -> bool {
+    let Some(reader) = reader else {
+        return false;
+    };
+    analysis
+        .cues
+        .as_ref()
+        .is_none_or(|c| c.detail < reader.detail())
+}
+
 impl Engine {
+    fn automix_gain_ratio(&self, incoming_loudness: f32) -> f32 {
+        let out_gain = self.shared.loudness();
+        let in_gain = self.shared.correction(incoming_loudness);
+        let ratio = in_gain / out_gain;
+        if ratio > 0.0 && ratio.is_finite() {
+            ratio
+        } else {
+            1.0
+        }
+    }
+
     pub(super) fn queue(
         &mut self,
         opening: Opening,
@@ -1412,10 +1749,16 @@ impl Engine {
         let tracker = (transition == Transition::Automix)
             .then(|| self.beat_tracker.clone())
             .flatten();
+        let vocal_reader = (transition == Transition::Automix)
+            .then(|| self.vocal_reader.clone())
+            .flatten();
         let cached_intro = if transition == Transition::Automix && speed == 1.0 {
             cache_key.as_ref().and_then(|k| {
                 let entry = self.automix_store.as_ref()?.get(&k.key, k.bytes)?;
                 let intro = entry.fresh(tracker.is_some())?.intro?;
+                if needs_vocal_scan(&intro, vocal_reader.as_ref()) {
+                    return None;
+                }
                 let modelled = entry.fresh(true).and_then(|f| f.intro).is_some();
                 Some((intro, modelled))
             })
@@ -1423,6 +1766,7 @@ impl Engine {
             None
         };
         let will_model_intro = tracker.is_some() && cached_intro.is_none() && speed == 1.0;
+        let will_vocal_intro = vocal_reader.is_some() && cached_intro.is_none() && speed == 1.0;
         let (tx, opened) = mpsc::channel();
         let worker_download = Arc::clone(&download);
         let mime_for_worker = opening.mime.clone();
@@ -1441,6 +1785,7 @@ impl Engine {
                     skip_silence,
                     cached_intro,
                     tracker,
+                    vocal_reader,
                     store,
                     key_for_worker,
                     wake.clone(),
@@ -1453,6 +1798,9 @@ impl Engine {
         }
         if will_model_intro {
             self.note_beat_ask_started();
+        }
+        if will_vocal_intro {
+            self.note_vocal_ask_started();
         }
         self.next = Some(Next {
             item_id: opening.item_id,
@@ -1472,10 +1820,14 @@ impl Engine {
             intro_analysis: None,
             intro_modelled: false,
             intro_ask: None,
+            intro_vocal_ask: None,
+            intro_vocals: None,
             tail_trimmed: false,
             tail_analysis: None,
             tail_modelled: false,
             tail_ask: None,
+            tail_vocal_ask: None,
+            tail_vocals: None,
             tail_start_in_held: 0,
             tail_sound_end: None,
         });
@@ -1487,11 +1839,19 @@ impl Engine {
                 .next
                 .as_ref()
                 .is_some_and(|n| n.is_automix && n.ready.is_none());
+        let had_vocals = self.vocals_pending()
+            || self
+                .next
+                .as_ref()
+                .is_some_and(|n| n.is_automix && n.ready.is_none());
         self.undo_switch();
         self.next = None;
         self.sync_formats();
         if had_beats {
             self.note_beat_ask_finished();
+        }
+        if had_vocals {
+            self.note_vocal_ask_finished();
         }
     }
 
@@ -1520,32 +1880,78 @@ impl Engine {
     fn drop_beat_asks(&mut self, keep_tail: bool) {
         if let Some(next) = &mut self.next {
             if let Some(ask) = next.intro_ask.take() {
-                next.intro_analysis = Some(ask.into_unseeded());
+                let mut fallback = ask.into_unseeded();
+                if let Some((voice, cues)) = next.intro_vocals.take() {
+                    fallback.update(None, Some(voice), Some(cues));
+                }
+                merge_analysis_into(&mut next.intro_analysis, fallback);
             }
             if let Some(ask) = next.tail_ask.take()
                 && keep_tail
             {
-                next.tail_analysis = Some(ask.into_unseeded());
+                let mut fallback = ask.into_unseeded();
+                if let Some((voice, cues)) = next.tail_vocals.take() {
+                    fallback.update(None, Some(voice), Some(cues));
+                }
+                merge_analysis_into(&mut next.tail_analysis, fallback);
             }
         }
         if let Some(planned) = &mut self.planned_automix {
             planned.intro_ask = None;
             planned.tail_ask = None;
         }
-        if self.planned_automix.as_ref().is_some_and(|p| !p.can_replan) {
+        if self
+            .planned_automix
+            .as_ref()
+            .is_some_and(|p| !p.can_replan && !p.vocals_pending())
+        {
             self.planned_automix = None;
+        }
+    }
+
+    fn drop_vocal_asks(&mut self) {
+        if let Some(next) = &mut self.next {
+            next.intro_vocal_ask = None;
+            next.tail_vocal_ask = None;
+        }
+        if let Some(planned) = &mut self.planned_automix {
+            planned.intro_vocal_ask = None;
+            planned.tail_vocal_ask = None;
+        }
+        if self
+            .planned_automix
+            .as_ref()
+            .is_some_and(|p| !p.can_replan && !p.beats_pending())
+        {
+            self.planned_automix = None;
+        }
+    }
+
+    /// Installs or clears the neural vocal tracker, dropping asks made on the old one.
+    pub(super) fn set_vocal_tracker(&mut self, tracker: Option<Arc<dyn VocalTracking>>) {
+        let next_reader = tracker.map(|t| Arc::new(SingingReader::new(t)));
+        let prev = std::mem::replace(&mut self.vocal_reader, next_reader);
+        self.vocal_model_unload_at = None;
+        self.drop_vocal_asks();
+        if let Some(old) = prev {
+            old.unload();
+        }
+        if let Some(reader) = &self.vocal_reader
+            && let Some(next) = &mut self.next
+            && next.is_automix
+            && let Some(tail) = &next.tail_analysis
+            && needs_vocal_scan(tail, Some(reader))
+            && next.tail_ask.is_none()
+            && next.tail_vocal_ask.is_none()
+        {
+            next.tail_analysis = None;
         }
     }
 
     /// Installs or clears the beat tracker, dropping asks made on the old one.
     pub(super) fn set_beat_tracker(&mut self, tracker: Option<Arc<dyn BeatTracking>>) {
         let prev = std::mem::replace(&mut self.beat_tracker, tracker);
-        let same = prev
-            .as_ref()
-            .zip(self.beat_tracker.as_ref())
-            .is_some_and(|(a, b)| {
-                std::ptr::addr_eq(Arc::as_ptr(a).cast::<()>(), Arc::as_ptr(b).cast::<()>())
-            });
+        let same = crate::audio::same_tracker(&prev, &self.beat_tracker);
         if let Some(tracker) = self.beat_tracker.clone() {
             if !same && let Some(old) = prev {
                 self.beat_model_unload_at = None;
@@ -1586,17 +1992,24 @@ impl Engine {
                     next.intro_analysis = opened.intro.take();
                     next.intro_modelled = opened.intro_modelled;
                     next.intro_ask = opened.intro_ask.take();
-                    let mut started = next.intro_ask.is_some();
+                    next.intro_vocal_ask = opened.intro_vocal_ask.take();
+                    let mut started_beats = next.intro_ask.is_some();
+                    let started_vocals = next.intro_vocal_ask.is_some();
                     let is_automix = next.is_automix;
                     next.ready = Some(opened);
                     if let Some(tracker) = &self.beat_tracker {
-                        started |=
+                        started_beats |=
                             refresh_next_intro_beats(next, tracker, self.shared.wake.clone());
                     }
-                    if started {
+                    if started_beats {
                         self.note_beat_ask_started();
                     } else if is_automix {
                         self.note_beat_ask_finished();
+                    }
+                    if started_vocals {
+                        self.note_vocal_ask_started();
+                    } else if is_automix {
+                        self.note_vocal_ask_finished();
                     }
                     self.sync_formats();
                     return;
@@ -1612,29 +2025,38 @@ impl Engine {
             self.sync_formats();
             if is_automix {
                 self.note_beat_ask_finished();
+                self.note_vocal_ask_finished();
             }
             (self.on_event)(PlayerEvent::NextFailed { dropped });
             return;
         }
-        // Poll intro beat-model worker early so its answer is ready before the tail ends.
+        // Poll intro beat and vocal workers early so answers are ready before the tail ends.
         let rate = next.ready.as_ref().map_or(0, |o| o.decoder.rate);
-        let finished = poll_intro_ask(next, rate, self.automix_store.as_ref());
-        if finished {
+        let (beat_done, vocal_done) = poll_intro_ask(next, rate, self.automix_store.as_ref());
+        if beat_done {
             self.note_beat_ask_finished();
+        }
+        if vocal_done {
+            self.note_vocal_ask_finished();
         }
     }
 
-    /// Polls beat-model tasks still in flight after an onsets fallback, saving results and
-    /// replanning the blend if the listener hasn't reached it yet.
+    /// Polls beat and vocal tasks still in flight after fallback, saving results and replanning.
     pub(super) fn poll_beats(&mut self) {
         let Some(mut planned) = self.planned_automix.take() else {
             return;
         };
-        let mut seeded_any = false;
-        let mut finished_any = false;
+        let mut changed_any = false;
+        let mut finished_beats = false;
+        let mut finished_vocals = false;
         if let Some(ask) = &mut planned.tail_ask
-            && let Some((analysis, seeded, modelled)) = ask.try_finish(planned.out_rate)
+            && let Some((mut analysis, seeded, modelled)) = ask.try_finish(planned.out_rate)
         {
+            analysis.update(
+                None,
+                planned.tail_analysis.voice,
+                planned.tail_analysis.cues.clone(),
+            );
             if planned.speed == 1.0 && ask.saveable {
                 let native = scale_tail_for_save(
                     &analysis,
@@ -1652,13 +2074,45 @@ impl Engine {
                 );
             }
             planned.tail_analysis = analysis;
+            planned.tail_modelled |= modelled;
             planned.tail_ask = None;
-            seeded_any |= seeded;
-            finished_any = true;
+            changed_any |= seeded;
+            finished_beats = true;
+        }
+        if let Some(found) = take_vocals(
+            &mut planned.tail_vocal_ask,
+            planned.out_rate,
+            Some(&mut planned.tail_analysis),
+            drop,
+            |analysis, sound_end| {
+                if planned.speed != 1.0 {
+                    return;
+                }
+                let end = sound_end.or(planned.tail_sound_end);
+                let native =
+                    scale_tail_for_save(analysis, planned.out_rate, planned.tail_native_rate, end);
+                save_window(
+                    self.automix_store.as_ref(),
+                    planned.tail_key.as_ref(),
+                    Window::Tail,
+                    &native,
+                    end,
+                    planned.tail_modelled,
+                );
+            },
+        ) {
+            changed_any |= found;
+            finished_vocals = true;
         }
         if let Some(ask) = &mut planned.intro_ask
-            && let Some((analysis, seeded, modelled)) = ask.try_finish(planned.intro_native_rate)
+            && let Some((mut analysis, seeded, modelled)) =
+                ask.try_finish(planned.intro_native_rate)
         {
+            analysis.update(
+                None,
+                planned.intro_analysis.voice,
+                planned.intro_analysis.cues.clone(),
+            );
             if planned.speed == 1.0 && ask.saveable {
                 save_window(
                     self.automix_store.as_ref(),
@@ -1670,25 +2124,50 @@ impl Engine {
                 );
             }
             planned.intro_analysis = analysis;
+            planned.intro_modelled |= modelled;
             planned.intro_ask = None;
-            seeded_any |= seeded;
-            finished_any = true;
+            changed_any |= seeded;
+            finished_beats = true;
         }
-        let keep = planned.can_replan || planned.beats_pending();
-        let should_replan = seeded_any && planned.can_replan;
+        if let Some(found) = take_vocals(
+            &mut planned.intro_vocal_ask,
+            planned.intro_native_rate,
+            Some(&mut planned.intro_analysis),
+            drop,
+            |analysis, _| {
+                if planned.speed == 1.0 {
+                    save_window(
+                        self.automix_store.as_ref(),
+                        planned.intro_key.as_ref(),
+                        Window::Intro,
+                        analysis,
+                        None,
+                        planned.intro_modelled,
+                    );
+                }
+            },
+        ) {
+            changed_any |= found;
+            finished_vocals = true;
+        }
+        let keep = planned.can_replan || planned.beats_pending() || planned.vocals_pending();
+        let should_replan = changed_any && planned.can_replan;
         if keep {
             self.planned_automix = Some(planned);
         }
-        if finished_any {
+        if finished_beats {
             self.note_beat_ask_finished();
+        }
+        if finished_vocals {
+            self.note_vocal_ask_finished();
         }
         if should_replan {
             self.replan_automix();
         }
     }
 
-    /// Replans an unheard Automix switch with newly arrived beat-model seeds or sung spans.
-    fn replan_automix(&mut self) {
+    /// Replans an unheard Automix switch after late beats, vocal cues, lyrics, or gain changes.
+    pub(super) fn replan_automix(&mut self) {
         let Some(planned) = self.planned_automix.as_ref() else {
             return;
         };
@@ -1730,13 +2209,15 @@ impl Engine {
             planned.skipped_secs,
             per_song_sec,
         );
+        let gain_ratio = self.automix_gain_ratio(planned.loudness);
         let mix = automix::plan(
             &planned.tail_analysis,
             &intro_for_plan,
             per_song_sec,
             held_frames,
-            voices,
+            &voices,
             stretch::Reader::RATES.contains(&f64::from(out_rate)),
+            gain_ratio,
         );
         let start_in_held = (planned.tail_start_in_held + mix.start as isize)
             .clamp(0, held_frames as isize) as usize;
@@ -1851,10 +2332,17 @@ impl Engine {
             sung,
             cache_key,
             intro_analysis,
+            intro_modelled,
             mut intro_ask,
+            intro_vocal_ask,
+            intro_vocals,
             tail_analysis,
+            tail_modelled,
             mut tail_ask,
+            tail_vocal_ask,
+            tail_vocals,
             tail_start_in_held,
+            tail_sound_end,
             ready:
                 Some(Opened {
                     decoder,
@@ -1912,10 +2400,16 @@ impl Engine {
             let held_frames = self.held.len() / channels;
             let tail_end_secs = held_from + (held_frames as f64 / f64::from(out_rate)) * speed;
             let (blend_frames, style, decks, start_in_held, planned_pair) = if is_automix {
-                let tail =
+                let mut tail =
                     tail_analysis.unwrap_or_else(|| tail_ask.as_mut().unwrap().unseeded().clone());
-                let intro = intro_analysis
+                if let Some((voice, cues)) = tail_vocals {
+                    tail.update(None, Some(voice), Some(cues));
+                }
+                let mut intro = intro_analysis
                     .unwrap_or_else(|| intro_ask.as_mut().unwrap().unseeded().clone());
+                if let Some((voice, cues)) = intro_vocals {
+                    intro.update(None, Some(voice), Some(cues));
+                }
                 let intro_for_plan = scale_analysis(&intro, next_native_rate, out_rate);
                 let per_song_sec = f64::from(out_rate) / speed;
                 let voices = Voices::new(
@@ -1926,13 +2420,15 @@ impl Engine {
                     skipped_secs,
                     per_song_sec,
                 );
+                let gain_ratio = self.automix_gain_ratio(loudness);
                 let mix = automix::plan(
                     &tail,
                     &intro_for_plan,
                     per_song_sec,
                     held_frames,
-                    voices,
+                    &voices,
                     stretch::Reader::RATES.contains(&f64::from(out_rate)),
+                    gain_ratio,
                 );
                 let start = (tail_start_in_held + mix.start as isize).clamp(0, held_frames as isize)
                     as usize;
@@ -2005,13 +2501,18 @@ impl Engine {
                 let tail_key = self.track.as_ref().and_then(|t| t.cache_key.clone());
                 self.planned_automix = Some(PlannedAutomix {
                     tail_ask,
+                    tail_vocal_ask,
                     tail_key,
                     tail_analysis: tail,
+                    tail_modelled,
+                    tail_sound_end,
                     tail_start_in_held,
                     tail_native_rate: prev_native_rate,
                     intro_ask,
+                    intro_vocal_ask,
                     intro_key: cache_key,
                     intro_analysis: intro,
+                    intro_modelled,
                     intro_native_rate: next_native_rate,
                     sung,
                     skipped_secs,
@@ -2067,7 +2568,8 @@ impl Engine {
             next.tail_sound_end = track_decoded.map(|total| total.saturating_sub(cut_native));
         }
 
-        let mut spawned_tail = false;
+        let mut spawned_tail_beats = false;
+        let mut spawned_tail_vocals = false;
         if next.tail_analysis.is_none() && next.tail_ask.is_none() {
             let held_frames = self.held.len() / channels;
             let full_tail_out = samples_in(automix::TAIL_SECS / speed, out_rate, 1);
@@ -2081,6 +2583,7 @@ impl Engine {
                 && held_frames > 0
                 && (held_frames >= full_tail_out || tail_end_is_whole);
             let modelling = self.beat_tracker.is_some() && speed == 1.0 && held_frames > 0;
+            let vocal_modelling = self.vocal_reader.is_some() && speed == 1.0 && held_frames > 0;
 
             let cached = if speed == 1.0 {
                 track_key.as_ref().and_then(|k| {
@@ -2088,7 +2591,7 @@ impl Engine {
                     let t = entry.fresh(modelling)?.tail?;
                     let whole_tail =
                         t.analysis.frames >= full_tail_native || t.end == t.analysis.frames as u64;
-                    if !whole_tail {
+                    if !whole_tail || needs_vocal_scan(&t.analysis, self.vocal_reader.as_ref()) {
                         return None;
                     }
                     let scaled = scale_analysis(&t.analysis, prev_native_rate, out_rate);
@@ -2107,6 +2610,7 @@ impl Engine {
                 let mut meter = Meter::new(out_rate, held_frames, speed);
                 let mut tone = ToneMeter::new(f64::from(out_rate));
                 let tracker = self.beat_tracker.clone().filter(|_| modelling);
+                let vocal_reader = self.vocal_reader.clone().filter(|_| vocal_modelling);
                 let raw_first = (held_frames as f64 / f64::from(out_rate) * BeatMel::FRAMES_PER_SEC)
                     as isize
                     + 1
@@ -2123,13 +2627,36 @@ impl Engine {
                 let mut mel = tracker.as_ref().and_then(|_| {
                     BeatMel::new(f64::from(out_rate), mel_frames as f64 / f64::from(out_rate))
                 });
+                let mut music = vocal_reader.as_ref().and_then(|reader| {
+                    MusicSamples::new(
+                        f64::from(out_rate),
+                        held_frames,
+                        reader.wants_stereo() && channels == 2,
+                    )
+                });
                 let mut mono = Vec::new();
+                let mut left = Vec::new();
                 feed_meters_held(
-                    &self.held, channels, mel_skip, &mut mono, &mut meter, &mut tone, &mut mel,
+                    &self.held, channels, mel_skip, &mut mono, &mut left, &mut meter, &mut tone,
+                    &mut mel, &mut music,
                 );
                 let tone = tone.and_then(|tm| tm.tone());
                 next.tail_start_in_held = 0;
                 next.tail_modelled = false;
+                if let (Some(reader), Some(music)) = (vocal_reader, music)
+                    && let Some(audio) = music.finish(held_frames)
+                {
+                    next.tail_vocal_ask = spawn_vocal_ask(
+                        reader,
+                        audio,
+                        held_frames,
+                        next.tail_sound_end,
+                        saveable,
+                        "vocal-tail",
+                        self.shared.wake.clone(),
+                    );
+                    spawned_tail_vocals = next.tail_vocal_ask.is_some();
+                }
                 let fallback = if let (Some(tracker), Some(mut mel)) = (tracker, mel) {
                     mel.finish();
                     let local_first = (mel_frames as f64 / f64::from(out_rate)
@@ -2153,7 +2680,7 @@ impl Engine {
                     ) {
                         Ok(ask) => {
                             next.tail_ask = Some(ask);
-                            spawned_tail = true;
+                            spawned_tail_beats = true;
                             None
                         }
                         Err(analysis) => Some(*analysis),
@@ -2183,10 +2710,14 @@ impl Engine {
             }
         }
 
-        let mut finished_any = false;
+        let mut finished_beats = false;
+        let mut finished_vocals = false;
         if let Some(ask) = &mut next.tail_ask
-            && let Some((analysis, _, modelled)) = ask.try_finish(out_rate)
+            && let Some((mut analysis, _, modelled)) = ask.try_finish(out_rate)
         {
+            if let Some((voice, cues)) = next.tail_vocals.take() {
+                analysis.update(None, Some(voice), Some(cues));
+            }
             if ask.saveable {
                 let native =
                     scale_tail_for_save(&analysis, out_rate, prev_native_rate, ask.sound_end);
@@ -2199,21 +2730,48 @@ impl Engine {
                     modelled,
                 );
             }
-            next.tail_analysis = Some(analysis);
-            next.tail_modelled = modelled;
+            merge_analysis_into(&mut next.tail_analysis, analysis);
+            next.tail_modelled |= modelled;
             next.tail_ask = None;
-            finished_any = true;
+            finished_beats = true;
         }
-        finished_any |= poll_intro_ask(next, next_native_rate, self.automix_store.as_ref());
+        finished_vocals |= take_vocals(
+            &mut next.tail_vocal_ask,
+            out_rate,
+            next.tail_analysis.as_mut(),
+            |vocals| next.tail_vocals = Some(vocals),
+            |analysis, sound_end| {
+                let end = sound_end.or(next.tail_sound_end);
+                let native = scale_tail_for_save(analysis, out_rate, prev_native_rate, end);
+                save_window(
+                    self.automix_store.as_ref(),
+                    track_key.as_ref(),
+                    Window::Tail,
+                    &native,
+                    end,
+                    next.tail_modelled,
+                );
+            },
+        )
+        .is_some();
+        let (intro_beat_done, intro_vocal_done) =
+            poll_intro_ask(next, next_native_rate, self.automix_store.as_ref());
+        finished_beats |= intro_beat_done;
+        finished_vocals |= intro_vocal_done;
 
-        // Wait for beat-model answers while `held` still exceeds the 30 s blend window.
+        // Wait for beat and vocal answers while `held` still exceeds the 30 s blend window.
         let min_room = samples_in(automix::TAIL_SECS / speed, out_rate, 1);
         let held_frames = self.held.len() / channels;
-        let ready = !(next.beats_pending() && held_frames > min_room);
-        if finished_any && !self.beats_pending() {
+        let ready = !((next.beats_pending() || next.vocals_pending()) && held_frames > min_room);
+        if finished_beats && !self.beats_pending() {
             self.note_beat_ask_finished();
-        } else if spawned_tail {
+        } else if spawned_tail_beats {
             self.note_beat_ask_started();
+        }
+        if finished_vocals && !self.vocals_pending() {
+            self.note_vocal_ask_finished();
+        } else if spawned_tail_vocals {
+            self.note_vocal_ask_started();
         }
         ready
     }
@@ -2233,6 +2791,10 @@ impl Engine {
             .planned_automix
             .as_ref()
             .is_some_and(PlannedAutomix::beats_pending);
+        let had_vocals = self
+            .planned_automix
+            .as_ref()
+            .is_some_and(PlannedAutomix::vocals_pending);
         self.planned_automix = None;
         let channels = output.channels;
         if let Some(at) = output.switch_at.take() {
@@ -2243,6 +2805,9 @@ impl Engine {
         drop(output);
         if had_beats {
             self.note_beat_ask_finished();
+        }
+        if had_vocals {
+            self.note_vocal_ask_finished();
         }
         if let Some(switched) = switched
             && !self
@@ -2269,7 +2834,7 @@ impl Engine {
             self.previous = None;
             let drop_plan = if let Some(planned) = &mut self.planned_automix {
                 planned.can_replan = false;
-                !planned.beats_pending()
+                !planned.beats_pending() && !planned.vocals_pending()
             } else {
                 false
             };
@@ -2627,8 +3192,11 @@ fn resolve_decks(
             incoming_curve,
         };
     }
-    let short = blend_frames.min((0.5 * f64::from(rate)) as usize);
-    let deferred = start_in_held + blend_frames - short;
+    let covered = decks.map_or(blend_frames, |d| {
+        d.outgoing.song_frames(blend_frames as f64).round().max(0.0) as usize
+    });
+    let short = covered.min((0.5 * f64::from(rate)) as usize);
+    let deferred = start_in_held + covered - short;
     ResolvedBlend {
         frames: short,
         style: Style::CROSSFADE,
@@ -4365,6 +4933,7 @@ mod tests {
         run.engine.update_next_sung(Sung {
             current: Some(vec![0.0..10.0]),
             next: Some(vec![25.0..34.0]),
+            current_exact_ends: None,
         });
         let after = run.engine.blend;
         assert!(
@@ -4607,6 +5176,7 @@ mod tests {
                 transition,
                 1.0,
                 skip_silence,
+                None,
                 None,
                 None,
                 None,
@@ -4921,7 +5491,7 @@ mod tests {
         };
 
         // uncached stream stays from_copy = false
-        let stream_dl = Download::start(
+        let stream_dl = Download::start_shared(
             Source {
                 url: "https://rr1.googlevideo.com/videoplayback?itag=251&clen=8044".into(),
                 size: wav.len() as u64,
@@ -4932,6 +5502,8 @@ mod tests {
             Box::new(|_| Err("no network in unit test".into())),
             None,
             false,
+            None,
+            None,
         );
         let dec = Decoder::open(stream_dl.reader(), "audio/wav").unwrap();
         engine.begin(
@@ -4954,7 +5526,7 @@ mod tests {
 
         // repeat-one reuse of a held in-memory download sets opening.from_copy = true
         let held_url = "https://rr1.googlevideo.com/videoplayback?itag=251&clen=held";
-        let held_dl = Download::start(
+        let held_dl = Download::start_shared(
             Source {
                 url: held_url.into(),
                 size: wav.len() as u64,
@@ -4965,6 +5537,8 @@ mod tests {
             Box::new(|_| Err("no network in unit test".into())),
             None,
             false,
+            None,
+            None,
         );
         for _ in 0..500 {
             if held_dl.whole(held_url) {
@@ -4976,17 +5550,19 @@ mod tests {
         *shared.download.lock().unwrap() = Some(Arc::clone(&held_dl));
         let (reused, opening) = player.start(
             crate::audio::StreamSpec {
-                input: crate::audio::Input::Stream(
-                    Source {
+                input: crate::audio::Input::Stream(Box::new(crate::audio::StreamInput {
+                    source: Source {
                         url: held_url.into(),
                         size: wav.len() as u64,
                         headers: Vec::new(),
                         head: Vec::new(),
                         sabr: None,
                     },
-                    Box::new(|_| Err("no network in unit test".into())),
-                    None,
-                ),
+                    refresh: Box::new(|_| Err("no network in unit test".into())),
+                    keep: None,
+                    transfer: None,
+                    redirected_url: None,
+                })),
                 opening: test_opening(5, false, None, 0.0),
             },
             true,
@@ -5149,6 +5725,180 @@ mod tests {
             (period - 0.75 * f64::from(rate)).abs() < 1.0,
             "expected new tracker period, got {period}"
         );
+
+        drop(run);
+        let _ = (std::fs::remove_file(a), std::fs::remove_file(b));
+    }
+
+    #[test]
+    fn resolve_decks_fallback_uses_outgoing_song_frames() {
+        let rate = 8_000u32;
+        let outgoing = Stretch::new(&[(0.0, 1.0), (16_000.0, 1.2)]).unwrap();
+        let incoming = Stretch::new(&[(0.0, 1.0), (16_000.0, 1.0)]).unwrap();
+        let decks = automix::Decks {
+            outgoing: outgoing.clone(),
+            incoming,
+        };
+        // 8 kHz is outside Stretch::Reader::RATES, triggering the short crossfade fallback.
+        let blend_frames = 16_000usize;
+        let start_in_held = 2_000usize;
+        let resolved = resolve_decks(
+            blend_frames,
+            Style::Blend { trade: None },
+            Some(&decks),
+            start_in_held,
+            rate,
+        );
+        let expected_covered = outgoing.song_frames(blend_frames as f64).round() as usize;
+        let expected_short = expected_covered.min((0.5 * f64::from(rate)) as usize);
+        assert_eq!(resolved.frames, expected_short);
+        assert_eq!(
+            resolved.start_in_held,
+            start_in_held + expected_covered - expected_short
+        );
+        assert!(resolved.outgoing_deck.is_none() && resolved.incoming_deck.is_none());
+    }
+
+    #[test]
+    fn feed_meters_protects_phase_inverted_stereo_via_audible_mix() {
+        let rate = 48_000u32;
+        let frames = 24_000usize;
+        let mut inverted = Vec::with_capacity(frames * 2);
+        for i in 0..frames {
+            let s = 0.5 * (std::f32::consts::TAU * 440.0 * i as f32 / rate as f32).sin();
+            inverted.push(s);
+            inverted.push(-s);
+        }
+        let mut meter = Meter::new(rate, frames, 1.0);
+        let mut tone = ToneMeter::new(f64::from(rate));
+        let mut mel = None;
+        let mut music = MusicSamples::new(f64::from(rate), frames, false);
+        let (mut mono, mut left) = (Vec::new(), Vec::new());
+        feed_meters(
+            &inverted, 2, &mut mono, &mut left, &mut meter, &mut tone, &mut mel, &mut music,
+        );
+        let analysis = meter.analysis(frames, None, None, tone.and_then(|t| t.tone()));
+        assert!(
+            analysis.has_energy() && analysis.loud_db.unwrap() > -20.0,
+            "phase-inverted stereo should stay audible in meter: {:?}",
+            analysis.loud_db
+        );
+        let audio = music.unwrap().finish(frames).unwrap();
+        assert!(!VocalAudio::is_quiet(&audio.mono));
+    }
+
+    #[test]
+    fn intro_vocal_audio_survives_a_decode_past_the_window() {
+        // 30 s at 22.05 kHz is no whole number of 1152-frame WAV packets.
+        let rate = 22_050u32;
+        let (path, _) = clicks_at("intro-overshoot", 120.0, 40.0, rate);
+        let mut decoder = Decoder::open(Download::open(path.clone()).reader(), "").unwrap();
+        let ch = decoder.channels;
+        let wanted_frames = samples_in(automix::INTRO_SECS, rate, ch) / ch;
+        let collected = collect_intro(
+            &mut decoder,
+            &mut Vec::new(),
+            false,
+            rate,
+            ch,
+            1.0,
+            false,
+            Some(true),
+            None,
+        )
+        .unwrap();
+        assert!(collected.frames > wanted_frames, "decode should overshoot");
+        let audio = collected.music.expect("intro vocal audio");
+        assert_eq!(audio.mono.len(), wanted_frames);
+        assert_eq!(audio.side.map(|s| s.len()), Some(wanted_frames));
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn vocal_tracker_scans_and_caches_cues_alongside_beats() {
+        use super::super::vocal_spectrum::EVENTS_OUTPUT;
+        use std::sync::atomic::AtomicUsize;
+
+        struct FakeVocals {
+            calls: AtomicUsize,
+            unloads: AtomicUsize,
+        }
+        impl VocalTracking for FakeVocals {
+            fn has_refinement(&self) -> bool {
+                false
+            }
+            fn predict_events(
+                &self,
+                _spectrum: &[f32],
+                _cancel: &AtomicBool,
+            ) -> Result<Vec<f32>, String> {
+                self.calls.fetch_add(1, Ordering::Relaxed);
+                Ok(vec![0.0; EVENTS_OUTPUT])
+            }
+            fn predict_vocals(
+                &self,
+                _spectrum: &[f32],
+                _cancel: &AtomicBool,
+            ) -> Result<Vec<f32>, String> {
+                Err("refinement disabled".into())
+            }
+            fn unload(&self) {
+                self.unloads.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        let rate = 22_050u32;
+        let (a, _) = clicks_at("vocal-a", 120.0, 12.0, rate);
+        let (b, _) = clicks_at("vocal-b", 120.0, 12.0, rate);
+        let key_b = AutomixKey {
+            key: "vocal-b-key".into(),
+            bytes: 2_000,
+        };
+        let store = Arc::new(Mutex::new(AutomixMemory::default()));
+        let vocals = Arc::new(FakeVocals {
+            calls: AtomicUsize::new(0),
+            unloads: AtomicUsize::new(0),
+        });
+        let mut run = Run::new(&a);
+        run.engine.automix_store = Some(store.clone());
+        run.engine.set_vocal_tracker(Some(vocals.clone()));
+        run.queue_cached(&b, Transition::Automix, None, Some(key_b.clone()));
+        for _ in 0..500 {
+            run.engine.poll_next();
+            if run
+                .engine
+                .next
+                .as_ref()
+                .is_some_and(|n| n.intro_vocal_ask.is_none())
+            {
+                break;
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert!(vocals.calls.load(Ordering::Relaxed) >= 1);
+        let intro = run
+            .engine
+            .next
+            .as_ref()
+            .and_then(|n| n.intro_analysis.as_ref())
+            .expect("intro analysis present");
+        assert!(intro.cues.is_some());
+        assert_eq!(intro.voice, Some(Voice::Unsung));
+        let cached = store
+            .lock()
+            .unwrap()
+            .analyses(&key_b.key, key_b.bytes)
+            .expect("vocal intro saved to store");
+        assert!(
+            cached
+                .intro
+                .as_ref()
+                .and_then(|i| i.cues.as_ref())
+                .is_some()
+        );
+
+        run.engine.set_vocal_tracker(None);
+        assert_eq!(vocals.unloads.load(Ordering::Relaxed), 1);
 
         drop(run);
         let _ = (std::fs::remove_file(a), std::fs::remove_file(b));

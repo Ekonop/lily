@@ -1,4 +1,4 @@
-//! Disk-backed LRU cache of Automix v5 analyses, keyed by `"{id}-{itag}"` and file size.
+//! Disk-backed LRU cache of Automix v9 analyses, keyed by `"{id}-{itag}"` and file size.
 
 #[cfg(test)]
 use std::sync::{Mutex, PoisonError};
@@ -125,8 +125,15 @@ impl AutomixMemory {
         if bytes == 0 {
             return false;
         }
-        let kept = match self.files.get(key) {
-            Some(existing) if existing.bytes == bytes => analyses.merged(&existing.analyses),
+        let kept = match self.files.get_mut(key) {
+            Some(existing) if existing.bytes == bytes => {
+                let merged = analyses.merged(&existing.analyses);
+                if merged == *existing.analyses {
+                    existing.used = now;
+                    return false;
+                }
+                merged
+            }
             _ => analyses,
         };
         self.files.insert(
@@ -249,7 +256,7 @@ mod tests {
             r#"{{
                 "good-251": {{"bytes": 4200, "used": 100, "analyses": {good}}},
                 "zero-251": {{"bytes": 0, "used": 100, "analyses": {good}}},
-                "bad-beats": {{"bytes": 4200, "used": 100, "analyses": {{"version": 5, "intro": {{"frames": 10, "beats": {{"period": 0, "first": 0}}, "bass": false, "outro": 0, "build": 0, "ends_loud": false}}}}}},
+                "bad-beats": {{"bytes": 4200, "used": 100, "analyses": {{"version": 9, "intro": {{"frames": 10, "beats": {{"period": 0, "first": 0}}, "bass": false, "outro": 0, "build": 0, "ends_loud": false}}}}}},
                 "garbage": "not an object"
             }}"#
         );
@@ -273,11 +280,11 @@ mod tests {
         let start = 1_700_000_000u64;
         let mut memory = AutomixMemory::default();
         let tail_only: AutomixAnalyses = serde_json::from_str(
-            r#"{"version":5,"tail":{"end":96000,"analysis":{"frames":0,"bass":false,"voice":"unsung","outro":0,"build":0,"ends_loud":false}},"modelled":["tail"]}"#,
+            r#"{"version":9,"tail":{"end":96000,"analysis":{"frames":0,"bass":false,"voice":"unsung","outro":0,"build":0,"ends_loud":false}},"modelled":["tail"]}"#,
         )
         .unwrap();
         let intro_only: AutomixAnalyses = serde_json::from_str(
-            r#"{"version":5,"intro":{"frames":0,"bass":false,"voice":{"sung":{"first":1000,"last":2000}},"outro":0,"build":0,"ends_loud":false},"modelled":[]}"#,
+            r#"{"version":9,"intro":{"frames":0,"bass":false,"voice":{"sung":{"first":1000,"last":2000}},"outro":0,"build":0,"ends_loud":false},"modelled":[]}"#,
         )
         .unwrap();
 
@@ -294,9 +301,14 @@ mod tests {
         assert_eq!(modelled.tail, tail_only.tail, "tail modelled flag kept");
         assert!(modelled.intro.is_none(), "intro unmodelled flag kept");
 
+        // Re-merging identical windows refreshes LRU recency without dirtying the cache.
+        let rev_before = memory.revision();
+        assert!(!memory.keep_at(intro_only.clone(), "song-1", 100, start + 3));
+        assert_eq!(memory.revision(), rev_before);
+
         // A different byte length means a re-encode and replaces rather than merges.
-        assert!(memory.keep_at(intro_only.clone(), "song-1", 200, start + 3));
-        let replaced = memory.analyses_at("song-1", 200, start + 4).unwrap();
+        assert!(memory.keep_at(intro_only.clone(), "song-1", 200, start + 4));
+        let replaced = memory.analyses_at("song-1", 200, start + 5).unwrap();
         assert!(replaced.tail.is_none() && replaced.intro == intro_only.intro);
     }
 }

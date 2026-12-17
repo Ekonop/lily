@@ -196,7 +196,8 @@ impl Stereo {
         let [feed, mono, _] = self.now;
         let [gl, gr] = self.gains;
         let neutral_gains = gl == 1.0 && gr == 1.0;
-        if feed == 0.0 {
+        // Crossfeed cancels in mono since (l + shift) + (r - shift) == l + r.
+        if feed == 0.0 || mono == 1.0 {
             self.lows = [0.0; 2];
             if mono == 0.0 {
                 if !neutral_gains {
@@ -404,5 +405,20 @@ mod tests {
         let mut samples = music;
         stereo.process(&mut samples, RATE, 2);
         assert_eq!(samples, music, "idle again once ramped out");
+    }
+
+    #[test]
+    fn steady_mono_with_crossfeed_skips_lpf_and_matches_mono_sum() {
+        let mut stereo = Stereo {
+            crossfeed: Crossfeed::Strong,
+            mono: true,
+            balance: 0.25,
+            ..Default::default()
+        };
+        let settled = run(&mut stereo, [0.6, 0.2]);
+        let [gl, gr] = sides(0.25);
+        assert!((settled[0] - 0.4 * gl).abs() < 1e-6);
+        assert!((settled[1] - 0.4 * gr).abs() < 1e-6);
+        assert_eq!(stereo.lows, [0.0; 2], "crossfeed LPF stays cleared in mono");
     }
 }
