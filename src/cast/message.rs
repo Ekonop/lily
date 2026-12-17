@@ -1,5 +1,7 @@
 //! Cast V2 protobuf framing, queue item payloads, and receiver/media status parsers
 
+use std::sync::OnceLock;
+
 use serde_json::{Map, Value as Json, json};
 
 use crate::api::{Track, resize_thumb};
@@ -119,6 +121,34 @@ impl CastMessage {
 
     pub(super) fn object(&self) -> Option<Map<String, Json>> {
         serde_json::from_str::<Map<String, Json>>(&self.payload).ok()
+    }
+
+    /// Pre-encoded static control frames for `RECEIVER`, avoiding repeat JSON/protobuf work.
+    pub(super) fn ping_frame() -> &'static [u8] {
+        static FRAME: OnceLock<Vec<u8>> = OnceLock::new();
+        FRAME.get_or_init(|| {
+            Self::new(RECEIVER, ns::HEARTBEAT, r#"{"type":"PING"}"#)
+                .framed()
+                .expect("static PING frame fits")
+        })
+    }
+
+    pub(super) fn pong_frame() -> &'static [u8] {
+        static FRAME: OnceLock<Vec<u8>> = OnceLock::new();
+        FRAME.get_or_init(|| {
+            Self::new(RECEIVER, ns::HEARTBEAT, r#"{"type":"PONG"}"#)
+                .framed()
+                .expect("static PONG frame fits")
+        })
+    }
+
+    pub(super) fn connect_frame() -> &'static [u8] {
+        static FRAME: OnceLock<Vec<u8>> = OnceLock::new();
+        FRAME.get_or_init(|| {
+            Self::new(RECEIVER, ns::CONNECTION, r#"{"type":"CONNECT"}"#)
+                .framed()
+                .expect("static CONNECT frame fits")
+        })
     }
 }
 
@@ -249,10 +279,12 @@ impl CastMediaStatus {
                 "INTERRUPTED" => Some(CastIdleReason::Interrupted),
                 _ => None,
             });
+        // Clamp to one day so hostile/corrupt receiver values never overflow UI integers.
         let position = status
             .get("currentTime")
             .and_then(Json::as_f64)
-            .unwrap_or(0.0);
+            .filter(|t| t.is_finite())
+            .map_or(0.0, |t| t.clamp(0.0, 86_400.0));
         let content_id = status
             .get("media")
             .and_then(Json::as_object)
@@ -601,5 +633,31 @@ mod tests {
             refusal(r#"{"type":"MEDIA_STATUS","requestId":7,"status":[]}"#),
             None
         );
+    }
+
+    #[test]
+    fn clamps_media_status_position_and_pre_encodes_static_frames() {
+        let parse_pos = |raw: &str| {
+            let payload = format!(
+                r#"{{"type":"MEDIA_STATUS","status":[{{"mediaSessionId":1,"playerState":"PLAYING","currentTime":{raw}}}]}}"#
+            );
+            CastMediaStatus::parse(&CastMessage::new("d", "n", payload).object().unwrap())
+                .unwrap()
+                .position
+        };
+        assert_eq!(parse_pos("-15.5"), 0.0);
+        assert_eq!(parse_pos("999999.0"), 86_400.0);
+        assert_eq!(parse_pos("123.5"), 123.5);
+
+        for (frame, ns_expected, kind) in [
+            (CastMessage::ping_frame(), ns::HEARTBEAT, "PING"),
+            (CastMessage::pong_frame(), ns::HEARTBEAT, "PONG"),
+            (CastMessage::connect_frame(), ns::CONNECTION, "CONNECT"),
+        ] {
+            let decoded = CastMessage::decode(&frame[4..]).expect("valid static frame");
+            assert_eq!(decoded.destination, RECEIVER);
+            assert_eq!(decoded.namespace, ns_expected);
+            assert_eq!(decoded.object().unwrap()["type"], kind);
+        }
     }
 }

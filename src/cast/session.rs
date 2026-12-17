@@ -12,7 +12,7 @@ use std::{
 
 use serde_json::{Map, Value as Json, json};
 use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, ReadHalf, WriteHalf},
     net::TcpStream,
     sync::{mpsc, oneshot, watch},
     time::MissedTickBehavior,
@@ -21,8 +21,8 @@ use tokio::{
 use super::{
     mdns::{CastDevice, is_local_ip},
     message::{
-        CastItem, CastMediaStatus, CastMessage, CastReceiverStatus, CastVolume, RECEIVER, ns,
-        queue_load_json, refused_request, typed,
+        CastItem, CastMediaState, CastMediaStatus, CastMessage, CastReceiverStatus, CastVolume,
+        RECEIVER, ns, queue_load_json, refused_request, typed,
     },
 };
 use crate::i18n::tr;
@@ -271,7 +271,7 @@ where
     );
     tokio::spawn(run_actor(
         actor,
-        FrameReader::new(read_half),
+        FrameReader::new(BufReader::new(read_half)),
         cmd_rx,
         close_rx,
         updates_tx,
@@ -381,10 +381,14 @@ struct Actor<W> {
     /// Binding waits for the status answering our LAUNCH or GET_STATUS.
     launch_request: Option<i64>,
     load_request: Option<i64>,
+    /// The first item of the last load, read only while `load_request` is pending.
+    load_item: Option<CastItem>,
     jump_request: Option<i64>,
     /// The media session a pending load replaces, whose late statuses are ignored.
     replaced_session: Option<i64>,
     wanted: Option<bool>,
+    /// Seek requested before the receiver named a media session, flushed on `MEDIA_STATUS`.
+    seek_wanted: Option<f64>,
     asked: HashMap<i64, oneshot::Sender<Option<Vec<i64>>>>,
     unanswered: u32,
     launch_tx: Option<oneshot::Sender<Result<(), String>>>,
@@ -394,7 +398,7 @@ struct Actor<W> {
 
 async fn run_actor<S>(
     mut actor: Actor<WriteHalf<S>>,
-    mut reader: FrameReader<ReadHalf<S>>,
+    mut reader: FrameReader<BufReader<ReadHalf<S>>>,
     mut cmd_rx: mpsc::Receiver<Command>,
     mut close_rx: watch::Receiver<Option<bool>>,
     updates_tx: mpsc::Sender<CastUpdate>,
@@ -496,9 +500,11 @@ impl<W: AsyncWrite + Unpin> Actor<W> {
             requests: 0,
             launch_request: None,
             load_request: None,
+            load_item: None,
             jump_request: None,
             replaced_session: None,
             wanted: None,
+            seek_wanted: None,
             asked: HashMap::new(),
             unanswered: 0,
             launch_tx,
@@ -514,7 +520,7 @@ impl<W: AsyncWrite + Unpin> Actor<W> {
     }
 
     async fn start_handshake(&mut self) {
-        if !self.send(ns::CONNECTION, typed("CONNECT"), RECEIVER).await {
+        if !self.write_raw(CastMessage::connect_frame()).await {
             return;
         }
         let open_cmd = if self.rejoining.is_none() {
@@ -540,12 +546,15 @@ impl<W: AsyncWrite + Unpin> Actor<W> {
                 self.replaced_session = self.media_session.or(self.replaced_session);
                 self.set_media_session(None);
                 self.wanted = None;
+                self.seek_wanted = None;
                 self.jump_request = None;
                 let Some(transport) = self.transport.clone() else {
                     return;
                 };
                 let body = queue_load_json(&items, position, playing);
                 self.load_request = self.request(ns::MEDIA, body, &transport).await;
+                // The load starts at index 0.
+                self.load_item = items.into_iter().next();
                 if self.load_request.is_none() && !self.broken {
                     self.replaced_session = None;
                     self.emit(updates_tx, CastUpdate::Failed { jump: false });
@@ -583,11 +592,7 @@ impl<W: AsyncWrite + Unpin> Actor<W> {
                 }
             }
             Command::SetPlaying(playing) => self.set_playing(playing).await,
-            Command::Seek(position) => {
-                let mut body = typed("SEEK");
-                body.insert("currentTime".into(), json!(position));
-                let _ = self.send_media(body).await;
-            }
+            Command::Seek(position) => self.seek_media(position).await,
             Command::SetVolume(volume) => {
                 let mut body = typed("SET_VOLUME");
                 body.insert(
@@ -608,12 +613,22 @@ impl<W: AsyncWrite + Unpin> Actor<W> {
         }
     }
 
+    async fn seek_media(&mut self, position: f64) {
+        let mut body = typed("SEEK");
+        body.insert("currentTime".into(), json!(position));
+        if self.send_media(body).await.is_some() {
+            self.seek_wanted = None;
+        } else {
+            self.seek_wanted = Some(position);
+        }
+    }
+
     /// Drops the session once 3 consecutive PINGs go unanswered.
     async fn beat(&mut self) -> bool {
         if self.unanswered >= MISSED_BEATS {
             return false;
         }
-        if !self.send(ns::HEARTBEAT, typed("PING"), RECEIVER).await {
+        if !self.write_raw(CastMessage::ping_frame()).await {
             return false;
         }
         self.unanswered += 1;
@@ -626,6 +641,18 @@ impl<W: AsyncWrite + Unpin> Actor<W> {
         updates_tx: &mpsc::Sender<CastUpdate>,
     ) -> bool {
         self.unanswered = 0;
+        // Fast-path heartbeat frames to avoid JSON parsing on every 5 s PING/PONG.
+        if message.namespace == ns::HEARTBEAT {
+            if message.payload.contains("\"PING\"") {
+                return if message.source == RECEIVER {
+                    self.write_raw(CastMessage::pong_frame()).await
+                } else {
+                    self.send(ns::HEARTBEAT, typed("PONG"), &message.source)
+                        .await
+                };
+            }
+            return true;
+        }
         let Some(object) = message.object() else {
             return true;
         };
@@ -634,11 +661,6 @@ impl<W: AsyncWrite + Unpin> Actor<W> {
         };
         let request = object.get("requestId").and_then(Json::as_i64);
         match (message.namespace.as_str(), kind) {
-            (ns::HEARTBEAT, "PING") => {
-                return self
-                    .send(ns::HEARTBEAT, typed("PONG"), &message.source)
-                    .await;
-            }
             (ns::RECEIVER, "RECEIVER_STATUS") => {
                 if request.is_some() && request == self.launch_request {
                     self.launch_request = None;
@@ -654,17 +676,22 @@ impl<W: AsyncWrite + Unpin> Actor<W> {
             (ns::MEDIA, "MEDIA_STATUS") => {
                 if let Some(status) = CastMediaStatus::parse(&object) {
                     let answers_load = request.is_some() && request == self.load_request;
-                    if self.replaced_session == Some(status.session) && !answers_load {
+                    let loading = self.load_request.and(self.load_item.as_ref());
+                    if !adopts_session(&status, self.replaced_session, answers_load, loading) {
                         return !self.broken;
                     }
                     if answers_load {
                         self.load_request = None;
+                        self.load_item = None;
                     }
                     self.replaced_session = None;
                     self.awaiting_rejoin_status = false;
                     self.set_media_session(Some(status.session));
                     if let Some(playing) = self.wanted.take() {
                         self.set_playing(playing).await;
+                    }
+                    if let Some(position) = self.seek_wanted.take() {
+                        self.seek_media(position).await;
                     }
                     if !self.broken {
                         self.emit(updates_tx, CastUpdate::Media(status));
@@ -679,6 +706,7 @@ impl<W: AsyncWrite + Unpin> Actor<W> {
                     self.set_media_session(None);
                     if was_active || was_rejoin {
                         self.wanted = None;
+                        self.seek_wanted = None;
                         self.emit(updates_tx, CastUpdate::Cleared);
                     }
                 }
@@ -702,6 +730,7 @@ impl<W: AsyncWrite + Unpin> Actor<W> {
                     if self.load_request == Some(req) {
                         // the old media keeps playing, so its statuses count again
                         self.load_request = None;
+                        self.load_item = None;
                         self.replaced_session = None;
                         self.emit(updates_tx, CastUpdate::Failed { jump: false });
                     } else if self.jump_request == Some(req) {
@@ -809,19 +838,20 @@ impl<W: AsyncWrite + Unpin> Actor<W> {
         mut body: Map<String, Json>,
         destination: &str,
     ) -> Option<i64> {
-        self.requests += 1;
-        let id = self.requests;
-        body.insert("requestId".into(), json!(id));
+        let id = self.number(&mut body);
         self.send(namespace, body, destination).await.then_some(id)
     }
 
-    async fn send(&mut self, namespace: &str, body: Map<String, Json>, destination: &str) -> bool {
-        let payload = Json::Object(body).to_string();
-        let Some(frame) = CastMessage::new(destination, namespace, payload).framed() else {
-            return false;
-        };
+    /// Gives `body` the next request id.
+    fn number(&mut self, body: &mut Map<String, Json>) -> i64 {
+        self.requests += 1;
+        body.insert("requestId".into(), json!(self.requests));
+        self.requests
+    }
+
+    async fn write_raw(&mut self, bytes: &[u8]) -> bool {
         let write = async {
-            self.writer.write_all(&frame).await?;
+            self.writer.write_all(bytes).await?;
             self.writer.flush().await
         };
         if !matches!(
@@ -834,17 +864,39 @@ impl<W: AsyncWrite + Unpin> Actor<W> {
         true
     }
 
+    async fn send(&mut self, namespace: &str, body: Map<String, Json>, destination: &str) -> bool {
+        let payload = Json::Object(body).to_string();
+        let Some(frame) = CastMessage::new(destination, namespace, payload).framed() else {
+            return false;
+        };
+        self.write_raw(&frame).await
+    }
+
     async fn finish(mut self, stopping_app: bool) {
         self.set_media_session(None);
         if !self.broken {
-            let teardown = async {
-                if stopping_app && let Some(app_session) = self.app_session.get().cloned() {
-                    let mut stop = typed("STOP");
-                    stop.insert("sessionId".into(), Json::String(app_session));
-                    let _ = self.request(ns::RECEIVER, stop, RECEIVER).await;
+            let mut batch = Vec::with_capacity(256);
+            if stopping_app && let Some(app_session) = self.app_session.get().cloned() {
+                let mut stop = typed("STOP");
+                self.number(&mut stop);
+                stop.insert("sessionId".into(), Json::String(app_session));
+                if let Some(frame) =
+                    CastMessage::new(RECEIVER, ns::RECEIVER, Json::Object(stop).to_string())
+                        .framed()
+                {
+                    batch.extend_from_slice(&frame);
                 }
-                if let Some(transport) = self.transport.clone() {
-                    let _ = self.send(ns::CONNECTION, typed("CLOSE"), &transport).await;
+            }
+            if let Some(transport) = self.transport.clone()
+                && let Some(frame) =
+                    CastMessage::new(&transport, ns::CONNECTION, r#"{"type":"CLOSE"}"#).framed()
+            {
+                batch.extend_from_slice(&frame);
+            }
+            let teardown = async {
+                if !batch.is_empty() {
+                    let _ = self.writer.write_all(&batch).await;
+                    let _ = self.writer.flush().await;
                 }
                 let _ = self.writer.shutdown().await;
             };
@@ -857,6 +909,23 @@ impl<W: AsyncWrite + Unpin> Actor<W> {
             let _ = waiter.send(None);
         }
     }
+}
+
+/// Accepts `status` unless it is a stale update for a replaced session: one not playing,
+/// or one still naming the old media while `loading` is pending.
+fn adopts_session(
+    status: &CastMediaStatus,
+    replaced_session: Option<i64>,
+    answers_load: bool,
+    loading: Option<&CastItem>,
+) -> bool {
+    let playing = matches!(
+        status.state,
+        CastMediaState::Playing | CastMediaState::Buffering
+    );
+    answers_load
+        || replaced_session != Some(status.session)
+        || (playing && loading.is_none_or(|item| item.is_current(status)))
 }
 
 #[cfg(test)]
@@ -1703,6 +1772,72 @@ mod tests {
             }))
         ));
         assert!(session.append(vec![sample_item()]));
+        session.close(false);
+    }
+
+    #[tokio::test]
+    async fn buffers_seek_until_media_session_and_adopts_reused_playing_session() {
+        let (client, mut peer) = tokio::io::duplex(64 * 1024);
+        let server = tokio::spawn(async move {
+            let _ = peer_read(&mut peer).await.expect("connect");
+            let _ = peer_read(&mut peer).await.expect("launch");
+            peer_send(
+                &mut peer,
+                RECEIVER,
+                ns::RECEIVER,
+                r#"{"type":"RECEIVER_STATUS","requestId":1,"status":{"applications":[{"appId":"CC1AD845","sessionId":"s","transportId":"web-1"}]}}"#,
+            )
+            .await;
+            let _ = peer_read(&mut peer).await.expect("transport connect");
+            peer
+        });
+        let (session, mut updates) =
+            open_stream(client, None, HEARTBEAT, WRITE_TIMEOUT, LAUNCH_WAIT)
+                .await
+                .expect("open");
+        let mut peer = server.await.expect("server");
+
+        session.load(vec![sample_item()], 0.0, true);
+        let _ = peer_read(&mut peer).await.expect("load");
+        // Seek issued before MEDIA_STATUS must be buffered and flushed once session arrives.
+        session.seek(42.5);
+        peer_send(
+            &mut peer,
+            "web-1",
+            ns::MEDIA,
+            r#"{"type":"MEDIA_STATUS","requestId":0,"status":[{"mediaSessionId":11,"playerState":"PLAYING","currentTime":1.0}]}"#,
+        )
+        .await;
+        let seek_msg = peer_read(&mut peer).await.expect("flushed seek");
+        assert_eq!(seek_msg.object().unwrap()["type"], "SEEK");
+        assert_eq!(seek_msg.object().unwrap()["mediaSessionId"], 11);
+        assert_eq!(seek_msg.object().unwrap()["currentTime"], 42.5);
+        assert!(matches!(updates.recv().await, Some(CastUpdate::Media(_))));
+
+        // Reusing a replaced session ID is adopted when the receiver reports PLAYING.
+        let status = CastMediaStatus {
+            session: 11,
+            state: CastMediaState::Playing,
+            idle_reason: None,
+            position: 0.0,
+            content_id: None,
+        };
+        assert!(adopts_session(&status, Some(11), false, None));
+        // While a load is pending, only a status naming the loaded item is adopted.
+        let item = sample_item();
+        assert!(!adopts_session(&status, Some(11), false, Some(&item)));
+        let loaded = CastMediaStatus {
+            content_id: Some("https://rr1---sn-x.googlevideo.com/videoplayback?id=1".into()),
+            ..status.clone()
+        };
+        assert!(adopts_session(&loaded, Some(11), false, Some(&item)));
+        let idle = CastMediaStatus {
+            state: CastMediaState::Idle,
+            ..status
+        };
+        assert!(!adopts_session(&idle, Some(11), false, None));
+        assert!(adopts_session(&idle, Some(11), true, Some(&item)));
+
         session.close(false);
     }
 

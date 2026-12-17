@@ -4,7 +4,7 @@
 use std::{
     io::{self, Read},
     sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError},
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use bytes::{Buf, Bytes};
@@ -72,12 +72,21 @@ pub fn allowed(url: &str) -> bool {
     Url::parse(url).is_ok_and(|url| within(&url, ALLOWED_DOMAINS))
 }
 
+/// HTTPS host with no userinfo and only the default TLS port.
+fn plain_https_host(url: &Url) -> Option<&str> {
+    if url.scheme() != "https"
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.port().is_some_and(|port| port != 443)
+    {
+        return None;
+    }
+    url.host_str().filter(|host| !host.is_empty())
+}
+
 /// Whether `url` is HTTPS on one of `domains` or a subdomain of one.
 pub fn within(url: &Url, domains: &[&str]) -> bool {
-    url.scheme() == "https"
-        && url
-            .host_str()
-            .is_some_and(|host| host_within(host, domains))
+    plain_https_host(url).is_some_and(|host| host_within(host, domains))
 }
 
 fn host_within(host: &str, domains: &[&str]) -> bool {
@@ -313,9 +322,9 @@ const MOTION_HOSTS: &[&str] = &[
     "resources.tidal.com",
 ];
 
-/// HTTPS on exactly one of `hosts`.
+/// HTTPS on exactly one of `hosts`, with no userinfo or custom port.
 fn on_host(url: &Url, hosts: &[&str]) -> bool {
-    url.scheme() == "https" && url.host_str().is_some_and(|host| hosts.contains(&host))
+    plain_https_host(url).is_some_and(|host| hosts.contains(&host))
 }
 
 /// Every URL from Apple's, Spotify's and Tidal's answers is checked with this.
@@ -342,15 +351,18 @@ pub fn site_client(
 }
 
 /// For animated artwork, whose scripts and clips run to megabytes.
+/// Redirects are checked in `send_unless_busy` so custom headers never cross hosts.
 pub fn motion_client() -> &'static reqwest::Client {
     static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
     CLIENT.get_or_init(|| {
-        site_client(
-            crate::streams::premium::WEB_USER_AGENT,
-            Duration::from_secs(15),
-            Duration::from_secs(20),
-            MOTION_HOSTS,
-        )
+        proxied(pooled(reqwest::Client::builder()))
+            .http2_adaptive_window(true)
+            .user_agent(crate::streams::premium::WEB_USER_AGENT)
+            .connect_timeout(Duration::from_secs(15))
+            .read_timeout(Duration::from_secs(20))
+            .redirect(redirect::Policy::none())
+            .build()
+            .expect("HTTP client builds")
     })
 }
 
@@ -371,17 +383,19 @@ pub const KUGOU_SEARCH_HOST: &str = "mobileservice.kugou.com";
 pub const KUGOU_LYRIC_HOST: &str = "krcs.kugou.com";
 
 /// For lyrics sites, whose hub answer streams in site by site; short, as
-/// lyrics wait on them.
+/// lyrics wait on them. Redirects are checked in `send_unless_busy`.
 pub fn lyrics_client() -> &'static reqwest::Client {
     static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
     CLIENT.get_or_init(|| {
-        site_client(
+        proxied(pooled(reqwest::Client::builder()))
+            .http2_adaptive_window(true)
             // LRCLIB asks clients to name themselves.
-            concat!("Lily/", env!("CARGO_PKG_VERSION")),
-            Duration::from_secs(4),
-            Duration::from_secs(4),
-            LYRICS_HOSTS,
-        )
+            .user_agent(concat!("Lily/", env!("CARGO_PKG_VERSION")))
+            .connect_timeout(Duration::from_secs(4))
+            .read_timeout(Duration::from_secs(4))
+            .redirect(redirect::Policy::none())
+            .build()
+            .expect("HTTP client builds")
     })
 }
 
@@ -422,11 +436,11 @@ pub fn sponsorblock_client() -> &'static reqwest::Client {
     })
 }
 
-/// Fixed release prefix and signed asset host for the beat model.
+/// Fixed release prefix and signed asset host for the Automix models.
 const BEAT_MODEL_RELEASE: &str = "/Visxoz/lily/releases/download/models-v1/";
 const BEAT_MODEL_ASSET_HOST: &str = "release-assets.githubusercontent.com";
 
-/// Whether `url` points at the pinned beat model release on github.com.
+/// Whether `url` points at the pinned Automix models release on github.com.
 pub fn is_beat_model_release(url: &Url) -> bool {
     if url.scheme() != "https"
         || url.host_str() != Some("github.com")
@@ -439,7 +453,7 @@ pub fn is_beat_model_release(url: &Url) -> bool {
     let Some(file) = url.path().strip_prefix(BEAT_MODEL_RELEASE) else {
         return false;
     };
-    !file.is_empty() && !file.contains(['/', '\\', '%'])
+    !file.is_empty() && file != "." && !file.contains("..") && !file.contains(['/', '\\', '%'])
 }
 
 /// One hop only, from the pinned release to GitHub's signed asset host.
@@ -453,24 +467,27 @@ pub fn may_redirect_beat_model(from: &Url, to: &Url) -> bool {
 }
 
 /// For the beat model weights: one redirect hop to GitHub's asset host only.
-pub fn beat_model_client() -> reqwest::Client {
-    proxied(pooled(reqwest::Client::builder()))
-        .user_agent(concat!("Lily/", env!("CARGO_PKG_VERSION")))
-        .connect_timeout(Duration::from_secs(15))
-        .read_timeout(Duration::from_secs(30))
-        .no_gzip()
-        .redirect(redirect::Policy::custom(|attempt| {
-            if attempt.previous().len() != 1 {
-                attempt.error("too many redirects")
-            } else if may_redirect_beat_model(&attempt.previous()[0], attempt.url()) {
-                attempt.follow()
-            } else {
-                let origin = attempt.url().origin().ascii_serialization();
-                attempt.error(format!("blocked a redirect to {origin}"))
-            }
-        }))
-        .build()
-        .expect("beat model HTTP client builds")
+pub fn beat_model_client() -> &'static reqwest::Client {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    CLIENT.get_or_init(|| {
+        proxied(pooled(reqwest::Client::builder()))
+            .user_agent(concat!("Lily/", env!("CARGO_PKG_VERSION")))
+            .connect_timeout(Duration::from_secs(15))
+            .read_timeout(Duration::from_secs(30))
+            .no_gzip()
+            .redirect(redirect::Policy::custom(|attempt| {
+                if attempt.previous().len() != 1 {
+                    attempt.error("too many redirects")
+                } else if may_redirect_beat_model(&attempt.previous()[0], attempt.url()) {
+                    attempt.follow()
+                } else {
+                    let origin = attempt.url().origin().ascii_serialization();
+                    attempt.error(format!("blocked a redirect to {origin}"))
+                }
+            }))
+            .build()
+            .expect("beat model HTTP client builds")
+    })
 }
 
 /// A busy answer without `Retry-After` seconds holds its host this long.
@@ -508,49 +525,211 @@ fn hold(holds: &mut Vec<(String, Instant)>, host: &str, until: Instant) {
     }
 }
 
-/// A 429's or 503's hold: `Retry-After` seconds, else `BUSY_HOLD`, capped.
-// shortcut: an HTTP-date `Retry-After` counts as none, as no date parser is a
-// dependency; read it should a site send one.
+/// Parses `Retry-After` as delta-seconds or an RFC 7231 IMF-fixdate relative to `now`.
+fn parse_retry_after_at(raw: &str, now: SystemTime) -> Option<Duration> {
+    let trimmed = raw.trim();
+    if let Ok(secs) = trimmed.parse::<u64>() {
+        return Some(Duration::from_secs(secs));
+    }
+    let target = parse_http_date(trimmed)?;
+    let now_secs = now.duration_since(UNIX_EPOCH).ok()?.as_secs();
+    Some(Duration::from_secs(target.saturating_sub(now_secs)))
+}
+
+pub(crate) fn parse_retry_after(value: &reqwest::header::HeaderValue) -> Option<Duration> {
+    parse_retry_after_at(value.to_str().ok()?, SystemTime::now())
+}
+
+/// Parses an RFC 7231 IMF-fixdate (e.g. `Wed, 21 Oct 2015 07:28:00 GMT`) into UTC Unix seconds.
+fn parse_http_date(raw: &str) -> Option<u64> {
+    let rest = raw.strip_suffix(" GMT")?;
+    let (_, date_time) = rest.split_once(", ")?;
+    let mut parts = date_time.split_ascii_whitespace();
+    let day: u8 = parts.next()?.parse().ok()?;
+    let month = match parts.next()? {
+        "Jan" => time::Month::January,
+        "Feb" => time::Month::February,
+        "Mar" => time::Month::March,
+        "Apr" => time::Month::April,
+        "May" => time::Month::May,
+        "Jun" => time::Month::June,
+        "Jul" => time::Month::July,
+        "Aug" => time::Month::August,
+        "Sep" => time::Month::September,
+        "Oct" => time::Month::October,
+        "Nov" => time::Month::November,
+        "Dec" => time::Month::December,
+        _ => return None,
+    };
+    let year: i32 = parts.next()?.parse().ok()?;
+    let hms = parts.next()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    let mut hms_parts = hms.split(':');
+    let hour: u8 = hms_parts.next()?.parse().ok()?;
+    let min: u8 = hms_parts.next()?.parse().ok()?;
+    let sec: u8 = hms_parts.next()?.parse().ok()?;
+    if hms_parts.next().is_some() {
+        return None;
+    }
+    let date = time::Date::from_calendar_date(year, month, day).ok()?;
+    let clock = time::Time::from_hms(hour, min, sec).ok()?;
+    u64::try_from(
+        time::PrimitiveDateTime::new(date, clock)
+            .assume_utc()
+            .unix_timestamp(),
+    )
+    .ok()
+}
+
+/// Holds 429 using `Retry-After` or `BUSY_HOLD`; holds 503 only when `Retry-After` is present.
+fn hold_after_at(
+    status: reqwest::StatusCode,
+    retry_after: Option<&reqwest::header::HeaderValue>,
+    now: SystemTime,
+) -> Option<Duration> {
+    use reqwest::StatusCode;
+    let asked = retry_after.and_then(|v| parse_retry_after_at(v.to_str().ok()?, now));
+    match status {
+        StatusCode::TOO_MANY_REQUESTS => Some(asked.unwrap_or(BUSY_HOLD).min(LONGEST_HOLD)),
+        StatusCode::SERVICE_UNAVAILABLE => asked.map(|wait| wait.min(LONGEST_HOLD)),
+        _ => None,
+    }
+}
+
 fn hold_after(
     status: reqwest::StatusCode,
     retry_after: Option<&reqwest::header::HeaderValue>,
 ) -> Option<Duration> {
-    use reqwest::StatusCode;
-    if !matches!(
-        status,
-        StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE
-    ) {
-        return None;
-    }
-    let asked = retry_after.and_then(|value| value.to_str().ok()?.trim().parse().ok());
-    Some(
-        asked
-            .map_or(BUSY_HOLD, Duration::from_secs)
-            .min(LONGEST_HOLD),
-    )
+    hold_after_at(status, retry_after, SystemTime::now())
 }
 
-/// Sends unless the host is held, failing at once if so; a busy answer holds
-/// it. Errors leave out the URL, as some carry tokens.
+/// Keeps only safe content-negotiation headers when a redirect changes host.
+fn strip_cross_host_headers(headers: &mut reqwest::header::HeaderMap) {
+    use reqwest::header;
+    headers.retain(|name, _| {
+        matches!(
+            *name,
+            header::ACCEPT
+                | header::ACCEPT_ENCODING
+                | header::ACCEPT_LANGUAGE
+                | header::RANGE
+                | header::USER_AGENT
+        )
+    });
+}
+
+fn has_credential_headers(headers: &reqwest::header::HeaderMap) -> bool {
+    headers.keys().any(|name| {
+        let s = name.as_str();
+        s == "authorization"
+            || s == "cookie"
+            || s == "x-tidal-token"
+            || s == "x-goog-visitor-id"
+            || s == "client-token"
+    })
+}
+
+fn allowed_redirect_for(initial: &Url) -> fn(&Url, Option<&str>) -> bool {
+    if on_host(initial, MOTION_HOSTS) {
+        |u, _| on_host(u, MOTION_HOSTS)
+    } else if on_host(initial, LYRICS_HOSTS) {
+        |u, _| on_host(u, LYRICS_HOSTS)
+    } else if on_host(initial, SPONSORBLOCK_HOSTS) {
+        |u, _| on_host(u, SPONSORBLOCK_HOSTS)
+    } else if on_host(initial, TRANSLATE_HOSTS) {
+        |u, _| on_host(u, TRANSLATE_HOSTS)
+    } else if within(initial, ALLOWED_DOMAINS) {
+        |u, _| within(u, ALLOWED_DOMAINS)
+    } else {
+        |u, origin| u.scheme() == "https" && u.host_str().is_some() && u.host_str() == origin
+    }
+}
+
+/// Sends unless the host is held, following allowlisted redirects and stripping custom
+/// headers on cross-host hops. Errors leave out the URL, as some carry tokens.
 pub async fn send_unless_busy(
     request: reqwest::RequestBuilder,
 ) -> Result<reqwest::Response, String> {
-    let (client, request) = request.build_split();
-    let request = request.map_err(|e| e.without_url().to_string())?;
-    let host = request.url().host_str().unwrap_or_default().to_owned();
-    if held(&host) {
-        return Err(tr_noop!("the site is busy, so left alone a while").to_owned());
+    let (client, req) = request.build_split();
+    let mut current = req.map_err(|e| e.without_url().to_string())?;
+    let allow_hop = allowed_redirect_for(current.url());
+    let initial_host = current.url().host_str().map(str::to_owned);
+    for hops in 0..=MAX_REDIRECTS {
+        let host = current.url().host_str().unwrap_or_default().to_owned();
+        if held(&host) {
+            return Err(tr_noop!("the site is busy, so left alone a while").to_owned());
+        }
+        let method = current.method().clone();
+        let headers = current.headers().clone();
+        let had_body = current.body().is_some();
+        let prev_url = current.url().clone();
+
+        let response = client
+            .execute(current)
+            .await
+            .map_err(|e| e.without_url().to_string())?;
+        let status = response.status();
+        let retry_after = response.headers().get(reqwest::header::RETRY_AFTER);
+        if let Some(wait) = hold_after(status, retry_after) {
+            hold(&mut holds(), &host, Instant::now() + wait);
+            log::info!("{host} is busy, so left alone for {} s", wait.as_secs());
+        }
+        if !status.is_redirection() {
+            return Ok(response);
+        }
+        let Some(location) = response
+            .headers()
+            .get(reqwest::header::LOCATION)
+            .and_then(|v| v.to_str().ok())
+        else {
+            return Ok(response);
+        };
+        if hops >= MAX_REDIRECTS {
+            return Err("too many redirects".to_owned());
+        }
+        let next_url = prev_url
+            .join(location)
+            .map_err(|_| "blocked an invalid redirect".to_owned())?;
+        if !allow_hop(&next_url, initial_host.as_deref()) {
+            let origin = next_url.origin().ascii_serialization();
+            return Err(format!("blocked a redirect to {origin}"));
+        }
+        let cross_host = !prev_url
+            .host_str()
+            .zip(next_url.host_str())
+            .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b));
+        let mut next_headers = headers;
+        let next_method = if matches!(
+            status,
+            reqwest::StatusCode::MOVED_PERMANENTLY
+                | reqwest::StatusCode::FOUND
+                | reqwest::StatusCode::SEE_OTHER
+        ) && method != reqwest::Method::HEAD
+        {
+            reqwest::Method::GET
+        } else {
+            method.clone()
+        };
+        if cross_host {
+            if had_body
+                || !matches!(method, reqwest::Method::GET | reqwest::Method::HEAD)
+                || has_credential_headers(&next_headers)
+            {
+                let origin = next_url.origin().ascii_serialization();
+                return Err(format!("blocked a cross-host redirect to {origin}"));
+            }
+            strip_cross_host_headers(&mut next_headers);
+        } else if had_body {
+            // Re-sending a streamed body on redirect isn't supported.
+            return Ok(response);
+        }
+        let mut next_req = reqwest::Request::new(next_method, next_url);
+        *next_req.headers_mut() = next_headers;
+        current = next_req;
     }
-    let response = client
-        .execute(request)
-        .await
-        .map_err(|e| e.without_url().to_string())?;
-    let retry_after = response.headers().get(reqwest::header::RETRY_AFTER);
-    if let Some(wait) = hold_after(response.status(), retry_after) {
-        hold(&mut holds(), &host, Instant::now() + wait);
-        log::info!("{host} is busy, so left alone for {} s", wait.as_secs());
-    }
-    Ok(response)
+    Err("too many redirects".to_owned())
 }
 
 /// Where the AI music list and AutoEq's corrections are kept.
@@ -1134,6 +1313,7 @@ impl SyncResponse {
         }
     }
 
+    #[cfg(test)]
     pub fn bytes(mut self) -> Result<Bytes, reqwest::Error> {
         if self.is_cancelled() {
             return Err(request_cancelled_error());
@@ -1402,22 +1582,34 @@ mod tests {
     #[test]
     fn holds_a_busy_host_as_long_as_it_asks_within_five_minutes() {
         use reqwest::{StatusCode, header::HeaderValue};
+        let now = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
         let after = |status: u16, header: Option<&str>| {
             let header = header.map(|h| HeaderValue::from_str(h).unwrap());
-            hold_after(StatusCode::from_u16(status).unwrap(), header.as_ref())
+            hold_after_at(StatusCode::from_u16(status).unwrap(), header.as_ref(), now)
         };
         let secs = |s| Some(Duration::from_secs(s));
         assert_eq!(after(429, None), secs(60));
         assert_eq!(after(429, Some(" 30 ")), secs(30));
-        assert_eq!(after(503, None), secs(60));
+        assert_eq!(
+            after(503, None),
+            None,
+            "503 without Retry-After is not held"
+        );
         assert_eq!(after(503, Some("120")), secs(120));
         assert_eq!(after(429, Some("86400")), secs(300), "capped");
         assert_eq!(after(429, Some("0")), secs(0));
+        // 1_700_000_000 is Tue, 14 Nov 2023 22:13:20 GMT; +45 s is 22:14:05 GMT.
+        assert_eq!(
+            after(503, Some("Tue, 14 Nov 2023 22:14:05 GMT")),
+            secs(45),
+            "parses HTTP-date Retry-After"
+        );
         assert_eq!(
             after(503, Some("Wed, 21 Oct 2015 07:28:00 GMT")),
-            secs(60),
-            "a date counts as none"
+            secs(0),
+            "past HTTP-date clamps to zero"
         );
+        assert_eq!(after(503, Some("nonsense")), None);
         assert_eq!(after(429, Some("-5")), secs(60));
         for status in [200, 404, 500] {
             assert_eq!(after(status, Some("30")), None, "{status}");
@@ -1475,7 +1667,48 @@ mod tests {
         assert!(!allowed("https://evil.com\\music.youtube.com/"));
         assert!(!allowed("https://music.youtube.com@evil.com/"));
         assert!(!allowed("https://music.youtube.com:80@evil.com/"));
+        assert!(!allowed("https://user@music.youtube.com/"));
+        assert!(!allowed("https://user:pass@music.youtube.com/"));
+        assert!(!allowed("https://music.youtube.com:8443/"));
         assert!(allowed("https://youtube.com"));
+        assert!(!on_host(
+            &Url::parse("https://user@lrclib.net/api/get").unwrap(),
+            LYRICS_HOSTS
+        ));
+        assert!(!on_host(
+            &Url::parse("https://lrclib.net:8443/api/get").unwrap(),
+            LYRICS_HOSTS
+        ));
+    }
+
+    #[test]
+    fn cross_host_redirect_strips_custom_and_sensitive_headers() {
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert(reqwest::header::ACCEPT, "application/json".parse().unwrap());
+        headers.insert(reqwest::header::RANGE, "bytes=0-10".parse().unwrap());
+        headers.insert(
+            reqwest::header::REFERER,
+            "https://music.apple.com/".parse().unwrap(),
+        );
+        headers.insert(
+            reqwest::header::ORIGIN,
+            "https://music.apple.com".parse().unwrap(),
+        );
+        headers.insert("x-tidal-token", "secret".parse().unwrap());
+        headers.insert("x-goog-visitor-id", "visitor".parse().unwrap());
+        headers.insert(
+            reqwest::header::AUTHORIZATION,
+            "Bearer tok".parse().unwrap(),
+        );
+        assert!(has_credential_headers(&headers));
+        strip_cross_host_headers(&mut headers);
+        assert!(headers.contains_key(reqwest::header::ACCEPT));
+        assert!(headers.contains_key(reqwest::header::RANGE));
+        assert!(!headers.contains_key(reqwest::header::REFERER));
+        assert!(!headers.contains_key(reqwest::header::ORIGIN));
+        assert!(!headers.contains_key("x-tidal-token"));
+        assert!(!headers.contains_key("x-goog-visitor-id"));
+        assert!(!headers.contains_key(reqwest::header::AUTHORIZATION));
     }
 
     #[test]
@@ -1570,11 +1803,19 @@ mod tests {
         assert!(ok(
             "https://github.com/Visxoz/lily/releases/download/models-v1/lily-beat-v1.bin"
         ));
+        assert!(ok(
+            "https://github.com/Visxoz/lily/releases/download/models-v1/LilyEvents-fmn10-fp16-v1.weight.bin"
+        ));
+        assert!(ok(
+            "https://github.com/Visxoz/lily/releases/download/models-v1/LilyVocals-umxhq-fp16-v1.weight.bin"
+        ));
         for refused in [
             "http://github.com/Visxoz/lily/releases/download/models-v1/x",
             "https://github.com.example.com/Visxoz/lily/releases/download/models-v1/x",
             "https://www.github.com/Visxoz/lily/releases/download/models-v1/x",
             "https://github.com/Visxoz/Other/releases/download/models-v1/x",
+            "https://github.com/Visxoz/Lily-ios/releases/download/models-v1/LilyEvents-fmn10-fp16-v1.weight.bin",
+            "https://user@github.com/Visxoz/lily/releases/download/models-v1/LilyEvents-fmn10-fp16-v1.weight.bin",
             "https://github.com/Visxoz/lily/releases/latest/download/lily-beat-v1.bin",
             "https://github.com/Visxoz/lily/releases/download/models-v1/../v9/x",
             "https://github.com/Visxoz/lily/releases/download/models-v1/%2e%2e/v9/x",

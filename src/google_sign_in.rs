@@ -147,26 +147,38 @@ fn on_navigation(url: &str, allows: fn(&Url) -> bool) -> bool {
     };
     let allowed = allows(&parsed);
     if !allowed {
-        // Origin and path only: sign-in query strings carry session tokens.
+        // Automatic redirects stay inside the gate without handing URLs to the shell.
         log::info!(
             "sign-in window: blocked {}{}",
             parsed.origin().ascii_serialization(),
             parsed.path()
         );
-        open_in_browser(url);
     }
     allowed
 }
 
-/// Opens web links such as Google's help pages in the browser. Other
-/// schemes are dropped, and so are sign-in hops, whose URLs carry tokens.
+/// Only HTTPS links outside kept sign-in hosts open externally.
+fn should_open_in_browser(url: &Url) -> bool {
+    if url.scheme() != "https" {
+        return false;
+    }
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    !host.starts_with(ACCOUNTS_SUBDOMAIN)
+        && !is_google_sign_in_host(host)
+        && !SPOTIFY_HOSTS.contains(&host)
+        && host != MUSIC_HOST
+        && host != HANDOFF_HOST
+        && host != "youtube.com"
+        && !host.ends_with(".youtube.com")
+}
+
+/// Opens a new-window request's HTTPS link externally, whether a click or the page's own
+/// `window.open` asked for it.
 fn open_in_browser(url: &str) {
     let Ok(url) = Url::parse(url) else { return };
-    let is_web = matches!(url.scheme(), "http" | "https");
-    let is_sign_in = url
-        .host_str()
-        .is_some_and(|host| host.starts_with(ACCOUNTS_SUBDOMAIN));
-    if is_web && !is_sign_in {
+    if should_open_in_browser(&url) {
         crate::http::open_in_browser(&url);
     }
 }
@@ -488,6 +500,22 @@ mod tests {
         assert!(!allowed("https://spotify.com/"));
         assert!(!allowed("https://music.youtube.com/"));
         assert!(!allowed("https://www.spotify.com.evil.com/"));
+    }
+
+    #[test]
+    fn browser_handoff_requires_https_and_never_exports_sign_in_hosts() {
+        let opens = |url: &str| should_open_in_browser(&Url::parse(url).unwrap());
+        assert!(opens("https://support.google.com/accounts"));
+        assert!(opens("https://policies.google.com/privacy"));
+        assert!(!opens("http://support.google.com/accounts"), "HTTPS only");
+        assert!(!opens("https://accounts.google.com/o/oauth2/auth"));
+        assert!(!opens("https://consent.google.com/m"));
+        assert!(!opens("https://accounts.spotify.com/login"));
+        assert!(!opens("https://open.spotify.com/"));
+        assert!(!opens("https://appleid.apple.com/auth"));
+        assert!(!opens("https://music.youtube.com/"));
+        assert!(!opens("https://www.youtube.com/signin"));
+        assert!(!opens("file:///C:/Windows/System32/calc.exe"));
     }
 
     #[test]

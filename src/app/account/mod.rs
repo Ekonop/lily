@@ -356,6 +356,7 @@ impl App {
                 ui.set_signing_in(false);
                 match result {
                     Ok(local_library) => {
+                        app.end_story_soundtrack(false);
                         if was_signed_in {
                             app.set_paused(true);
                         }
@@ -398,6 +399,7 @@ impl App {
         same_login: bool,
         local_library: Option<settings::LocalLibrary>,
     ) {
+        self.end_story_soundtrack(false);
         // One made before the switch still goes with the last account.
         self.undo_with_account();
         self.cancel_upload();
@@ -410,6 +412,9 @@ impl App {
             state.account += 1;
             state.page_cache.clear();
             state.page_cache.shrink_to_fit();
+            state.drop_in_flight_pages();
+            state.history_cache = None;
+            state.sort_generation = state.sort_generation.wrapping_add(1);
             state.home_chips = Vec::new();
             state.page_edits.clear();
             state.page_edits.shrink_to_fit();
@@ -427,6 +432,7 @@ impl App {
             state.liked_artists_rev = None;
             state.song_library = None;
             state.radar_reading = false;
+            state.radar_refreshed_at = None;
             state.playback.prefetched.clear();
             state.playback.prefetched.shrink_to_fit();
             state.playback.forget_queued();
@@ -465,6 +471,7 @@ impl App {
             crate::streams::evict_player();
         }
         self.premium.reset();
+        self.retain_live_transfers_for_current_scope();
         self.update_settings(|s| {
             s.premium_account = false;
             s.no_premium = false;
@@ -565,6 +572,7 @@ impl App {
                         return;
                     }
                     if !fallback {
+                        app.end_story_soundtrack(false);
                         app.set_paused(true);
                         app.account_changed(false, same_login, local_library);
                         return;
@@ -1445,8 +1453,13 @@ impl App {
                     after(app, SignOutOutcome::Stale);
                     return;
                 }
+                app.end_story_soundtrack(false);
                 let hands_over = app.api.has_cookie();
-                if hands_over {
+                // Uploads play only signed in, so Play must re-resolve rather than resume.
+                let playing_upload = app.state.borrow().queue.current().is_some_and(|t| t.upload);
+                if playing_upload {
+                    app.stop();
+                } else if hands_over {
                     app.set_paused(true);
                 }
                 // Handing over to another login is never quiet.

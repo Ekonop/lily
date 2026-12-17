@@ -307,11 +307,10 @@ pub async fn probe_network() -> Outcome {
     match request.send().await {
         Ok(response) => {
             let status = response.status().as_u16();
-            let proxy = if crate::http::proxy_in_use().is_some() {
-                ", proxy"
-            } else {
-                ""
-            };
+            let proxy = network_proxy_tag(
+                crate::http::proxy_in_use().is_some(),
+                crate::http::proxy_off(),
+            );
             let passed = response.status().is_success();
             Outcome {
                 passed,
@@ -325,6 +324,17 @@ pub async fn probe_network() -> Outcome {
             }
         }
         Err(e) => failure_from_fetch(&FetchError::from(e)),
+    }
+}
+
+/// Formats the proxy suffix appended to the network probe status.
+fn network_proxy_tag(has_proxy: bool, direct: bool) -> &'static str {
+    if has_proxy {
+        ", proxy"
+    } else if direct {
+        ", direct"
+    } else {
+        ""
     }
 }
 
@@ -839,5 +849,12 @@ mod tests {
         .await;
         assert!(outcome.passed);
         assert_eq!(outcome.detail, "golyrics lrclib");
+    }
+
+    #[test]
+    fn network_proxy_tag_marks_proxy_direct_or_system() {
+        assert_eq!(network_proxy_tag(true, false), ", proxy");
+        assert_eq!(network_proxy_tag(false, true), ", direct");
+        assert_eq!(network_proxy_tag(false, false), "");
     }
 }

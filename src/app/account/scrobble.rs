@@ -2,32 +2,36 @@
 //! logging each song once enough of it has been heard.
 
 use std::{
-    cell::{Ref, RefMut},
+    cell::{Cell, Ref, RefMut},
     collections::VecDeque,
     rc::Rc,
     time::{Duration, Instant},
 };
 
 use slint::{SharedString, Timer};
+use tokio::task::AbortHandle;
 
 use crate::api::Track;
 use crate::app::App;
 use crate::i18n::tr;
 use crate::lastfm;
+use crate::platform::network;
 use crate::scrobbling::{self, Error, Pending, Play, Service, Session};
 
 /// Polling for access allowed in the browser. The token lasts an hour, and
 /// someone who first has to sign up or reset a password can take a while.
 const POLL_EVERY: Duration = Duration::from_secs(3);
 const POLL_FOR: Duration = Duration::from_secs(20 * 60);
+const POLL_RATE_LIMIT_CAP: Duration = Duration::from_secs(30);
 const RETRY_AFTER: Duration = Duration::from_secs(60);
+const RETRY_AT_MOST: Duration = Duration::from_secs(30 * 60);
+const BASE_RATE_LIMIT_BACKOFF: Duration = Duration::from_secs(1);
 /// Debounce before sending `nowPlaying` so quick skips never hit scrobble services.
 const NOW_PLAYING_DELAY: Duration = Duration::from_secs(4);
 /// Retries of a love Last.fm failed to take, a minute apart.
 const LOVE_RETRIES: u8 = 3;
 
 /// One service's account and the plays it has yet to take.
-#[derive(Default)]
 struct Link {
     session: Option<Session>,
     pending: Pending,
@@ -36,6 +40,39 @@ struct Link {
     singles: usize,
     /// Bumped on connect and disconnect, so late replies are ignored.
     generation: u64,
+    /// In-flight `nowPlaying` HTTP request, aborted on skip, drain, disconnect or offline.
+    now_playing_abort: Option<AbortHandle>,
+    /// Next transient failure backoff wait, doubling up to `RETRY_AT_MOST`.
+    retry_wait: Duration,
+    /// Next scheduled retry deadline for this service.
+    retry_at: Option<Instant>,
+    /// Active server rate-limit cooldown that new scrobbles cannot bypass.
+    rate_limited_until: Option<Instant>,
+    /// Minimum backoff applied to consecutive server rate-limit responses.
+    rate_limit_backoff: Duration,
+}
+
+impl Default for Link {
+    fn default() -> Self {
+        Self {
+            session: None,
+            pending: Pending::default(),
+            sending: false,
+            singles: 0,
+            generation: 0,
+            now_playing_abort: None,
+            retry_wait: RETRY_AFTER,
+            retry_at: None,
+            rate_limited_until: None,
+            rate_limit_backoff: BASE_RATE_LIMIT_BACKOFF,
+        }
+    }
+}
+
+impl Drop for Link {
+    fn drop(&mut self) {
+        self.cancel_now_playing();
+    }
 }
 
 impl Link {
@@ -45,11 +82,61 @@ impl Link {
         if let Some(session) = &session {
             pending.for_account(&session.name);
         }
-        Self {
-            session,
-            pending,
-            ..Default::default()
+        let mut link = Self::default();
+        link.session = session;
+        link.pending = pending;
+        link
+    }
+
+    fn cancel_now_playing(&mut self) {
+        if let Some(handle) = self.now_playing_abort.take() {
+            handle.abort();
         }
+    }
+
+    fn reset_backoff(&mut self) {
+        self.retry_wait = RETRY_AFTER;
+        self.retry_at = None;
+        self.rate_limited_until = None;
+        self.rate_limit_backoff = BASE_RATE_LIMIT_BACKOFF;
+    }
+
+    /// Computes and records the next retry deadline with exponential backoff or server wait.
+    fn record_retry(&mut self, server_wait: Option<Duration>, now: Instant) -> Instant {
+        let wait = if let Some(server) = server_wait {
+            let clamped = server.max(self.rate_limit_backoff).min(RETRY_AT_MOST);
+            self.rate_limit_backoff =
+                (self.rate_limit_backoff.max(Duration::from_millis(1)) * 2).min(RETRY_AT_MOST);
+            clamped
+        } else {
+            let wait = self.retry_wait;
+            self.retry_wait = (wait * 2).min(RETRY_AT_MOST);
+            wait
+        };
+        let deadline = now + wait;
+        if server_wait.is_some() {
+            self.rate_limited_until = Some(deadline);
+        }
+        self.retry_at = Some(deadline);
+        deadline
+    }
+
+    /// True if this service may send now; `forced` bypasses transient backoff, never rate limits.
+    fn ready_to_send(&mut self, now: Instant, forced: bool) -> bool {
+        if let Some(until) = self.rate_limited_until {
+            if now < until {
+                return false;
+            }
+            self.rate_limited_until = None;
+        }
+        if !forced
+            && let Some(until) = self.retry_at
+            && now < until
+        {
+            return false;
+        }
+        self.retry_at = None;
+        true
     }
 }
 
@@ -75,6 +162,7 @@ pub(in crate::app) struct Scrobbler {
     /// Sent one at a time so rapid toggles land in order; in memory only, so any left at quit are lost.
     loves: VecDeque<Love>,
     loving: bool,
+    love_retry_at: Option<Instant>,
 }
 
 impl Scrobbler {
@@ -152,8 +240,11 @@ impl Scrobbler {
         link.generation += 1;
         link.session = None;
         link.singles = 0;
+        link.cancel_now_playing();
+        link.reset_backoff();
         if service == Service::LastFm {
             self.loves.clear();
+            self.love_retry_at = None;
         }
         !self.has_connected_service()
     }
@@ -189,6 +280,26 @@ impl Scrobbler {
 
     fn cancel_now_playing(&mut self) {
         self.now_playing_pending = None;
+        for link in &mut self.links {
+            link.cancel_now_playing();
+        }
+    }
+
+    /// Earliest pending retry or rate-limit deadline across all connected services and loves.
+    fn next_retry_deadline(&self) -> Option<Instant> {
+        let link_due = self
+            .links
+            .iter()
+            .filter(|l| l.session.is_some() && !l.pending.is_empty())
+            .filter_map(|l| match (l.retry_at, l.rate_limited_until) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (Some(a), None) | (None, Some(a)) => Some(a),
+                (None, None) => None,
+            });
+        let love_due = (!self.loves.is_empty())
+            .then_some(self.love_retry_at)
+            .flatten();
+        link_due.chain(love_due).min()
     }
 
     pub(in crate::app) fn save(&mut self) {
@@ -318,13 +429,17 @@ impl App {
         }
     }
 
-    /// Cancels any unsent `nowPlaying` update on skip, stop or disconnect.
+    /// Cancels any unsent or in-flight `nowPlaying` update on skip, stop, offline or disconnect.
     pub(in crate::app) fn cancel_now_playing_scrobble(&self) {
         self.scrobble_now_playing_timer.stop();
         self.state.borrow_mut().scrobbler.cancel_now_playing();
     }
 
     fn send_pending_now_playing(self: &Rc<Self>) {
+        if network::offline() || network::metered() {
+            self.state.borrow_mut().scrobbler.cancel_now_playing();
+            return;
+        }
         let paused = self.is_paused();
         let (play, sends) = {
             let mut state = self.state.borrow_mut();
@@ -335,8 +450,9 @@ impl App {
             };
             let sends: Vec<_> = Service::ALL
                 .into_iter()
-                .zip(&scrobbler.links)
+                .zip(&mut scrobbler.links)
                 .filter_map(|(service, link)| {
+                    link.cancel_now_playing();
                     Some((service, link.session.clone()?, link.generation))
                 })
                 .collect();
@@ -344,10 +460,26 @@ impl App {
         };
         for (service, session, generation) in sends {
             let play = play.clone();
-            self.spawn(
+            let task_id = Rc::new(Cell::new(None::<tokio::task::Id>));
+            let expected = Rc::clone(&task_id);
+            let handle = self.spawn(
                 async move { service.now_playing(&session, &play).await },
-                move |app, result| app.scrobble_answered(service, result, generation),
+                move |app, result| {
+                    {
+                        let mut link = app.link_mut(service);
+                        if link
+                            .now_playing_abort
+                            .as_ref()
+                            .is_some_and(|h| Some(h.id()) == expected.get())
+                        {
+                            link.now_playing_abort = None;
+                        }
+                    }
+                    app.scrobble_answered(service, result, generation);
+                },
             );
+            task_id.set(Some(handle.id()));
+            self.link_mut(service).now_playing_abort = Some(handle);
         }
     }
 
@@ -372,7 +504,7 @@ impl App {
                 });
             }
         }
-        self.send_scrobbles();
+        self.send_scrobbles_inner(true);
     }
 
     /// Loves or unloves a liked or unliked song on Last.fm.
@@ -383,28 +515,47 @@ impl App {
             state.scrobbler.enqueue_love(track, loved, enabled)
         };
         if queued {
+            self.state.borrow_mut().scrobbler.love_retry_at = None;
             self.send_next_love();
         }
     }
 
     fn send_next_love(self: &Rc<Self>) {
-        let next = self.state.borrow_mut().scrobbler.take_next_love();
+        if network::offline() {
+            return;
+        }
+        let now = Instant::now();
+        let next = {
+            let scrobbler = &mut self.state.borrow_mut().scrobbler;
+            if scrobbler.love_retry_at.is_some_and(|at| now < at) {
+                None
+            } else {
+                scrobbler.love_retry_at = None;
+                scrobbler.take_next_love()
+            }
+        };
         let Some((session, generation, love)) = next else {
+            self.schedule_scrobble_retry();
             return;
         };
         let (artist, track, loved) = (love.artist.clone(), love.track.clone(), love.loved);
         self.spawn(
             async move { lastfm::love(&session, &artist, &track, loved).await },
             move |app, result| {
-                let retry = {
+                let retry_wait = {
                     let scrobbler = &mut app.state.borrow_mut().scrobbler;
                     scrobbler.loving = false;
-                    matches!(result, Err(Error::Failed(_)))
-                        && scrobbler.retry_love(love, generation)
+                    let wait = match &result {
+                        Err(Error::RateLimited(wait)) => Some((*wait).min(RETRY_AT_MOST)),
+                        Err(Error::Failed(_)) => Some(RETRY_AFTER),
+                        _ => None,
+                    };
+                    wait.filter(|_| scrobbler.retry_love(love, generation))
                 };
                 app.scrobble_answered(Service::LastFm, result, generation);
-                if retry {
-                    app.send_scrobbles_later();
+                if let Some(wait) = retry_wait {
+                    app.state.borrow_mut().scrobbler.love_retry_at = Some(Instant::now() + wait);
+                    app.schedule_scrobble_retry();
                 } else {
                     app.send_next_love();
                 }
@@ -414,15 +565,28 @@ impl App {
 
     /// Sends every service its pending plays, and Last.fm any waiting loves.
     pub(in crate::app) fn send_scrobbles(self: &Rc<Self>) {
+        self.send_scrobbles_inner(false);
+    }
+
+    fn send_scrobbles_inner(self: &Rc<Self>, forced: bool) {
+        if network::offline() {
+            self.scrobble_timer.stop();
+            return;
+        }
         for service in Service::ALL {
-            self.send_scrobbles_to(service);
+            self.send_scrobbles_to(service, forced);
         }
         self.send_next_love();
+        self.schedule_scrobble_retry();
     }
 
     /// Sends the oldest pending plays, then the rest, saving them once the
     /// service answers.
-    fn send_scrobbles_to(self: &Rc<Self>, service: Service) {
+    fn send_scrobbles_to(self: &Rc<Self>, service: Service, forced: bool) {
+        if network::offline() {
+            return;
+        }
+        let now = Instant::now();
         let (session, batch, generation) = {
             let mut link = self.link_mut(service);
             if link.sending || link.pending.is_empty() {
@@ -431,39 +595,63 @@ impl App {
             let Some(session) = link.session.clone() else {
                 return;
             };
+            if !link.ready_to_send(now, forced) {
+                drop(link);
+                self.schedule_scrobble_retry();
+                return;
+            }
+            link.cancel_now_playing();
             link.sending = true;
-            let batch = link.pending.batch(link.singles > 0);
+            let one = link.singles > 0;
+            let batch = link.pending.begin_batch(one);
             (session, batch, link.generation)
         };
-        // A copy, as `work` returns only the result, which a panic still delivers.
-        let sent = batch.clone();
+        let batch_len = batch.len();
         self.spawn(
-            async move { service.scrobble(&session, &sent).await },
+            async move { service.scrobble(&session, &batch).await },
             move |app, result| {
                 let (more, save) = {
                     let link = &mut *app.link_mut(service);
                     link.sending = false;
+                    let now = Instant::now();
                     let more = match &result {
                         // An earlier account's reply; send what queued behind it.
                         _ if link.generation != generation => true,
                         Ok(()) => {
-                            link.pending.sent(&batch);
+                            link.pending.finish_batch();
                             link.singles = link.singles.saturating_sub(1);
+                            link.reset_backoff();
                             true
                         }
                         // One play spoils a batch; find it, and drop it alone.
-                        Err(Error::Rejected(_)) if batch.len() > 1 => {
-                            link.singles = batch.len();
+                        Err(Error::Rejected(_)) if batch_len > 1 => {
+                            link.singles = batch_len;
                             true
                         }
                         // Wait, so a refusal not about the play costs one a minute, not all.
                         Err(Error::Rejected(e)) => {
                             log::warn!("{} refused a play: {e}", service.name());
-                            link.pending.sent(&batch);
+                            link.pending.finish_batch();
                             link.singles = link.singles.saturating_sub(1);
+                            link.reset_backoff();
+                            if !link.pending.is_empty() {
+                                link.record_retry(None, now);
+                            }
                             false
                         }
-                        Err(_) => false,
+                        Err(Error::RateLimited(wait)) => {
+                            if !link.pending.is_empty() {
+                                link.record_retry(Some(*wait), now);
+                            }
+                            false
+                        }
+                        Err(Error::SignedOut) => false,
+                        Err(_) => {
+                            if !link.pending.is_empty() {
+                                link.record_retry(None, now);
+                            }
+                            false
+                        }
                     };
                     let more = (!link.pending.is_empty()).then_some(more);
                     // Once the drain stops; the exit save covers a crash mid-drain.
@@ -481,20 +669,31 @@ impl App {
                 }
                 app.scrobble_answered(service, result, generation);
                 match more {
-                    Some(true) => app.send_scrobbles_to(service),
-                    Some(false) => app.send_scrobbles_later(),
+                    Some(true) => app.send_scrobbles_to(service, false),
+                    Some(false) => app.schedule_scrobble_retry(),
                     None => {}
                 }
             },
         );
     }
 
-    /// Tries the plays again in a while, as nothing else may send them until
-    /// another song counts.
-    fn send_scrobbles_later(self: &Rc<Self>) {
-        self.after(&self.scrobble_timer, RETRY_AFTER, |app| {
-            app.send_scrobbles()
-        });
+    /// Arms `scrobble_timer` for the earliest pending service or love retry deadline when online.
+    fn schedule_scrobble_retry(self: &Rc<Self>) {
+        if network::offline() {
+            self.scrobble_timer.stop();
+            return;
+        }
+        let Some(deadline) = self.state.borrow().scrobbler.next_retry_deadline() else {
+            return;
+        };
+        let wait = deadline.saturating_duration_since(Instant::now());
+        if wait.is_zero() {
+            self.send_scrobbles_inner(false);
+        } else {
+            self.after(&self.scrobble_timer, wait, |app| {
+                app.send_scrobbles_inner(false)
+            });
+        }
     }
 
     /// Forgets a revoked account, keeping its plays; logs other failures.
@@ -559,6 +758,14 @@ impl App {
                 }
                 match result {
                     Ok(session) => app.scrobbling_connected(Service::LastFm, session),
+                    Err(Error::RateLimited(wait)) if since.elapsed() < POLL_FOR => {
+                        let weak = Rc::downgrade(app);
+                        Timer::single_shot(wait.min(POLL_RATE_LIMIT_CAP), move || {
+                            if let Some(app) = weak.upgrade() {
+                                app.poll_lastfm(token, generation, since);
+                            }
+                        });
+                    }
                     Err(Error::NotYetAllowed | Error::Failed(_)) if since.elapsed() < POLL_FOR => {
                         let weak = Rc::downgrade(app);
                         Timer::single_shot(POLL_EVERY, move || {
@@ -596,10 +803,11 @@ impl App {
             link.pending.for_account(&session.name);
             link.pending.save();
             link.session = Some(session);
+            link.reset_backoff();
         }
         self.show_scrobbling_connecting(service, false);
         self.show_scrobbling_account(service);
-        self.send_scrobbles_to(service);
+        self.send_scrobbles_to(service, true);
     }
 
     fn scrobbling_not_connected(self: &Rc<Self>, service: Service, error: &Error) {
@@ -964,5 +1172,37 @@ mod tests {
         let (_, _, stale) = scrobbler.take_next_love().unwrap();
         assert!(!scrobbler.retry_love(stale, generation + 1));
         assert!(scrobbler.loves.is_empty());
+    }
+
+    #[test]
+    fn per_service_backoff_doubles_and_rate_limit_cannot_be_bypassed() {
+        let mut link = Link::default();
+        let t0 = Instant::now();
+
+        // Transient failure backoff starts at 60 s and doubles up to 30 min.
+        let d1 = link.record_retry(None, t0);
+        assert_eq!(d1.duration_since(t0), Duration::from_secs(60));
+        assert!(!link.ready_to_send(t0 + Duration::from_secs(30), false));
+        // A new scrobble (forced) may bypass transient backoff.
+        assert!(link.ready_to_send(t0 + Duration::from_secs(30), true));
+
+        let d2 = link.record_retry(None, t0);
+        assert_eq!(d2.duration_since(t0), Duration::from_secs(120));
+
+        // Server rate-limit cooldown cannot be bypassed even when forced by a new scrobble.
+        let rl1 = link.record_retry(Some(Duration::from_secs(45)), t0);
+        assert_eq!(rl1.duration_since(t0), Duration::from_secs(45));
+        assert!(!link.ready_to_send(t0 + Duration::from_secs(10), true));
+        assert!(!link.ready_to_send(t0 + Duration::from_secs(10), false));
+        // Once expired, sending resumes and clears the cooldown.
+        assert!(link.ready_to_send(t0 + Duration::from_secs(45), false));
+        assert!(link.rate_limited_until.is_none());
+
+        // Reset restores initial waits.
+        link.reset_backoff();
+        assert_eq!(link.retry_wait, RETRY_AFTER);
+        assert_eq!(link.rate_limit_backoff, BASE_RATE_LIMIT_BACKOFF);
+        assert!(link.retry_at.is_none());
+        assert!(link.rate_limited_until.is_none());
     }
 }

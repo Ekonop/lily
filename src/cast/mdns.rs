@@ -542,7 +542,6 @@ enum RecordData {
         target: String,
     },
     Txt {
-        id: Option<String>,
         name: Option<String>,
         model: Option<String>,
     },
@@ -767,7 +766,6 @@ fn parse_packet(packet: &[u8]) -> Vec<DnsRecord> {
 
 fn parse_txt(rdata: &[u8]) -> RecordData {
     let mut pos = 0usize;
-    let mut id = None;
     let mut name = None;
     let mut model = None;
     while pos < rdata.len() {
@@ -782,9 +780,7 @@ fn parse_txt(rdata: &[u8]) -> RecordData {
             let key = &entry[..eq];
             let val = &entry[eq + 1..];
             if !val.is_empty() {
-                if key.eq_ignore_ascii_case(b"id") {
-                    id = Some(String::from_utf8_lossy(val).into_owned());
-                } else if key.eq_ignore_ascii_case(b"fn") {
+                if key.eq_ignore_ascii_case(b"fn") {
                     name = Some(String::from_utf8_lossy(val).into_owned());
                 } else if key.eq_ignore_ascii_case(b"md") {
                     model = Some(String::from_utf8_lossy(val).into_owned());
@@ -792,7 +788,7 @@ fn parse_txt(rdata: &[u8]) -> RecordData {
             }
         }
     }
-    RecordData::Txt { id, name, model }
+    RecordData::Txt { name, model }
 }
 
 fn strip_service_suffix(name: &str) -> Option<&str> {
@@ -823,7 +819,6 @@ struct ServiceEntry {
     instance_display: String,
     seen_order: u64,
     expires: Instant,
-    id: Option<String>,
     friendly_name: Option<String>,
     model: Option<String>,
     /// Lowercased, matching the `hosts` keys.
@@ -901,7 +896,6 @@ impl DiscoveryCache {
                 instance_display: service_instance_name(trimmed).to_owned(),
                 seen_order: self.next_order,
                 expires,
-                id: None,
                 friendly_name: None,
                 model: None,
                 target: None,
@@ -998,13 +992,12 @@ impl DiscoveryCache {
                         touched_services.push(key);
                     }
                 }
-                RecordData::Txt { id, name, model } if is_cast_service(&rec.name) => {
+                RecordData::Txt { name, model } if is_cast_service(&rec.name) => {
                     let key = rec.name.trim_end_matches('.').to_ascii_lowercase();
                     if rec.ttl == 0 {
                         if let Some(svc) = self.services.get_mut(&key)
-                            && (svc.has_txt || svc.id.is_some() || svc.friendly_name.is_some())
+                            && (svc.has_txt || svc.friendly_name.is_some())
                         {
-                            svc.id = None;
                             svc.friendly_name = None;
                             svc.model = None;
                             svc.has_txt = false;
@@ -1013,12 +1006,10 @@ impl DiscoveryCache {
                     } else if let Some((svc, created)) =
                         self.ensure_service(&rec.name, expiry(now, rec.ttl))
                         && (created
-                            || svc.id != *id
                             || svc.friendly_name != *name
                             || svc.model != *model
                             || !svc.has_txt)
                     {
-                        svc.id = id.clone();
                         svc.friendly_name = name.clone();
                         svc.model = model.clone();
                         svc.has_txt = true;
@@ -1117,10 +1108,8 @@ impl DiscoveryCache {
             else {
                 continue;
             };
-            let id = entry
-                .id
-                .clone()
-                .unwrap_or_else(|| entry.instance_display.clone());
+            // Derive ID from the DNS-SD instance name, not spoofable TXT `id`.
+            let id = entry.instance_display.clone();
             if !seen_ids.insert(id.clone()) {
                 continue;
             }
@@ -1266,7 +1255,7 @@ mod tests {
         assert_eq!(
             cache.snapshot(),
             vec![CastDevice {
-                id: "dev-abc".into(),
+                id: "Chromecast-1".into(),
                 name: "Living Room".into(),
                 model: Some("Google Nest Mini".into()),
                 addr: IpAddr::V4(Ipv4Addr::new(192, 168, 1, 42)),
@@ -1280,7 +1269,6 @@ mod tests {
         assert_eq!(
             parse_txt(b"\x0dMD=Chromecast\x06fn=Den"),
             RecordData::Txt {
-                id: None,
                 name: Some("Den".into()),
                 model: Some("Chromecast".into()),
             }
@@ -1288,7 +1276,6 @@ mod tests {
         assert_eq!(
             parse_txt(b"\x03md=\x06fn=Den"),
             RecordData::Txt {
-                id: None,
                 name: Some("Den".into()),
                 model: None,
             }
@@ -1352,7 +1339,6 @@ mod tests {
                 name: inst.into(),
                 ttl: 120,
                 data: RecordData::Txt {
-                    id: Some("id-1".into()),
                     name: Some("Kitchen".into()),
                     model: Some("Kitchen".into()),
                 },
@@ -1456,14 +1442,9 @@ mod tests {
     }
 
     #[test]
-    fn deduplicates_first_seen_by_id_and_sorts_by_name() {
+    fn derives_id_from_instance_name_and_sorts_by_name() {
         let mut cache = DiscoveryCache::default();
-        let add = |cache: &mut DiscoveryCache,
-                   inst: &str,
-                   host: &str,
-                   ip: [u8; 4],
-                   id: &str,
-                   name: &str| {
+        let add = |cache: &mut DiscoveryCache, inst: &str, host: &str, ip: [u8; 4], name: &str| {
             cache.apply(&[
                 DnsRecord {
                     name: inst.into(),
@@ -1477,7 +1458,6 @@ mod tests {
                     name: inst.into(),
                     ttl: 120,
                     data: RecordData::Txt {
-                        id: Some(id.into()),
                         name: Some(name.into()),
                         model: None,
                     },
@@ -1494,16 +1474,14 @@ mod tests {
             "A._googlecast._tcp.local",
             "a.local",
             [192, 168, 1, 10],
-            "dup",
             "Speaker 10",
         );
-        // same device seen on a second interface must keep the first-seen address
+        // A second service instance cannot spoof or displace A via TXT records.
         add(
             &mut cache,
             "B._googlecast._tcp.local",
             "b.local",
             [10, 0, 0, 10],
-            "dup",
             "Speaker 10",
         );
         add(
@@ -1511,7 +1489,6 @@ mod tests {
             "C._googlecast._tcp.local",
             "c.local",
             [192, 168, 1, 2],
-            "id-2",
             "Speaker 2",
         );
         add(
@@ -1519,15 +1496,14 @@ mod tests {
             "D._googlecast._tcp.local",
             "d.local",
             [192, 168, 1, 3],
-            "id-3",
             "bedroom",
         );
 
         let found = cache.snapshot();
-        let names: Vec<&str> = found.iter().map(|d| d.name.as_str()).collect();
-        assert_eq!(names, vec!["bedroom", "Speaker 2", "Speaker 10"]);
-        let dup = found.iter().find(|d| d.id == "dup").expect("dup device");
-        assert_eq!(dup.addr, IpAddr::V4(Ipv4Addr::new(192, 168, 1, 10)));
+        let ids: Vec<&str> = found.iter().map(|d| d.id.as_str()).collect();
+        assert_eq!(ids, vec!["D", "C", "A", "B"]);
+        let a = found.iter().find(|d| d.id == "A").expect("device A");
+        assert_eq!(a.addr, IpAddr::V4(Ipv4Addr::new(192, 168, 1, 10)));
     }
 
     #[test]
@@ -1556,7 +1532,6 @@ mod tests {
                 name: inst.into(),
                 ttl: 120,
                 data: RecordData::Txt {
-                    id: Some("mini-id".into()),
                     name: Some("Mini".into()),
                     model: None,
                 },
@@ -1675,7 +1650,6 @@ mod tests {
                 name: "Early._googlecast._tcp.local".into(),
                 ttl: 120,
                 data: RecordData::Txt {
-                    id: Some("early-id".into()),
                     name: Some("Early".into()),
                     model: None,
                 },

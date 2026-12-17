@@ -10,7 +10,7 @@ use std::{
 use slint::{ComponentHandle, ModelRc, SharedString, TimerMode, VecModel};
 use tokio::{
     sync::{mpsc, watch},
-    task::AbortHandle,
+    task::{AbortHandle, JoinSet},
 };
 
 use super::{PREFETCH_FRESH, sleep::Sleep, toast_reason, transport::clamped_seek};
@@ -28,6 +28,8 @@ use crate::{
 
 // tracks queued ahead on the receiver so playback carries on without gaps
 const CAST_AHEAD: usize = 3;
+// Max concurrent stream resolves during Cast queue sync.
+const CAST_SYNC_CONCURRENCY: usize = 4;
 // keeps a couple of played entries before current so quick Previous jumps stay warm
 const CAST_BEHIND: usize = 2;
 // ignore receiver volume echoes straight after a local drag so the slider stays put
@@ -344,6 +346,59 @@ enum SyncPlan<F> {
     },
 }
 
+/// Resolves Cast lookahead items concurrently up to `max_concurrency`, preserving exact `pending` order.
+async fn resolve_sync_steps<F>(
+    pending: Vec<SyncPlan<F>>,
+    max_concurrency: usize,
+) -> (Vec<Sent>, Vec<(u64, String, String)>)
+where
+    F: Future<Output = Result<CastItem, String>> + Send + 'static,
+{
+    type SyncSlot = Option<Result<Sent, (u64, String, String)>>;
+    let limit = max_concurrency.max(1);
+    let len = pending.len();
+    let mut slots: Vec<SyncSlot> = vec![None; len];
+    let mut set = JoinSet::new();
+    for (idx, step) in pending.into_iter().enumerate() {
+        match step {
+            SyncPlan::Reused(sent) => slots[idx] = Some(Ok(sent)),
+            SyncPlan::Resolve {
+                entry,
+                video,
+                title,
+                future,
+            } => {
+                while set.len() >= limit {
+                    if let Some(Ok((done_idx, res))) = set.join_next().await {
+                        slots[done_idx] = Some(res);
+                    }
+                }
+                set.spawn(async move {
+                    let res = match future.await {
+                        Ok(item) => Ok(Sent::new(entry, video, item)),
+                        Err(err) => Err((entry, title, err)),
+                    };
+                    (idx, res)
+                });
+            }
+        }
+    }
+    while let Some(joined) = set.join_next().await {
+        if let Ok((done_idx, res)) = joined {
+            slots[done_idx] = Some(res);
+        }
+    }
+    let mut items = Vec::with_capacity(len);
+    let mut failed = Vec::new();
+    for slot in slots.into_iter().flatten() {
+        match slot {
+            Ok(sent) => items.push(sent),
+            Err(err) => failed.push(err),
+        }
+    }
+    (items, failed)
+}
+
 impl App {
     pub(in crate::app) fn is_casting(&self) -> bool {
         self.cast_link.borrow().is_some()
@@ -565,6 +620,7 @@ impl App {
     }
 
     pub(in crate::app) fn start_casting(self: &Rc<Self>, device: CastDevice) {
+        self.end_story_soundtrack(false);
         // switching receivers hands back paused, so carry the playing state across
         let was_playing = self.is_casting() && !self.is_paused();
         self.stop_casting();
@@ -1588,27 +1644,14 @@ impl App {
         let need_ids = dropping || trim > 0;
         let ask_session = session.clone();
         let task = self.rt.spawn(async move {
-            let mut items = Vec::with_capacity(pending.len());
-            let mut failed = Vec::new();
-            for step in pending {
-                match step {
-                    SyncPlan::Reused(sent) => items.push(sent),
-                    SyncPlan::Resolve {
-                        entry,
-                        video,
-                        title,
-                        future,
-                    } => match future.await {
-                        Ok(item) => items.push(Sent::new(entry, video, item)),
-                        Err(err) => failed.push((entry, title, err)),
-                    },
-                }
-            }
-            let item_ids = if need_ids {
-                ask_session.item_ids().await
-            } else {
-                None
-            };
+            let ((items, failed), item_ids) =
+                tokio::join!(resolve_sync_steps(pending, CAST_SYNC_CONCURRENCY), async {
+                    if need_ids {
+                        ask_session.item_ids().await
+                    } else {
+                        None
+                    }
+                });
             (items, failed, item_ids)
         });
         let abort = task.abort_handle();
@@ -2324,5 +2367,85 @@ mod tests {
                 remember_wanted: true,
             }
         );
+    }
+
+    #[test]
+    fn resolves_cast_sync_steps_in_parallel_preserving_pending_order() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let in_flight = Arc::new(AtomicUsize::new(0));
+            let peak = Arc::new(AtomicUsize::new(0));
+            let cast_item = |id: &str| {
+                let t = track(id);
+                let stream = ResolvedStream {
+                    url: format!("https://rr1---sn-x.googlevideo.com/videoplayback?id={id}"),
+                    codec: "Opus".into(),
+                    ..Default::default()
+                };
+                CastItem::new(&t, &stream).expect("valid cast item")
+            };
+            let make_future = |delay_ms: u64, out: Result<CastItem, String>| {
+                let in_flight = Arc::clone(&in_flight);
+                let peak = Arc::clone(&peak);
+                async move {
+                    let cur = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                    peak.fetch_max(cur, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                    in_flight.fetch_sub(1, Ordering::SeqCst);
+                    out
+                }
+            };
+            let pending = vec![
+                SyncPlan::Resolve {
+                    entry: 1,
+                    video: "v1".into(),
+                    title: "One".into(),
+                    future: make_future(60, Ok(cast_item("v1"))),
+                },
+                SyncPlan::Reused(Sent::new(2, "v2".into(), cast_item("v2"))),
+                SyncPlan::Resolve {
+                    entry: 3,
+                    video: "v3".into(),
+                    title: "Three".into(),
+                    future: make_future(10, Err("403".into())),
+                },
+                SyncPlan::Resolve {
+                    entry: 4,
+                    video: "v4".into(),
+                    title: "Four".into(),
+                    future: make_future(5, Ok(cast_item("v4"))),
+                },
+                SyncPlan::Resolve {
+                    entry: 5,
+                    video: "v5".into(),
+                    title: "Five".into(),
+                    future: make_future(20, Ok(cast_item("v5"))),
+                },
+                SyncPlan::Resolve {
+                    entry: 6,
+                    video: "v6".into(),
+                    title: "Six".into(),
+                    future: make_future(15, Ok(cast_item("v6"))),
+                },
+            ];
+
+            let (items, failed) = resolve_sync_steps(pending, CAST_SYNC_CONCURRENCY).await;
+            let item_entries: Vec<u64> = items.iter().map(|s| s.entry).collect();
+            assert_eq!(item_entries, [1, 2, 4, 5, 6]);
+            assert_eq!(failed, vec![(3, "Three".into(), "403".into())]);
+            assert!(
+                peak.load(Ordering::SeqCst) >= 2
+                    && peak.load(Ordering::SeqCst) <= CAST_SYNC_CONCURRENCY,
+                "runs resolves concurrently within the concurrency cap"
+            );
+        });
     }
 }

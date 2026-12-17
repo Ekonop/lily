@@ -74,7 +74,7 @@ impl CachedRelease {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Update {
     pub version: String,
     /// Its release notes, in Markdown.
@@ -293,35 +293,95 @@ pub async fn check() -> Result<Option<Update>, String> {
     check_with(false).await
 }
 
+type UpdateWaiter = tokio::sync::watch::Receiver<Option<Result<Option<Update>, String>>>;
+type UpdateInflight = std::sync::Mutex<std::collections::HashMap<bool, UpdateWaiter>>;
+
+/// Coalesces concurrent update checks keyed by `force` without dropping in-flight work.
+static UPDATE_CHECKS: std::sync::LazyLock<UpdateInflight> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+/// Drops its check's entry even if `run` panics, so later checks start afresh.
+struct ClearCheck(bool, UpdateWaiter);
+
+impl Drop for ClearCheck {
+    fn drop(&mut self) {
+        let mut inflight = UPDATE_CHECKS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if inflight
+            .get(&self.0)
+            .is_some_and(|rx| rx.same_channel(&self.1))
+        {
+            inflight.remove(&self.0);
+        }
+    }
+}
+
+async fn coalesce_check<F, Fut>(force: bool, run: F) -> Result<Option<Update>, String>
+where
+    F: FnOnce() -> Fut + Send + 'static,
+    Fut: Future<Output = Result<Option<Update>, String>> + Send,
+{
+    let mut rx = {
+        let mut inflight = UPDATE_CHECKS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(existing) = inflight.get(&force) {
+            existing.clone()
+        } else {
+            let (tx, rx) = tokio::sync::watch::channel(None);
+            inflight.insert(force, rx.clone());
+            let own = rx.clone();
+            // Built inside the task, as a runtime shutting down drops it while we hold the lock.
+            tokio::spawn(async move {
+                let _clear = ClearCheck(force, own);
+                let _ = tx.send(Some(run().await));
+            });
+            rx
+        }
+    };
+    loop {
+        if let Some(result) = rx.borrow().clone() {
+            return result;
+        }
+        if rx.changed().await.is_err() {
+            return Err("update check cancelled".to_owned());
+        }
+    }
+}
+
 /// Checks GitHub releases; when `force` is false, reuses fresh cached metadata
 /// within 24 hours and skips network calls on metered connections.
 pub async fn check_with(force: bool) -> Result<Option<Update>, String> {
-    let path = cache_path();
-    let metered = crate::platform::network::metered();
-    let found = check_in(
-        &path,
-        force,
-        metered,
-        unix_now(),
-        CURRENT,
-        kind(),
-        |etag| async move {
-            let request = client()
-                .get(LATEST)
-                .header(reqwest::header::ACCEPT, "application/vnd.github+json");
-            conditional_get(request, etag.as_deref(), RELEASE_LIMIT)
-                .await
-                .map_err(|e| format!("could not check for updates: {e}"))
-        },
-    )
-    .await?;
-    // A staged installer for anything but the newest is no use now.
-    let newest = found.as_ref().and_then(|update| version(&update.version));
-    let _ = tokio::task::spawn_blocking(move || {
-        sweep_staged(&staged_dir(), |staged| Some(staged) == newest);
+    coalesce_check(force, move || async move {
+        let path = cache_path();
+        let metered = crate::platform::network::metered();
+        let found = check_in(
+            &path,
+            force,
+            metered,
+            unix_now(),
+            CURRENT,
+            kind(),
+            |etag| async move {
+                let request = client()
+                    .get(LATEST)
+                    .header(reqwest::header::ACCEPT, "application/vnd.github+json");
+                conditional_get(request, etag.as_deref(), RELEASE_LIMIT)
+                    .await
+                    .map_err(|e| format!("could not check for updates: {e}"))
+            },
+        )
+        .await?;
+        // A staged installer for anything but the newest is no use now.
+        let newest = found.as_ref().and_then(|update| version(&update.version));
+        let _ = tokio::task::spawn_blocking(move || {
+            sweep_staged(&staged_dir(), |staged| Some(staged) == newest);
+        })
+        .await;
+        Ok(found)
     })
-    .await;
-    Ok(found)
+    .await
 }
 
 fn newer(release: Release, current: &str, kind: Kind) -> Result<Option<Update>, String> {
@@ -924,5 +984,36 @@ mod tests {
         assert_eq!(load_cached(&path).unwrap().checked_at, now);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn coalesce_check_shares_single_inflight_run() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (gate_tx, gate_rx) = tokio::sync::oneshot::channel::<()>();
+        let gate_rx = Arc::new(tokio::sync::Mutex::new(Some(gate_rx)));
+        let run = {
+            let calls = Arc::clone(&calls);
+            let gate_rx = Arc::clone(&gate_rx);
+            move || async move {
+                calls.fetch_add(1, Ordering::SeqCst);
+                if let Some(rx) = gate_rx.lock().await.take() {
+                    let _ = rx.await;
+                }
+                Ok(None)
+            }
+        };
+        let f1 = tokio::spawn(coalesce_check(true, run));
+        tokio::task::yield_now().await;
+        let f2 = tokio::spawn(coalesce_check(true, || async {
+            panic!("second caller must coalesce into the first")
+        }));
+        let _ = gate_tx.send(());
+        assert_eq!(f1.await.unwrap(), Ok(None));
+        assert_eq!(f2.await.unwrap(), Ok(None));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 }
