@@ -128,7 +128,7 @@ impl Login {
 
     // The channel goes in the body's `onBehalfOfUser`, never as `X-Goog-PageId`.
     fn auth_headers(&self, origin: &str) -> impl Iterator<Item = (&'static str, Cow<'_, str>)> {
-        let auth = authorization(&self.cookie, origin, unix_secs());
+        let auth = cached_authorization(&self.cookie, origin, unix_secs());
         [
             Some((COOKIE.as_str(), Cow::Borrowed(self.cookie.as_str()))),
             auth.map(|a| ("Authorization", Cow::Owned(a))),
@@ -141,6 +141,45 @@ impl Login {
     pub fn sign(&self, request: reqwest::RequestBuilder, origin: &str) -> reqwest::RequestBuilder {
         (self.auth_headers(origin)).fold(request, |r, (name, value)| r.header(name, &*value))
     }
+}
+
+struct CachedAuth {
+    cookie: String,
+    origin: String,
+    time: u64,
+    header: Option<String>,
+}
+
+/// Reuses the derived `SAPISIDHASH` header across requests landing in the same Unix second.
+fn cached_authorization(cookie: &str, origin: &str, now: u64) -> Option<String> {
+    static CACHE: Mutex<Option<CachedAuth>> = Mutex::new(None);
+    {
+        let guard = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(entry) = guard.as_ref()
+            && entry.time == now
+            && entry.origin == origin
+            && entry.cookie == cookie
+        {
+            return entry.header.clone();
+        }
+    }
+    let header = authorization(cookie, origin, now);
+    let mut guard = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+    *guard = Some(CachedAuth {
+        cookie: cookie.to_owned(),
+        origin: origin.to_owned(),
+        time: now,
+        header: header.clone(),
+    });
+    header
+}
+
+fn has_essential_cookie(header: &str) -> bool {
+    let Some((name, _)) = header.split_once('=') else {
+        return false;
+    };
+    let name = name.trim();
+    ESSENTIAL_COOKIES.contains(&name)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -605,10 +644,17 @@ impl Store {
         sent: &str,
         set_cookie: impl IntoIterator<Item = &'a str>,
     ) -> bool {
+        // Fast-scan before taking the write lock so tracking cookies skip locking altogether.
+        let set_cookie: Vec<&str> = set_cookie
+            .into_iter()
+            .filter(|h| has_essential_cookie(h))
+            .collect();
+        if set_cookie.is_empty() {
+            return false;
+        }
         let Some(login) = sapisid(sent) else {
             return false;
         };
-        let set_cookie: Vec<&str> = set_cookie.into_iter().collect();
         let mut state = self.write();
         let mut changed = false;
         for session in &mut state.sessions.list {
@@ -1597,5 +1643,22 @@ mod tests {
         assert!(!upload_req.headers().contains_key("x-goog-pageid"));
         assert!(api_req.headers().contains_key("authorization"));
         assert!(upload_req.headers().contains_key("authorization"));
+    }
+
+    #[test]
+    fn fast_scans_essential_cookies_and_caches_sapisidhash_per_second() {
+        assert!(has_essential_cookie("SID=abc; Domain=.youtube.com"));
+        assert!(has_essential_cookie("__Secure-1PSIDTS=xyz; Path=/"));
+        assert!(!has_essential_cookie("YSC=track; Path=/"));
+        assert!(!has_essential_cookie("PREF=f4=1; Domain=.youtube.com"));
+        assert!(!has_essential_cookie("malformed-no-equals"));
+
+        let cookie = "SAPISID=secret";
+        let origin = "https://music.youtube.com";
+        let first = cached_authorization(cookie, origin, 1_700_000_000).unwrap();
+        let second = cached_authorization(cookie, origin, 1_700_000_000).unwrap();
+        assert_eq!(first, second);
+        let next_sec = cached_authorization(cookie, origin, 1_700_000_001).unwrap();
+        assert_ne!(first, next_sec);
     }
 }

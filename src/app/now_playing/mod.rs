@@ -12,12 +12,20 @@ pub(super) mod queue_panel;
 pub(super) mod related;
 pub(super) mod replays;
 
-use std::{path::PathBuf, rc::Rc, time::Instant};
+use std::{
+    cell::RefCell,
+    path::PathBuf,
+    rc::Rc,
+    time::{Duration, Instant},
+};
 
-use slint::{ComponentHandle, Image};
+use slint::{ComponentHandle, Image, Timer, TimerMode};
 
 use super::{App, playback::DeferredStart, s};
-use crate::{Api as ApiGlobal, AppWindow, api::Track, images, presence, streams::ResolvedStream};
+use crate::{
+    Api as ApiGlobal, AppWindow, api::Track, images, platform::media_controls::Controls, presence,
+    streams::ResolvedStream,
+};
 
 /// The player-bar badge text. Premium formats show YouTube's nominal 256
 /// kbps; others show the stream's bitrate.
@@ -41,6 +49,23 @@ fn drifted(sent: f64, since: f64, position: f64) -> bool {
     since >= SETTLE_SECS && (sent + since - position).abs() > MAX_DRIFT_SECS
 }
 
+/// Caps SMTC cover upgrades to tier 1 (`images::PLAYER`) while metered.
+fn effective_media_thumb_tier(tier: u8, metered: bool) -> u8 {
+    if metered { tier.min(1) } else { tier }
+}
+
+// Batches same-turn SMTC `display_updater.Update()` calls into one 0 ms UI flush.
+fn schedule_media_flush(media: &Rc<RefCell<Option<Controls>>>, timer: &Rc<Timer>) {
+    if timer.running() {
+        return;
+    }
+    let media = Rc::clone(media);
+    timer.start(TimerMode::SingleShot, Duration::ZERO, move || {
+        if let Some(media) = media.borrow_mut().as_mut() {
+            media.flush_display();
+        }
+    });
+}
 /// Discord gets no progress while a song is starting, or while a Cast receiver loads.
 fn presence_buffering(casting: bool, np_loading: bool, started: bool, paused: bool) -> bool {
     !paused && (!started || (casting && np_loading))
@@ -87,6 +112,7 @@ impl App {
         defer: bool,
         playing: bool,
     ) -> DeferredStart {
+        let story_soundtrack = self.is_playing_story_soundtrack();
         let ui = self.ui();
         // Not a song shown again, as on repeat or a retry.
         let new_song = ui.global::<ApiGlobal>().get_playing_id() != track.id.as_str();
@@ -100,21 +126,29 @@ impl App {
         let had_media = self.media.borrow().is_some();
         self.show_playing(playing);
         ui.set_np_art(images::cached_or_empty(track.thumb.as_deref(), images::ROW));
-        let cached_clip = self.cached_motion_clip(&ui, track);
+        let cached_clip = if story_soundtrack {
+            None
+        } else {
+            self.cached_motion_clip(&ui, track)
+        };
         let cover_deferred = self.load_player_art_inner(track, defer, Some(cached_clip.is_some()));
 
         if had_media {
             self.show_media_track(track);
         }
         self.refresh_queue();
-        self.persist_soon();
+        if !defer && !story_soundtrack {
+            self.persist_soon();
+        }
         if defer {
             self.show_loading(true);
         }
         self.update_presence();
-        self.prepare_sponsorblock(track, new_song);
-        if new_song {
-            self.announce_song();
+        if !story_soundtrack {
+            self.prepare_sponsorblock(track, new_song);
+            if new_song {
+                self.announce_song();
+            }
         }
 
         let mut deferred = DeferredStart {
@@ -127,6 +161,19 @@ impl App {
             lyrics: false,
             sponsor: false,
         };
+
+        if story_soundtrack {
+            if new_song {
+                self.set_loop(-1.0, -1.0);
+                self.close_lyrics_search();
+                self.leave_lyrics();
+                self.leave_related();
+                self.forget_replays();
+                self.stop_motion();
+            }
+            self.sync_mini();
+            return deferred;
+        }
 
         // A retry or reopen of the same song keeps its clip going.
         if new_song {
@@ -236,8 +283,22 @@ impl App {
                 new_track,
                 duration / speed,
             );
+            schedule_media_flush(&self.media, &self.media_flush_timer);
         }
         self.load_media_thumbnail(track, 1);
+    }
+
+    // Clears SMTC metadata and sets Closed state when returning to an empty queue.
+    pub(in crate::app) fn clear_media_controls(&self) {
+        self.media_flush_timer.stop();
+        self.media_thumb_gen
+            .set(self.media_thumb_gen.get().wrapping_add(1));
+        *self.media_track_id.borrow_mut() = None;
+        *self.media_thumb_tier.borrow_mut() = None;
+        self.reported.set(None);
+        if let Some(media) = self.media.borrow_mut().as_mut() {
+            media.clear();
+        }
     }
 
     // Loads cached cover bytes on Tokio and hands the thumbnail to SMTC if still current.
@@ -245,6 +306,7 @@ impl App {
         if self.media.borrow().is_none() {
             return;
         }
+        let tier = effective_media_thumb_tier(tier, crate::platform::network::metered());
         if self
             .media_thumb_tier
             .borrow()
@@ -260,6 +322,7 @@ impl App {
         self.media_thumb_gen.set(generation);
         let rt = self.rt.clone();
         let media = Rc::clone(&self.media);
+        let flush_timer = Rc::clone(&self.media_flush_timer);
         let thumb_gen = Rc::clone(&self.media_thumb_gen);
         let thumb_tier = Rc::clone(&self.media_thumb_tier);
         let track_id = track.id.clone();
@@ -274,9 +337,10 @@ impl App {
                 && let Ok(Some(thumb)) = res
             {
                 *thumb_tier.borrow_mut() = Some((track_id, tier));
-                if let Some(media) = media.borrow_mut().as_mut() {
-                    media.set_thumbnail(Some(&thumb));
+                if let Some(controls) = media.borrow_mut().as_mut() {
+                    controls.set_thumbnail(Some(&thumb));
                 }
+                schedule_media_flush(&media, &flush_timer);
             }
         });
     }
@@ -351,6 +415,38 @@ impl App {
         };
         let id = track.id.clone();
         let fallback_id = id.clone();
+        // While hidden/minimised, use cache-only for player art so background skips avoid network fetches.
+        if self.art_hidden.get() {
+            if let Some(image) = images::cached(&url, images::PLAYER) {
+                let ui = self.ui();
+                ui.set_np_art(image);
+                self.sync_mini();
+                if let Some(color) = images::accent(&url, images::PLAYER) {
+                    ui.set_np_accent(color);
+                    self.set_artwork_accent(images::vivid(color));
+                }
+                ui.set_np_backdrop(images::backdrop(&url, images::PLAYER).unwrap_or_default());
+            } else if let Some(local_file) = matched {
+                self.load_matched_offline_cover(
+                    id.clone(),
+                    local_file,
+                    images::PLAYER,
+                    move |app, image, accent| {
+                        if !app.is_current(&id) {
+                            return;
+                        }
+                        let ui = app.ui();
+                        ui.set_np_art(image);
+                        app.sync_mini();
+                        if let Some(color) = accent {
+                            ui.set_np_accent(color);
+                            app.set_artwork_accent(images::vivid(color));
+                        }
+                    },
+                );
+            }
+            return cover_deferred;
+        }
         let art_cached = images::cached(&url, images::PLAYER).is_some();
         self.load_image_or(
             Some(url.clone()),
@@ -609,6 +705,7 @@ impl App {
                 if state.settings.discord
                     && has_track
                     && !stopped
+                    && !state.is_playing_story_soundtrack()
                     && !track.is_local()
                     && !track.upload =>
             {
@@ -801,5 +898,13 @@ mod tests {
         assert!(!presence_buffering(true, false, true, false));
         assert!(!presence_buffering(true, true, true, true));
         assert!(!presence_buffering(true, true, false, true));
+    }
+
+    #[test]
+    fn metered_caps_media_thumbnail_tier_to_player_art() {
+        assert_eq!(effective_media_thumb_tier(1, false), 1);
+        assert_eq!(effective_media_thumb_tier(2, false), 2);
+        assert_eq!(effective_media_thumb_tier(1, true), 1);
+        assert_eq!(effective_media_thumb_tier(2, true), 1);
     }
 }

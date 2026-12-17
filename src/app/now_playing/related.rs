@@ -1,7 +1,7 @@
 //! The side panel's Related tab: songs, playlists and artists like the one
 //! playing, asked for only while the tab is open, once per song.
 
-use std::rc::Rc;
+use std::{rc::Rc, time::Duration};
 
 use slint::{ComponentHandle, Image, Model};
 use tokio::task::AbortHandle;
@@ -17,6 +17,8 @@ use crate::{
 
 /// Recent songs' answers kept in RAM so revisiting a track asks nothing.
 const CACHE_LIMIT: usize = 64;
+/// Settle delay before hitting YouTube for Related so rapid skips waste nothing.
+const RELATED_SETTLE: Duration = Duration::from_millis(500);
 
 /// What the tab shows, for the song it was asked for.
 pub(in crate::app) struct Related {
@@ -109,8 +111,12 @@ impl App {
         ui.get_related_shown() && window::is_shown(ui)
     }
 
-    /// Asks for the playing song's Related tab while it is open, unless shown, on its way or kept.
+    /// Asks for the playing song's Related tab while it is open, settling skips by 500 ms.
     pub(in crate::app) fn load_related(self: &Rc<Self>) {
+        self.load_related_inner(false);
+    }
+
+    fn load_related_inner(self: &Rc<Self>, immediate: bool) {
         let ui = self.ui();
         if !self.related_visible(&ui) {
             return;
@@ -127,6 +133,7 @@ impl App {
                 }
                 return;
             }
+            self.related_timer.stop();
             related.abort_in_flight();
             related.for_id.clone_from(&id);
             related.ask += 1;
@@ -144,6 +151,33 @@ impl App {
         let Some((key, ask, account)) = fetch else {
             return;
         };
+        if immediate {
+            self.fetch_related(key, ask, account);
+            return;
+        }
+        self.after(&self.related_timer, RELATED_SETTLE, move |app| {
+            let visible = app.related_visible(&app.ui());
+            let ready = {
+                let mut related = app.related.borrow_mut();
+                if related.ask != ask {
+                    false
+                } else if !visible || app.state.borrow().account != account {
+                    // Hidden or switched account during settle; clear so reopen reloads cleanly.
+                    related.for_id = None;
+                    false
+                } else {
+                    true
+                }
+            };
+            if ready {
+                app.fetch_related(key.clone(), ask, account);
+            } else if !visible {
+                app.ui().global::<ApiGlobal>().set_related_loading(false);
+            }
+        });
+    }
+
+    fn fetch_related(self: &Rc<Self>, key: Key, ask: u64, account: u64) {
         let api = self.api.clone();
         let id = key.2.clone();
         let handle = self.spawn(async move { api.related(&id).await }, move |app, result| {
@@ -179,14 +213,30 @@ impl App {
         self.related.borrow_mut().in_flight = Some(handle);
     }
 
+    /// Cancels any pending Related settle timer when the window hides so restore reloads cleanly.
+    pub(in crate::app) fn pause_related_hidden(&self) {
+        let was_waiting = self.related_timer.running();
+        self.related_timer.stop();
+        let mut related = self.related.borrow_mut();
+        let had_fetch = related.in_flight.is_some();
+        related.abort_in_flight();
+        if was_waiting || had_fetch {
+            related.for_id = None;
+            related.ask += 1;
+            drop(related);
+            self.ui().global::<ApiGlobal>().set_related_loading(false);
+        }
+    }
+
     /// Asks again for the playing song's Related tab after a failure.
     pub(in crate::app) fn retry_related(self: &Rc<Self>) {
+        self.related_timer.stop();
         {
             let mut related = self.related.borrow_mut();
             related.abort_in_flight();
             related.for_id = None;
         }
-        self.load_related();
+        self.load_related_inner(true);
     }
 
     /// Drops the last account's rows, shown and kept; an open tab asks again.
@@ -198,6 +248,7 @@ impl App {
 
     /// Drops the song left's rows and aborts any unlanded fetch so rapid skips waste nothing.
     pub(in crate::app) fn leave_related(&self) {
+        self.related_timer.stop();
         {
             let mut related = self.related.borrow_mut();
             related.abort_in_flight();

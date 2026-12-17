@@ -175,7 +175,7 @@ pub struct ExploreFeed {
 
 pub(super) async fn explore_feed(q: &Query) -> Result<ExploreFeed> {
     let q = q.pinned();
-    let page = browse_with_mask(&q, "FEmusic_explore", None, masks::EXPLORE_BROWSE).await?;
+    let page = browse_with_mask(&q, "FEmusic_explore", None, masks::EXPLORE_HOME).await?;
     read_explore_feed(&page, &q.hl())
 }
 
@@ -306,7 +306,7 @@ fn read_genre(page: &Browsed, language: &str) -> Result<Page> {
     })
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Charts {
     /// Holds the tracks chart lists now lack.
     pub trending_playlist: Option<String>,
@@ -315,7 +315,7 @@ pub struct Charts {
 }
 
 pub(super) async fn charts(q: &Query) -> Result<Charts> {
-    let q = q.pinned().field_mask(masks::EXPLORE_BROWSE);
+    let q = q.pinned().field_mask(masks::CHARTS_BROWSE);
     let locale = q.resolved_locale();
     let form = locale
         .gl()
@@ -372,7 +372,7 @@ fn read_charts(page: &Browsed, language: &str) -> Result<Charts> {
 pub(super) async fn new_release_albums(q: &Query, limit: usize) -> Result<Vec<Card>> {
     let q = q.pinned();
     let lang = q.hl();
-    let page = browse_with_mask(&q, "FEmusic_new_releases", None, masks::EXPLORE_BROWSE).await?;
+    let page = browse_with_mask(&q, "FEmusic_new_releases", None, masks::RELEASE_TILES).await?;
     read_new_release_albums(&page, &lang, limit)
 }
 

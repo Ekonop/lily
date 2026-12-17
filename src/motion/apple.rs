@@ -3,12 +3,13 @@
 
 use std::{
     path::PathBuf,
+    sync::{Arc, Mutex, PoisonError},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde_json::Value;
-use tokio::sync::Mutex;
+use tokio::sync::watch;
 use url::Url;
 
 use super::{get, hls, names};
@@ -27,12 +28,18 @@ const ANSWER_LIMIT: usize = 4 << 20;
 /// The script is 3.3 MB, read only until the token, about 0.9 MB in.
 const SCRIPT_LIMIT: usize = 16 << 20;
 
+type TokenWaiter = watch::Receiver<Option<Result<Token, String>>>;
+
 pub struct Apple {
     /// Windows' region, until Apple says it has no storefront there.
-    storefront: std::sync::Mutex<String>,
+    storefront: Mutex<String>,
+    inner: Arc<Inner>,
+}
+
+struct Inner {
     /// Kept across launches, so a launch needn't fetch the script.
     token_file: PathBuf,
-    /// Held through a fetch, so searches waiting share its token.
+    /// Never held across `.await`; in-flight refreshes fan out via `watch`.
     state: Mutex<State>,
 }
 
@@ -44,11 +51,29 @@ struct State {
     /// Apple refused a token fresh from its own script, so it isn't asked
     /// again this run.
     withdrawn: bool,
+    inflight: Option<TokenWaiter>,
+}
+
+struct InflightGuard {
+    inner: Arc<Inner>,
+    active: bool,
+}
+
+impl Drop for InflightGuard {
+    fn drop(&mut self) {
+        if self.active {
+            self.inner
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .inflight = None;
+        }
+    }
 }
 
 /// Shipped to every visitor of music.apple.com, so no secret, but never
 /// logged all the same.
-#[derive(Clone)]
+#[derive(Clone, Debug, PartialEq)]
 struct Token {
     jwt: String,
     /// Seconds since 1970, as a number, so a hostile one can't overflow a time.
@@ -60,9 +85,11 @@ struct Token {
 impl Apple {
     pub fn new(storefront: String, token_file: PathBuf) -> Self {
         Self {
-            storefront: std::sync::Mutex::new(storefront),
-            token_file,
-            state: Mutex::default(),
+            storefront: Mutex::new(storefront),
+            inner: Arc::new(Inner {
+                token_file,
+                state: Mutex::default(),
+            }),
         }
     }
 
@@ -116,18 +143,33 @@ impl Apple {
             }
             // A token kept a while may have been withdrawn, so the script's
             // current one is tried; a fresh one refused is final.
-            let mut state = self.state.lock().await;
-            if state
-                .token
-                .as_ref()
-                .is_some_and(|kept| kept.jwt == token.jwt)
-            {
-                state.token = None;
-                let file = self.token_file.clone();
+            let (remove_file, should_break) = {
+                let mut state = self
+                    .inner
+                    .state
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                let removed = if state
+                    .token
+                    .as_ref()
+                    .is_some_and(|kept| kept.jwt == token.jwt)
+                {
+                    state.token = None;
+                    true
+                } else {
+                    false
+                };
+                let stop = refreshed || token.fetched.is_some_and(|at| at.elapsed() <= BACKOFF);
+                if stop {
+                    state.withdrawn = true;
+                }
+                (removed, stop)
+            };
+            if remove_file {
+                let file = self.inner.token_file.clone();
                 let _ = tokio::task::spawn_blocking(move || std::fs::remove_file(file)).await;
             }
-            if refreshed || token.fetched.is_some_and(|at| at.elapsed() <= BACKOFF) {
-                state.withdrawn = true;
+            if should_break {
                 break;
             }
             refreshed = true;
@@ -155,90 +197,153 @@ impl Apple {
     }
 
     /// The kept token while it lasts, else the saved one, else the one in the
-    /// web player's script, which its page names; none while backing off.
+    /// web player's script, which its page names; cancel-safe across concurrent callers.
     async fn bearer(&self, client: &reqwest::Client) -> Result<Token, String> {
-        let mut state = self.state.lock().await;
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0.0, |d| d.as_secs_f64());
-        if let Some(token) = state.token.as_ref().filter(|t| t.expires > now) {
-            return Ok(token.clone());
+        let client = client.clone();
+        self.bearer_with(move |inner| refresh_token(inner, client))
+            .await
+    }
+
+    async fn bearer_with<F, Fut>(&self, refresh: F) -> Result<Token, String>
+    where
+        F: FnOnce(Arc<Inner>) -> Fut,
+        Fut: Future<Output = Result<Token, String>> + Send + 'static,
+    {
+        let mut rx = {
+            let mut state = self
+                .inner
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let now = unix_secs_f64();
+            if let Some(token) = state.token.as_ref().filter(|t| t.expires > now) {
+                return Ok(token.clone());
+            }
+            if state.withdrawn {
+                return Err(REFUSED.to_owned());
+            }
+            if state.failed.is_some_and(|at| at.elapsed() < BACKOFF) {
+                return Err("Apple Music's player script held no token a moment ago.".to_owned());
+            }
+            if let Some(rx) = state.inflight.as_ref() {
+                rx.clone()
+            } else {
+                let (tx, rx) = watch::channel(None);
+                state.inflight = Some(rx.clone());
+                let inner = Arc::clone(&self.inner);
+                let fut = refresh(Arc::clone(&inner));
+                tokio::spawn(async move {
+                    let mut guard = InflightGuard {
+                        inner: Arc::clone(&inner),
+                        active: true,
+                    };
+                    let outcome = fut.await;
+                    {
+                        let mut state = inner.state.lock().unwrap_or_else(PoisonError::into_inner);
+                        state.inflight = None;
+                        if let Ok(ref token) = outcome {
+                            state.failed = None;
+                            state.token = Some(token.clone());
+                        }
+                    }
+                    guard.active = false;
+                    let _ = tx.send(Some(outcome));
+                });
+                rx
+            }
+        };
+        loop {
+            if let Some(outcome) = rx.borrow().clone() {
+                return outcome;
+            }
+            if rx.changed().await.is_err() {
+                return Err("Apple Music's player script failed.".to_owned());
+            }
         }
-        if state.withdrawn {
-            return Err(REFUSED.to_owned());
-        }
-        if state.failed.is_some_and(|at| at.elapsed() < BACKOFF) {
-            return Err("Apple Music's player script held no token a moment ago.".to_owned());
-        }
-        let file = self.token_file.clone();
-        let saved = tokio::task::spawn_blocking(move || std::fs::read_to_string(file)).await;
-        if let Ok(Ok(jwt)) = saved
-            && let Some(expires) = web_play_expiry(&jwt).filter(|&expires| expires > now)
-        {
-            let token = Token {
-                jwt,
-                expires,
-                fetched: None,
-            };
-            state.token = Some(token.clone());
-            return Ok(token);
-        }
-        // Back off on parse, mid-request and non-429 server errors, never local
-        // offline or busy holds. The token is the same in every storefront.
-        let note_network_fail = |state: &mut State| {
-            if should_back_off(
-                crate::platform::network::offline(),
-                crate::http::held("music.apple.com"),
-            ) {
-                state.failed = Some(Instant::now());
-            }
-        };
-        let html = match fetch(client, PAGE).await {
-            Ok(html) => html,
-            Err(e) => {
-                note_network_fail(&mut state);
-                return Err(e);
-            }
-        };
-        let Some(path) = script_path(&html) else {
-            state.failed = Some(Instant::now());
-            return Err("Apple Music's player script wasn't found.".to_owned());
-        };
-        let script = match get(client, &format!("https://music.apple.com{path}")).await {
-            Ok(script) => script,
-            Err(e) => {
-                note_network_fail(&mut state);
-                return Err(e);
-            }
-        };
-        let token_pair = match script_token(script).await {
-            Ok(pair) => pair,
-            Err(e) => {
-                note_network_fail(&mut state);
-                return Err(e);
-            }
-        };
-        let Some((jwt, expires)) = token_pair.filter(|&(_, expires)| expires > now) else {
-            state.failed = Some(Instant::now());
-            return Err("Apple Music's player script held no token.".to_owned());
-        };
-        let (file, saved) = (self.token_file.clone(), jwt.clone());
-        let _ = tokio::task::spawn_blocking(move || {
-            if let Some(dir) = file.parent() {
-                let _ = std::fs::create_dir_all(dir);
-            }
-            let _ = crate::settings::write_atomic(&file, saved.as_bytes());
-        })
-        .await;
-        let token = Token {
+    }
+}
+
+fn unix_secs_f64() -> f64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0.0, |d| d.as_secs_f64())
+}
+
+async fn refresh_token(inner: Arc<Inner>, client: reqwest::Client) -> Result<Token, String> {
+    let now = unix_secs_f64();
+    let file = inner.token_file.clone();
+    let saved = tokio::task::spawn_blocking(move || std::fs::read_to_string(file)).await;
+    if let Ok(Ok(jwt)) = saved
+        && let Some(expires) = web_play_expiry(&jwt).filter(|&expires| expires > now)
+    {
+        return Ok(Token {
             jwt,
             expires,
-            fetched: Some(Instant::now()),
-        };
-        state.failed = None;
-        state.token = Some(token.clone());
-        Ok(token)
+            fetched: None,
+        });
     }
+    let note_network_fail = || {
+        if should_back_off(
+            crate::platform::network::offline(),
+            crate::http::held("music.apple.com"),
+        ) {
+            inner
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .failed = Some(Instant::now());
+        }
+    };
+    let html = match fetch(&client, PAGE).await {
+        Ok(html) => html,
+        Err(e) => {
+            note_network_fail();
+            return Err(e);
+        }
+    };
+    let Some(path) = script_path(&html) else {
+        inner
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .failed = Some(Instant::now());
+        return Err("Apple Music's player script wasn't found.".to_owned());
+    };
+    let script = match get(&client, &format!("https://music.apple.com{path}")).await {
+        Ok(script) => script,
+        Err(e) => {
+            note_network_fail();
+            return Err(e);
+        }
+    };
+    let token_pair = match script_token(script).await {
+        Ok(pair) => pair,
+        Err(e) => {
+            note_network_fail();
+            return Err(e);
+        }
+    };
+    let Some((jwt, expires)) = token_pair.filter(|&(_, expires)| expires > now) else {
+        inner
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .failed = Some(Instant::now());
+        return Err("Apple Music's player script held no token.".to_owned());
+    };
+    let (file, saved) = (inner.token_file.clone(), jwt.clone());
+    let _ = tokio::task::spawn_blocking(move || {
+        if let Some(dir) = file.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let _ = crate::settings::write_atomic(&file, saved.as_bytes());
+    })
+    .await;
+    Ok(Token {
+        jwt,
+        expires,
+        fetched: Some(Instant::now()),
+    })
 }
 
 fn should_back_off(offline: bool, host_held: bool) -> bool {
@@ -652,6 +757,62 @@ mod tests {
         let apple = Apple::new("us".to_owned(), PathBuf::from("unused"));
         assert_eq!(apple.square_cover(&client, "   ", "Artist").await, Ok(None));
         assert_eq!(apple.square_cover(&client, "Album", "!!!").await, Ok(None));
+    }
+
+    #[tokio::test]
+    async fn token_refresh_is_cancel_safe_across_concurrent_callers() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::sync::Notify;
+
+        let apple = Arc::new(Apple::new("us".to_owned(), PathBuf::from("unused")));
+        let started = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let expected = Token {
+            jwt: "fresh.jwt.sig".to_owned(),
+            expires: unix_secs_f64() + 3600.0,
+            fetched: None,
+        };
+
+        let a1 = Arc::clone(&apple);
+        let s1 = Arc::clone(&started);
+        let r1 = Arc::clone(&release);
+        let c1 = Arc::clone(&calls);
+        let e1 = expected.clone();
+        let first = tokio::spawn(async move {
+            a1.bearer_with(move |_| async move {
+                c1.fetch_add(1, Ordering::Relaxed);
+                s1.notify_one();
+                r1.notified().await;
+                Ok(e1)
+            })
+            .await
+        });
+        started.notified().await;
+
+        let a2 = Arc::clone(&apple);
+        let c2 = Arc::clone(&calls);
+        let second = tokio::spawn(async move {
+            a2.bearer_with(move |_| async move {
+                c2.fetch_add(1, Ordering::Relaxed);
+                panic!("second caller should join the in-flight refresh");
+            })
+            .await
+        });
+        tokio::task::yield_now().await;
+
+        // Dropping caller 1 must not cancel the shared refresh for caller 2.
+        first.abort();
+        assert!(first.await.unwrap_err().is_cancelled());
+        release.notify_waiters();
+        assert_eq!(second.await.unwrap(), Ok(expected.clone()));
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+
+        // Next caller hits the cached token without re-fetching.
+        let cached = apple
+            .bearer_with(|_| async { panic!("should return cached token") })
+            .await;
+        assert_eq!(cached, Ok(expected));
     }
 
     fn live() -> (&'static reqwest::Client, Apple) {

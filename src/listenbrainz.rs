@@ -98,6 +98,9 @@ async fn call(request: RequestBuilder, token: &str) -> Result<String, Error> {
         .await
         .map_err(failed)?;
     let status = response.status();
+    if let Some(wait) = crate::scrobbling::rate_limit_delay(status, response.headers(), true) {
+        return Err(Error::RateLimited(wait));
+    }
     // Its answers are a few hundred bytes.
     let body = crate::http::read_text(response, 1 << 20)
         .await

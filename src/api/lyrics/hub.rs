@@ -14,7 +14,7 @@ use serde::Deserialize;
 use serde_json::value::RawValue;
 use tokio::sync::watch;
 
-use super::{Lyrics, Source, formats, sites};
+use super::{Lyrics, Source, formats, site_cache::SiteCache, sites};
 use crate::api::Track;
 
 pub const HOST: &str = "lyrics.api.dacubeking.com";
@@ -22,7 +22,7 @@ pub const CHALLENGE_URL: &str = "https://lyrics.api.dacubeking.com/challenge";
 const LYRICS_URL: &str = "https://lyrics.api.dacubeking.com/v2/lyrics";
 const VERIFY_URL: &str = "https://lyrics.api.dacubeking.com/verify-turnstile";
 /// The answer streams in as each site replies, as Better Lyrics allows.
-const DEADLINE: Duration = Duration::from_secs(20);
+const DEADLINE: Duration = Duration::from_secs(8);
 /// Used until this long before it lapses.
 const USE_UNTIL: u64 = 60;
 /// How long a song waits on a check under way before going without the hub.
@@ -36,7 +36,7 @@ const BACK_OFF: Duration = Duration::from_secs(15 * 60);
 const MAX_DOUBLINGS: u32 = 4;
 
 /// The sites' lyrics, best first in each kind.
-#[derive(Debug, Default, PartialEq)]
+#[derive(Debug, Default, Clone, PartialEq)]
 pub(crate) struct Found {
     /// Apple Music's lyrics and those like them.
     pub apple: Vec<Lyrics>,
@@ -56,9 +56,56 @@ pub(crate) struct Found {
     pub providers: Vec<&'static str>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct HubKey {
+    video_id: String,
+    title: String,
+    artist: String,
+    duration: Option<u32>,
+    ignoring: Vec<Source>,
+}
+
+impl HubKey {
+    fn new(track: &Track, ignoring: &HashSet<Source>) -> Self {
+        let mut sorted: Vec<Source> = ignoring.iter().copied().collect();
+        sorted.sort_unstable();
+        Self {
+            video_id: track.id.clone(),
+            title: track.title.clone(),
+            artist: track.artist_names(),
+            duration: track.duration,
+            ignoring: sorted,
+        }
+    }
+}
+
+/// Only complete or settled answers are kept; stalls are asked again.
+fn answered(found: &Option<Found>) -> bool {
+    found.as_ref().is_some_and(|f| f.answered)
+}
+
+static HUB_CACHE: LazyLock<SiteCache<HubKey, Option<Found>>> =
+    LazyLock::new(|| SiteCache::new(answered));
+
+pub(super) fn trim_cache() {
+    HUB_CACHE.trim();
+}
+
 /// `None` without a pass, which only a check the UI starts renews, or when the
 /// hub fails. Read as events arrive until `Answer::settled`, so a stall keeps what came.
 pub(crate) async fn lyrics(track: &Track, ignoring: &HashSet<Source>) -> Option<Found> {
+    let key = HubKey::new(track, ignoring);
+    let owned_track = track.clone();
+    let owned_ignoring = ignoring.clone();
+    HUB_CACHE
+        .get_or_fetch(key, move || async move {
+            lyrics_uncached(&owned_track, &owned_ignoring).await
+        })
+        .await
+        .flatten()
+}
+
+async fn lyrics_uncached(track: &Track, ignoring: &HashSet<Source>) -> Option<Found> {
     let jwt = HUB.pass_within(PASS_WAIT, false).await?;
     let artist = track.artist_names();
     let duration = track.duration.map(|d| d.to_string());
@@ -1190,5 +1237,81 @@ mod tests {
             Some("recovered.jwt.sig")
         );
         assert_eq!(calls.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn hub_cache_coalesces_and_caches_only_answered_results() {
+        assert_eq!(DEADLINE, Duration::from_secs(8));
+        let cache = Arc::new(SiteCache::new(answered));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let track = Track {
+            id: "vid1".into(),
+            title: "Song".into(),
+            duration: Some(200),
+            ..Track::default()
+        };
+        let key = HubKey::new(&track, &HashSet::from([Source::Lrclib]));
+
+        // Stalled (unanswered) responses are returned but not cached.
+        let stalled = Found {
+            answered: false,
+            ..Found::default()
+        };
+        let c = Arc::clone(&calls);
+        let s = stalled.clone();
+        let res = cache
+            .get_or_fetch(key.clone(), move || async move {
+                c.fetch_add(1, Ordering::Relaxed);
+                Some(s)
+            })
+            .await;
+        assert_eq!(res, Some(Some(stalled)));
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+
+        // Concurrent callers share one answered fetch and cache the result.
+        let answered = Found {
+            answered: true,
+            asked_lrclib: true,
+            ..Found::default()
+        };
+        let gate = Arc::new(Notify::new());
+        let (a_cache, b_cache) = (Arc::clone(&cache), Arc::clone(&cache));
+        let (a_calls, b_calls) = (Arc::clone(&calls), Arc::clone(&calls));
+        let (a_gate, b_gate) = (Arc::clone(&gate), Arc::clone(&gate));
+        let (a_ans, b_ans) = (answered.clone(), answered.clone());
+        let (a_key, b_key) = (key.clone(), key.clone());
+        let t1 = tokio::spawn(async move {
+            a_cache
+                .get_or_fetch(a_key, move || async move {
+                    a_calls.fetch_add(1, Ordering::Relaxed);
+                    a_gate.notified().await;
+                    Some(a_ans)
+                })
+                .await
+        });
+        tokio::task::yield_now().await;
+        let t2 = tokio::spawn(async move {
+            b_cache
+                .get_or_fetch(b_key, move || async move {
+                    b_calls.fetch_add(1, Ordering::Relaxed);
+                    b_gate.notified().await;
+                    Some(b_ans)
+                })
+                .await
+        });
+        tokio::task::yield_now().await;
+        gate.notify_waiters();
+        assert_eq!(t1.await.unwrap(), Some(Some(answered.clone())));
+        assert_eq!(t2.await.unwrap(), Some(Some(answered.clone())));
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+
+        // Later lookups hit the cache without running the fetcher, an idle trim keeping fresh answers.
+        cache.trim();
+        let cached = cache
+            .get_or_fetch(key, || async {
+                panic!("should hit cache");
+            })
+            .await;
+        assert_eq!(cached, Some(Some(answered)));
     }
 }

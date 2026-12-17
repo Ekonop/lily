@@ -204,6 +204,28 @@ fn keeps_artwork_only_from_youtube_image_hosts() {
 }
 
 #[test]
+fn strips_ytimg_query_params_before_length_check() {
+    let long_sqp = "a".repeat(260);
+    let url = format!(
+        "https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg?sqp=-oaymwEc{long_sqp}&rs=AOn4CLB"
+    );
+    assert!(url.len() > URL_MAX_CHARS);
+    assert_eq!(
+        trusted_artwork_url(&url).as_deref(),
+        Some("https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg")
+    );
+
+    // Non-standard filenames or non-11-char IDs keep their query and enforce the cap.
+    let non_std = format!("https://i.ytimg.com/vi/short/hqdefault.jpg?sqp={long_sqp}");
+    assert_eq!(trusted_artwork_url(&non_std), None);
+    let other_param = "https://i.ytimg.com/vi/dQw4w9WgXcQ/maxresdefault.jpg?sqp=abc&custom=1";
+    assert_eq!(
+        trusted_artwork_url(other_param).as_deref(),
+        Some("https://i.ytimg.com/vi/dQw4w9WgXcQ/maxresdefault.jpg?custom=1")
+    );
+}
+
+#[test]
 fn dedupe_ignores_jitter_but_not_seeks_or_pauses() {
     let base = validate(track()).unwrap();
     let jitter = track()

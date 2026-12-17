@@ -25,7 +25,6 @@ mod window;
 use std::{
     cell::{Cell, OnceCell, RefCell},
     collections::{HashMap, HashSet},
-    path::PathBuf,
     rc::Rc,
     sync::{
         Arc, Mutex, PoisonError, TryLockError,
@@ -79,6 +78,11 @@ const UPDATE_CHECK_EVERY: Duration = Duration::from_secs(12 * 60 * 60);
 const AUTOMIX_SAVE_AFTER: Duration = Duration::from_secs(60);
 const IDLE_TRIM_AFTER: Duration = Duration::from_secs(15);
 
+type AutomixTrackers = (
+    Option<Arc<dyn crate::audio::BeatTracking>>,
+    Option<Arc<dyn crate::audio::VocalTracking>>,
+);
+
 // Lazily loads AutomixMemory on first audio-thread use and marks dirty on writes.
 struct AutomixStoreBridge {
     memory: Arc<Mutex<Option<AutomixMemory>>>,
@@ -116,11 +120,34 @@ fn automix_unsaved(memory: &Mutex<Option<AutomixMemory>>) -> Option<(AutomixMemo
     Some((copy, revision, settings::AUTOMIX_SAVES.ticket()))
 }
 
-/// Download and installation status of the optional neural beat tracker.
-enum BeatModelState {
-    Absent,
-    Downloading(f32),
-    Installed(PathBuf),
+/// 4-state UI status for Automix models: 0 absent, 1 downloading, 2 partial, 3 complete.
+fn automix_model_ui_state(models: &beat_model::AutomixModels, progress: Option<f32>) -> i32 {
+    if progress.is_some() {
+        1
+    } else if models.is_empty() {
+        0
+    } else if models.is_complete() {
+        3
+    } else {
+        2
+    }
+}
+
+/// Detail line shown under Settings > Playback > Automix models.
+fn automix_model_detail(models: &beat_model::AutomixModels) -> String {
+    if models.is_complete() {
+        tr!("Detects beats, bars and vocals on this PC.").to_owned()
+    } else if models.is_empty() {
+        tr!(
+            "Detects beats, bars and vocals on this PC. {} download.",
+            preferences::size_text(models.download_bytes())
+        )
+    } else {
+        tr!(
+            "Update available ({}). Keeps your installed models.",
+            preferences::size_text(models.download_bytes())
+        )
+    }
 }
 
 pub struct App {
@@ -135,6 +162,8 @@ pub struct App {
     media_track_id: RefCell<Option<String>>,
     media_thumb_gen: Rc<Cell<u64>>,
     media_thumb_tier: Rc<RefCell<Option<(String, u8)>>>,
+    /// Coalesces same-turn SMTC `display_updater.Update()` calls into one 0 ms UI flush.
+    media_flush_timer: Rc<Timer>,
     /// Where the overlay and Discord were last told playback was, and when.
     reported: Cell<Option<(f64, Instant)>>,
     /// Hides the cursor over the full player once it sits still.
@@ -167,6 +196,8 @@ pub struct App {
     related: RefCell<now_playing::related::Related>,
     related_model: Rc<VecModel<RelatedItem>>,
     related_art: RowArt,
+    /// Settles Related fetches by 500 ms so rapid skips never hit YouTube.
+    related_timer: Timer,
     /// Each lazy grid's cards near the screen, by page row, as it last said.
     grid_lines: RefCell<HashMap<usize, (usize, usize)>>,
     /// The page's and the queue's artwork is let go while the window is hidden.
@@ -229,8 +260,12 @@ pub struct App {
     ai_artists_purge_owed: Cell<bool>,
     /// A song stopped offline, waiting for the network.
     network_wait: Cell<Option<AbortHandle>>,
+    /// App-wide offline-to-online watcher flushing scrobbles, deferred ratings, and skipped art.
+    online_watch: Cell<Option<AbortHandle>>,
     /// The current song's stream resolve, aborted once another starts or playback stops.
     stream_resolve: Cell<Option<AbortHandle>>,
+    /// Coalesces concurrent audio downloads and stream resolves across playback/prefetch/downloads.
+    audio_transfers: Arc<crate::audio::AudioTransfers>,
     guess: playback::ahead::Guess,
     persist_timer: Timer,
     session_cache: RefCell<settings::SessionCache>,
@@ -244,7 +279,7 @@ pub struct App {
     replays_timer: Timer,
     /// Delays next-track prefetch by 4 s and cancels stale in-flight resolves.
     prefetch_timer: Timer,
-    prefetch_pending: Cell<bool>,
+    prefetch_pending: RefCell<Option<String>>,
     prefetch_handles: RefCell<HashMap<String, AbortHandle>>,
     /// Debounces writes to `song-versions-2.json`.
     song_versions_timer: Timer,
@@ -307,12 +342,13 @@ pub struct App {
     automix: Arc<Mutex<Option<AutomixMemory>>>,
     automix_dirty: Arc<AtomicBool>,
     automix_timer: Timer,
-    /// Optional Beat This! neural beat tracker state and active download task.
-    beat_model: RefCell<BeatModelState>,
-    beat_model_install: Cell<Option<AbortHandle>>,
-    beat_model_generation: Arc<AtomicU64>,
-    beat_model_removing: Cell<bool>,
-    beat_tracker_on: Cell<bool>,
+    /// Optional Automix neural models (`Beat This!`, `LilyEvents`, `LilyVocals`) state and task.
+    automix_models: RefCell<beat_model::AutomixModels>,
+    active_automix_models: RefCell<beat_model::AutomixModels>,
+    model_progress: Cell<Option<f32>>,
+    model_install: Cell<Option<AbortHandle>>,
+    model_generation: Arc<AtomicU64>,
+    model_removing: Cell<bool>,
     /// Non-essential requests held back on non-gapless starts until sound or timeout.
     deferred_start: RefCell<Option<playback::DeferredStart>>,
     deferred_timer: Timer,
@@ -343,8 +379,9 @@ pub struct App {
     channels_load: Cell<Option<AbortHandle>>,
     account_avatars: RefCell<HashMap<u64, slint::Image>>,
     other_account_ids: RefCell<Vec<u64>>,
-    // Replay custom date range picker state while open
+    // Replay custom date range picker and Replay Story runtime state
     replay_range: RefCell<Option<library::replay::RangePickerState>>,
+    story_runtime: library::replay::StoryRuntime,
     // tracks whether Win32 display wake lock is currently held by this thread
     screen_awake: Cell<bool>,
     // serialises YouTube rating calls with Last.fm love/unlove updates
@@ -474,7 +511,7 @@ impl App {
         player.set_pause_on_unplug(settings.pause_on_unplug);
         player.set_output_device(settings.output_device.as_ref().map(|d| d.id.clone()));
         let sponsor_on = !settings.sponsor_block.is_empty();
-        // Loaded off the UI thread by `follow_beat_model` once the window is up.
+        // Loaded off the UI thread by `follow_automix_models` once the window is up.
         let automix = Arc::new(Mutex::new(None));
         let automix_dirty = Arc::new(AtomicBool::new(false));
         player.set_automix_store(Some(Arc::new(AutomixStoreBridge {
@@ -502,6 +539,7 @@ impl App {
             media_track_id: RefCell::new(None),
             media_thumb_gen: Rc::new(Cell::new(0)),
             media_thumb_tier: Rc::new(RefCell::new(None)),
+            media_flush_timer: Rc::new(Timer::default()),
             reported: Cell::new(None),
             cursor_timer: Timer::default(),
             cursor_moved: Cell::new(Instant::now()),
@@ -539,6 +577,7 @@ impl App {
             related: RefCell::default(),
             related_model: Rc::new(VecModel::default()),
             related_art: RowArt::default(),
+            related_timer: Timer::default(),
             grid_lines: RefCell::default(),
             art_hidden: Cell::new(false),
             hidden_paused: Cell::new(false),
@@ -576,7 +615,9 @@ impl App {
             ai_artists_load: Cell::new(None),
             ai_artists_purge_owed: Cell::new(false),
             network_wait: Cell::new(None),
+            online_watch: Cell::new(None),
             stream_resolve: Cell::new(None),
+            audio_transfers: Arc::new(crate::audio::AudioTransfers::new()),
             guess: Default::default(),
             persist_timer: Timer::default(),
             session_cache: RefCell::default(),
@@ -585,7 +626,7 @@ impl App {
             scrobble_now_playing_timer: Timer::default(),
             replays_timer: Timer::default(),
             prefetch_timer: Timer::default(),
-            prefetch_pending: Cell::new(false),
+            prefetch_pending: RefCell::new(None),
             prefetch_handles: RefCell::default(),
             song_versions_timer: Timer::default(),
             embedded_cover_checked: RefCell::default(),
@@ -620,11 +661,12 @@ impl App {
             automix,
             automix_dirty,
             automix_timer: Timer::default(),
-            beat_model: RefCell::new(BeatModelState::Absent),
-            beat_model_install: Cell::new(None),
-            beat_model_generation: Arc::new(AtomicU64::new(0)),
-            beat_model_removing: Cell::new(false),
-            beat_tracker_on: Cell::new(false),
+            automix_models: RefCell::default(),
+            active_automix_models: RefCell::default(),
+            model_progress: Cell::new(None),
+            model_install: Cell::new(None),
+            model_generation: Arc::new(AtomicU64::new(0)),
+            model_removing: Cell::new(false),
             deferred_start: RefCell::new(None),
             deferred_timer: Timer::default(),
             sponsor_timer: Timer::default(),
@@ -645,6 +687,7 @@ impl App {
             account_avatars: RefCell::default(),
             other_account_ids: RefCell::default(),
             replay_range: RefCell::default(),
+            story_runtime: library::replay::StoryRuntime::default(),
             screen_awake: Cell::new(false),
             rating_lock: Arc::new(tokio::sync::Mutex::new(())),
             pending_restore: RefCell::new(None),
@@ -726,7 +769,7 @@ impl App {
         ui.set_chapters(ModelRc::from(Rc::clone(&app.chapters_model)));
         ui.set_eq_gains(ModelRc::from(Rc::clone(&app.eq_gains)));
         ui.set_eq_max_db(eq::MAX_DB);
-        prefs.set_beat_model_size(preferences::size_text(beat_model::DOWNLOAD_BYTES).into());
+        app.sync_automix_models_ui(None);
         prefs.set_version(env!("CARGO_PKG_VERSION").into());
         let labels: Vec<SharedString> = eq::BANDS
             .iter()
@@ -797,9 +840,11 @@ impl App {
             .map_or_else(|| self.rows(), Rc::clone)
     }
 
-    /// True while Battery Saver or a metered connection should suppress opportunistic prefetches.
+    /// True while Battery Saver, a metered network, or offline mode bars opportunistic prefetches.
     pub(super) fn skips_prefetch(&self) -> bool {
-        self.saving_power.get() || crate::platform::network::metered()
+        self.saving_power.get()
+            || crate::platform::network::metered()
+            || crate::platform::network::offline()
     }
 
     /// Runs `then` once after `delay` if the app is still alive; restarting `timer` drops the last.
@@ -959,12 +1004,14 @@ impl App {
         }
     }
 
-    pub(super) fn beat_model_installed(&self) -> bool {
-        matches!(&*self.beat_model.borrow(), BeatModelState::Installed(_))
+    /// True when Automix needs extra gapless lead time for neural beat or vocal analysis.
+    pub(super) fn automix_models_lead(&self) -> bool {
+        let models = self.automix_models.borrow();
+        models.beats.is_some() || models.events.is_some()
     }
 
-    /// Attaches the neural beat tracker only while Automix is enabled and weights exist.
-    pub(super) fn follow_beat_model(&self) {
+    /// Attaches installed Automix trackers while Automix is on, sparing unchanged warm trackers.
+    pub(super) fn follow_automix_models(&self) {
         let automix_on = self.state.borrow().settings.automix;
         // Busy means loading or in use; loading under the lock reads the file once.
         let unloaded = match self.automix.try_lock() {
@@ -981,56 +1028,76 @@ impl App {
                     .get_or_insert_with(AutomixMemory::load);
             });
         }
-        let path = match &*self.beat_model.borrow() {
-            BeatModelState::Installed(path) if automix_on => Some(path.clone()),
-            _ => None,
+        let want = if automix_on {
+            self.automix_models.borrow().clone()
+        } else {
+            beat_model::AutomixModels::default()
         };
-        let want = path.is_some();
-        if want == self.beat_tracker_on.get() {
-            return;
+        let mut active = self.active_automix_models.borrow_mut();
+        if want.beats != active.beats {
+            active.beats.clone_from(&want.beats);
+            let tracker = want.beats.map(|p| {
+                Arc::new(beat_model::Tracker::new(p)) as Arc<dyn crate::audio::BeatTracking>
+            });
+            if let Some(old) = self.player.set_beat_tracker(tracker) {
+                old.unload();
+            }
         }
-        self.beat_tracker_on.set(want);
-        let tracker = path
-            .map(|p| Arc::new(beat_model::Tracker::new(p)) as Arc<dyn crate::audio::BeatTracking>);
-        if let Some(old) = self.player.set_beat_tracker(tracker) {
-            old.unload();
+        if want.events != active.events || want.vocals != active.vocals {
+            active.events.clone_from(&want.events);
+            active.vocals.clone_from(&want.vocals);
+            let tracker = want.events.map(|events| {
+                Arc::new(beat_model::VocalTracker::new(events, want.vocals))
+                    as Arc<dyn crate::audio::VocalTracking>
+            });
+            if let Some(old) = self.player.set_vocal_tracker(tracker) {
+                old.unload();
+            }
         }
     }
 
-    fn detach_beat_tracker(&self) -> Option<Arc<dyn crate::audio::BeatTracking>> {
-        self.beat_tracker_on.set(false);
-        self.player.set_beat_tracker(None)
+    fn detach_automix_trackers(&self) -> AutomixTrackers {
+        *self.active_automix_models.borrow_mut() = beat_model::AutomixModels::default();
+        (
+            self.player.set_beat_tracker(None),
+            self.player.set_vocal_tracker(None),
+        )
     }
 
-    fn sync_beat_model_ui(&self, error: Option<&str>) {
+    fn sync_automix_models_ui(&self, error: Option<&str>) {
         let ui = self.ui();
-        let (state, progress) = match &*self.beat_model.borrow() {
-            BeatModelState::Absent => (0, 0.0),
-            BeatModelState::Downloading(pct) => (1, *pct),
-            BeatModelState::Installed(_) => (2, 1.0),
-        };
-        ui.set_beat_model_state(state);
-        ui.set_beat_model_progress(progress);
-        ui.set_beat_model_error(error.unwrap_or_default().into());
+        let prefs = ui.global::<SettingsExtras>();
+        let models = self.automix_models.borrow();
+        let progress = self.model_progress.get();
+        let state = automix_model_ui_state(&models, progress);
+        let detail = automix_model_detail(&models);
+        prefs.set_automix_model_state(state);
+        prefs.set_automix_model_progress(progress.unwrap_or(if state == 3 { 1.0 } else { 0.0 }));
+        prefs.set_automix_model_detail(detail.into());
+        prefs.set_automix_model_error(error.unwrap_or_default().into());
     }
 
-    /// Downloads and verifies the optional Beat This! weights.
-    pub(super) fn install_beat_model(self: &Rc<Self>) {
-        if self.beat_model_removing.get()
-            || matches!(
-                &*self.beat_model.borrow(),
-                BeatModelState::Downloading(_) | BeatModelState::Installed(_)
-            )
+    fn settle_automix_models(&self, installed: beat_model::AutomixModels, error: Option<&str>) {
+        *self.automix_models.borrow_mut() = installed;
+        self.sync_automix_models_ui(error);
+        self.follow_automix_models();
+    }
+
+    /// Downloads and verifies any missing Automix neural models.
+    pub(super) fn install_automix_models(self: &Rc<Self>) {
+        if self.model_removing.get()
+            || self.model_progress.get().is_some()
+            || self.automix_models.borrow().is_complete()
         {
             return;
         }
-        let generation = self.beat_model_generation.fetch_add(1, Ordering::AcqRel) + 1;
-        *self.beat_model.borrow_mut() = BeatModelState::Downloading(0.0);
-        self.sync_beat_model_ui(None);
+        let generation = self.model_generation.fetch_add(1, Ordering::AcqRel) + 1;
+        self.model_progress.set(Some(0.0));
+        self.sync_automix_models_ui(None);
         let weak_ui = self.ui.clone();
-        let gen_counter = Arc::clone(&self.beat_model_generation);
+        let gen_counter = Arc::clone(&self.model_generation);
         let work = async move {
-            match beat_model::install(move |pct| {
+            let error = match beat_model::AutomixModels::install(move |pct| {
                 if gen_counter.load(Ordering::Acquire) != generation {
                     return;
                 }
@@ -1038,76 +1105,88 @@ impl App {
                 let gen_inner = Arc::clone(&gen_counter);
                 let _ = weak_ui.upgrade_in_event_loop(move |ui| {
                     if gen_inner.load(Ordering::Acquire) == generation {
-                        ui.set_beat_model_progress(pct);
+                        ui.global::<SettingsExtras>()
+                            .set_automix_model_progress(pct);
                     }
                 });
             })
             .await
             {
-                Ok(path) => Ok(Some(path)),
-                Err(beat_model::InstallError::Cancelled) => Ok(None),
-                Err(err) => Err(err.to_string()),
-            }
+                Ok(_) | Err(beat_model::InstallError::Cancelled) => None,
+                Err(err) => Some(err.to_string()),
+            };
+            // Always re-scan disk so models committed before failure or cancel stay active.
+            let installed = tokio::task::spawn_blocking(beat_model::AutomixModels::installed)
+                .await
+                .unwrap_or_default();
+            (installed, error)
         };
-        let handle = self.spawn(work, move |app, result| {
-            if app.beat_model_generation.load(Ordering::Acquire) != generation {
+        let handle = self.spawn(work, move |app, (installed, error)| {
+            if app.model_generation.load(Ordering::Acquire) != generation {
                 return;
             }
-            app.beat_model_install.set(None);
-            match result {
-                Ok(Some(path)) => {
-                    *app.beat_model.borrow_mut() = BeatModelState::Installed(path);
-                    app.sync_beat_model_ui(None);
-                    app.follow_beat_model();
-                }
-                Ok(None) => {
-                    *app.beat_model.borrow_mut() = BeatModelState::Absent;
-                    app.sync_beat_model_ui(None);
-                }
-                Err(err) => {
-                    *app.beat_model.borrow_mut() = BeatModelState::Absent;
-                    app.sync_beat_model_ui(Some(&err));
-                }
-            }
+            app.model_install.set(None);
+            app.model_progress.set(None);
+            app.settle_automix_models(installed, error.as_deref());
         });
-        self.beat_model_install.set(Some(handle));
+        self.model_install.set(Some(handle));
     }
 
-    /// Cancels an in-flight beat model download.
-    pub(super) fn cancel_beat_model_install(&self) {
-        self.beat_model_generation.fetch_add(1, Ordering::AcqRel);
-        if let Some(handle) = self.beat_model_install.take() {
+    /// Cancels an in-flight Automix model download and re-scans disk to preserve committed models.
+    pub(super) fn cancel_automix_models_install(self: &Rc<Self>) {
+        let generation = self.model_generation.fetch_add(1, Ordering::AcqRel) + 1;
+        if let Some(handle) = self.model_install.take() {
             handle.abort();
         }
-        if matches!(&*self.beat_model.borrow(), BeatModelState::Downloading(_)) {
-            *self.beat_model.borrow_mut() = BeatModelState::Absent;
-            self.sync_beat_model_ui(None);
+        if self.model_progress.replace(None).is_none() {
+            return;
         }
+        self.sync_automix_models_ui(None);
+        let rescan = self.rt.spawn_blocking(beat_model::AutomixModels::installed);
+        self.spawn(rescan, move |app, found| {
+            if app.model_generation.load(Ordering::Acquire) == generation
+                && app.model_progress.get().is_none()
+                && !app.model_removing.get()
+                && let Ok(installed) = found
+            {
+                app.settle_automix_models(installed, None);
+            }
+        });
     }
 
-    /// Detaches and deletes the local beat model weights.
-    pub(super) fn remove_beat_model(self: &Rc<Self>) {
-        self.cancel_beat_model_install();
-        let generation = self.beat_model_generation.fetch_add(1, Ordering::AcqRel) + 1;
-        self.beat_model_removing.set(true);
-        *self.beat_model.borrow_mut() = BeatModelState::Absent;
-        let detached = self.detach_beat_tracker();
-        self.sync_beat_model_ui(None);
+    /// Detaches and deletes all local Automix model weights, then settles to actual disk state.
+    pub(super) fn remove_automix_models(self: &Rc<Self>) {
+        if let Some(handle) = self.model_install.take() {
+            handle.abort();
+        }
+        self.model_progress.set(None);
+        let generation = self.model_generation.fetch_add(1, Ordering::AcqRel) + 1;
+        self.model_removing.set(true);
+        *self.automix_models.borrow_mut() = beat_model::AutomixModels::default();
+        let (old_beat, old_vocal) = self.detach_automix_trackers();
+        self.sync_automix_models_ui(None);
         let remove = self.rt.spawn_blocking(move || {
-            if let Some(t) = detached {
+            if let Some(t) = old_beat {
                 t.retire_and_unload();
             }
-            beat_model::remove()
+            if let Some(t) = old_vocal {
+                t.retire_and_unload();
+            }
+            let err = beat_model::AutomixModels::remove()
+                .err()
+                .map(|e| e.to_string());
+            (beat_model::AutomixModels::installed(), err)
         });
         self.spawn(remove, move |app, result| {
-            if app.beat_model_generation.load(Ordering::Acquire) == generation {
-                app.beat_model_removing.set(false);
+            if app.model_generation.load(Ordering::Acquire) != generation {
+                return;
             }
-            if let Ok(Err(e)) = result {
-                log::warn!("could not remove the beat model: {e}");
-                if app.beat_model_generation.load(Ordering::Acquire) == generation {
-                    app.sync_beat_model_ui(Some(&e.to_string()));
+            app.model_removing.set(false);
+            if let Ok((installed, err)) = result {
+                if let Some(e) = &err {
+                    log::warn!("could not remove Automix models: {e}");
                 }
+                app.settle_automix_models(installed, err.as_deref());
             }
         });
     }
@@ -1176,18 +1255,17 @@ impl App {
         self.load_ai_artists(false);
         // Files deleted while the app was closed.
         self.local_files_changed();
-        self.follow_beat_model();
-        // Check off-thread whether optional neural beat-tracking weights are installed.
-        let beat_gen = self.beat_model_generation.load(Ordering::Acquire);
-        let beat_check = self.rt.spawn_blocking(beat_model::installed);
-        self.spawn(beat_check, move |app, found| {
-            if app.beat_model_generation.load(Ordering::Acquire) == beat_gen
-                && matches!(&*app.beat_model.borrow(), BeatModelState::Absent)
-                && let Ok(Some(path)) = found
+        self.follow_automix_models();
+        // Check off-thread which optional Automix neural models are installed.
+        let model_gen = self.model_generation.load(Ordering::Acquire);
+        let model_check = self.rt.spawn_blocking(beat_model::AutomixModels::installed);
+        self.spawn(model_check, move |app, found| {
+            if app.model_generation.load(Ordering::Acquire) == model_gen
+                && app.model_progress.get().is_none()
+                && !app.model_removing.get()
+                && let Ok(installed) = found
             {
-                *app.beat_model.borrow_mut() = BeatModelState::Installed(path);
-                app.sync_beat_model_ui(None);
-                app.follow_beat_model();
+                app.settle_automix_models(installed, None);
             }
         });
         if self.is_playing_active() || self.ui().get_np_loading() || self.is_casting() {
@@ -1230,8 +1308,11 @@ impl App {
             self.list_library();
         }
         self.show_scrobbling();
-        // Plays left over from a run that could not reach a service.
-        self.send_scrobbles();
+        // Plays left over from a run that could not reach a service; skipped when starting offline.
+        if !crate::platform::network::offline() {
+            self.send_scrobbles();
+        }
+        self.watch_online();
         let start_route = self.state.borrow().settings.start_page.route();
         if should_refresh_account_on_start(signed_in, &start_route) {
             self.refresh_account(false);
@@ -1254,6 +1335,24 @@ impl App {
                     app.check_for_update();
                 }
             });
+    }
+
+    // Watches Windows connectivity hints to resume scrobbles, ratings, and artist art on reconnect.
+    fn watch_online(self: &Rc<Self>) {
+        let Some(online) = crate::platform::network::Online::watch() else {
+            return;
+        };
+        let handle = self.spawn(online.back(), |app, ()| {
+            app.online_watch.set(None);
+            app.send_scrobbles();
+            app.flush_deferred_rating();
+            app.clear_skipped_artist_thumbnails();
+            app.load_replays();
+            app.watch_online();
+        });
+        if let Some(old) = self.online_watch.replace(Some(handle)) {
+            old.abort();
+        }
     }
 
     // Styles the title bar once the window exists without waking SMTC while paused.
@@ -1318,6 +1417,14 @@ impl App {
 
     fn shutdown(&self, undo_wait: Duration) {
         self.idle_trim_timer.stop();
+        self.related_timer.stop();
+        self.media_flush_timer.stop();
+        if let Some(handle) = self.online_watch.take() {
+            handle.abort();
+        }
+        if let Some(handle) = self.model_install.take() {
+            handle.abort();
+        }
         self.settings_focus_timer.stop();
         self.settings_search_gen
             .set(self.settings_search_gen.get().wrapping_add(1));
@@ -1374,5 +1481,30 @@ mod tests {
         assert!(should_refresh_account_on_start(true, &Route::History));
         assert!(should_refresh_account_on_start(true, &Route::Downloads));
         assert!(should_refresh_account_on_start(true, &Route::LocalFiles));
+    }
+
+    #[test]
+    fn automix_model_ui_state_covers_all_four_states_and_details() {
+        let empty = beat_model::AutomixModels::default();
+        assert_eq!(automix_model_ui_state(&empty, None), 0);
+        assert_eq!(automix_model_ui_state(&empty, Some(0.25)), 1);
+        assert!(automix_model_detail(&empty).contains("download"));
+
+        let partial = beat_model::AutomixModels {
+            beats: Some("beats.bin".into()),
+            events: None,
+            vocals: None,
+        };
+        assert_eq!(automix_model_ui_state(&partial, None), 2);
+        assert_eq!(automix_model_ui_state(&partial, Some(0.5)), 1);
+        assert!(automix_model_detail(&partial).contains("Update available"));
+
+        let complete = beat_model::AutomixModels {
+            beats: Some("beats.bin".into()),
+            events: Some("events.bin".into()),
+            vocals: Some("vocals.bin".into()),
+        };
+        assert_eq!(automix_model_ui_state(&complete, None), 3);
+        assert!(!automix_model_detail(&complete).contains("download"));
     }
 }

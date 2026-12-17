@@ -11,6 +11,7 @@ pub(super) mod smart_shuffle;
 pub(super) mod soak;
 pub(super) mod song_version;
 pub(super) mod sponsorblock;
+pub(super) mod story;
 mod transport;
 
 use std::{
@@ -256,14 +257,31 @@ impl App {
             self.stop();
             return;
         };
-        let track = self.with_picked_version(track);
+        let story = self.is_playing_story_soundtrack();
+        let track = if story {
+            track
+        } else {
+            self.with_picked_version(track)
+        };
         self.forget_guess();
         self.cancel_prefetches(Some(&track.id));
+        self.cancel_stale_ai_tag_lookups();
+        self.cancel_stale_sponsorblock(true);
         let same_track = self.ui().global::<ApiGlobal>().get_playing_id() == track.id.as_str();
-        if same_track {
-            self.pause_now_playing_scrobble();
-        } else {
-            self.cancel_now_playing_scrobble();
+        let carrying_play = {
+            let playback = &self.state.borrow().playback;
+            playback.reopening(&track.id)
+                || playback
+                    .resume
+                    .as_ref()
+                    .is_some_and(|(id, _)| *id == track.id)
+        };
+        if !story {
+            if same_track || carrying_play {
+                self.pause_now_playing_scrobble();
+            } else {
+                self.cancel_now_playing_scrobble();
+            }
         }
         // A different song starting never drops a previous song's pending radio if same queue.
         let previous_deferred = self.deferred_start.borrow_mut().take();
@@ -316,6 +334,7 @@ impl App {
             playback.requested_at = Some(Instant::now());
             playback.playing_item_id = 0;
             playback.playing_from_memory_copy = false;
+            playback.version_tried = None;
             if playback.exhausted_autoplay_seed.as_deref() != Some(track.id.as_str()) {
                 playback.exhausted_autoplay_seed = None;
             }
@@ -330,17 +349,19 @@ impl App {
             } else {
                 playback.forget_queued();
             }
-            // A song opened again, or handed back from Cast, carries on without a second play.
+            // A reopened, restored, or Cast-returned song carries on without a second play.
             let mut carried_play = None;
             let reopening = playback.reopening(&track.id);
             if !reopening {
                 playback.reopen = None;
             }
-            if handed_back || (reopening && recorded) {
+            if !story && (handed_back || (carrying_play && recorded)) {
                 playback.play_recorded = Some(new_gen);
                 carried_play = Some((old_gen, new_gen));
             }
-            state.resume_place();
+            if !story {
+                state.resume_place();
+            }
             (new_gen, fades, carried_play)
         };
         if let Some((old_gen, new_gen)) = carried_play {
@@ -626,6 +647,9 @@ impl App {
     /// for Play, or the network coming back, to carry on.
     fn connection_lost(self: &Rc<Self>, error: &str) {
         log::warn!("lost the connection: {error}");
+        if self.story_soundtrack_track_failed() {
+            return;
+        }
         let position = self.player.position();
         let (id, sounded, tries, generation, may_carry_on) = {
             let mut state = self.state.borrow_mut();
@@ -797,6 +821,9 @@ impl App {
             }
             return;
         }
+        if self.story_soundtrack_track_failed() {
+            return;
+        }
         let failures = {
             let mut state = self.state.borrow_mut();
             state.playback.failures += 1;
@@ -877,10 +904,13 @@ impl App {
                     let recorded = playback.play_recorded.take() == Some(playback.generation);
                     (waited, playback.current_premium, recorded)
                 };
-                if !recorded {
-                    self.record_play();
-                } else if !self.player.is_paused() {
-                    self.scrobble_paused(false);
+                let story = self.is_playing_story_soundtrack();
+                if !story {
+                    if !recorded {
+                        self.record_play();
+                    } else if !self.player.is_paused() {
+                        self.scrobble_paused(false);
+                    }
                 }
                 if let Some(waited) = waited {
                     let line = format!(
@@ -902,17 +932,23 @@ impl App {
                 // Restored paused songs or early deferred flushes still need motion and replays.
                 if !self.player.is_paused() {
                     self.ensure_media_controls();
-                    if !self.motion_busy() {
-                        self.refresh_motion();
+                    if !story {
+                        if !self.motion_busy() {
+                            self.refresh_motion();
+                        }
+                        self.load_replays();
                     }
-                    self.load_replays();
                 }
                 self.report_playback();
-                self.maybe_schedule_automix_save();
-                if !self.player.is_paused() {
-                    self.check_sponsorblock(self.position());
+                if story {
+                    self.sync_story_soundtrack_ui();
+                } else {
+                    self.maybe_schedule_automix_save();
+                    if !self.player.is_paused() {
+                        self.check_sponsorblock(self.position());
+                    }
+                    self.schedule_prefetch_next();
                 }
-                self.schedule_prefetch_next();
             }
             "advanced" => self.advance_gapless(),
             "next-dropped" => self.state.borrow_mut().playback.unqueue(),
@@ -984,9 +1020,13 @@ impl App {
     /// Cancels the pending prefetch timer and aborts every in-flight prefetch except `keep`.
     pub(in crate::app) fn cancel_prefetches(&self, keep: Option<&str>) {
         self.prefetch_timer.stop();
-        self.prefetch_pending.set(false);
+        *self.prefetch_pending.borrow_mut() = None;
         self.abort_stale_prefetches(&[keep], None);
         self.cancel_song_version_lookups(keep);
+        let playback = &mut self.state.borrow_mut().playback;
+        if playback.version_tried.as_deref() != keep {
+            playback.version_tried = None;
+        }
     }
 
     fn abort_stale_prefetches(&self, keep: &[Option<&str>], keep_swap: Option<(&str, &str)>) {
@@ -1016,7 +1056,7 @@ impl App {
     /// Arms a 4 s settle delay (or 0 s near track end) before prefetching the next track.
     pub(super) fn schedule_prefetch_next(self: &Rc<Self>) {
         // A skip that stopped for a radio on its way carries on into it immediately.
-        let (skipped, started, generation, duration) = {
+        let (skipped, started, generation, duration, story, end_of_song) = {
             let state = &mut *self.state.borrow_mut();
             let due = state.playback.skip_due();
             let blocked = &state.settings.blocked_artists;
@@ -1035,6 +1075,8 @@ impl App {
                 state.playback.started,
                 state.playback.generation,
                 state.playback.duration,
+                state.is_playing_story_soundtrack(),
+                state.sleep == Some(sleep::Sleep::EndOfSong),
             )
         };
         if let Some((id, blocked_uid)) = skipped {
@@ -1044,16 +1086,26 @@ impl App {
             self.queue_remove(row.into_iter().collect());
             return;
         }
-        self.prefetch_timer.stop();
+        if story || end_of_song {
+            self.prefetch_timer.stop();
+            *self.prefetch_pending.borrow_mut() = None;
+            let current_id = self.state.borrow().queue.current().map(|t| t.id.clone());
+            self.abort_stale_prefetches(&[current_id.as_deref()], None);
+            self.cancel_song_version_lookups(None);
+            self.prefetch_sung();
+            return;
+        }
         if self.is_casting() {
-            self.prefetch_pending.set(false);
+            self.prefetch_timer.stop();
+            *self.prefetch_pending.borrow_mut() = None;
             self.smart_top_up();
             self.cast_sync();
             return;
         }
         // Let the current song have the network until it sounds.
         if !started {
-            self.prefetch_pending.set(false);
+            self.prefetch_timer.stop();
+            *self.prefetch_pending.borrow_mut() = None;
             let current_id = self.state.borrow().queue.current().map(|t| t.id.clone());
             self.abort_stale_prefetches(&[current_id.as_deref()], None);
             self.cancel_song_version_lookups(None);
@@ -1083,37 +1135,49 @@ impl App {
             _ => None,
         };
         self.abort_stale_prefetches(&[current_id.as_deref(), next_id.as_deref()], keep_swap);
-        let keep_lookup = (!self.skips_prefetch())
-            .then_some(next_id.as_deref())
-            .flatten();
+        let keep_lookup = (!self.skips_prefetch()
+            || self.state.borrow().playback.version_tried.as_deref() == next_id.as_deref())
+        .then_some(next_id.as_deref())
+        .flatten();
         self.cancel_song_version_lookups(keep_lookup);
         if next_id.is_none() {
-            self.prefetch_pending.set(false);
+            self.prefetch_timer.stop();
+            *self.prefetch_pending.borrow_mut() = None;
             self.prefetch_sung();
             return;
         }
         // Defer while paused; unpausing re-arms the settle timer.
         if self.player.is_paused() {
-            self.prefetch_pending.set(true);
+            self.prefetch_timer.stop();
+            *self.prefetch_pending.borrow_mut() = next_id;
             self.prefetch_sung();
             return;
         }
         let delay = prefetch_delay(self.player.position(), duration);
         if delay.is_zero() {
-            self.prefetch_pending.set(false);
+            self.prefetch_timer.stop();
+            *self.prefetch_pending.borrow_mut() = None;
             self.run_prefetch_next();
             return;
         }
-        self.prefetch_pending.set(true);
+        // Keep the running 4 s settle timer intact when the upcoming track ID did not change.
+        if self.prefetch_timer.running() && *self.prefetch_pending.borrow() == next_id {
+            self.prefetch_sung();
+            return;
+        }
+        *self.prefetch_pending.borrow_mut() = next_id;
         self.after(&self.prefetch_timer, delay, move |app| {
+            *app.prefetch_pending.borrow_mut() = None;
             let ready = {
-                let playback = &app.state.borrow().playback;
-                playback.generation == generation && playback.started
+                let state = app.state.borrow();
+                state.playback.generation == generation
+                    && state.playback.started
+                    && !state.is_playing_story_soundtrack()
+                    && state.sleep != Some(sleep::Sleep::EndOfSong)
             };
             if !ready || app.player.is_paused() {
                 return;
             }
-            app.prefetch_pending.set(false);
             app.run_prefetch_next();
         });
         self.prefetch_sung();
@@ -1121,15 +1185,18 @@ impl App {
 
     /// Runs once the settle timer fires: swaps picked/video versions first, then prefetches.
     fn run_prefetch_next(self: &Rc<Self>) {
-        let (started, peeked, current_id) = {
+        let (ready, peeked, current_id) = {
             let state = self.state.borrow();
+            let ready = state.playback.started
+                && !state.is_playing_story_soundtrack()
+                && state.sleep != Some(sleep::Sleep::EndOfSong);
             (
-                state.playback.started,
+                ready,
                 state.queue.peek_next().cloned(),
                 state.queue.current().map(|t| t.id.clone()),
             )
         };
-        if !started {
+        if !ready {
             return;
         }
         let Some(peeked) = peeked else {
@@ -1180,11 +1247,14 @@ impl App {
 
     /// Prefetches artwork, lyrics, SponsorBlock, sung spans, and stream for the confirmed next track.
     pub(super) fn prefetch_resolved_next(self: &Rc<Self>) {
-        let (started, next) = {
+        let (ready, next) = {
             let state = self.state.borrow();
-            (state.playback.started, state.queue.peek_next().cloned())
+            let ready = state.playback.started
+                && !state.is_playing_story_soundtrack()
+                && state.sleep != Some(sleep::Sleep::EndOfSong);
+            (ready, state.queue.peek_next().cloned())
         };
-        if !started {
+        if !ready {
             return;
         }
         let Some(next) = next else {
@@ -1280,7 +1350,9 @@ impl App {
     /// Starts autoplay radio from `on_tick` once the last track passes halfway or nears its end.
     fn maybe_extend_autoplay(self: &Rc<Self>, position: f64, duration: f64) {
         // Held back while Undo could still put the queue back, unless the song's nearly done.
-        if self.is_paused() || (duration - position > AUTOPLAY_HELD_UNTIL && self.queue_edit_held())
+        if self.is_paused()
+            || self.is_playing_story_soundtrack()
+            || (duration - position > AUTOPLAY_HELD_UNTIL && self.queue_edit_held())
         {
             return;
         }
@@ -1290,23 +1362,27 @@ impl App {
                 settings,
                 queue,
                 playback,
+                sleep,
                 ..
             } = &mut *state;
+            // Windows is asked about the network last, as this runs every tick.
             let eligible = playback.started
+                && *sleep != Some(sleep::Sleep::EndOfSong)
                 && settings.autoplay
                 && queue.repeat == Repeat::Off
                 && queue.peek_next().is_none()
                 && !playback.extending
                 && playback.autoplay_tried_gen != Some(playback.generation)
-                && queue.current().is_some_and(|t| {
-                    t.seeds_radio()
-                        && playback.exhausted_autoplay_seed.as_deref() != Some(t.id.as_str())
-                })
                 && autoplay_threshold_met(
                     position,
                     duration,
                     playback.listening.heard().as_secs_f64(),
-                );
+                )
+                && queue.current().is_some_and(|t| {
+                    (t.seeds_radio()
+                        && playback.exhausted_autoplay_seed.as_deref() != Some(t.id.as_str()))
+                        || crate::platform::network::offline()
+                });
             if eligible {
                 playback.autoplay_tried_gen = Some(playback.generation);
             }
@@ -1319,17 +1395,27 @@ impl App {
 
     /// Queues a radio at the end of the queue so playback carries on.
     pub(super) fn extend_with_radio_if_ending(self: &Rc<Self>) {
+        if self.is_playing_story_soundtrack() {
+            return;
+        }
         // Never from a song skipped past, whose radio failed to land.
         if self.state.borrow_mut().playback.skip_due() {
             return;
         }
+        let offline = crate::platform::network::offline();
         let (seed, queue_generation, radio_generation) = {
             let state = self.state.borrow();
-            if !state.settings.autoplay
+            if state.sleep == Some(sleep::Sleep::EndOfSong)
+                || !state.settings.autoplay
                 || state.queue.repeat != Repeat::Off
                 || state.queue.peek_next().is_some()
                 || state.playback.extending
             {
+                return;
+            }
+            if offline {
+                drop(state);
+                self.queue_downloads_offline();
                 return;
             }
             // A local file, upload or episode has no radio to carry on with.
@@ -1360,9 +1446,10 @@ impl App {
                     return;
                 }
                 app.state.borrow_mut().playback.extending = false;
-                // Another queue the radio is not for; should that one end,
-                // `next` asks again.
-                let replaced = app.state.borrow().queue_generation != queue_generation;
+                // Another queue the radio is not for, or Replay's soundtrack holding
+                // this one; should it end, `next` asks again.
+                let replaced = app.state.borrow().queue_generation != queue_generation
+                    || app.is_playing_story_soundtrack();
                 match result {
                     Ok(_) if replaced => {}
                     Ok(tracks) => {
@@ -1445,7 +1532,7 @@ impl App {
     }
 
     /// Cheap `Cell`-only visibility check for hot tick paths (no Win32 `IsIconic` syscall).
-    fn ui_visible(&self) -> bool {
+    pub(super) fn ui_visible(&self) -> bool {
         !self.art_hidden.get() && !self.hidden_paused.get()
     }
 
@@ -1567,9 +1654,12 @@ impl App {
                 self.show_lyric_line(position);
                 self.update_active_chapter(position);
             }
-            self.listened(position);
-            if !self.player.is_paused() {
-                self.check_sponsorblock(position);
+            let story = self.is_playing_story_soundtrack();
+            if !story {
+                self.listened(position);
+                if !self.player.is_paused() {
+                    self.check_sponsorblock(position);
+                }
             }
             let buffered = self.player.buffered();
             // Only while it moves, as a long stream's or a stalled one's never fills.
@@ -1594,8 +1684,10 @@ impl App {
             if !stalled && !self.player.is_paused() {
                 self.resync_reported(position);
             }
-            self.update_gapless(position);
-            self.maybe_extend_autoplay(position, duration);
+            if !story {
+                self.update_gapless(position);
+                self.maybe_extend_autoplay(position, duration);
+            }
         }
         self.maybe_schedule_automix_save();
         if let Some(position) = tick_position {

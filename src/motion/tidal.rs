@@ -1,7 +1,13 @@
 //! Tidal's moving album covers, found by ISRC through Deezer's keyless
 //! search, as Tidal's own search wants an account.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::{
+    sync::{
+        Mutex, PoisonError,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
+};
 
 use reqwest::StatusCode;
 use serde_json::Value;
@@ -14,6 +20,8 @@ use crate::http::motion_allowed;
 /// take without an account.
 const TOKEN: &str = "vNVdglQOjFJJGG2U";
 const REFUSED: &str = "Tidal refused its embed player's token.";
+const QUOTA_EXCEEDED: &str = "Deezer's search quota was reached; try again shortly.";
+const QUOTA_COOLDOWN: Duration = Duration::from_secs(60);
 /// Far past any answer, so a hostile one can't fill the memory.
 const ANSWER_LIMIT: usize = 4 << 20;
 /// 640px square clip, keeping downloads compact without a second sharper pass.
@@ -47,6 +55,8 @@ pub struct Tidal {
     country: String,
     /// Tidal refused its token, so it isn't asked again this run.
     withdrawn: AtomicBool,
+    /// Deezer HTTP 200 error code 4 cooldown to avoid hammering a spent quota.
+    quota_until: Mutex<Option<Instant>>,
 }
 
 impl Tidal {
@@ -54,7 +64,34 @@ impl Tidal {
         Self {
             country,
             withdrawn: AtomicBool::new(false),
+            quota_until: Mutex::new(None),
         }
+    }
+
+    fn deezer_quota_active(&self, now: Instant) -> bool {
+        self.quota_until
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_some_and(|until| now < until)
+    }
+
+    /// Reads Deezer's track array, arming a 60s cooldown on HTTP 200 quota error code 4.
+    fn parse_deezer_tracks<'a>(
+        &self,
+        found: &'a Value,
+        now: Instant,
+    ) -> Result<&'a [Value], String> {
+        if found["error"]["code"].as_u64() == Some(4) {
+            *self
+                .quota_until
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = Some(now + QUOTA_COOLDOWN);
+            return Err(QUOTA_EXCEEDED.to_owned());
+        }
+        found["data"]
+            .as_array()
+            .map(Vec::as_slice)
+            .ok_or_else(|| "Deezer's search answer couldn't be read.".to_owned())
     }
 
     /// Err when it couldn't be asked.
@@ -83,14 +120,15 @@ impl Tidal {
         if self.withdrawn.load(Ordering::Relaxed) {
             return Err(REFUSED.to_owned());
         }
+        if self.deezer_quota_active(Instant::now()) {
+            return Err(QUOTA_EXCEEDED.to_owned());
+        }
         let search = search_url(title, artist);
         let found = read(get(client, search.as_str()).await?)
             .await
             .map_err(LookupError::into_message)?;
         // A refusal, as a spent quota, comes as 200 with an error in place of results.
-        let tracks = found["data"]
-            .as_array()
-            .ok_or("Deezer's search answer couldn't be read.")?;
+        let tracks = self.parse_deezer_tracks(&found, Instant::now())?;
         let isrcs = isrcs(tracks, title, artist, album, duration);
         resolve_isrcs(&isrcs, |isrc| self.cover_of(client, isrc, album)).await
     }
@@ -497,5 +535,29 @@ mod tests {
             .await
             .unwrap();
         assert_eq!((no_album.clip, no_album.for_album), (None, true));
+    }
+
+    #[tokio::test]
+    async fn deezer_quota_error_arms_sixty_second_cooldown() {
+        let tidal = Tidal::new("US".to_owned());
+        let now = Instant::now();
+        assert!(!tidal.deezer_quota_active(now));
+
+        let quota = serde_json::json!({"error": {"type": "Exception", "message": "Quota limit exceeded", "code": 4}});
+        assert_eq!(
+            tidal.parse_deezer_tracks(&quota, now).unwrap_err(),
+            QUOTA_EXCEEDED
+        );
+        assert!(tidal.deezer_quota_active(now + Duration::from_secs(59)));
+        assert!(!tidal.deezer_quota_active(now + QUOTA_COOLDOWN));
+
+        // While active, `square_cover` returns the quota error before hitting the network.
+        let client = reqwest::Client::new();
+        let err = tidal
+            .square_cover(&client, "Song", "Artist", "Album", None)
+            .await
+            .err()
+            .expect("cooldown should short-circuit");
+        assert_eq!(err, QUOTA_EXCEEDED);
     }
 }

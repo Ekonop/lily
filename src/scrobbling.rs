@@ -89,7 +89,7 @@ impl Service {
         }
     }
 
-    /// Records `plays`, a batch from `Pending::batch`.
+    /// Records `plays`, a batch from `Pending::begin_batch`.
     pub async fn scrobble(self, session: &Session, plays: &[Play]) -> Result<(), Error> {
         match self {
             Service::LastFm => lastfm::scrobble(session, plays).await,
@@ -120,6 +120,8 @@ pub enum Error {
     NotYetAllowed,
     /// Refused as sent (bad parameters, an expired token); retrying won't help.
     Rejected(String),
+    /// The service asked us to pause for this duration before retrying.
+    RateLimited(Duration),
     /// The service could not be reached or could not answer; try again later.
     Failed(String),
 }
@@ -129,8 +131,45 @@ impl std::fmt::Display for Error {
         match self {
             Error::SignedOut => f.write_str("access refused"),
             Error::NotYetAllowed => f.write_str("access not yet allowed"),
+            Error::RateLimited(wait) => write!(f, "rate limited for {} s", wait.as_secs()),
             Error::Rejected(e) | Error::Failed(e) => f.write_str(e),
         }
+    }
+}
+
+/// Parses 429/503 `Retry-After` (and ListenBrainz `X-RateLimit-Reset-In`), clamped to 1..=1800 s.
+pub(crate) fn rate_limit_delay(
+    status: reqwest::StatusCode,
+    headers: &reqwest::header::HeaderMap,
+    include_reset_in: bool,
+) -> Option<Duration> {
+    const MIN_WAIT: Duration = Duration::from_secs(1);
+    const DEFAULT_WAIT: Duration = Duration::from_secs(60);
+    const MAX_WAIT: Duration = Duration::from_secs(1800);
+
+    let header_wait = headers
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(crate::http::parse_retry_after)
+        .or_else(|| {
+            if !include_reset_in {
+                return None;
+            }
+            headers
+                .get("x-ratelimit-reset-in")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.trim().parse::<u64>().ok())
+                .map(Duration::from_secs)
+        });
+    match status {
+        reqwest::StatusCode::TOO_MANY_REQUESTS => Some(
+            header_wait
+                .unwrap_or(DEFAULT_WAIT)
+                .clamp(MIN_WAIT, MAX_WAIT),
+        ),
+        reqwest::StatusCode::SERVICE_UNAVAILABLE => {
+            header_wait.map(|wait| wait.clamp(MIN_WAIT, MAX_WAIT))
+        }
+        _ => None,
     }
 }
 
@@ -160,6 +199,9 @@ pub struct Pending {
     service: Option<Service>,
     #[serde(skip)]
     changed: bool,
+    /// Count of leading plays currently in flight, surviving identical duplicate plays.
+    #[serde(skip)]
+    in_flight: usize,
 }
 
 impl Pending {
@@ -171,6 +213,7 @@ impl Pending {
         let plays = Arc::make_mut(&mut self.plays);
         if plays.len() == PENDING_LIMIT {
             plays.pop_front();
+            self.in_flight = self.in_flight.saturating_sub(1);
         }
         plays.push_back(play);
         self.changed = true;
@@ -178,6 +221,7 @@ impl Pending {
 
     /// Drops every play, as when the account is disconnected.
     pub fn clear(&mut self) {
+        self.in_flight = 0;
         if !self.plays.is_empty() {
             self.plays = Arc::default();
             self.changed = true;
@@ -196,32 +240,23 @@ impl Pending {
         self.changed = true;
     }
 
-    /// The oldest plays, as many as go in one request, or just the oldest.
-    pub fn batch(&self, one: bool) -> Vec<Play> {
+    /// Takes the oldest plays for one request and marks their count in flight.
+    pub fn begin_batch(&mut self, one: bool) -> Vec<Play> {
         let size = if one { 1 } else { BATCH };
-        self.plays.iter().take(size).cloned().collect()
+        let batch: Vec<Play> = self.plays.iter().take(size).cloned().collect();
+        self.in_flight = batch.len();
+        batch
     }
 
-    /// Drops `sent`, taken or refused: the front, less any the limit dropped
-    /// meanwhile.
-    pub fn sent(&mut self, sent: &[Play]) {
-        let Some(first) = self.plays.front() else {
-            return;
-        };
-        let Some(offset) = sent.iter().position(|p| p == first) else {
-            return;
-        };
-        let n = self
-            .plays
-            .iter()
-            .zip(&sent[offset..])
-            .take_while(|(a, b)| a == b)
-            .count();
-        if n == 0 {
+    /// Drops the in-flight leading plays once accepted or refused.
+    pub fn finish_batch(&mut self) {
+        let count = self.in_flight.min(self.plays.len());
+        self.in_flight = 0;
+        if count == 0 {
             return;
         }
         let plays = Arc::make_mut(&mut self.plays);
-        plays.drain(..n);
+        plays.drain(..count);
         // Shrinks oversized storage after draining most plays.
         if plays.capacity() > 64 && plays.len().saturating_mul(4) <= plays.capacity() {
             plays.shrink_to_fit();
@@ -309,21 +344,31 @@ mod tests {
             pending.push(play(n));
         }
         assert_eq!(pending.plays.len(), PENDING_LIMIT);
-        let batch = pending.batch(false);
+        assert_eq!(pending.begin_batch(true).len(), 1);
+        let batch = pending.begin_batch(false);
         assert_eq!(batch.len(), BATCH);
         assert_eq!(batch[0].timestamp, 2, "the oldest were dropped");
-        assert_eq!(pending.batch(true).len(), 1);
 
         // A new play pushes out the oldest while the batch is on its way.
         pending.push(play(PENDING_LIMIT as i64 + 2));
-        pending.sent(&batch);
+        pending.finish_batch();
         assert_eq!(
-            pending.batch(true)[0].timestamp,
+            pending.begin_batch(true)[0].timestamp,
             2 + BATCH as i64,
             "only the sent plays are gone"
         );
         // The pushed-out play was one of the batch, so one fewer goes.
         assert_eq!(pending.plays.len(), PENDING_LIMIT - BATCH + 1);
+
+        // Identical duplicate plays pushed mid-flight never shift `finish_batch`.
+        let mut dup = Pending::default();
+        let same = play(99);
+        dup.push(same.clone());
+        dup.push(same.clone());
+        assert_eq!(dup.begin_batch(true).len(), 1);
+        dup.push(same);
+        dup.finish_batch();
+        assert_eq!(dup.plays.len(), 2);
 
         pending.for_account("a");
         assert!(
@@ -334,6 +379,39 @@ mod tests {
         assert!(!pending.is_empty(), "the same account keeps its plays");
         pending.for_account("b");
         assert!(pending.is_empty(), "another account gets none of them");
+    }
+
+    #[test]
+    fn rate_limit_delay_parses_retry_after_and_listenbrainz_reset_in() {
+        use reqwest::{StatusCode, header::HeaderMap};
+        let mut headers = HeaderMap::new();
+        assert_eq!(
+            rate_limit_delay(StatusCode::TOO_MANY_REQUESTS, &headers, true),
+            Some(Duration::from_secs(60))
+        );
+        assert_eq!(
+            rate_limit_delay(StatusCode::SERVICE_UNAVAILABLE, &headers, true),
+            None
+        );
+        headers.insert("x-ratelimit-reset-in", "12".parse().unwrap());
+        assert_eq!(
+            rate_limit_delay(StatusCode::TOO_MANY_REQUESTS, &headers, true),
+            Some(Duration::from_secs(12))
+        );
+        assert_eq!(
+            rate_limit_delay(StatusCode::TOO_MANY_REQUESTS, &headers, false),
+            Some(Duration::from_secs(60))
+        );
+        headers.insert(reqwest::header::RETRY_AFTER, "9999".parse().unwrap());
+        assert_eq!(
+            rate_limit_delay(StatusCode::SERVICE_UNAVAILABLE, &headers, false),
+            Some(Duration::from_secs(1800))
+        );
+        headers.insert(reqwest::header::RETRY_AFTER, "0".parse().unwrap());
+        assert_eq!(
+            rate_limit_delay(StatusCode::TOO_MANY_REQUESTS, &headers, false),
+            Some(Duration::from_secs(1))
+        );
     }
 
     #[test]

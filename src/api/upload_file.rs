@@ -67,9 +67,9 @@ fn upload_request(
     client: &reqwest::Client,
     url: Url,
     login: &Login,
-    visitor: &str,
+    visitor: Option<&str>,
 ) -> reqwest::RequestBuilder {
-    login
+    let mut req = login
         .sign(client.post(url), REMIX.origin)
         .header(USER_AGENT, WEB_USER_AGENT)
         .header(ORIGIN, REMIX.origin)
@@ -77,8 +77,11 @@ fn upload_request(
         .header(REFERER, MUSIC_REFERER)
         .header("X-YouTube-Client-Name", REMIX.id)
         .header("X-YouTube-Client-Version", REMIX.version())
-        .header("X-Goog-Visitor-Id", visitor)
-        .header("X-Goog-Upload-Protocol", "resumable")
+        .header("X-Goog-Upload-Protocol", "resumable");
+    if let Some(visitor) = visitor {
+        req = req.header("X-Goog-Visitor-Id", visitor);
+    }
+    req
 }
 
 /// Upload targets carry the account's cookies and auth headers, so only HTTPS `youtube.com` is allowed.
@@ -283,7 +286,8 @@ impl Api {
         if cancel.load(Ordering::Relaxed) {
             return Err("upload cancelled".into());
         }
-        let visitor = self.tube.visitor(false).await.map_err(err)?;
+        // Signed-in uploads already carry cookies, so reuse any cached visitor without blocking.
+        let visitor = self.tube.cached_visitor().0;
 
         // Open once on a blocking thread so Step 1 and Step 2 agree on file size.
         let (file, size) = tokio::task::spawn_blocking(move || -> Result<(File, u64)> {
@@ -303,7 +307,7 @@ impl Api {
             .query_pairs_mut()
             .append_pair("authuser", login.auth_user());
 
-        let start_req = upload_request(&client, start_url, &login, &visitor)
+        let start_req = upload_request(&client, start_url, &login, visitor.as_deref())
             .header(
                 CONTENT_TYPE,
                 "application/x-www-form-urlencoded;charset=utf-8",
@@ -353,7 +357,7 @@ impl Api {
             });
         });
 
-        let upload_req = upload_request(&client, target, &login, &visitor)
+        let upload_req = upload_request(&client, target, &login, visitor.as_deref())
             .header("X-Goog-Upload-Command", "upload, finalize")
             .header("X-Goog-Upload-Offset", "0")
             .header(CONTENT_LENGTH, size.to_string())
@@ -492,9 +496,14 @@ mod tests {
         let login: Login =
             serde_json::from_str(r#"{"cookie":"SAPISID=secret","session_index":"2"}"#).unwrap();
         let url = Url::parse(UPLOAD_START_URL).unwrap();
-        let req = upload_request(&http::upload_client(), url, &login, "CgtTest%3D")
-            .build()
-            .unwrap();
+        let req = upload_request(
+            &http::upload_client(),
+            url.clone(),
+            &login,
+            Some("CgtTest%3D"),
+        )
+        .build()
+        .unwrap();
         let headers = req.headers();
         assert_eq!(headers[ORIGIN], REMIX.origin);
         assert_eq!(headers["x-origin"], REMIX.origin);
@@ -506,6 +515,11 @@ mod tests {
         assert_eq!(headers["x-goog-authuser"], "2");
         assert!(!headers.contains_key("x-goog-pageid"));
         assert!(headers.contains_key("authorization"));
+
+        let without_visitor = upload_request(&http::upload_client(), url, &login, None)
+            .build()
+            .unwrap();
+        assert!(!without_visitor.headers().contains_key("x-goog-visitor-id"));
     }
 
     #[tokio::test]

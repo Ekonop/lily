@@ -106,6 +106,10 @@ async fn call<T: DeserializeOwned>(method: &str, params: Params) -> Result<T, Er
         .await
         .map_err(|e| failed(e.without_url()))?;
     let status = response.status();
+    let rate_limit = crate::scrobbling::rate_limit_delay(status, response.headers(), false);
+    if let Some(wait) = rate_limit {
+        return Err(Error::RateLimited(wait));
+    }
     let bytes = crate::http::body(response, MAX_BODY)
         .await
         .map_err(failed)?;
@@ -124,6 +128,8 @@ async fn call<T: DeserializeOwned>(method: &str, params: Params) -> Result<T, Er
             9 => Error::SignedOut,
             // Unauthorised token.
             14 => Error::NotYetAllowed,
+            // Rate limit exceeded.
+            29 => Error::RateLimited(Duration::from_secs(60)),
             // Anything else, 4 on a scrobble among them, is about the account
             // or Last.fm rather than the play, so the plays wait for later.
             _ => Error::Failed(message),

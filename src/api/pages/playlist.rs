@@ -1,7 +1,6 @@
 //! Playlists, albums and the library's playlists.
 
 use std::collections::HashSet;
-use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
 
 use serde::Deserialize;
 use serde_json::value::RawValue;
@@ -14,6 +13,7 @@ use crate::api::{
     err,
     format::{self, playlist_meta, songs},
     innertube::{Query, logged_in, masks},
+    model::token_hash,
     parse::{
         self, Button, DOT, Item, List, MoreButton, Navigation, Runs, Shelf, Tab, TabContent, Tabs,
         ThumbnailRenderer, UNEXPECTED, artists_in, continued, each, locale, release_type_in,
@@ -302,14 +302,39 @@ impl DetailHeader {
 /// A list's songs and the next page's token; an upload's row carries what
 /// deleting it takes, unless it is a playlist's entry.
 pub(super) fn rows_in(list: &List, language: &str) -> (Vec<Track>, Option<String>) {
-    let tracks = list.contents.iter().filter_map(|raw| {
-        let mut track = each::<Item>([raw]).next()?.track_in(language)?;
-        if track.upload && track.set_video_id.is_none() {
-            track.set_video_id = library::row_upload_entity(raw.get());
-        }
-        Some(track)
-    });
-    (tracks.collect(), list.next())
+    (tracks_of(list, language, false), list.next())
+}
+
+/// `rows_in`'s songs; with `omv_songs`, an official video row with a length
+/// becomes the song its menu credits.
+fn tracks_of(list: &List, language: &str, omv_songs: bool) -> Vec<Track> {
+    (list.contents.iter())
+        .filter_map(|raw| {
+            let item = each::<Item>([raw]).next()?;
+            let omv_song = if omv_songs
+                && let Some(row) = item.music_responsive_list_item_renderer.as_deref()
+                && row
+                    .watch()
+                    .is_some_and(|w| w.video_type() == "MUSIC_VIDEO_TYPE_OMV")
+            {
+                row.menu.credited_song().map(str::to_owned)
+            } else {
+                None
+            };
+            let mut track = item.track_in(language)?;
+            if track.upload && track.set_video_id.is_none() {
+                track.set_video_id = library::row_upload_entity(raw.get());
+            }
+            if track.duration.is_some_and(|d| d > 0)
+                && let Some(song) = omv_song
+                && song != track.id
+            {
+                track.id = song;
+                track.video = false;
+            }
+            Some(track)
+        })
+        .collect()
 }
 
 /// An album's or playlist's page as YouTube answered it.
@@ -371,6 +396,13 @@ impl Detail {
         self.shelf
             .as_deref()
             .map(|s| rows_in(s, language))
+            .unwrap_or_default()
+    }
+
+    /// Reads album rows, rewriting OMV rows with a consistent `MPTC<videoId>` to their song ID.
+    fn album_rows_in(&self, id: &str, language: &str) -> Vec<Track> {
+        (self.shelf.as_deref())
+            .map(|s| tracks_of(s, language, id.starts_with("MPRE")))
             .unwrap_or_default()
     }
 
@@ -437,15 +469,11 @@ fn cap_for(id: &str) -> usize {
     }
 }
 
-/// Tokens kept as hashes, as each can run to hundreds of bytes.
-fn token_hash(token: &str) -> u64 {
-    BuildHasherDefault::<DefaultHasher>::default().hash_one(token)
-}
-
 /// The pages after `token` up to `limit` songs, ending at a repeated token or an empty page;
 /// gives the token left and whether every page came.
 async fn later(
     q: &Query,
+    cache: Option<&crate::api::cache::ApiCache>,
     mut token: Option<String>,
     mut fetched: usize,
     limit: usize,
@@ -453,14 +481,25 @@ async fn later(
     used: &mut HashSet<u64>,
 ) -> (Vec<Track>, Option<String>, bool) {
     let q = q.pinned();
-    let lang = q.hl();
+    let locale = q.resolved_locale();
+    let lang = locale.hl();
+    let gl = locale.gl().unwrap_or_default();
+    let signed_in = q.is_signed_in();
     let mut tracks = Vec::new();
     while fetched < limit
         && let Some(next) = token.take()
         && used.insert(token_hash(&next))
     {
-        let page = q.continuation("browse", &next).await.map_err(err);
-        match page.and_then(|body| next_rows(&body, &lang)) {
+        let page = match cache {
+            Some(c) => {
+                c.coalesce_batch(signed_in, lang, gl, &next, || async {
+                    q.continuation("browse", &next).await.map_err(err)
+                })
+                .await
+            }
+            None => q.continuation("browse", &next).await.map_err(err),
+        };
+        match page.and_then(|body| next_rows(&body, lang)) {
             // A page of songs all greyed out still leads on.
             Ok((batch, after))
                 if !batch.is_empty() || after.as_ref().is_some_and(|a| *a != next) =>
@@ -508,6 +547,7 @@ async fn fetch_tracks(q: &Query, id: &str, limit: usize) -> Result<(Vec<Track>, 
     let cont_q = q.field_mask(masks::playlist_tracks_cont(signed_in, false));
     let (more, _, whole) = later(
         &cont_q,
+        None,
         token,
         fetched,
         limit,
@@ -645,6 +685,7 @@ fn head_podcast(page: &mut Page, show: Option<&str>, id: &str) {
 /// still to come, and whether all asked for came.
 pub(super) async fn playlist_rest(
     q: &Query,
+    cache: &crate::api::cache::ApiCache,
     mut more: MoreTracks,
     shown: usize,
     own: bool,
@@ -657,6 +698,7 @@ pub(super) async fn playlist_rest(
     let token = std::mem::take(&mut more.token);
     let (tracks, left, whole) = later(
         &q,
+        Some(cache),
         Some(token),
         shown,
         limit,
@@ -744,7 +786,7 @@ pub(in crate::api) async fn playlist_video_ids(q: &Query, id: &str) -> Result<Ha
             }
         }
         let cont_q = q.field_mask(masks::video_ids_cont(signed_in));
-        let cap = cap_for(id);
+        let cap = cap_for(id).min(50_000);
         while fetched < cap
             && let Some(next) = token.take()
             && used.insert(token_hash(&next))
@@ -756,10 +798,15 @@ pub(in crate::api) async fn playlist_video_ids(q: &Query, id: &str) -> Result<Ha
                 break;
             }
             fetched += batch.len().max(1);
+            let (rows, before_seen, before_ids) = (batch.len(), seen_entries.len(), ids.len());
             for (vid, entry) in batch {
                 if entry.is_none_or(|e| seen_entries.insert(e)) {
                     ids.insert(vid);
                 }
+            }
+            // A non-empty batch adding nothing new means continuations looped.
+            if rows > 0 && seen_entries.len() == before_seen && ids.len() == before_ids {
+                break;
             }
             token = after;
         }
@@ -814,7 +861,7 @@ fn read_album(body: &str, id: &str, language: &str) -> Result<Album> {
     let detail = Detail::read(body)?;
     let saved = detail.saved();
     let playlist_id = detail.audio_playlist();
-    let (mut tracks, _) = detail.rows_in(language);
+    let mut tracks = detail.album_rows_in(id, language);
     let header = detail.header.ok_or("this album has no header")?;
     let subtitle = header.subtitle.text();
     let mut parts = subtitle.split(DOT);
@@ -1352,6 +1399,67 @@ mod tests {
         assert_eq!(album.tracks[1].duration, Some(250));
         assert_eq!(album.tracks[3].track_nr, Some(4));
         assert_eq!(album.tracks[3].album_name(), "Debut");
+    }
+
+    #[test]
+    fn rewrites_omv_album_row_with_consistent_mptc_credits_to_song_in_place() {
+        let mut omv = album_row(
+            "vvvvvvvvvvv",
+            "Second",
+            "1",
+            "MUSIC_VIDEO_TYPE_OMV",
+            json!({}),
+        );
+        omv["musicResponsiveListItemRenderer"]["menu"] = json!({"menuRenderer": {"items": [
+            {"menuNavigationItemRenderer": {"navigationEndpoint": {"browseEndpoint": {"browseId": "MPTCsssssssssss"}}}}
+        ]}});
+        let mut conflicting = album_row(
+            "mmmmmmmmmmm",
+            "Third",
+            "2",
+            "MUSIC_VIDEO_TYPE_OMV",
+            json!({}),
+        );
+        conflicting["musicResponsiveListItemRenderer"]["menu"] = json!({"menuRenderer": {"items": [
+            {"menuNavigationItemRenderer": {"navigationEndpoint": {"browseEndpoint": {"browseId": "MPTCsssssssssss"}}}},
+            {"menuNavigationItemRenderer": {"navigationEndpoint": {"browseEndpoint": {"browseId": "MPTCttttttttttt"}}}}
+        ]}});
+        let mut same_id = album_row(
+            "zzzzzzzzzzz",
+            "Fourth",
+            "3",
+            "MUSIC_VIDEO_TYPE_OMV",
+            json!({}),
+        );
+        same_id["musicResponsiveListItemRenderer"]["menu"] = json!({"menuRenderer": {"items": [
+            {"menuNavigationItemRenderer": {"navigationEndpoint": {"browseEndpoint": {"browseId": "MPTCzzzzzzzzzzz"}}}}
+        ]}});
+        let header = json!({"musicResponsiveHeaderRenderer": {
+            "title": runs(&["Debut"]),
+            "subtitle": runs(&["Album", DOT, "2024"]),
+            "secondSubtitle": runs(&["3 songs"]),
+            "straplineTextOne": runs(&["Band"])
+        }});
+        let body = answer(
+            false,
+            header,
+            json!([{"musicShelfRenderer": {"contents": [omv, conflicting, same_id]}}]),
+        );
+        let album = read_album(&body, "MPREb_debut", "en").unwrap();
+        assert_eq!(album.tracks[0].id, "sssssssssss");
+        assert!(
+            !album.tracks[0].video,
+            "consistent MPTC<songId> rewrites OMV row to song"
+        );
+        assert_eq!(album.tracks[1].id, "mmmmmmmmmmm");
+        assert!(
+            album.tracks[1].video,
+            "conflicting MPTC browseIds leave OMV row as video"
+        );
+        assert!(
+            album.tracks[2].video,
+            "same-ID MPTC leaves OMV row as video"
+        );
     }
 
     #[test]

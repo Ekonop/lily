@@ -20,8 +20,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 pub(crate) use convert::is_fife_rewritable;
 pub use convert::{
-    ARTWORK_TIERS, CARD_THUMB, album_artist, canonical_key, cropped, resize_thumb,
-    snap_artwork_tier, sort_by_artist, sort_key,
+    ARTWORK_TIERS, CARD_THUMB, album_artist, allowed_portrait, canonical_key, cropped,
+    resize_thumb, snap_artwork_tier, sort_key,
 };
 #[cfg(test)]
 pub use convert::{CARD_TIER, PLAYER_TIER, SMALL_TIER};
@@ -31,8 +31,7 @@ pub use home_feed::{LISTEN_AGAIN, add_recent, arrange as arrange_home, shelf_tit
 pub(crate) use innertube::{CREATOR, Client, REMIX};
 pub use innertube::{ContentLocale, prune_cookies};
 pub use library::{PlaylistOption, Rating, SongLibrary};
-pub use lyrics::Lyrics;
-pub use lyrics::with_known_duration;
+pub use lyrics::{Lyrics, with_known_duration};
 pub use model::*;
 pub use pages::{Chapter, Credit, Markers, Replays, chapter_at, no_results};
 pub use parse::locale::AlbumType;
@@ -160,6 +159,7 @@ impl Api {
     // Trims cold session caches and shrinks memory when the app is idle.
     pub fn trim_caches(&self) {
         self.cache.trim_idle();
+        lyrics::trim_caches();
     }
 
     /// Requests sent signed out.

@@ -1,13 +1,13 @@
 //! Lyrics sites other than YouTube, each a miss on any failure, as YouTube's
 //! own lyrics stand without them.
 
-use std::{borrow::Cow, cell::Cell};
+use std::{borrow::Cow, cell::Cell, collections::HashSet, sync::LazyLock};
 
 use serde::Deserialize;
 use serde_json::Value;
 use tokio::task::JoinSet;
 
-use super::{Lyrics, Source, formats, matching, search};
+use super::{Lyrics, Source, formats, matching, search, site_cache::SiteCache};
 use crate::api::Track;
 
 pub(super) const LRC_RED: &str = Source::LrcRed.label();
@@ -24,6 +24,64 @@ const NETEASE_PAGE_SIZE: &str = "5";
 /// Larger answers are no lyrics.
 pub(super) const MAX_BODY: usize = 4 << 20;
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct DirectKey {
+    source: Source,
+    video_id: String,
+    title: String,
+    artist: String,
+    duration: Option<u32>,
+}
+
+impl DirectKey {
+    fn new(source: Source, track: &Track) -> Self {
+        Self {
+            source,
+            video_id: track.id.clone(),
+            title: track.title.clone(),
+            artist: track.artist_names(),
+            duration: track.duration,
+        }
+    }
+}
+
+/// A site's lyrics and whether asking failed.
+type DirectOutcome = (Option<Lyrics>, bool);
+type DirectCache = SiteCache<DirectKey, DirectOutcome>;
+
+/// Failures stay uncached so transient outages aren't kept as misses.
+fn clean(outcome: &DirectOutcome) -> bool {
+    !outcome.1
+}
+
+impl DirectCache {
+    /// `fetch`'s lyrics through the cache, its failure passed on to the caller's `FAILED`.
+    async fn lyrics<F, Fut>(&self, key: DirectKey, fetch: F) -> Option<Lyrics>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = Option<Lyrics>> + Send + 'static,
+    {
+        let fetch = move || {
+            let fut = fetch();
+            FAILED.scope(Cell::new(false), async move {
+                let lyrics = fut.await;
+                (lyrics, FAILED.with(Cell::get))
+            })
+        };
+        let (lyrics, failed) = self.get_or_fetch(key, fetch).await.unwrap_or((None, true));
+        if failed {
+            mark_failed();
+        }
+        lyrics
+    }
+}
+
+static DIRECT_CACHE: LazyLock<DirectCache> = LazyLock::new(|| SiteCache::new(clean));
+
+pub(super) fn trim_cache() {
+    DIRECT_CACHE.trim();
+}
+
 /// One hit of a manual search on a lyrics site.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SearchResult {
@@ -39,6 +97,12 @@ tokio::task_local! {
     /// Set by a request failing other than with a 404, so a site that went
     /// unanswered is told from one without the lyrics.
     pub(super) static FAILED: Cell<bool>;
+}
+
+/// Marks the current site lookup as failed so callers don't cache it as a clean miss.
+fn mark_failed() {
+    // Unset outside `within`, where nothing asks.
+    let _ = FAILED.try_with(|failed| failed.set(true));
 }
 
 /// `Ok(None)` for a 404, these sites' miss; the error is kept for a manual
@@ -66,8 +130,7 @@ async fn get(host: &str, path: &str, query: &[(&str, &str)]) -> Option<Vec<u8>> 
     match get_result(host, path, query).await {
         Ok(body) => body,
         Err(_) => {
-            // Unset outside `within`, where nothing asks.
-            let _ = FAILED.try_with(|failed| failed.set(true));
+            mark_failed();
             None
         }
     }
@@ -121,6 +184,16 @@ enum LrclibLookup {
 // shortcut: line timing only; its `lyricsfile` has word timing for many
 // songs, worth reading should lrc.red go quiet.
 pub(super) async fn lrclib(track: &Track) -> Option<Lyrics> {
+    matching::artist(track)?;
+    track.duration?;
+    let key = DirectKey::new(Source::Lrclib, track);
+    let owned = track.clone();
+    DIRECT_CACHE
+        .lyrics(key, move || async move { lrclib_uncached(&owned).await })
+        .await
+}
+
+async fn lrclib_uncached(track: &Track) -> Option<Lyrics> {
     let artist = matching::artist(track)?;
     let duration = track.duration?.to_string();
     let title = matching::title(&track.title);
@@ -138,8 +211,11 @@ pub(super) async fn lrclib(track: &Track) -> Option<Lyrics> {
     }
     // The exact lookup wants the length to the second, which a record a little
     // off misses.
-    let records: Vec<Record> =
-        serde_json::from_slice(&get(LRCLIB_HOST, "/api/search", &named).await?).ok()?;
+    let body = get(LRCLIB_HOST, "/api/search", &named).await?;
+    let Ok(records) = serde_json::from_slice::<Vec<Record>>(&body) else {
+        mark_failed();
+        return None;
+    };
     searched(records, track)
 }
 
@@ -195,7 +271,10 @@ pub(super) async fn lrclib_record(record: &str) -> Option<Lyrics> {
         return None;
     }
     let data = get(LRCLIB_HOST, &format!("/api/get/{record}"), &[]).await?;
-    let rec: Record = serde_json::from_slice(&data).ok()?;
+    let Ok(rec) = serde_json::from_slice::<Record>(&data) else {
+        mark_failed();
+        return None;
+    };
     lrclib_lyrics(rec.synced_lyrics.as_deref(), rec.plain_lyrics.as_deref())
 }
 
@@ -204,6 +283,7 @@ fn exact_lookup(data: Option<&[u8]>, track: &Track) -> LrclibLookup {
         return LrclibLookup::Miss;
     };
     let Ok(rec) = serde_json::from_slice::<Record>(data) else {
+        mark_failed();
         return LrclibLookup::Miss;
     };
     record(rec, track)
@@ -267,6 +347,16 @@ pub(super) fn lrclib_lyrics(synced: Option<&str>, plain: Option<&str>) -> Option
 
 /// Apple Music's lyrics, often word by word, as lrc.red keeps them by ISRC.
 pub(super) async fn lrc_red(track: &Track) -> Option<Lyrics> {
+    matching::artist(track)?;
+    track.duration?;
+    let key = DirectKey::new(Source::LrcRed, track);
+    let owned = track.clone();
+    DIRECT_CACHE
+        .lyrics(key, move || async move { lrc_red_uncached(&owned).await })
+        .await
+}
+
+async fn lrc_red_uncached(track: &Track) -> Option<Lyrics> {
     let artist = matching::artist(track)?;
     let title = matching::title(&track.title);
     let mut isrc = lrc_red_search(&title, &artist, track).await;
@@ -338,7 +428,10 @@ struct LrcRedResult {
 /// the search returns whatever is nearest. The path is built from a checked
 /// ISRC, so nothing else can enter it.
 fn isrc(data: &[u8], track: &Track) -> Option<String> {
-    let found: LrcRedResults = serde_json::from_slice(data).ok()?;
+    let Ok(found) = serde_json::from_slice::<LrcRedResults>(data) else {
+        mark_failed();
+        return None;
+    };
     let matcher = matching::TrackMatch::new(track);
     found.results.into_iter().find_map(|result| {
         let timed = result.timing_type.as_deref() != Some("none");
@@ -362,6 +455,16 @@ fn is_isrc(text: &str) -> bool {
 /// KuGou's lyrics, timed word by word, which fill in many Chinese and
 /// Japanese songs Apple Music lacks: three requests to China, in turn.
 pub(super) async fn kugou(track: &Track) -> Option<Lyrics> {
+    matching::artist(track)?;
+    track.duration?;
+    let key = DirectKey::new(Source::KuGou, track);
+    let owned = track.clone();
+    DIRECT_CACHE
+        .lyrics(key, move || async move { kugou_uncached(&owned).await })
+        .await
+}
+
+async fn kugou_uncached(track: &Track) -> Option<Lyrics> {
     let artist = matching::artist(track)?;
     let duration = track.duration?;
     let keyword = format!("{} {artist}", matching::title(&track.title));
@@ -396,8 +499,11 @@ pub(super) async fn kugou(track: &Track) -> Option<Lyrics> {
         ("fmt", "krc"),
         ("charset", "utf8"),
     ];
-    let file: Value =
-        serde_json::from_slice(&get(KUGOU_LYRIC_HOST, "/download", &query).await?).ok()?;
+    let body = get(KUGOU_LYRIC_HOST, "/download", &query).await?;
+    let Ok(file) = serde_json::from_slice::<Value>(&body) else {
+        mark_failed();
+        return None;
+    };
     formats::krc(&formats::krc_text(file.get("content")?.as_str()?)?, KUGOU)
 }
 
@@ -422,7 +528,10 @@ struct KuGouSong {
 /// The hash of the nearest-length result that is the track's own recording.
 fn kugou_hash(data: &[u8], track: &Track) -> Option<String> {
     let length = f64::from(track.duration?);
-    let found: KuGouSearch = serde_json::from_slice(data).ok()?;
+    let Ok(found) = serde_json::from_slice::<KuGouSearch>(data) else {
+        mark_failed();
+        return None;
+    };
     let matcher = matching::TrackMatch::new(track);
     found
         .data
@@ -459,7 +568,10 @@ struct KuGouCandidate {
 /// The first lyrics filed under the track's song, as the hash also brings up
 /// uploads of others.
 fn kugou_candidate(data: &[u8], track: &Track) -> Option<(String, String)> {
-    let found: KuGouCandidates = serde_json::from_slice(data).ok()?;
+    let Ok(found) = serde_json::from_slice::<KuGouCandidates>(data) else {
+        mark_failed();
+        return None;
+    };
     let matcher = matching::TrackMatch::new(track);
     found.candidates.into_iter().find_map(|candidate| {
         let id = match candidate.id {
@@ -484,6 +596,7 @@ struct NetEaseSong {
 
 #[derive(Deserialize)]
 struct NetEaseSearch {
+    code: Option<i64>,
     result: Option<NetEaseResult>,
 }
 
@@ -531,6 +644,16 @@ fn netease_search_query(keywords: &str) -> [(&'static str, &str); 4] {
 /// NetEase Cloud Music's line-timed lyrics, strong on Chinese, Japanese and
 /// Korean songs.
 pub(super) async fn netease(track: &Track) -> Option<Lyrics> {
+    matching::artist(track)?;
+    track.duration?;
+    let key = DirectKey::new(Source::NetEase, track);
+    let owned = track.clone();
+    DIRECT_CACHE
+        .lyrics(key, move || async move { netease_uncached(&owned).await })
+        .await
+}
+
+async fn netease_uncached(track: &Track) -> Option<Lyrics> {
     let artist = matching::artist(track)?;
     track.duration?;
     let keywords = format!("{} {artist}", matching::title(&track.title));
@@ -614,17 +737,26 @@ where
 
 fn netease_songs(data: &[u8]) -> Vec<NetEaseSong> {
     let Ok(found) = serde_json::from_slice::<NetEaseSearch>(data) else {
+        mark_failed();
         return Vec::new();
     };
+    if found.code != Some(200) {
+        mark_failed();
+        return Vec::new();
+    }
     let Some(songs) = found.result.and_then(|r| r.songs) else {
         return Vec::new();
     };
+    let mut seen = HashSet::with_capacity(songs.len());
     songs
         .into_iter()
         .filter_map(|song| {
             let (Some(id), Some(title), Some(ms)) = (song.id, song.name, song.duration) else {
                 return None;
             };
+            if id == 0 || title.is_empty() || !ms.is_finite() || ms < 0.0 || !seen.insert(id) {
+                return None;
+            }
             let mut artist = String::new();
             for (i, name) in song
                 .artists
@@ -665,8 +797,15 @@ fn netease_id(data: &[u8], track: &Track) -> Option<String> {
 
 /// Its LRC without the credit lines NetEase puts first or at time zero.
 fn netease_lyrics(data: &[u8]) -> Option<Lyrics> {
-    let found: NetEaseLyric = serde_json::from_slice(data).ok()?;
-    if found.code != Some(200) || found.pure_music == Some(true) || found.nolyric == Some(true) {
+    let Ok(found) = serde_json::from_slice::<NetEaseLyric>(data) else {
+        mark_failed();
+        return None;
+    };
+    if found.code != Some(200) {
+        mark_failed();
+        return None;
+    }
+    if found.pure_music == Some(true) || found.nolyric == Some(true) {
         return None;
     }
     let text = found.lrc.and_then(|lrc| lrc.lyric)?;
@@ -708,6 +847,8 @@ fn is_credit(words: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::*;
     use crate::api::ArtistRef;
 
@@ -1157,10 +1298,163 @@ mod tests {
     fn exposed_async_site_calls_are_send() {
         fn assert_send<T: Send>(_: T) {}
         let sample = dummy();
+        assert_send(lrclib(&sample));
+        assert_send(lrc_red(&sample));
+        assert_send(kugou(&sample));
         assert_send(netease(&sample));
         assert_send(netease_search("Song", "Artist"));
         assert_send(netease_record("123"));
-        assert_send(lrclib_search("Song", "Artist"));
         assert_send(lrclib_record("123"));
+        assert_send(lrclib_search("Song", "Artist"));
+    }
+
+    #[tokio::test]
+    async fn malformed_json_and_netease_errors_mark_failed() {
+        let sample = dummy();
+        let failed = FAILED
+            .scope(Cell::new(false), async {
+                assert_eq!(exact_lookup(Some(b"<html>"), &sample), LrclibLookup::Miss);
+                FAILED.with(Cell::get)
+            })
+            .await;
+        assert!(failed);
+
+        let failed = FAILED
+            .scope(Cell::new(false), async {
+                assert_eq!(isrc(b"not json", &sample), None);
+                FAILED.with(Cell::get)
+            })
+            .await;
+        assert!(failed);
+
+        let failed = FAILED
+            .scope(Cell::new(false), async {
+                assert_eq!(kugou_hash(b"not json", &sample), None);
+                FAILED.with(Cell::get)
+            })
+            .await;
+        assert!(failed);
+
+        let failed = FAILED
+            .scope(Cell::new(false), async {
+                assert_eq!(kugou_candidate(b"not json", &sample), None);
+                FAILED.with(Cell::get)
+            })
+            .await;
+        assert!(failed);
+
+        let failed = FAILED
+            .scope(Cell::new(false), async {
+                assert!(netease_songs(br#"{"code":400,"result":{"songs":[]}}"#).is_empty());
+                FAILED.with(Cell::get)
+            })
+            .await;
+        assert!(failed);
+
+        let failed = FAILED
+            .scope(Cell::new(false), async {
+                assert_eq!(
+                    netease_lyrics(br#"{"code":400,"lrc":{"lyric":"[00:01.00]Hi"}}"#),
+                    None
+                );
+                FAILED.with(Cell::get)
+            })
+            .await;
+        assert!(failed);
+
+        let clean_miss = FAILED
+            .scope(Cell::new(false), async {
+                assert_eq!(netease_lyrics(br#"{"code":200,"nolyric":true}"#), None);
+                FAILED.with(Cell::get)
+            })
+            .await;
+        assert!(!clean_miss);
+    }
+
+    #[test]
+    fn netease_songs_validates_and_deduplicates_hits() {
+        let raw = br#"{"code":200,"result":{"songs":[
+            {"id":0,"name":"Zero ID","duration":180000,"artists":[{"name":"A"}]},
+            {"id":1,"name":"","duration":180000,"artists":[{"name":"A"}]},
+            {"id":2,"name":"Negative","duration":-5.0,"artists":[{"name":"A"}]},
+            {"id":3,"name":"First","duration":180000,"artists":[{"name":"A"}]},
+            {"id":3,"name":"Duplicate","duration":190000,"artists":[{"name":"B"}]},
+            {"id":4,"name":"Second","duration":0.0,"artists":[{"name":"C"}]}
+        ]}}"#;
+        let songs = netease_songs(raw);
+        let ids: Vec<(&str, &str)> = songs
+            .iter()
+            .map(|s| (s.id.as_str(), s.title.as_str()))
+            .collect();
+        assert_eq!(ids, [("3", "First"), ("4", "Second")]);
+    }
+
+    #[tokio::test]
+    async fn direct_lyrics_cache_coalesces_and_skips_caching_failures() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let cache = Arc::new(SiteCache::new(clean));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let key = DirectKey::new(Source::Lrclib, &dummy());
+
+        // Transient failure propagates `FAILED` and is not cached.
+        let (res, failed) = FAILED
+            .scope(Cell::new(false), async {
+                let c = Arc::clone(&calls);
+                let out = cache
+                    .lyrics(key.clone(), move || async move {
+                        c.fetch_add(1, Ordering::Relaxed);
+                        mark_failed();
+                        None
+                    })
+                    .await;
+                (out, FAILED.with(Cell::get))
+            })
+            .await;
+        assert_eq!(res, None);
+        assert!(failed);
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+
+        // Concurrent callers share one clean fetch and cache the hit.
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let expected = Lyrics::plain("Hello", LRCLIB.to_owned());
+        let (a_cache, b_cache) = (Arc::clone(&cache), Arc::clone(&cache));
+        let (a_calls, b_calls) = (Arc::clone(&calls), Arc::clone(&calls));
+        let (a_gate, b_gate) = (Arc::clone(&gate), Arc::clone(&gate));
+        let (a_exp, b_exp) = (expected.clone(), expected.clone());
+        let (a_key, b_key) = (key.clone(), key.clone());
+        let t1 = tokio::spawn(async move {
+            a_cache
+                .lyrics(a_key, move || async move {
+                    a_calls.fetch_add(1, Ordering::Relaxed);
+                    a_gate.notified().await;
+                    Some(a_exp)
+                })
+                .await
+        });
+        tokio::task::yield_now().await;
+        let t2 = tokio::spawn(async move {
+            b_cache
+                .lyrics(b_key, move || async move {
+                    b_calls.fetch_add(1, Ordering::Relaxed);
+                    b_gate.notified().await;
+                    Some(b_exp)
+                })
+                .await
+        });
+        tokio::task::yield_now().await;
+        gate.notify_waiters();
+        assert_eq!(t1.await.unwrap(), Some(expected.clone()));
+        assert_eq!(t2.await.unwrap(), Some(expected.clone()));
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+
+        // Later lookups hit the cache without running the fetcher, an idle trim keeping fresh answers.
+        cache.trim();
+        let cached = cache
+            .lyrics(key, || async {
+                panic!("should hit cache");
+            })
+            .await;
+        assert_eq!(cached, Some(expected));
     }
 }

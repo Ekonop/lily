@@ -60,10 +60,10 @@ pub(super) fn frame_count(start: f64, end: f64) -> u32 {
     (((end - start).max(0.0) * f64::from(FPS)).ceil() as u32).max(1)
 }
 
-/// One frame sent to the encoder: a freshly rendered `Lines` layer or a repeat of the previous frame.
-pub(super) enum VideoFrame {
-    Lines(Picture),
-    Repeat,
+/// A freshly rendered `Lines` layer held for `count` consecutive video frames.
+pub(super) struct VideoFrame {
+    pub(super) picture: Picture,
+    pub(super) count: u32,
 }
 
 /// Running background video export; drop `frames` once all frames are sent.
@@ -342,14 +342,23 @@ fn write_mp4(
         if cancel.load(Ordering::Acquire) {
             return Err(VideoError::Cancelled);
         }
-        if let VideoFrame::Lines(lines) = frame {
-            base.composite_into(&lines, &mut last_nv12)?;
+        let VideoFrame { picture, count } = frame;
+        if count == 0 {
+            continue;
         }
-        let sample = make_sample(mf, &last_nv12, written)?;
-        // SAFETY: `writer` and `sample` are live COM interfaces on this thread.
-        unsafe { writer.WriteSample(stream, &sample) }
-            .map_err(|e| VideoError::Encode(e.to_string()))?;
-        written += 1;
+        base.composite_into(&picture, &mut last_nv12)?;
+        // Drop the RGBA layer before encoding a still stretch of repeated frames.
+        drop(picture);
+        for _ in 0..count {
+            if cancel.load(Ordering::Acquire) {
+                return Err(VideoError::Cancelled);
+            }
+            let sample = make_sample(mf, &last_nv12, written)?;
+            // SAFETY: `writer` and `sample` are live COM interfaces on this thread.
+            unsafe { writer.WriteSample(stream, &sample) }
+                .map_err(|e| VideoError::Encode(e.to_string()))?;
+            written += 1;
+        }
     }
     if cancel.load(Ordering::Acquire) {
         return Err(VideoError::Cancelled);
@@ -623,9 +632,14 @@ mod tests {
                     px[y * width as usize + x] = Rgba8Pixel::new(255, 255, 255, 255);
                 }
             }
-            export.frames.send(VideoFrame::Lines(lines)).unwrap();
+            export
+                .frames
+                .send(VideoFrame {
+                    picture: lines,
+                    count: if i == 4 { 2 } else { 1 },
+                })
+                .unwrap();
         }
-        export.frames.send(VideoFrame::Repeat).unwrap();
         drop(export.frames);
         let result = export.done.blocking_recv().unwrap();
         assert!(result.is_ok(), "{tag} H.264 encode failed: {result:?}");
@@ -653,11 +667,10 @@ mod tests {
         let export = start(cancel_path.clone(), still, 10);
         export
             .frames
-            .send(VideoFrame::Lines(solid_picture(
-                160,
-                200,
-                Rgba8Pixel::new(0, 0, 0, 0),
-            )))
+            .send(VideoFrame {
+                picture: solid_picture(160, 200, Rgba8Pixel::new(0, 0, 0, 0)),
+                count: 10,
+            })
             .unwrap();
         export.cancel.store(true, Ordering::Release);
         drop(export.frames);
@@ -676,11 +689,10 @@ mod tests {
         let export = start(short_path.clone(), still, 10);
         export
             .frames
-            .send(VideoFrame::Lines(solid_picture(
-                160,
-                200,
-                Rgba8Pixel::new(0, 0, 0, 0),
-            )))
+            .send(VideoFrame {
+                picture: solid_picture(160, 200, Rgba8Pixel::new(0, 0, 0, 0)),
+                count: 1,
+            })
             .unwrap();
         drop(export.frames);
         let result = export.done.blocking_recv().unwrap();

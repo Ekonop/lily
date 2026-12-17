@@ -63,18 +63,36 @@ impl App {
 
     fn advance(self: &Rc<Self>, user: bool, count_sleep: bool) {
         self.flush_pending_radio();
+        let story = self.is_playing_story_soundtrack();
         let moved = self.state.borrow_mut().queue.advance(user).is_some();
         if moved {
             let keep = self.state.borrow().queue.current().map(|t| t.id.clone());
             self.cancel_prefetches(keep.as_deref());
-            self.cancel_now_playing_scrobble();
+            if !story {
+                self.cancel_now_playing_scrobble();
+            }
             if count_sleep {
                 self.sleep_song_finished();
             }
             self.start_current();
             return;
         }
-        if self.state.borrow().settings.autoplay && !self.state.borrow().queue.is_empty() {
+        if !story && self.state.borrow().settings.autoplay && !self.state.borrow().queue.is_empty()
+        {
+            // Short-circuit offline straight to local downloads even if online radio was exhausted.
+            if crate::platform::network::offline() {
+                self.queue_downloads_offline();
+                if self.state.borrow_mut().queue.advance(true).is_some() {
+                    if count_sleep {
+                        self.sleep_song_finished();
+                    }
+                    self.start_current();
+                    return;
+                }
+                self.stop();
+                self.clear_song_sleep();
+                return;
+            }
             // The radio may still be loading; queue it and move on unless this seed was exhausted.
             let (seed, generation, exhausted) = {
                 let state = self.state.borrow();
@@ -143,6 +161,7 @@ impl App {
 
     pub(in crate::app) fn previous(self: &Rc<Self>) {
         self.flush_pending_radio();
+        let story = self.is_playing_story_soundtrack();
         if self.position() > RESTART_AFTER_SECS {
             self.wake_from_sleep_fade();
             self.state.borrow_mut().sponsor.clear_passed();
@@ -154,7 +173,7 @@ impl App {
                 self.check_sponsorblock(0.0);
             }
             // Starting over is a new play, as a replay through repeat-one is.
-            if self.state.borrow().playback.started {
+            if !story && self.state.borrow().playback.started {
                 self.record_play();
             }
             return;
@@ -163,7 +182,9 @@ impl App {
             self.wake_from_sleep_fade();
             let keep = self.state.borrow().queue.current().map(|t| t.id.clone());
             self.cancel_prefetches(keep.as_deref());
-            self.cancel_now_playing_scrobble();
+            if !story {
+                self.cancel_now_playing_scrobble();
+            }
             self.state.borrow_mut().playback.failures = 0;
             self.start_current();
         }
@@ -175,9 +196,11 @@ impl App {
 
     // clears timers, pending work, and active playback state shared by stop and sleep_at_end
     pub(super) fn teardown_playback(self: &Rc<Self>, cast_mode: CastStopMode) {
+        let story = self.is_playing_story_soundtrack();
         self.clear_deferred();
         self.forget_guess();
         self.cancel_prefetches(None);
+        self.cancel_stale_sponsorblock(false);
         let casting = self.is_casting();
         let reopening = !casting && {
             let state = self.state.borrow();
@@ -186,10 +209,12 @@ impl App {
                 .current()
                 .is_some_and(|t| state.playback.reopening(&t.id))
         };
-        if reopening {
-            self.pause_now_playing_scrobble();
-        } else {
-            self.cancel_now_playing_scrobble();
+        if !story {
+            if reopening {
+                self.pause_now_playing_scrobble();
+            } else {
+                self.cancel_now_playing_scrobble();
+            }
         }
         self.sponsor_timer.stop();
         self.sponsor_undo.set(None);
@@ -200,7 +225,7 @@ impl App {
         } else {
             self.state.borrow().playback.started
         };
-        if sounding {
+        if sounding && !story {
             self.listened(self.position());
         }
         {
@@ -227,9 +252,11 @@ impl App {
         self.show_playing(false);
         self.show_loading(false);
         self.report_playback();
-        self.report_watchtime(if reopening { Flush::Now } else { Flush::Last });
-        if !window::is_shown(&ui) {
-            self.save_replay_on_hide();
+        if !story {
+            self.report_watchtime(if reopening { Flush::Now } else { Flush::Last });
+            if !window::is_shown(&ui) {
+                self.save_replay_on_hide();
+            }
         }
         self.refresh_stats();
     }
@@ -286,6 +313,13 @@ impl App {
     }
 
     pub(in crate::app) fn set_paused(self: &Rc<Self>, paused: bool) {
+        self.set_paused_internal(paused, true);
+    }
+
+    pub(super) fn set_paused_internal(self: &Rc<Self>, paused: bool, user: bool) {
+        if user {
+            self.note_story_user_play_or_pause();
+        }
         if !paused {
             self.wake_from_sleep_fade();
         }
@@ -293,14 +327,17 @@ impl App {
             self.cast_set_paused(paused);
             return;
         }
+        let story = self.is_playing_story_soundtrack();
         self.player.set_paused(paused);
         self.show_playing(!paused);
         self.report_playback();
-        self.scrobble_paused(paused);
+        if !story {
+            self.scrobble_paused(paused);
+        }
         if paused {
             self.deferred_timer.stop();
             // Open lyrics must not stall on a spinner if paused before first sound.
-            let load_open_lyrics = self.lyrics_visible(&self.ui()) && {
+            let load_open_lyrics = !story && self.lyrics_visible(&self.ui()) && {
                 let mut deferred = self.deferred_start.borrow_mut();
                 if let Some(d) = deferred.as_mut()
                     && d.lyrics
@@ -314,17 +351,21 @@ impl App {
             if load_open_lyrics {
                 self.load_lyrics();
             }
-            self.load_related();
+            if !story {
+                self.load_related();
+            }
             self.prefetch_timer.stop();
             self.sponsor_timer.stop();
             // Tick listening first so the last 0-250 ms isn't lost on pause.
-            if self.state.borrow().playback.started {
-                self.listened(self.position());
+            if !story {
+                if self.state.borrow().playback.started {
+                    self.listened(self.position());
+                }
+                self.forget_carry_on();
+                self.flush_stopped();
             }
-            self.forget_carry_on();
-            self.flush_stopped();
             // Helpers stay warm: their idle timers and the hidden trim drop them.
-        } else {
+        } else if !story {
             let (deferred_gen, deferred_motion) = self
                 .deferred_start
                 .borrow()
@@ -334,7 +375,7 @@ impl App {
                 self.arm_deferred_timer(generation, super::DEFERRED_FALLBACK);
             }
             if self.state.borrow().playback.started {
-                if self.prefetch_pending.get() {
+                if self.prefetch_pending.borrow_mut().take().is_some() {
                     self.schedule_prefetch_next();
                 } else {
                     self.prefetch_sung();
@@ -345,6 +386,9 @@ impl App {
                 self.refresh_motion();
             }
             self.arm_sponsor_timer(self.position());
+        }
+        if self.story_soundtrack_active() {
+            self.sync_story_soundtrack_ui();
         }
         self.refresh_stats();
     }
@@ -514,14 +558,20 @@ impl App {
             return;
         }
         self.player.set_volume(volume);
-        let mut state = self.state.borrow_mut();
-        state.settings.volume = volume;
-        state.settings.muted = false;
-        drop(state);
+        let story_active = {
+            let mut state = self.state.borrow_mut();
+            state.settings.volume = volume;
+            state.settings.muted = false;
+            state.story_mute_override = None;
+            state.story_soundtrack.is_some()
+        };
         let ui = self.ui();
         ui.set_volume(volume);
         ui.set_muted(false);
         self.sync_mini_volume(volume, false);
+        if story_active {
+            self.sync_story_soundtrack_ui();
+        }
     }
 
     pub(in crate::app) fn toggle_mute(&self) {
@@ -542,14 +592,22 @@ impl App {
             );
             return;
         }
-        let (muted, volume) = {
+        let (muted, volume, story_active) = {
             let mut state = self.state.borrow_mut();
             state.settings.muted = !state.settings.muted;
-            (state.settings.muted, state.settings.volume)
+            state.story_mute_override = None;
+            (
+                state.settings.muted,
+                state.settings.volume,
+                state.story_soundtrack.is_some(),
+            )
         };
         self.player.set_volume(if muted { 0.0 } else { volume });
         self.ui().set_muted(muted);
         self.sync_mini_volume(volume, muted);
+        if story_active {
+            self.sync_story_soundtrack_ui();
+        }
     }
 
     /// Cycles the shuffle button: off, shuffle, Smart Shuffle.
@@ -577,33 +635,67 @@ impl App {
         if self.shuffle_modes() == (shuffle, smart) {
             return;
         }
-        {
+        let story = {
             let mut state = self.state.borrow_mut();
-            if !smart {
-                state.queue.remove_recommended();
-                state.smart.reset();
+            if let Some(super::story::StorySoundtrack::Saved(saved)) = &mut state.story_soundtrack {
+                if !smart {
+                    saved.queue.remove_recommended();
+                }
+                saved.queue.set_shuffle(shuffle);
+                true
+            } else {
+                if !smart {
+                    state.queue.remove_recommended();
+                    state.smart.reset();
+                }
+                state.queue.set_shuffle(shuffle);
+                false
             }
-            state.queue.set_shuffle(shuffle);
-        }
+        };
         self.update_settings(|s| {
             s.set_shuffle(shuffle);
             s.smart_shuffle = smart;
         });
-        self.refresh_queue();
-        self.prefetch_next();
+        if !story {
+            self.refresh_queue();
+            self.prefetch_next();
+        }
     }
 
     pub(in crate::app) fn cycle_repeat(self: &Rc<Self>) {
-        let next = self.state.borrow().queue.repeat.next();
+        let next = {
+            let state = self.state.borrow();
+            let current = match &state.story_soundtrack {
+                Some(super::story::StorySoundtrack::Saved(saved)) => saved.queue.repeat,
+                _ => state.queue.repeat,
+            };
+            current.next()
+        };
         self.set_repeat(next);
     }
 
     pub(in crate::app) fn set_repeat(self: &Rc<Self>, repeat: crate::queue::Repeat) {
-        if std::mem::replace(&mut self.state.borrow_mut().queue.repeat, repeat) == repeat {
+        let (changed, story) = {
+            let mut state = self.state.borrow_mut();
+            if let Some(super::story::StorySoundtrack::Saved(saved)) = &mut state.story_soundtrack {
+                (
+                    std::mem::replace(&mut saved.queue.repeat, repeat) != repeat,
+                    true,
+                )
+            } else {
+                (
+                    std::mem::replace(&mut state.queue.repeat, repeat) != repeat,
+                    false,
+                )
+            }
+        };
+        if !changed {
             return;
         }
         self.update_settings(|s| s.repeat = repeat.index());
-        self.prefetch_next();
+        if !story {
+            self.prefetch_next();
+        }
     }
 }
 

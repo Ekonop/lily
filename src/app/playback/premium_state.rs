@@ -325,7 +325,14 @@ pub(in crate::app) fn premium_dry_run() -> bool {
 
 /// The shared trimmed player, rechecked behind the song when due.
 pub(super) async fn premium_player() -> Result<Arc<premium::Player>, FetchError> {
-    premium::cached_player().await
+    premium::cached_player(false).await
+}
+
+/// Like `premium_player`, awaiting a fresh script on mid-stream URL refreshes.
+pub(super) async fn premium_player_fresh(
+    await_fresh: bool,
+) -> Result<Arc<premium::Player>, FetchError> {
+    premium::cached_player(await_fresh).await
 }
 
 #[cfg(test)]

@@ -376,7 +376,7 @@ pub struct Watch {
 }
 
 impl Watch {
-    fn video_type(&self) -> &str {
+    pub fn video_type(&self) -> &str {
         let config = &self.watch_endpoint_music_supported_configs;
         &config.watch_endpoint_music_config.music_video_type
     }
@@ -444,6 +444,9 @@ impl Browse {
         }
         if let Some(show) = self.show() {
             return Some((CardKind::Podcast, show.to_owned()));
+        }
+        if let Some(artist) = id.strip_prefix("MPLA").filter(|s| !s.is_empty()) {
+            return Some((CardKind::Artist, artist.to_owned()));
         }
         Some(match self.page_type() {
             "MUSIC_PAGE_TYPE_ALBUM" => (CardKind::Album, id.clone()),
@@ -655,6 +658,13 @@ struct LikeStatus {
 #[serde(default, rename_all = "camelCase")]
 struct MenuAction {
     menu_service_item_renderer: Option<Box<ServiceMenuItem>>,
+    menu_navigation_item_renderer: Option<Box<NavMenuItem>>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default, rename_all = "camelCase")]
+struct NavMenuItem {
+    navigation_endpoint: Navigation,
 }
 
 #[derive(Deserialize, Default)]
@@ -697,6 +707,30 @@ impl LikeMenu {
             .as_str();
         (!token.is_empty()).then_some(token)
     }
+
+    /// Unique credited song ID from `MPTC<videoId>` menu links; `None` if absent or conflicting.
+    pub fn credited_song(&self) -> Option<&str> {
+        let mut song: Option<&str> = None;
+        for item in &self.menu_renderer.items {
+            let Some(nav) = item.menu_navigation_item_renderer.as_deref() else {
+                continue;
+            };
+            let Some(id) = nav
+                .navigation_endpoint
+                .browse_endpoint
+                .as_deref()
+                .map(|b| b.browse_id.as_str())
+                .and_then(|id| id.strip_prefix("MPTC"))
+            else {
+                continue;
+            };
+            if !crate::api::is_video_id(id) || song.is_some_and(|prev| prev != id) {
+                return None;
+            }
+            song = Some(id);
+        }
+        song
+    }
 }
 
 impl ListItem {
@@ -706,7 +740,7 @@ impl ListItem {
             .map(|c| &c.music_responsive_list_item_flex_column_renderer.text)
     }
 
-    fn watch(&self) -> Option<&Watch> {
+    pub fn watch(&self) -> Option<&Watch> {
         let play = &self.overlay.music_item_thumbnail_overlay_renderer.content;
         play.music_play_button_renderer
             .play_navigation_endpoint
@@ -1768,6 +1802,18 @@ mod tests {
         assert_eq!(
             bottom.more().map(|b| b.browse_id.as_str()),
             Some("FEmusic_new_releases")
+        );
+    }
+
+    #[test]
+    fn browse_card_strips_mpla_prefix_even_without_page_type() {
+        let browse: Browse = serde_json::from_value(json!({
+            "browseId": "MPLAUC123456"
+        }))
+        .unwrap();
+        assert_eq!(
+            browse.card(),
+            Some((CardKind::Artist, "UC123456".to_owned()))
         );
     }
 }

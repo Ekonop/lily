@@ -1,10 +1,20 @@
 //! SponsorBlock segment fetching, skipping, Undo, and slider bands.
 
-use std::{collections::HashSet, rc::Rc, time::Duration};
+use std::{
+    cell::Cell,
+    collections::{HashMap, HashSet},
+    rc::Rc,
+    time::Duration,
+};
 
 use slint::{Color, ComponentHandle, ModelRc, Timer, VecModel};
+use tokio::task::AbortHandle;
 
-use super::super::{App, State, TICK};
+use super::{
+    super::{App, State, TICK},
+    sleep::Sleep,
+    take_matching_handle,
+};
 use crate::{
     Api as ApiGlobal, SeekBand,
     api::Track,
@@ -45,8 +55,8 @@ pub(in crate::app) struct SponsorState {
     active: Vec<SkipSegment>,
     /// Segment starts already skipped or explicitly sought into during this play.
     passed: Vec<f64>,
-    /// Video IDs with an in-flight SponsorBlock fetch.
-    asking: HashSet<String>,
+    /// Video IDs with an in-flight SponsorBlock fetch, aborted when skipped or stopped.
+    asking: HashMap<String, AbortHandle>,
     /// Coalesces settings toggles so enabling several categories fetches one bucket.
     toggle_timer: Timer,
     /// Set whenever `State.segments` has entries not yet written to disk.
@@ -124,6 +134,17 @@ impl SponsorState {
         let wait = (next.start - position) / speed.max(0.1);
         (wait > 0.0 && wait < TICK.as_secs_f64() * 1.5)
             .then(|| Duration::from_secs_f64(wait).max(MIN_TIMER_WAIT))
+    }
+
+    /// Aborts in-flight SponsorBlock fetches not belonging to `keep` (current, next, or downloads).
+    pub(in crate::app) fn cancel_stale_asking(&mut self, keep: impl Fn(&str) -> bool) {
+        self.asking.retain(|id, handle| {
+            let retain = keep(id);
+            if !retain {
+                handle.abort();
+            }
+            retain
+        });
     }
 
     pub(in crate::app) fn active(&self) -> &[SkipSegment] {
@@ -214,29 +235,57 @@ impl App {
         self.fetch_sponsorblock(track);
     }
 
+    /// Cancels in-flight SponsorBlock fetches for skipped or stopped tracks, sparing downloads.
+    pub(in crate::app) fn cancel_stale_sponsorblock(&self, keep_playback: bool) {
+        let mut guard = self.state.borrow_mut();
+        let state = &mut *guard;
+        if state.sponsor.asking.is_empty() {
+            return;
+        }
+        let current = keep_playback
+            .then(|| state.queue.current().map(|t| t.id.clone()))
+            .flatten();
+        let next = (keep_playback && state.sleep != Some(Sleep::EndOfSong))
+            .then(|| state.queue.peek_next().map(|t| t.id.clone()))
+            .flatten();
+        let downloading = state.downloading.as_ref().map(|(id, _)| id.clone());
+        let queued = self.download_queued_ids.borrow();
+        state.sponsor.cancel_stale_asking(|id| {
+            current.as_deref() == Some(id)
+                || next.as_deref() == Some(id)
+                || downloading.as_deref() == Some(id)
+                || queued.contains(id)
+        });
+    }
+
     fn fetch_sponsorblock(self: &Rc<Self>, track: Track) {
         let missing = {
-            let mut state = self.state.borrow_mut();
+            let state = self.state.borrow();
             let wanted = SegmentCategory::applicable(&track, &state.settings.sponsor_block);
-            if wanted.is_empty() {
+            if wanted.is_empty() || state.sponsor.asking.contains_key(&track.id) {
                 return;
             }
             let downloaded = state.downloads.contains(&track.id);
             let now = SegmentMemory::now_secs();
             let missing = state.segments.missing(&track.id, &wanted, downloaded, now);
-            if missing.is_empty() || !state.sponsor.asking.insert(track.id.clone()) {
+            if missing.is_empty() {
                 return;
             }
             missing
         };
         let id = track.id.clone();
+        let insert_id = track.id.clone();
         let asked = missing.clone();
-        self.spawn(
+        let task_id = Rc::new(Cell::new(None));
+        let my_id = Rc::clone(&task_id);
+        let handle = self.spawn(
             async move { sponsorblock::fetch(&id, &asked).await },
             move |app, result| {
                 let is_current = {
                     let mut state = app.state.borrow_mut();
-                    state.sponsor.asking.remove(&track.id);
+                    if !take_matching_handle(&mut state.sponsor.asking, &track.id, my_id.get()) {
+                        return;
+                    }
                     match result {
                         Ok(_) if state.settings.sponsor_block.is_empty() => false,
                         Ok(segments) => {
@@ -291,6 +340,16 @@ impl App {
                 }
             },
         );
+        task_id.set(Some(handle.id()));
+        if let Some(old) = self
+            .state
+            .borrow_mut()
+            .sponsor
+            .asking
+            .insert(insert_id, handle)
+        {
+            old.abort();
+        }
     }
 
     /// Recomputes active bands for the current track, e.g. once duration or settings change.
@@ -346,6 +405,7 @@ impl App {
             self.sponsor_timer.stop();
             let mut state = self.state.borrow_mut();
             state.sponsor.toggle_timer.stop();
+            state.sponsor.cancel_stale_asking(|_| false);
             state.segments = SegmentMemory::default();
             state.sponsor.dirty = false;
             state.sponsor.reset(None);
@@ -572,5 +632,26 @@ mod tests {
         // Once skipped/passed, no timer is armed for it.
         let _ = state.next_skip(30.1, 120.0);
         assert_eq!(state.wait_until_next(29.8, 1.0), None);
+    }
+
+    #[test]
+    fn cancels_stale_in_flight_sponsorblock_fetches_while_sparing_wanted() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let keep_task = rt.spawn(std::future::pending::<()>());
+        let stale_task = rt.spawn(std::future::pending::<()>());
+        let mut state = SponsorState::default();
+        state.asking.insert("keep".into(), keep_task.abort_handle());
+        state
+            .asking
+            .insert("stale".into(), stale_task.abort_handle());
+
+        state.cancel_stale_asking(|id| id == "keep");
+
+        assert!(state.asking.contains_key("keep"));
+        assert!(!state.asking.contains_key("stale"));
+        assert!(rt.block_on(stale_task).unwrap_err().is_cancelled());
+        keep_task.abort();
     }
 }

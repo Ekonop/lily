@@ -6,6 +6,7 @@ mod version;
 
 use std::{
     borrow::Cow,
+    cell::Cell,
     sync::{
         Arc, Mutex, PoisonError, RwLock,
         atomic::{AtomicU32, Ordering},
@@ -114,6 +115,15 @@ pub const CREATOR: Client = Client {
 const RETRIES: u32 = 2;
 /// Far past the largest browse answer, so a hostile one can't fill the memory.
 const BODY_LIMIT: usize = 16 << 20;
+/// Caps 403 error reads to a small slice; other non-2xx bodies are dropped unread.
+const ERROR_BODY_LIMIT: usize = 64 * 1024;
+/// Maximum `Retry-After` delay honoured inline before failing fast.
+const MAX_RETRY_AFTER: Duration = Duration::from_secs(5);
+
+tokio::task_local! {
+    /// Tracks whether a request inside `Query::as_user` failed offline.
+    static AS_USER_OFFLINE: Cell<bool>;
+}
 
 #[derive(Debug, Clone)]
 pub enum Error {
@@ -441,7 +451,7 @@ impl InnerTube {
     }
 
     /// Current cached visitor ID and its generation, without hitting the network.
-    fn cached_visitor(&self) -> (Option<String>, u64) {
+    pub(in crate::api) fn cached_visitor(&self) -> (Option<String>, u64) {
         let state = self
             .0
             .visitor
@@ -689,14 +699,21 @@ impl Query {
     }
 
     /// `fetch` as the account sees it, then signed out should that fail, so
-    /// public pages still open on a stale cookie.
+    /// public pages still open on a stale cookie. Propagates offline errors immediately.
     pub async fn as_user<T, F>(&self, fetch: impl Fn(Query) -> F) -> Result<T, String>
     where
         F: Future<Output = Result<T, String>>,
     {
         let user = self.clone().signed_in();
-        match fetch(user.clone()).await {
-            Err(e) if user.signed_in => fetch(Query {
+        let (result, offline) = AS_USER_OFFLINE
+            .scope(Cell::new(false), async {
+                let res = fetch(user.clone()).await;
+                let offline = AS_USER_OFFLINE.with(Cell::get);
+                (res, offline)
+            })
+            .await;
+        match result {
+            Err(e) if user.signed_in && !offline => fetch(Query {
                 signed_in: false,
                 ..user
             })
@@ -865,8 +882,8 @@ impl Query {
             if result.is_ok() && client.id == REMIX.id {
                 version::check_if_due();
             }
-            let refused = matches!(&result, Err(e) if e.stray_refusal());
-            if watched && !matches!(result, Err(Error::Failed(_))) {
+            let refused = matches!(&result, Err((e, _)) if e.stray_refusal());
+            if watched && !matches!(result, Err((Error::Failed(_), _))) {
                 self.tube.answered(refused);
             }
             if let Ok(text) = &result {
@@ -883,12 +900,19 @@ impl Query {
                     self.tube.save_visitor_async(harvested, generation);
                 }
             }
-            // Refused again after a pause: fail rather than hold the caller through another.
-            let again = matches!(&result, Err(e) if e.retries()) && !(paused && refused);
-            if !again || attempt >= self.retries {
-                return result;
+            let (err, retry_after) = match result {
+                Ok(text) => return Ok(text),
+                Err(pair) => pair,
+            };
+            if matches!(&err, Error::Failed(fe) if fe.offline) {
+                let _ = AS_USER_OFFLINE.try_with(|flag| flag.set(true));
             }
-            tokio::time::sleep(Duration::from_secs(3u64.pow(attempt))).await;
+            // Refused again after a pause: fail rather than hold the caller through another.
+            let again = err.retries() && !(paused && refused);
+            let Some(delay) = retry_delay(again, attempt, self.retries, retry_after) else {
+                return Err(err);
+            };
+            tokio::time::sleep(delay).await;
             attempt += 1;
         }
     }
@@ -901,7 +925,7 @@ impl Query {
         body: Bytes,
         gzipped: bool,
         login: Option<&Login>,
-    ) -> Result<String, Error> {
+    ) -> Result<String, (Error, Option<Duration>)> {
         let mut request = request(client, endpoint)
             .header("X-Origin", client.origin)
             .header("X-YouTube-Client-Name", client.id)
@@ -914,12 +938,16 @@ impl Query {
             request = request.header("X-Goog-Visitor-Id", visitor);
         }
         if let Some(mask) = self.field_mask {
-            request = request.header("X-Goog-FieldMask", mask);
+            let mask = effective_field_mask(mask, login.is_none() && visitor.is_none());
+            request = request.header("X-Goog-FieldMask", mask.as_ref());
         }
         if let Some(login) = login {
             request = login.sign(request, client.origin);
         }
-        let response = request.send().await.map_err(Error::request)?;
+        let response = request
+            .send()
+            .await
+            .map_err(|e| (Error::request(e), None))?;
         // Only youtube.com sets its cookies, whatever a redirect reached.
         if let Some(login) = login
             && crate::http::within(response.url(), &["youtube.com"])
@@ -927,13 +955,56 @@ impl Query {
             self.tube.take_cookies(&login.cookie, response.headers());
         }
         let status = response.status();
-        let text = crate::http::read_text(response, BODY_LIMIT).await?;
+        let retry_after = response
+            .headers()
+            .get(reqwest::header::RETRY_AFTER)
+            .and_then(crate::http::parse_retry_after);
         if status.is_success() {
+            let text = crate::http::read_text(response, BODY_LIMIT)
+                .await
+                .map_err(|e| (Error::from(e), None))?;
             Ok(text)
+        } else if status == reqwest::StatusCode::FORBIDDEN {
+            let text = crate::http::read_text(response, ERROR_BODY_LIMIT)
+                .await
+                .unwrap_or_default();
+            Err((
+                Error::Status(status.as_u16(), error_message(&text)),
+                retry_after,
+            ))
         } else {
-            Err(Error::Status(status.as_u16(), error_message(&text)))
+            Err((Error::Status(status.as_u16(), String::new()), retry_after))
         }
     }
+}
+
+/// Appends `responseContext.visitorData` only for cold signed-out reads without a visitor ID.
+fn effective_field_mask(mask: &str, want_visitor: bool) -> Cow<'_, str> {
+    if !want_visitor || mask.contains("visitorData") {
+        return Cow::Borrowed(mask);
+    }
+    if let Some((before, after)) = mask.split_once("responseContext.serviceTrackingParams") {
+        return Cow::Owned(format!(
+            "{before}responseContext(visitorData,serviceTrackingParams){after}"
+        ));
+    }
+    Cow::Owned(format!("responseContext.visitorData,{mask}"))
+}
+
+/// Computes the next retry wait, honouring `Retry-After` up to 5 s and failing fast above it.
+fn retry_delay(
+    again: bool,
+    attempt: u32,
+    max_retries: u32,
+    retry_after: Option<Duration>,
+) -> Option<Duration> {
+    if !again || attempt >= max_retries {
+        return None;
+    }
+    if let Some(wait) = retry_after {
+        return (wait <= MAX_RETRY_AFTER).then_some(wait);
+    }
+    Some(Duration::from_secs(3u64.pow(attempt)))
 }
 
 struct EncodedBody {
@@ -1459,5 +1530,42 @@ mod tests {
             "active removal clears visitor"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn effective_field_mask_and_retry_delay_handle_cold_visitor_and_retry_after() {
+        assert_eq!(
+            effective_field_mask("contents", false),
+            Cow::Borrowed("contents")
+        );
+        assert_eq!(
+            effective_field_mask("contents", true),
+            Cow::Owned::<str>("responseContext.visitorData,contents".into())
+        );
+        assert_eq!(
+            effective_field_mask("responseContext.serviceTrackingParams,contents", true),
+            Cow::Owned::<str>("responseContext(visitorData,serviceTrackingParams),contents".into())
+        );
+        assert_eq!(
+            effective_field_mask("responseContext.visitorData,contents", true),
+            Cow::Borrowed("responseContext.visitorData,contents")
+        );
+
+        assert_eq!(
+            retry_delay(true, 0, 2, Some(Duration::from_secs(3))),
+            Some(Duration::from_secs(3))
+        );
+        assert_eq!(
+            retry_delay(true, 0, 2, Some(Duration::from_secs(5))),
+            Some(Duration::from_secs(5))
+        );
+        assert_eq!(
+            retry_delay(true, 0, 2, Some(Duration::from_secs(6))),
+            None,
+            "Retry-After past 5s fails fast"
+        );
+        assert_eq!(retry_delay(true, 1, 2, None), Some(Duration::from_secs(3)));
+        assert_eq!(retry_delay(false, 0, 2, None), None);
+        assert_eq!(retry_delay(true, 2, 2, None), None);
     }
 }

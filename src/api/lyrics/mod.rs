@@ -6,6 +6,7 @@ mod formats;
 pub mod hub;
 pub(crate) mod matching;
 pub mod search;
+mod site_cache;
 mod sites;
 pub mod translate;
 mod uncensor;
@@ -25,6 +26,12 @@ use serde::{Deserialize, Serialize};
 pub(super) use youtube::{AndroidLyricsOutcome, ai_labelled, fetch as fetch_android};
 
 use super::Track;
+
+/// Drops the lyrics sites' expired answers while the app is idle.
+pub(super) fn trim_caches() {
+    hub::trim_cache();
+    sites::trim_cache();
+}
 
 /// Fills in a missing track duration from a known decoded length, skipping a `/next` length lookup.
 pub fn with_known_duration(mut track: Track, duration_secs: Option<f64>) -> Track {
@@ -293,6 +300,13 @@ fn split_lines(body: &str) -> Vec<String> {
     lines
 }
 
+/// Sung spans paired with whether each span ends on a real word timestamp.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SungDetail {
+    pub spans: Vec<Range<f64>>,
+    pub exact_ends: Vec<bool>,
+}
+
 impl Lyrics {
     /// Keeps the blank lines between verses.
     pub fn plain(body: &str, source: String) -> Self {
@@ -509,36 +523,74 @@ impl Lyrics {
     /// line to its end, at most `LINE_SECS` and never past the next; `None`
     /// if untimed.
     pub fn sung(&self) -> Option<Vec<Range<f64>>> {
+        self.sung_detail().map(|detail| detail.spans)
+    }
+
+    /// Sung spans paired with whether each span ends on a real word timestamp.
+    pub fn sung_detail(&self) -> Option<SungDetail> {
         if !self.is_synced() {
             return None;
         }
-        let mut spans = Vec::new();
+        let mut raw: Vec<(f64, f64, bool)> = Vec::with_capacity(self.lines.len());
+        let mut sorted = true;
+        let mut prev_start = f64::NEG_INFINITY;
+        let mut add = |start: f64, end: f64, exact: bool| {
+            if !start.is_finite() || !end.is_finite() || start >= end {
+                return;
+            }
+            if start < prev_start {
+                sorted = false;
+            }
+            prev_start = start;
+            raw.push((start, end, exact));
+        };
         for (i, (line, &start)) in self.lines.iter().zip(&self.starts).enumerate() {
             // Background vocals are sung too, so no blend cuts them.
-            spans.extend(
-                self.background_words(i)
-                    .iter()
-                    .map(|w| f64::from(w.start)..f64::from(w.end)),
-            );
+            for w in self.background_words(i) {
+                add(f64::from(w.start), f64::from(w.end), true);
+            }
             match self.words.get(i).filter(|w| !w.is_empty()) {
                 Some(words) => {
-                    spans.extend(words.iter().map(|w| f64::from(w.start)..f64::from(w.end)))
+                    let (last, init) = words.split_last().expect("non-empty line words");
+                    for w in init {
+                        add(f64::from(w.start), f64::from(w.end), true);
+                    }
+                    // Only an open Enhanced LRC final word falls back to `line_end(i)` past a normal syllable.
+                    let open_held = self.ends.is_empty()
+                        && f64::from(last.end) - f64::from(last.start) > 1.5
+                        && last.end == self.line_end(i) as f32;
+                    add(f64::from(last.start), f64::from(last.end), !open_held);
                 }
                 // A blank or "♪" line is a break, which still ends the one before.
-                None if !is_break(line) => spans.push(start..self.line_end(i)),
+                None if !is_break(line) => add(start, self.line_end(i), false),
                 None => {}
             }
         }
-        spans.retain(|s| s.start.is_finite() && s.end.is_finite() && s.start < s.end);
-        spans.sort_unstable_by(|a, b| a.start.total_cmp(&b.start));
-        spans.dedup_by(|later, kept| {
-            let joins = later.start - kept.end < SUNG_GAP_SECS;
-            if joins {
-                kept.end = kept.end.max(later.end);
+        if raw.is_empty() {
+            return None;
+        }
+        if !sorted {
+            raw.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+        }
+        let cap = raw.len().min(self.lines.len());
+        let mut spans: Vec<Range<f64>> = Vec::with_capacity(cap);
+        let mut exact_ends: Vec<bool> = Vec::with_capacity(cap);
+        for (start, end, exact) in raw {
+            if let Some(last) = spans.last_mut()
+                && start - last.end < SUNG_GAP_SECS
+            {
+                if end > last.end {
+                    last.end = end;
+                    *exact_ends.last_mut().unwrap() = exact;
+                } else if end == last.end && exact {
+                    *exact_ends.last_mut().unwrap() = true;
+                }
+            } else {
+                spans.push(start..end);
+                exact_ends.push(exact);
             }
-            joins
-        });
-        (!spans.is_empty()).then_some(spans)
+        }
+        (!spans.is_empty()).then_some(SungDetail { spans, exact_ends })
     }
 }
 
@@ -1195,6 +1247,82 @@ mod tests {
                 20.0..25.0,
             ]),
             "a line without words is sung as a line"
+        );
+        assert_eq!(
+            lyrics.sung_detail().map(|d| d.exact_ends),
+            Some(vec![true, true, true, false])
+        );
+    }
+
+    #[test]
+    fn sung_detail_marks_synthetic_open_word_end_as_approximate() {
+        // Open Enhanced LRC leaves `ends` empty, so a final word over 1.5 s at `line_end` isn't exact.
+        let open_long = timed_lines(
+            &["One"],
+            &[10.0],
+            vec![words(&[(10.0, 10.5), (10.5, 15.0)])],
+        );
+        assert_eq!(
+            open_long.sung_detail().map(|d| d.exact_ends),
+            Some(vec![false])
+        );
+        // Non-binary timestamps still match `line_end(i) as f32` for open Enhanced LRC ends.
+        let open_frac = timed_lines(
+            &["One"],
+            &[10.1],
+            vec![words(&[(10.1, 10.6), (10.6, 15.1)])],
+        );
+        assert_eq!(
+            open_frac.sung_detail().map(|d| d.exact_ends),
+            Some(vec![false])
+        );
+        // A short final word (<= 1.5 s) stays exact even when it lands on `line_end(i)`.
+        let open_short = timed_lines(
+            &["One", "♪"],
+            &[10.0, 11.5],
+            vec![words(&[(10.0, 10.5), (10.5, 11.5)]), Vec::new()],
+        );
+        assert_eq!(
+            open_short.sung_detail().map(|d| d.exact_ends),
+            Some(vec![true])
+        );
+        // Explicit line `ends` vouch for the timing, so even a long final word stays exact.
+        let closed_long = Lyrics {
+            ends: vec![15.0],
+            ..timed_lines(
+                &["One"],
+                &[10.0],
+                vec![words(&[(10.0, 10.5), (10.5, 15.0)])],
+            )
+        };
+        assert_eq!(
+            closed_long.sung_detail().map(|d| d.exact_ends),
+            Some(vec![true])
+        );
+        // Merging across `SUNG_GAP_SECS` takes exactness from the latest end; ties count as exact.
+        let mut tie_upgrade = Lyrics {
+            ends: vec![15.0],
+            ..timed_lines(&["One"], &[10.0], Vec::new())
+        };
+        tie_upgrade.background_words = vec![words(&[(12.0, 15.0)])];
+        assert_eq!(
+            tie_upgrade.sung_detail(),
+            Some(SungDetail {
+                spans: vec![10.0..15.0],
+                exact_ends: vec![true],
+            })
+        );
+        let mut earlier_exact = Lyrics {
+            ends: vec![15.0],
+            ..timed_lines(&["One"], &[10.0], Vec::new())
+        };
+        earlier_exact.background_words = vec![words(&[(10.2, 13.0)])];
+        assert_eq!(
+            earlier_exact.sung_detail(),
+            Some(SungDetail {
+                spans: vec![10.0..15.0],
+                exact_ends: vec![false],
+            })
         );
     }
 

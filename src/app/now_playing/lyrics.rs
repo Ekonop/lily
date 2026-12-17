@@ -39,6 +39,14 @@ const MIN_LYRIC_WAIT: Duration = Duration::from_millis(10);
 /// empty for none.
 type Found = Vec<Rc<api::Lyrics>>;
 
+/// Sung spans kept for Automix, with whether they came from a source guess and exact word ends.
+#[derive(Clone, Debug, PartialEq)]
+pub(in crate::app) struct FoundSung {
+    pub(in crate::app) spans: Vec<Range<f64>>,
+    pub(in crate::app) guess: bool,
+    pub(in crate::app) exact_ends: Option<Vec<bool>>,
+}
+
 struct FetchedLyrics {
     found: api::lyrics::Found,
     record: Option<(Source, String)>,
@@ -477,11 +485,11 @@ impl Lyrics {
         self.cache.clear();
     }
 
-    /// `id`'s sung spans by the lyrics kept for its pick, `None` if none are kept.
-    pub(in crate::app) fn sung(&self, id: &str) -> Option<Option<Vec<Range<f64>>>> {
+    /// `id`'s sung detail by the lyrics kept for its pick, `None` if none are kept.
+    pub(in crate::app) fn sung_detail(&self, id: &str) -> Option<Option<FoundSung>> {
         let pick = self.picks.get(id);
         let cached = self.cache.peek(id).filter(|c| c.matches_record(&pick))?;
-        Some(sung_as_picked(&cached.found, pick))
+        Some(sung_detail_as_picked(&cached.found, pick))
     }
 
     /// Seconds the shown lyrics are moved later: the song's own timing plus
@@ -537,7 +545,7 @@ impl Lyrics {
     fn reset_for_refetch(
         &mut self,
         id: &str,
-        sung_spans: &mut HashMap<String, Option<Vec<Range<f64>>>>,
+        sung_spans: &mut HashMap<String, Option<FoundSung>>,
         current: Option<&Track>,
     ) -> Option<Track> {
         self.cache.remove(id);
@@ -640,14 +648,22 @@ fn source_index(sources: &[Source], picked: Option<Source>) -> i32 {
     (picked.and_then(|picked| sources.iter().position(|&s| s == picked))).map_or(-1, |i| i as i32)
 }
 
-/// Where `found`'s lyrics as picked are sung, moved as they are by hand.
-pub(in crate::app) fn sung_as_picked<L: Borrow<api::Lyrics>>(
+/// Where `found`'s lyrics as picked are sung, moved as they are by hand, with exact-end flags.
+pub(in crate::app) fn sung_detail_as_picked<L: Borrow<api::Lyrics>>(
     found: &[L],
     pick: Pick,
-) -> Option<Vec<Range<f64>>> {
+) -> Option<FoundSung> {
     let lyrics = L::borrow(picked(found, pick.source, &pick.wrong)?);
     let by = pick.applied_to(Source::of(lyrics)).seconds();
-    Some(shifted(lyrics.sung()?, by))
+    let detail = lyrics.sung_detail()?;
+    let spans = shifted(detail.spans, by);
+    let exact_ends =
+        crate::audio::Sung::normalised_exact_ends(Some(detail.exact_ends), spans.len());
+    Some(FoundSung {
+        spans,
+        guess: false,
+        exact_ends,
+    })
 }
 
 pub(in crate::app) fn shifted(mut spans: Vec<Range<f64>>, by: f64) -> Vec<Range<f64>> {
@@ -1487,7 +1503,7 @@ impl App {
             lyrics.offset = pick.seconds();
             // A copy moved with the old timing.
             if let Some(kept) = state.sung_spans.get_mut(&id) {
-                *kept = sung_as_picked(&lyrics.found, pick.clone());
+                *kept = sung_detail_as_picked(&lyrics.found, pick.clone());
             }
             let source = source_index(&sources(&lyrics.found), pick.source);
             let has_record = pick.record.is_some();
@@ -1933,26 +1949,68 @@ mod tests {
             record: None,
         };
         assert_eq!(
-            sung_as_picked(&found, pick(None, 15)),
-            Some(vec![11.5..13.5])
+            sung_detail_as_picked(&found, pick(None, 15)),
+            Some(FoundSung {
+                spans: vec![11.5..13.5],
+                guess: false,
+                exact_ends: None,
+            })
         );
         assert_eq!(
-            sung_as_picked(&found, pick(Some(Source::KuGou), -5)),
-            Some(vec![19.5..21.5])
+            sung_detail_as_picked(&found, pick(Some(Source::KuGou), -5)),
+            Some(FoundSung {
+                spans: vec![19.5..21.5],
+                guess: false,
+                exact_ends: None,
+            })
         );
         assert_eq!(
-            sung_as_picked(&found, pick(Some(Source::SpicyLyrics), 15)),
-            Some(vec![10.0..12.0]),
+            sung_detail_as_picked(&found, pick(Some(Source::SpicyLyrics), 15)),
+            Some(FoundSung {
+                spans: vec![10.0..12.0],
+                guess: false,
+                exact_ends: None,
+            }),
             "set for a source not found"
         );
         let mut wrong_pick = pick(None, 15);
         wrong_pick.wrong.insert(Source::YouTube);
         assert_eq!(
-            sung_as_picked(&found, wrong_pick),
-            Some(vec![21.5..23.5]),
+            sung_detail_as_picked(&found, wrong_pick),
+            Some(FoundSung {
+                spans: vec![21.5..23.5],
+                guess: false,
+                exact_ends: None,
+            }),
             "automatic skips sources reported wrong"
         );
-        assert_eq!(sung_as_picked::<api::Lyrics>(&[], pick(None, 15)), None);
+        assert_eq!(
+            sung_detail_as_picked::<api::Lyrics>(&[], pick(None, 15)),
+            None
+        );
+
+        // Word-synced lyrics carry exact_ends flags through FoundSung.
+        let word_timed = api::Lyrics {
+            lines: vec!["Alpha".into()],
+            starts: vec![10.0],
+            ends: vec![11.0],
+            words: vec![vec![api::lyrics::Word {
+                byte_start: 0,
+                byte_end: 5,
+                start: 10.0,
+                end: 11.0,
+            }]],
+            source: "Source: lrc.red".into(),
+            ..api::Lyrics::default()
+        };
+        assert_eq!(
+            sung_detail_as_picked(&[word_timed], pick(None, 5)),
+            Some(FoundSung {
+                spans: vec![10.5..11.5],
+                guess: false,
+                exact_ends: Some(vec![true]),
+            })
+        );
     }
 
     #[test]
@@ -2329,7 +2387,7 @@ mod tests {
         );
         // default pick has no record so the record-tagged cache entry does not match
         assert!(!lyrics.has_cached("dQw4w9WgXcQ"));
-        assert_eq!(lyrics.sung("dQw4w9WgXcQ"), None);
+        assert_eq!(lyrics.sung_detail("dQw4w9WgXcQ"), None);
 
         lyrics.picks.set(
             "dQw4w9WgXcQ",
@@ -2341,7 +2399,14 @@ mod tests {
             },
         );
         assert!(lyrics.has_cached("dQw4w9WgXcQ"));
-        assert_eq!(lyrics.sung("dQw4w9WgXcQ"), Some(Some(vec![10.5..12.5])));
+        assert_eq!(
+            lyrics.sung_detail("dQw4w9WgXcQ"),
+            Some(Some(FoundSung {
+                spans: vec![10.5..12.5],
+                guess: false,
+                exact_ends: None,
+            }))
+        );
 
         // switching to a different record id invalidates the RAM match
         lyrics.picks.set(

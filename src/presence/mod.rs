@@ -48,6 +48,8 @@ const TEXT_MAX_UNITS: usize = 128;
 const TEXT_FILLER: char = '\u{3164}';
 const ELLIPSIS: char = '…';
 const URL_MAX_CHARS: usize = 256;
+/// Longer artwork URLs are refused before parsing, ahead of trimming to `URL_MAX_CHARS`.
+const RAW_ARTWORK_MAX_BYTES: usize = 4096;
 const PAUSED_TEXT: &str = "Paused";
 const LISTEN_BUTTON_LABEL: &str = "Listen on YouTube Music";
 const WATCH_URL: &str = "https://music.youtube.com/watch?v=";
@@ -185,14 +187,62 @@ fn format_details(title: &str, speed: f64) -> Option<String> {
     clamp_text(trimmed)
 }
 
+/// Standard YouTube thumbnail filenames whose `sqp`/`rs` params can be safely dropped.
+const STANDARD_YTIMG_FILES: &[&str] = &[
+    "default.jpg",
+    "mqdefault.jpg",
+    "hqdefault.jpg",
+    "sddefault.jpg",
+    "maxresdefault.jpg",
+];
+
+/// Strips `sqp` and `rs` query params from standard `/vi/<id>/<name>.jpg` thumbnails.
+fn strip_ytimg_query_params(url: &mut Url) {
+    let Some(host) = url.host_str() else {
+        return;
+    };
+    if host != "ytimg.com" && !host.ends_with(".ytimg.com") {
+        return;
+    }
+    let mut segs = url.path().split('/').filter(|s| !s.is_empty());
+    let is_standard = segs.next() == Some("vi")
+        && segs.next().is_some_and(crate::api::is_video_id)
+        && segs
+            .next()
+            .is_some_and(|file| STANDARD_YTIMG_FILES.contains(&file))
+        && segs.next().is_none();
+    if !is_standard || url.query().is_none() {
+        return;
+    }
+    let kept: Vec<(String, String)> = url
+        .query_pairs()
+        .filter(|(k, _)| k != "sqp" && k != "rs")
+        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+        .collect();
+    if kept.is_empty() {
+        url.set_query(None);
+    } else {
+        let mut pairs = url.query_pairs_mut();
+        pairs.clear();
+        for (k, v) in kept {
+            pairs.append_pair(&k, &v);
+        }
+    }
+}
+
 /// Accepts https URLs on YouTube's image hosts only, as Discord fetches the
-/// artwork itself.
+/// artwork itself. Strips `sqp`/`rs` from standard ytimg URLs before the length check.
 fn trusted_artwork_url(raw: &str) -> Option<String> {
-    if raw.len() > URL_MAX_CHARS {
+    if raw.len() > RAW_ARTWORK_MAX_BYTES {
         return None;
     }
-    let url = Url::parse(raw).ok()?;
-    crate::http::within(&url, ARTWORK_DOMAINS).then(|| url.into())
+    let mut url = Url::parse(raw).ok()?;
+    if !crate::http::within(&url, ARTWORK_DOMAINS) {
+        return None;
+    }
+    strip_ytimg_query_params(&mut url);
+    let out: String = url.into();
+    (out.len() <= URL_MAX_CHARS).then_some(out)
 }
 
 impl Track {

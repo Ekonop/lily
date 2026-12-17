@@ -352,8 +352,8 @@ fn put_unless_removed(
         return false;
     }
     let n = WRITES_SINCE_PRUNE.fetch_add(1, Ordering::Relaxed) + 1;
-    if n.is_multiple_of(PRUNE_EVERY) {
-        prune_in(base, MAX_ENTRIES);
+    if n >= PRUNE_EVERY && prune_in(base, MAX_ENTRIES) {
+        WRITES_SINCE_PRUNE.store(0, Ordering::Relaxed);
     }
     true
 }
@@ -394,13 +394,13 @@ fn sweep_in(base: &Path, max_entries: usize) {
             let _ = std::fs::remove_file(path);
         }
     }
-    prune_in(base, max_entries);
+    let _ = prune_in(base, max_entries);
 }
 
-fn prune_in(base: &Path, max_entries: usize) {
+fn prune_in(base: &Path, max_entries: usize) -> bool {
     settings::prune_count(base, max_entries, |path| {
         path.extension().is_some_and(|e| e == "json")
-    });
+    })
 }
 
 #[cfg(test)]

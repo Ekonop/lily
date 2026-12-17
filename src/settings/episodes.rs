@@ -26,6 +26,8 @@ static KEEP_FILE: SaveHold = SaveHold::new();
 /// episode starts over.
 const START_SECS: f64 = 10.0;
 const END_SECS: f64 = 30.0;
+/// Cap saved positions and lengths at a day so corrupt backups never break seeking.
+const MAX_SECS: f64 = 86_400.0;
 /// Tracks this long keep their place as episodes do.
 const LONG_SECS: f64 = 20.0 * 60.0;
 
@@ -181,8 +183,8 @@ impl Episodes {
     fn from_stored(stored: Stored) -> Self {
         let mut episodes = Self::default();
         for PlaceEntry { id, value, length } in stored.places.into_iter().rev() {
-            if value.is_finite() && value >= START_SECS {
-                let len = length.filter(|l| l.is_finite() && *l > 0.0);
+            if value.is_finite() && (START_SECS..=MAX_SECS).contains(&value) {
+                let len = length.filter(|l| l.is_finite() && *l > 0.0 && *l <= MAX_SECS);
                 set_lru(&mut episodes.places, &id, Some((value, len)));
             }
         }
@@ -252,6 +254,14 @@ impl Episodes {
     /// Keeps where `id` got to; reaching within `END_SECS` of a known length (its last
     /// second at `END_SECS` or less) forgets its place and, for an episode, marks it listened.
     pub fn leave(&mut self, id: &str, position: f64, length: f64, episode: bool) -> bool {
+        if !position.is_finite() || !(0.0..=MAX_SECS).contains(&position) {
+            return false;
+        }
+        let length = if length.is_finite() && length > 0.0 && length <= MAX_SECS {
+            length
+        } else {
+            0.0
+        };
         let tail = if length > END_SECS { END_SECS } else { 1.0 };
         // One shorter than `START_SECS` still ends, in its last second.
         let ended =
@@ -262,7 +272,7 @@ impl Episodes {
             false
         };
         let kept = (position >= START_SECS && !ended).then(|| {
-            let len = (length > 0.0 && length.is_finite()).then_some(length);
+            let len = (length > 0.0).then_some(length);
             (position, len)
         });
         let place_changed = set_lru(&mut self.places, id, kept);
@@ -582,5 +592,43 @@ mod tests {
         });
         assert!(set_aside);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rejects_huge_negative_and_non_finite_positions_and_lengths() {
+        let stored = serde_json::from_value(serde_json::json!({
+            "places": [
+                {"id": "far", "value": 1e20, "length": 600.0},
+                {"id": "neg", "value": -5.0, "length": 600.0},
+                {"id": "over_len", "value": 600.0, "length": 1e20},
+                {"id": "neg_len", "value": 300.0, "length": -10.0},
+                {"id": "ok", "value": 600.0, "length": 3600.0}
+            ],
+            "speeds": []
+        }))
+        .unwrap();
+        let read = Episodes::from_stored(stored);
+        assert_eq!(read.place("far"), None);
+        assert_eq!(read.place("neg"), None);
+        assert_eq!(read.place("over_len"), Some(600.0));
+        assert_eq!(read.length("over_len"), None);
+        assert_eq!(read.place("neg_len"), Some(300.0));
+        assert_eq!(read.length("neg_len"), None);
+        assert_eq!(read.place("ok"), Some(600.0));
+        assert_eq!(read.length("ok"), Some(3600.0));
+
+        let mut episodes = Episodes::default();
+        assert!(!episodes.leave("far", 1e20, 600.0, true));
+        assert!(!episodes.leave("neg", -1.0, 600.0, true));
+        assert!(!episodes.leave("nan", f64::NAN, 600.0, true));
+        assert!(!episodes.leave("inf", f64::INFINITY, 600.0, true));
+        assert!(episodes.place("far").is_none() && !episodes.is_listened("far"));
+        assert!(episodes.place("nan").is_none() && !episodes.is_listened("nan"));
+
+        assert!(episodes.leave("huge_len", 120.0, 1e20, true));
+        assert_eq!(episodes.place("huge_len"), Some(120.0));
+        assert_eq!(episodes.length("huge_len"), None);
+        assert!(episodes.leave("nan_len", 120.0, f64::NAN, true));
+        assert_eq!(episodes.length("nan_len"), None);
     }
 }

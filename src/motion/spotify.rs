@@ -27,6 +27,8 @@ const LIBRARY_PAGE: usize = 50;
 /// Far beyond a real library, so a wrong count can't page on for ever.
 const MAX_PLAYLISTS: usize = 5000;
 const TRACK_PAGE: usize = 100;
+/// Speculative parallel pages per wave once page 0 confirms full page size.
+const PAGE_WIDTH: usize = 4;
 const UNREAD_LIBRARY: &str = "Spotify's library couldn't be read.";
 const UNREAD_PLAYLIST: &str = "Spotify's playlist couldn't be read.";
 const CANVASES: &str = "https://spclient.wg.spotify.com/canvaz-cache/v0/canvases";
@@ -243,7 +245,7 @@ impl Spotify {
     ) -> Result<Vec<SpotifyPlaylist>, CanvasError> {
         let listed = self.signed_in(client, cookie, false, |session| async move {
             let hash = session.config.library.as_deref();
-            let read = pages(MAX_PLAYLISTS, UNREAD_LIBRARY, |offset| {
+            let read = pages(MAX_PLAYLISTS, LIBRARY_PAGE, UNREAD_LIBRARY, |offset| {
                 // Liked Songs and playlists in folders listed with the rest.
                 let variables = json!({
                     "filters": ["Playlists"], "order": null, "textFilter": null,
@@ -271,7 +273,7 @@ impl Spotify {
     ) -> Result<(Vec<ImportRow>, bool), CanvasError> {
         let read = self.signed_in(client, cookie, false, |session| async move {
             let query = TrackQuery::new(uri, &session.config);
-            pages(MAX_ROWS, UNREAD_PLAYLIST, |offset| {
+            pages(MAX_ROWS, TRACK_PAGE, UNREAD_PLAYLIST, |offset| {
                 let (session, query) = (&session, &query);
                 async move {
                     let mut variables = query.variables.clone();
@@ -697,29 +699,69 @@ fn page<T>(list: &Value, item: impl Fn(&Value) -> Option<T>) -> Option<Page<T>> 
     })
 }
 
-/// From the first entry until Spotify's count or `cap` items, each page
-/// starting where the last ended, with whether more were left; `unread`
-/// when a page comes back empty short of the count.
+async fn maybe<F: Future>(fut: Option<F>) -> Option<F::Output> {
+    match fut {
+        Some(f) => Some(f.await),
+        None => None,
+    }
+}
+
+/// From the first entry until Spotify's count or `cap` items, fetching 4-way
+/// parallel waves after page 0 with sequential fallback on any short page.
 async fn pages<T, F: Future<Output = Result<Page<T>, Fail>>>(
     cap: usize,
+    expected_page: usize,
     unread: &'static str,
     mut fetch: impl FnMut(usize) -> F,
 ) -> Result<(Vec<T>, bool), Fail> {
-    let mut items = Vec::new();
-    let mut offset = 0;
+    let first = fetch(0).await?;
+    let mut items = first.items;
+    let mut offset = first.read;
+    let mut total = first.total;
+    let whole = offset >= total;
+    if whole || items.len() >= cap {
+        let cut = !whole || items.len() > cap;
+        items.truncate(cap);
+        return Ok((items, cut));
+    }
+    if first.read == 0 {
+        return Err(Fail::Parse(unread));
+    }
+    let step = first.read;
+    let mut sequential = expected_page == 0 || step < expected_page;
     loop {
-        let page = fetch(offset).await?;
-        items.extend(page.items);
-        offset += page.read;
-        let whole = offset >= page.total;
-        if whole || items.len() >= cap {
-            let cut = !whole || items.len() > cap;
-            items.truncate(cap);
-            return Ok((items, cut));
-        }
-        // Ending there would import part unseen, and asking again never ends.
-        if page.read == 0 {
-            return Err(Fail::Parse(unread));
+        let wave_len = if sequential {
+            1
+        } else {
+            let to_total = total.saturating_sub(offset).div_ceil(step);
+            let to_cap = cap.saturating_sub(items.len()).div_ceil(step);
+            PAGE_WIDTH.min(to_total).min(to_cap).max(1)
+        };
+        let f0 = Some(fetch(offset));
+        let f1 = (wave_len > 1).then(|| fetch(offset + step));
+        let f2 = (wave_len > 2).then(|| fetch(offset + step * 2));
+        let f3 = (wave_len > 3).then(|| fetch(offset + step * 3));
+        let (r0, r1, r2, r3) = tokio::join!(maybe(f0), maybe(f1), maybe(f2), maybe(f3));
+        for res in [r0, r1, r2, r3].into_iter().flatten() {
+            let page = res?;
+            items.extend(page.items);
+            offset += page.read;
+            total = page.total;
+            let whole = offset >= total;
+            if whole || items.len() >= cap {
+                let cut = !whole || items.len() > cap;
+                items.truncate(cap);
+                return Ok((items, cut));
+            }
+            // Ending there would import part unseen, and asking again never ends.
+            if page.read == 0 {
+                return Err(Fail::Parse(unread));
+            }
+            // A short or long page invalidates later speculative offsets in this wave.
+            if !sequential && page.read != step {
+                sequential = true;
+                break;
+            }
         }
     }
 }
@@ -1861,7 +1903,7 @@ mod tests {
 
     fn paged(cap: usize, answer: impl Fn(usize) -> Page<usize>) -> Paged {
         let asked = std::cell::RefCell::new(Vec::new());
-        let read = pages(cap, "stalled", |offset| {
+        let read = pages(cap, TRACK_PAGE, "stalled", |offset| {
             asked.borrow_mut().push(offset);
             std::future::ready(Ok(answer(offset)))
         });
@@ -1916,6 +1958,56 @@ mod tests {
         let (read, asked) = paged(usize::MAX, stalls);
         assert_eq!(asked, [0, 30], "a short page isn't taken for a full one");
         assert_eq!(read.unwrap_err(), "stalled");
+    }
+
+    #[tokio::test]
+    async fn pages_fetches_four_way_waves_and_falls_back_on_short_page() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // 550 items across 6 pages: page 0, then 4-way wave [100..=400], then [500].
+        let active = AtomicUsize::new(0);
+        let peak = AtomicUsize::new(0);
+        let (items, cut) = pages(1000, 100, "stalled", |offset| {
+            let active = &active;
+            let peak = &peak;
+            async move {
+                let now = active.fetch_add(1, Ordering::Relaxed) + 1;
+                peak.fetch_max(now, Ordering::Relaxed);
+                tokio::task::yield_now().await;
+                active.fetch_sub(1, Ordering::Relaxed);
+                let count = 550usize.saturating_sub(offset).min(100);
+                Ok(Page {
+                    items: (offset..offset + count).collect(),
+                    read: count,
+                    total: 550,
+                })
+            }
+        })
+        .await
+        .unwrap_or_else(|f| panic!("{}", f.sentence()));
+        assert!(!cut);
+        assert_eq!(items, (0..550).collect::<Vec<_>>());
+        assert_eq!(peak.load(Ordering::Relaxed), PAGE_WIDTH);
+
+        // A short page mid-wave discards speculative pages after it and resumes sequentially.
+        let asked = std::cell::RefCell::new(Vec::new());
+        let (items, cut) = pages(1000, 100, "stalled", |offset| {
+            asked.borrow_mut().push(offset);
+            let count = match offset {
+                200 => 40,
+                o => 320usize.saturating_sub(o).min(100),
+            };
+            std::future::ready(Ok(Page {
+                items: (offset..offset + count).collect(),
+                read: count,
+                total: 320,
+            }))
+        })
+        .await
+        .unwrap_or_else(|f| panic!("{}", f.sentence()));
+        assert_eq!(asked.into_inner(), [0, 100, 200, 300, 240]);
+        assert!(!cut);
+        assert_eq!(items, (0..320).collect::<Vec<_>>());
     }
 
     // Live

@@ -43,11 +43,34 @@ struct Bookmark {
     duration: f64,
 }
 
+struct LastSession {
+    revision: u64,
+    queue_len: usize,
+    window: Range<usize>,
+    place: Bookmark,
+}
+
+impl LastSession {
+    // True while `index` stays inside the already-written queue window with hysteresis.
+    fn covers(&self, index: usize, queue_len: usize) -> bool {
+        if self.queue_len != queue_len || !self.window.contains(&index) {
+            return false;
+        }
+        if queue_len <= SESSION_QUEUE_LIMIT {
+            return self.window == (0..queue_len);
+        }
+        let margin = SESSION_QUEUE_LIMIT / 4;
+        let left_ok = self.window.start == 0 || index - self.window.start >= margin;
+        let right_ok = self.window.end == queue_len || self.window.end - 1 - index >= margin;
+        left_ok && right_ok
+    }
+}
+
 /// One per live queue. Keep only the identity of the last save on the UI
 /// thread, never a second copy of its tracks.
 #[derive(Default)]
 pub struct SessionCache {
-    last: Option<(u64, usize, Bookmark)>,
+    last: Option<LastSession>,
     ticket: u64,
     written: Arc<AtomicU64>,
 }
@@ -124,9 +147,62 @@ impl Session {
         }
         session
     }
+
+    // Untidy or legacy saves still get rewritten whole on the next save.
+    fn has_canonical_queue(&self, len: usize) -> bool {
+        if len > SESSION_QUEUE_LIMIT {
+            return false;
+        }
+        let valid = |indices: &[usize]| {
+            let mut prev: Option<usize> = None;
+            indices.iter().all(|&i| {
+                let ok = i < len && prev.is_none_or(|p| i > p);
+                prev = Some(i);
+                ok
+            })
+        };
+        valid(&self.recommended) && valid(&self.queued)
+    }
 }
 
 impl SessionCache {
+    /// Adopts a restored on-disk session so unchanged exits skip saving and advances write only the bookmark.
+    /// Its `saved_len` tracks may already have moved into `queue`.
+    pub fn adopt(
+        &mut self,
+        queue: &Queue<Track>,
+        session: &Session,
+        saved_len: usize,
+        restored_position: f64,
+    ) {
+        if session.snapshot.is_empty()
+            || queue.len() != saved_len
+            || queue.current_index() != Some(session.index)
+            || !session.has_canonical_queue(saved_len)
+        {
+            self.last = None;
+            return;
+        }
+        // Keep the on-disk position so a newer episode place still saves as a tiny bookmark.
+        let position = if (restored_position - session.position).abs() < f64::EPSILON {
+            restored_position
+        } else {
+            session.position
+        };
+        self.last = Some(LastSession {
+            revision: queue.session_revision(),
+            queue_len: queue.len(),
+            window: 0..queue.len(),
+            place: Bookmark {
+                snapshot: session.snapshot.clone(),
+                index: session.index,
+                position,
+                duration: session.duration,
+            },
+        });
+        self.ticket = self.written.load(Ordering::Acquire);
+    }
+
     pub fn capture(
         &mut self,
         queue: &Queue<Track>,
@@ -143,35 +219,44 @@ impl SessionCache {
         position: f64,
         duration: f64,
     ) -> Option<SessionSave> {
-        let index = queue.current_index()?;
-        let window = Session::window(queue.len(), index);
-        let index = index - window.start;
+        let current = queue.current_index()?;
+        let queue_len = queue.len();
         let revision = queue.session_revision();
         // A pending or failed save can't be a base, even if the queue is
         // unchanged. In particular, exit may overtake the background write.
-        let saved = self.last.as_ref().filter(|(rev, start, _)| {
-            *rev == revision
-                && *start == window.start
+        let saved = self.last.as_ref().filter(|last| {
+            last.revision == revision
+                && last.covers(current, queue_len)
                 && self.written.load(Ordering::Acquire) == self.ticket
         });
-        if saved.is_some_and(|(_, _, p)| {
-            (p.index, p.position, p.duration) == (index, position, duration)
+        let window = saved.map_or_else(
+            || Session::window(queue_len, current),
+            |last| last.window.clone(),
+        );
+        let index = current - window.start;
+        if saved.is_some_and(|last| {
+            (last.place.index, last.place.position, last.place.duration)
+                == (index, position, duration)
         }) {
             return None;
         }
         let place = Bookmark {
-            snapshot: saved.map_or_else(new_id, |(_, _, p)| p.snapshot.clone()),
+            snapshot: saved.map_or_else(new_id, |last| last.place.snapshot.clone()),
             index,
             position,
             duration,
         };
-        let start = window.start;
         let change = if saved.is_some() {
             Change::Position(place.clone())
         } else {
-            Change::Whole(Session::capture(queue, window, &place))
+            Change::Whole(Session::capture(queue, window.clone(), &place))
         };
-        self.last = Some((revision, start, place));
+        self.last = Some(LastSession {
+            revision,
+            queue_len,
+            window,
+            place,
+        });
         self.ticket = saves.ticket();
         Some(SessionSave {
             change,
@@ -190,7 +275,16 @@ impl SessionSave {
         saves.save_with(self.ticket, || {
             let ok = match &self.change {
                 Change::Whole(session) => {
-                    super::files::save_track_list(path, session, session.queue.len(), "the session")
+                    let saved = super::files::save_track_list(
+                        path,
+                        session,
+                        session.queue.len(),
+                        "the session",
+                    );
+                    if saved {
+                        let _ = std::fs::remove_file(path.with_extension("position.json"));
+                    }
+                    saved
                 }
                 Change::Position(place) => save_json(
                     &path.with_extension("position.json"),
@@ -277,9 +371,15 @@ mod tests {
             },
         );
         assert_eq!(queue.revision(), undo);
+        let old_bookmark = fs::read(&bookmark).unwrap();
         let changed = cache.capture_with(&saves, &queue, 4.0, 192.0).unwrap();
         changed.save_to(&path, &saves);
-        assert!(bookmark.exists(), "the last bookmark can survive a crash");
+        assert!(
+            !bookmark.exists(),
+            "stale bookmark removed once full session writes"
+        );
+        // Even if a crash leaves the old bookmark behind, its mismatched snapshot is ignored.
+        fs::write(&bookmark, &old_bookmark).unwrap();
         let read = Session::load_from(&path).unwrap();
         assert_eq!(read.queue[1].id, "song");
         assert_eq!(read.position, 4.0, "ignore the old queue's bookmark");
@@ -303,7 +403,7 @@ mod tests {
         queue.set(vec![Track::default(); 1000], 600, false);
         let undo = queue.revision();
         let mut cache = SessionCache::default();
-        let mut snapshot = |queue: &Queue<Track>| {
+        let snapshot = |cache: &mut SessionCache, queue: &Queue<Track>| {
             let save = cache.capture(queue, 1.0, 180.0).unwrap();
             let Change::Whole(snapshot) = save.change else {
                 panic!("expected a new queue");
@@ -311,17 +411,145 @@ mod tests {
             save.written.store(save.ticket, Ordering::Release);
             snapshot
         };
-        let initial = snapshot(&queue);
+        let initial = snapshot(&mut cache, &queue);
         assert_eq!((initial.index, initial.queue.len()), (250, 500));
         queue.mark_queued([10, 601]);
-        assert_eq!(snapshot(&queue).queued, [251]);
+        assert_eq!(snapshot(&mut cache, &queue).queued, [251]);
         queue.mark_recommended([602, 900]);
-        assert_eq!(snapshot(&queue).recommended, [252]);
+        assert_eq!(snapshot(&mut cache, &queue).recommended, [252]);
         queue.advance(false);
-        assert!(snapshot(&queue).queued.is_empty());
+        assert!(snapshot(&mut cache, &queue).queued.is_empty());
+        // Advancing comfortably inside the 500-track window writes only a bookmark.
         queue.advance(false);
-        assert_eq!(snapshot(&queue).recommended, [250], "window slid");
+        let pos_only = cache.capture(&queue, 1.0, 180.0).unwrap();
+        assert!(matches!(
+            pos_only.change,
+            Change::Position(ref place) if place.index == 251
+        ));
+        pos_only.written.store(pos_only.ticket, Ordering::Release);
+        // Jumping within 125 of the right edge slides the window cleanly.
+        queue.jump(726);
+        assert_eq!(snapshot(&mut cache, &queue).index, 250, "window slid");
         assert_eq!(queue.revision(), undo);
+    }
+
+    #[test]
+    fn startup_adopt_skips_unchanged_exit_and_uses_bookmark_on_advance() {
+        let dir = std::env::temp_dir().join(format!("lily-session-adopt-{}", new_id()));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("session.json");
+        let saves = Saves::new();
+
+        let mut queue = Queue::new();
+        queue.set(sample_playlist(5), 1, false);
+        queue.mark_recommended([3]);
+        queue.mark_queued([2]);
+
+        let mut writer = SessionCache::default();
+        writer
+            .capture_with(&saves, &queue, 42.0, 180.0)
+            .unwrap()
+            .save_to(&path, &saves);
+        let original = fs::read(&path).unwrap();
+
+        let restored = Session::load_from(&path).unwrap();
+        let mut live = Queue::new();
+        live.set(restored.queue.clone(), restored.index, false);
+        live.mark_recommended(restored.recommended.iter().copied());
+        live.mark_queued(restored.queued.iter().copied());
+
+        let mut cache = SessionCache::default();
+        cache.adopt(&live, &restored, restored.queue.len(), 42.0);
+        assert!(
+            cache.capture_with(&saves, &live, 42.0, 180.0).is_none(),
+            "unchanged exit skips rewriting session.json"
+        );
+
+        // Moving to a non-queued track writes only session.position.json.
+        live.jump(3);
+        let next = cache.capture_with(&saves, &live, 5.0, 200.0).unwrap();
+        assert!(matches!(next.change, Change::Position(_)));
+        next.save_to(&path, &saves);
+        assert_eq!(fs::read(&path).unwrap(), original);
+        let loaded = Session::load_from(&path).unwrap();
+        assert_eq!(
+            (loaded.index, loaded.position, loaded.duration),
+            (3, 5.0, 200.0)
+        );
+
+        // An episode restored to a newer position writes only a tiny bookmark.
+        let mut ep_cache = SessionCache::default();
+        let fresh = Session::load_from(&path).unwrap();
+        ep_cache.adopt(&live, &fresh, fresh.queue.len(), 95.0);
+        let ep_save = ep_cache.capture_with(&saves, &live, 95.0, 200.0).unwrap();
+        assert!(matches!(ep_save.change, Change::Position(_)));
+
+        // Legacy session without a snapshot does not adopt and writes whole on first save.
+        let legacy = Session {
+            snapshot: String::new(),
+            ..fresh
+        };
+        let mut legacy_cache = SessionCache::default();
+        legacy_cache.adopt(&live, &legacy, legacy.queue.len(), 5.0);
+        let upgraded = legacy_cache
+            .capture_with(&saves, &live, 5.0, 200.0)
+            .unwrap();
+        assert!(matches!(upgraded.change, Change::Whole(_)));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn long_queue_window_uses_hysteresis_on_both_edges() {
+        let saves = Saves::new();
+        let mut queue = Queue::new();
+        queue.set(vec![Track::default(); 1000], 500, false);
+        let mut cache = SessionCache::default();
+
+        // Initial window around 500 is 250..750 (margin = 125 -> safe range 375..=624).
+        let first = cache.capture_with(&saves, &queue, 1.0, 180.0).unwrap();
+        assert!(matches!(first.change, Change::Whole(_)));
+        first.written.store(first.ticket, Ordering::Release);
+
+        // Advancing up to 624 writes only Change::Position.
+        for idx in 501..=624 {
+            queue.jump(idx);
+            let save = cache.capture_with(&saves, &queue, 2.0, 180.0).unwrap();
+            assert!(
+                matches!(save.change, Change::Position(ref p) if p.index == idx - 250),
+                "index {idx} should stay inside 250..750"
+            );
+            save.written.store(save.ticket, Ordering::Release);
+        }
+
+        // Index 625 is within 125 of right edge 750 -> re-centres window to 375..875.
+        queue.jump(625);
+        let slid_right = cache.capture_with(&saves, &queue, 2.0, 180.0).unwrap();
+        assert!(matches!(slid_right.change, Change::Whole(_)));
+        slid_right
+            .written
+            .store(slid_right.ticket, Ordering::Release);
+
+        // Jumping back to 500 stays inside 375..875 (500 - 375 = 125 >= margin).
+        queue.jump(500);
+        let left_ok = cache.capture_with(&saves, &queue, 2.0, 180.0).unwrap();
+        assert!(matches!(left_ok.change, Change::Position(_)));
+        left_ok.written.store(left_ok.ticket, Ordering::Release);
+
+        // Index 499 is within 125 of left edge 375 -> re-centres window to 249..749.
+        queue.jump(499);
+        let slid_left = cache.capture_with(&saves, &queue, 2.0, 180.0).unwrap();
+        assert!(matches!(slid_left.change, Change::Whole(_)));
+        slid_left.written.store(slid_left.ticket, Ordering::Release);
+
+        // Reaching index 0 pins left edge at 0, so advancing near 0 stays bookmark-only.
+        queue.jump(0);
+        let at_start = cache.capture_with(&saves, &queue, 2.0, 180.0).unwrap();
+        assert!(matches!(at_start.change, Change::Whole(_)));
+        at_start.written.store(at_start.ticket, Ordering::Release);
+        queue.jump(10);
+        let near_start = cache.capture_with(&saves, &queue, 2.0, 180.0).unwrap();
+        assert!(matches!(near_start.change, Change::Position(_)));
     }
 
     #[test]
@@ -429,8 +657,8 @@ mod tests {
             "LILY_BENCH_SESSION",
             |s| s.queue.len(),
         );
-        measure::<crate::settings::History>("history", "LILY_BENCH_HISTORY", |h| {
-            h.tracks().count()
+        measure::<super::super::history::SavedHistory>("history", "LILY_BENCH_HISTORY", |h| {
+            h.tracks.len()
         });
     }
 

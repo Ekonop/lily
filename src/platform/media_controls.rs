@@ -3,7 +3,7 @@
 use std::{
     ffi::c_void,
     sync::{Arc, Mutex, PoisonError},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use raw_window_handle::{RawWindowHandle, WindowHandle};
@@ -62,6 +62,41 @@ pub fn build_thumbnail(bytes: &[u8]) -> Option<MediaThumbnail> {
     }
 }
 
+// Threshold in seconds below which SMTC timeline updates are skipped as drift-free.
+const TIMELINE_DEDUP_SECS: f64 = 0.1;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct PublishedState {
+    playing: Option<bool>,
+    position: f64,
+    at: Instant,
+}
+
+// Skips redundant COM playback/timeline calls while metadata and drift stay within tolerance.
+fn should_publish_state(
+    published: Option<PublishedState>,
+    metadata_dirty: bool,
+    playing: Option<bool>,
+    clamped: f64,
+    now: Instant,
+) -> bool {
+    if metadata_dirty {
+        return true;
+    }
+    let Some(prev) = published else {
+        return true;
+    };
+    if prev.playing != playing {
+        return true;
+    }
+    let expected = if prev.playing == Some(true) {
+        prev.position + now.saturating_duration_since(prev.at).as_secs_f64()
+    } else {
+        prev.position
+    };
+    (expected - clamped).abs() >= TIMELINE_DEDUP_SECS
+}
+
 pub struct Controls {
     controls: SystemMediaTransportControls,
     display_updater: SystemMediaTransportControlsDisplayUpdater,
@@ -76,6 +111,11 @@ pub struct Controls {
     repeat_token: Option<i64>,
     // What Windows was last told, even if it failed, so unchanged modes cost no COM calls.
     modes: Option<(bool, Repeat)>,
+    // Tracks pending display_updater.Update() calls coalesced across a single UI turn.
+    display_dirty: bool,
+    // Forces the next set_state call through after metadata or thumbnail changes.
+    metadata_dirty: bool,
+    published: Option<PublishedState>,
 }
 
 impl Controls {
@@ -151,6 +191,9 @@ impl Controls {
             shuffle_token: None,
             repeat_token: None,
             modes: None,
+            display_dirty: false,
+            metadata_dirty: false,
+            published: None,
         };
 
         let position_handler: TypedEventHandler<
@@ -230,6 +273,7 @@ impl Controls {
         }
     }
 
+    // Stages track text on SMTC; call `flush_display` once per UI turn to commit.
     pub fn set_track(
         &mut self,
         title: &str,
@@ -259,8 +303,9 @@ impl Controls {
         if clear_thumb {
             self.display_updater.SetThumbnail(None)?;
         }
-        // Commit text metadata before timeline so a timeline error never drops track info.
-        self.display_updater.Update()?;
+        self.display_dirty = true;
+        self.metadata_dirty = true;
+        self.published = None;
 
         let zero = TimeSpan::default();
         self.end = to_timespan(duration);
@@ -280,6 +325,7 @@ impl Controls {
         Ok(())
     }
 
+    // Stages cover art on SMTC; call `flush_display` once per UI turn to commit.
     pub fn set_thumbnail(&mut self, thumb: Option<&MediaThumbnail>) {
         if let Err(e) = self.update_thumbnail(thumb) {
             log::debug!("could not update media thumbnail: {e:?}");
@@ -288,7 +334,46 @@ impl Controls {
 
     fn update_thumbnail(&mut self, thumb: Option<&MediaThumbnail>) -> Result<()> {
         self.display_updater.SetThumbnail(thumb.map(|t| &t.0))?;
+        self.display_dirty = true;
+        self.metadata_dirty = true;
+        Ok(())
+    }
+
+    // Commits any staged metadata or thumbnail changes with a single WinRT Update call.
+    pub fn flush_display(&mut self) {
+        if !self.display_dirty {
+            return;
+        }
+        self.display_dirty = false;
+        if let Err(e) = self.display_updater.Update() {
+            log::debug!("could not flush media metadata: {e:?}");
+        }
+    }
+
+    // Clears SMTC metadata and sets Closed state when returning to an empty queue.
+    pub fn clear(&mut self) {
+        self.display_dirty = false;
+        self.metadata_dirty = false;
+        self.published = None;
+        let zero = TimeSpan::default();
+        self.end = zero;
+        self.pos = zero;
+        if let Err(e) = self.clear_inner(zero) {
+            log::debug!("could not clear media controls: {e:?}");
+        }
+    }
+
+    fn clear_inner(&mut self, zero: TimeSpan) -> Result<()> {
+        self.display_updater.ClearAll()?;
         self.display_updater.Update()?;
+        self.controls
+            .SetPlaybackStatus(MediaPlaybackStatus::Closed)?;
+        self.timeline.SetStartTime(zero)?;
+        self.timeline.SetMinSeekTime(zero)?;
+        self.timeline.SetEndTime(zero)?;
+        self.timeline.SetMaxSeekTime(zero)?;
+        self.timeline.SetPosition(zero)?;
+        self.controls.UpdateTimelineProperties(&self.timeline)?;
         Ok(())
     }
 
@@ -300,12 +385,6 @@ impl Controls {
     }
 
     fn update_state(&mut self, playing: Option<bool>, position: f64) -> Result<()> {
-        let status = match playing {
-            None => MediaPlaybackStatus::Stopped,
-            Some(true) => MediaPlaybackStatus::Playing,
-            Some(false) => MediaPlaybackStatus::Paused,
-        };
-        self.controls.SetPlaybackStatus(status)?;
         let pos = if playing.is_some() && self.end.Duration > 0 {
             TimeSpan {
                 Duration: to_timespan(position).Duration.min(self.end.Duration),
@@ -313,9 +392,26 @@ impl Controls {
         } else {
             TimeSpan::default()
         };
+        let clamped = pos.Duration as f64 / TICKS_PER_SEC;
+        let now = Instant::now();
+        if !should_publish_state(self.published, self.metadata_dirty, playing, clamped, now) {
+            return Ok(());
+        }
+        let status = match playing {
+            None => MediaPlaybackStatus::Stopped,
+            Some(true) => MediaPlaybackStatus::Playing,
+            Some(false) => MediaPlaybackStatus::Paused,
+        };
+        self.controls.SetPlaybackStatus(status)?;
         self.pos = pos;
         self.timeline.SetPosition(pos)?;
         self.controls.UpdateTimelineProperties(&self.timeline)?;
+        self.metadata_dirty = false;
+        self.published = Some(PublishedState {
+            playing,
+            position: clamped,
+            at: now,
+        });
         Ok(())
     }
 }
@@ -387,5 +483,36 @@ mod tests {
         // Windows numbers them None, Track, List, unlike Lily's Off, All, One.
         assert_ne!(repeat_mode(Repeat::All).0, Repeat::All.index());
         assert_eq!(repeat_from(MediaPlaybackAutoRepeatMode(7)), None);
+    }
+
+    #[test]
+    fn skips_redundant_smtc_state_updates_within_drift_tolerance() {
+        let t0 = Instant::now();
+        // First publish always goes through.
+        assert!(should_publish_state(None, false, Some(true), 10.0, t0));
+        let playing = Some(PublishedState {
+            playing: Some(true),
+            position: 10.0,
+            at: t0,
+        });
+        // Within 100 ms of expected playing position is skipped when metadata is clean.
+        let t1 = t0 + Duration::from_secs(2);
+        assert!(!should_publish_state(playing, false, Some(true), 12.0, t1));
+        assert!(!should_publish_state(playing, false, Some(true), 12.05, t1));
+        // Drift past 100 ms, a dirty metadata flag, or a status flip publishes immediately.
+        assert!(should_publish_state(playing, false, Some(true), 12.15, t1));
+        assert!(should_publish_state(playing, true, Some(true), 12.0, t1));
+        assert!(should_publish_state(playing, false, Some(false), 12.0, t1));
+        assert!(should_publish_state(playing, false, None, 0.0, t1));
+
+        // Paused state expects position to stand still rather than advance with wall time.
+        let paused = Some(PublishedState {
+            playing: Some(false),
+            position: 30.0,
+            at: t0,
+        });
+        assert!(!should_publish_state(paused, false, Some(false), 30.0, t1));
+        assert!(should_publish_state(paused, false, Some(false), 30.2, t1));
+        assert!(should_publish_state(paused, false, Some(true), 30.0, t1));
     }
 }

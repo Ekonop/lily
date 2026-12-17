@@ -45,12 +45,15 @@ impl App {
             _ => None,
         });
         match sleep {
-            // Let the song end rather than run on.
+            // Let the song end rather than prefetching or running on past it.
             Some(Sleep::EndOfSong) => {
                 self.unqueue_next();
+                let current_id = self.state.borrow().queue.current().map(|t| t.id.clone());
+                self.cancel_prefetches(current_id.as_deref());
                 if self.is_casting() {
                     self.cast_sync();
                 }
+                self.prefetch_sung();
             }
             Some(Sleep::At(_)) => self.check_sleep(),
             Some(Sleep::Songs(_)) | None => {}
@@ -80,6 +83,9 @@ impl App {
 
     // user transport or pick mid-fade means they're awake, so drop the timer and lift the fade
     pub(in crate::app) fn wake_from_sleep_fade(self: &Rc<Self>) {
+        if self.is_playing_story_soundtrack() {
+            return;
+        }
         let sleep = self.state.borrow().sleep;
         if is_sleep_fading(sleep, Instant::now()) {
             self.set_sleep(0);
@@ -101,16 +107,23 @@ impl App {
         }
         // A song stopped offline stays stopped.
         self.forget_carry_on();
+        self.note_story_sleep_timer_fired();
         if !self.is_paused() && !self.stopped() {
             self.set_paused(true);
-            self.toast(paused());
+            if !self.is_playing_story_soundtrack() {
+                self.toast(paused());
+            }
         }
         // After the pause, as clearing the timer lifts its fade.
         self.set_sleep(0);
+        self.sync_story_soundtrack_ui();
     }
 
     /// Counts a finished or skipped song against a song-count sleep timer.
     pub(in crate::app) fn sleep_song_finished(self: &Rc<Self>) {
+        if self.is_playing_story_soundtrack() {
+            return;
+        }
         let next = {
             let mut state = self.state.borrow_mut();
             if !matches!(state.sleep, Some(Sleep::Songs(_))) {
@@ -121,11 +134,14 @@ impl App {
         };
         match next {
             Some(Sleep::EndOfSong) => {
-                // stop gapless and Cast lookahead from carrying past the last song
+                // Stop gapless, prefetches, and Cast lookahead from carrying past the last song.
                 self.unqueue_next();
+                let current_id = self.state.borrow().queue.current().map(|t| t.id.clone());
+                self.cancel_prefetches(current_id.as_deref());
                 if self.is_casting() {
                     self.cast_sync();
                 }
+                self.prefetch_sung();
                 self.show_sleep(END_OF_SONG);
             }
             Some(Sleep::Songs(n)) => self.show_sleep(-(n as i32)),
@@ -135,6 +151,9 @@ impl App {
 
     /// Clears a song-count timer when playback stops at the end of the queue.
     pub(in crate::app) fn clear_song_sleep(self: &Rc<Self>) {
+        if self.is_playing_story_soundtrack() {
+            return;
+        }
         if matches!(self.state.borrow().sleep, Some(Sleep::Songs(_))) {
             self.set_sleep(0);
         }
@@ -142,7 +161,8 @@ impl App {
 
     /// Whether it stopped at the song's end, showing the next song for Play.
     pub(in crate::app) fn sleep_at_end(self: &Rc<Self>) -> bool {
-        if self.state.borrow().sleep != Some(Sleep::EndOfSong) {
+        if self.is_playing_story_soundtrack() || self.state.borrow().sleep != Some(Sleep::EndOfSong)
+        {
             return false;
         }
         // stop first so clearing EndOfSong won't trigger prefetch_next; Cast stays connected

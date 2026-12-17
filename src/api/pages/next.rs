@@ -19,6 +19,7 @@ use crate::api::{
 /// The player's params for a radio.
 const RADIO: &str = "wAEB8gECeAE%3D";
 
+#[derive(Clone)]
 pub struct Details {
     pub duration: Option<u32>,
     /// The Lyrics tab's browse ID.
@@ -112,7 +113,12 @@ async fn ask(q: &Query, mut body: Value) -> Result<Next> {
     body["enablePersistentPlaylistPanel"] = true.into();
     body["isAudioOnly"] = true.into();
     body["tunerSettingValue"] = "AUTOMIX_SETTING_NORMAL".into();
-    let json = q.post("next", body).await.map_err(err)?;
+    let json = q
+        .clone()
+        .without_visitor()
+        .post("next", body)
+        .await
+        .map_err(err)?;
     serde_json::from_str(&json).map_err(err)
 }
 

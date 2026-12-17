@@ -66,12 +66,20 @@ const DECODE_SLOTS: usize = 4;
 const FAILED_CAP: usize = 256;
 const FAILED_PERMANENT_TTL: Duration = Duration::from_secs(5 * 60);
 const FAILED_TRANSIENT_TTL: Duration = Duration::from_secs(30);
+const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(20);
+/// Tighter timeout for background prefetch so slow origins never hog prefetch slots.
+const PREFETCH_TIMEOUT: Duration = Duration::from_secs(3);
+const COVER_LIMIT: usize = 16 << 20;
+const TIER_KEYS_CAP: usize = 128;
 
 thread_local! {
     static CACHE: RefCell<Cache> = RefCell::new(Cache::default());
     /// Images being fetched, with whoever else is waiting for each.
     static PENDING: RefCell<HashMap<String, Vec<oneshot::Sender<Option<Image>>>>> =
         RefCell::new(HashMap::new());
+    /// Hot scroll LRU mapping raw artwork URLs to their canonical cache keys.
+    static TIER_KEYS: RefCell<crate::lru::LruCache<String, Arc<str>>> =
+        RefCell::new(crate::lru::LruCache::new(TIER_KEYS_CAP));
     /// Window scale factor, so artwork decodes at the size it is drawn.
     static SCALE: Cell<f32> = const { Cell::new(1.0) };
 }
@@ -88,6 +96,7 @@ pub fn set_hidden(hidden: bool) {
         cache.shrink();
         if hidden {
             cache.shrink_maps();
+            TIER_KEYS.with(|keys| keys.borrow_mut().clear());
         }
     });
 }
@@ -601,14 +610,15 @@ fn clear_failed_for(canon: &str) {
     let mut map = failed_cache()
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
-    map.retain(|req_url, _| cache_canonical_key(req_url) != canon);
+    map.retain(|req_url, _| &*cache_canonical_key(req_url) != canon);
 }
 
 /// Returns a cached image without fetching. `edge` is in logical pixels.
 /// None while its look is missing, so callers go through `load`, which works it out off-thread.
 pub fn cached(url: &str, edge: u32) -> Option<Image> {
     let pixels = physical(edge);
-    let key = key_for(url, edge, pixels);
+    let canon = cache_canonical_key(url);
+    let key = key_for_canon(&canon, edge, pixels);
     let now = Instant::now();
     CACHE.with(|c| {
         let mut cache = c.borrow_mut();
@@ -620,7 +630,6 @@ pub fn cached(url: &str, edge: u32) -> Option<Image> {
         }
         if edge != BANNER {
             let tier = crate::api::snap_artwork_tier(pixels);
-            let canon = cache_canonical_key(url);
             if let Some(adj_key) = cache.adjacent_larger_key(&canon, tier) {
                 if cache.needs_look(&adj_key, edge) {
                     return None;
@@ -697,10 +706,119 @@ fn read_cached_in(dir: &Path, url: &str) -> Option<Vec<u8>> {
                     .filter(|b| !b.is_empty())
             }
         })?;
+    valid_image_dimensions(&bytes)?;
     if is_webp(&bytes) {
         webp_to_jpeg(&bytes)
     } else {
         Some(bytes)
+    }
+}
+
+fn wait_in_flight_blocking(mut rx: watch::Receiver<InFlightPayload>) -> Option<Arc<Downloaded>> {
+    if let Some(image) = rx.borrow().clone() {
+        return Some(image);
+    }
+    let wait = async move {
+        tokio::time::timeout(DOWNLOAD_TIMEOUT, rx.wait_for(Option::is_some))
+            .await
+            .ok()?
+            .ok()?
+            .clone()
+    };
+    if let Ok(handle) = Handle::try_current() {
+        handle.block_on(wait)
+    } else {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .ok()?
+            .block_on(wait)
+    }
+}
+
+fn normalise_cover_bytes(bytes: &[u8]) -> Option<Vec<u8>> {
+    valid_image_dimensions(bytes)?;
+    if is_webp(bytes) {
+        webp_to_jpeg(bytes)
+    } else {
+        Some(bytes.to_vec())
+    }
+}
+
+/// Joins an active equal-or-larger artwork download or fetches cover bytes synchronously
+/// with a 16 MiB cap and completeness check, transcoding WebP to JPEG for Windows downloads.
+pub(crate) fn fetch_or_join_bytes(url: &str) -> Option<Vec<u8>> {
+    if url.is_empty() || !crate::http::allowed(url) {
+        return None;
+    }
+    let canon = cache_canonical_key(url);
+    let (flight_key, flight_tier) = flight_key_and_tier(url, &canon, COVER, TOP_TIER);
+    if let Some(rx) = subscribe_in_flight(&flight_key, flight_tier)
+        && let Some(image) = wait_in_flight_blocking(rx)
+        && let Some(bytes) = normalise_cover_bytes(&image.bytes)
+    {
+        return Some(bytes);
+    }
+    if let Some(bytes) = read_cached(url) {
+        return Some(bytes);
+    }
+    let request = crate::http::blocking_client()
+        .get(url)
+        .header(reqwest::header::ACCEPT_ENCODING, "identity")
+        .timeout(DOWNLOAD_TIMEOUT);
+    let response = crate::http::send_sync(request)
+        .and_then(crate::http::SyncResponse::error_for_status)
+        .map_err(|e| log::debug!("could not fetch a cover: {}", e.without_url()))
+        .ok()?;
+    if response
+        .content_length()
+        .is_some_and(|len| len > COVER_LIMIT as u64)
+    {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(
+        response
+            .content_length()
+            .and_then(|n| usize::try_from(n).ok())
+            .map_or(0, |n| n.min(COVER_LIMIT)),
+    );
+    response
+        .take(COVER_LIMIT as u64 + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() > COVER_LIMIT {
+        return None;
+    }
+    normalise_cover_bytes(&bytes)
+}
+
+/// Removes duplicate artwork cache entries once a download owns the cover file on disk.
+pub(crate) fn evict_disk_entry(url: &str) {
+    evict_disk_entry_in(disk_dir(), url);
+}
+
+fn evict_disk_entry_in(dir: &Path, url: &str) {
+    if url.is_empty() {
+        return;
+    }
+    let drop_key = |candidate: &str| {
+        let key = disk_cache_key(candidate);
+        if has_in_index(dir, &key) == Some(false) {
+            return;
+        }
+        if let Some((bytes, hash)) = disk::read_entry(dir, &key) {
+            disk::discard_broken(dir, hash, &bytes);
+        }
+    };
+    drop_key(url);
+    if is_fife_rewritable(url) {
+        let (webp, jpeg) = tier_urls(url, TOP_TIER);
+        drop_key(&webp);
+        if let Some(jpeg) = jpeg.as_deref() {
+            drop_key(jpeg);
+        }
+    } else if let Some(webp) = ytimg_webp_url(url, TOP_TIER) {
+        drop_key(&webp);
     }
 }
 
@@ -811,12 +929,21 @@ fn strip_ytimg_rs(url: &str) -> Cow<'_, str> {
     Cow::Owned(out)
 }
 
-fn cache_canonical_key(url: &str) -> String {
-    let canon = crate::api::canonical_key(url);
-    match strip_ytimg_rs(&canon) {
-        Cow::Borrowed(_) => canon,
-        Cow::Owned(stripped) => stripped,
-    }
+fn cache_canonical_key(url: &str) -> Arc<str> {
+    TIER_KEYS.with(|keys| {
+        let mut lru = keys.borrow_mut();
+        if let Some(canon) = lru.get(url) {
+            return Arc::clone(canon);
+        }
+        let canon = crate::api::canonical_key(url);
+        let stripped = match strip_ytimg_rs(&canon) {
+            Cow::Borrowed(_) => canon,
+            Cow::Owned(stripped) => stripped,
+        };
+        let shared: Arc<str> = Arc::from(stripped);
+        lru.set(url.to_owned(), Arc::clone(&shared));
+        shared
+    })
 }
 
 fn disk_cache_key(url: &str) -> Cow<'_, str> {
@@ -876,7 +1003,8 @@ fn cached_file_in(dir: &Path, url: &str) -> Option<PathBuf> {
 /// A colour from the artwork for backgrounds behind it, once loaded.
 pub fn accent(url: &str, edge: u32) -> Option<Color> {
     let pixels = physical(edge);
-    let key = key_for(url, edge, pixels);
+    let canon = cache_canonical_key(url);
+    let key = key_for_canon(&canon, edge, pixels);
     CACHE.with(|c| {
         let cache = c.borrow();
         if let Some(&color) = cache.accents.get(&key) {
@@ -884,7 +1012,6 @@ pub fn accent(url: &str, edge: u32) -> Option<Color> {
         }
         if edge != BANNER {
             let tier = crate::api::snap_artwork_tier(pixels);
-            let canon = cache_canonical_key(url);
             if let Some(adj_key) = cache.adjacent_larger_key(&canon, tier) {
                 return cache.accents.get(&adj_key).copied();
             }
@@ -897,7 +1024,8 @@ pub fn accent(url: &str, edge: u32) -> Option<Color> {
 /// where they sit, or a page header's blurred copy.
 pub fn backdrop(url: &str, edge: u32) -> Option<Image> {
     let pixels = physical(edge);
-    let key = key_for(url, edge, pixels);
+    let canon = cache_canonical_key(url);
+    let key = key_for_canon(&canon, edge, pixels);
     CACHE.with(|c| {
         let cache = c.borrow();
         if let Some(img) = cache.backdrops.get(&key).and_then(|b| b.get(edge)) {
@@ -905,7 +1033,6 @@ pub fn backdrop(url: &str, edge: u32) -> Option<Image> {
         }
         if edge != BANNER {
             let tier = crate::api::snap_artwork_tier(pixels);
-            let canon = cache_canonical_key(url);
             if let Some(adj_key) = cache.adjacent_larger_key(&canon, tier) {
                 return cache
                     .backdrops
@@ -935,17 +1062,20 @@ fn square_key(canonical: &str, tier: u32) -> String {
     format!("{tier}:{canonical}")
 }
 
-fn key_for(url: &str, edge: u32, pixels: u32) -> String {
-    let canon = cache_canonical_key(url);
+fn key_for_canon(canon: &str, edge: u32, pixels: u32) -> String {
     if edge == BANNER {
         let (w, h) = banner_size(pixels);
         format!("banner:{w}x{h}:{canon}")
     } else {
-        square_key(&canon, crate::api::snap_artwork_tier(pixels))
+        square_key(canon, crate::api::snap_artwork_tier(pixels))
     }
 }
 
-fn flight_key_and_tier(url: &str, canon: String, edge: u32, pixels: u32) -> (String, u32) {
+fn key_for(url: &str, edge: u32, pixels: u32) -> String {
+    key_for_canon(&cache_canonical_key(url), edge, pixels)
+}
+
+fn flight_key_and_tier(url: &str, canon: &str, edge: u32, pixels: u32) -> (String, u32) {
     if edge == BANNER {
         let (w, h) = banner_size(pixels);
         return (format!("banner:{w}x{h}:{canon}"), h);
@@ -960,7 +1090,7 @@ fn flight_key_and_tier(url: &str, canon: String, edge: u32, pixels: u32) -> (Str
     } else {
         u32::MAX
     };
-    (canon, serves)
+    (canon.to_owned(), serves)
 }
 
 /// Larger canonical square tiers above `tier`, smallest first.
@@ -1061,7 +1191,8 @@ pub async fn load(
     wanted: impl FnOnce() -> bool,
 ) -> Option<Image> {
     let pixels = physical(edge);
-    let key = key_for(url, edge, pixels);
+    let canon = cache_canonical_key(url);
+    let key = key_for_canon(&canon, edge, pixels);
     if let Some(image) = cached_key(&key) {
         fill_look(rt, &key, edge, &image).await;
         return Some(image);
@@ -1070,7 +1201,6 @@ pub async fn load(
     // 384 for 256) directly with zero resize and zero extra cache slot.
     if edge != BANNER {
         let tier = crate::api::snap_artwork_tier(pixels);
-        let canon = cache_canonical_key(url);
         if let Some((adj_key, image)) = CACHE.with(|c| {
             let mut cache = c.borrow_mut();
             let adj_key = cache.adjacent_larger_key(&canon, tier)?;
@@ -1115,7 +1245,6 @@ pub async fn load(
     } else if edge != BANNER
         && let Some(rgba) = {
             let tier = crate::api::snap_artwork_tier(pixels);
-            let canon = cache_canonical_key(url);
             CACHE
                 .with(|c| c.borrow().larger_cached(&canon, tier))
                 .and_then(|img| img.to_rgba8_premultiplied())
@@ -1242,14 +1371,17 @@ pub fn prefetch(rt: &Handle, url: &str, edge: u32) -> Option<AbortHandle> {
     if in_ram || PENDING.with(|p| p.borrow().contains_key(&key)) {
         return None;
     }
-    if crate::downloads::cover(url).is_some() || crate::local::owns(url.as_ref()) {
+    if crate::downloads::cover(url).is_some()
+        || crate::local::owns(url.as_ref())
+        || crate::platform::network::metered()
+    {
         return None;
     }
     let (req_url, fallback_url) = tier_urls(url, tier);
     if !crate::http::allowed(&req_url) || skip_failed(&req_url, fallback_url.as_deref()) {
         return None;
     }
-    let (flight_key, flight_tier) = flight_key_and_tier(url, canon, edge, pixels);
+    let (flight_key, flight_tier) = flight_key_and_tier(url, &canon, edge, pixels);
     if subscribe_in_flight(&flight_key, flight_tier).is_some() {
         return None;
     }
@@ -1296,7 +1428,7 @@ pub fn prefetch(rt: &Handle, url: &str, edge: u32) -> Option<AbortHandle> {
             guard,
             &req_url,
             fallback_url.as_deref(),
-            download,
+            |u| download_with_timeout(u, PREFETCH_TIMEOUT),
             |image| async move {
                 tokio::task::spawn_blocking(move || valid_image_dimensions(&image.bytes))
                     .await
@@ -1379,12 +1511,15 @@ async fn read_disk_tier_bounded(
 /// The artwork at `req_url`, capped so a misbehaving host can't balloon memory.
 /// Classifies failures so only format or missing-variant statuses fall back to JPEG.
 async fn download(req_url: &str) -> Result<Vec<u8>, DownloadError> {
-    const LIMIT: usize = 16 << 20;
+    download_with_timeout(req_url, DOWNLOAD_TIMEOUT).await
+}
+
+async fn download_with_timeout(req_url: &str, timeout: Duration) -> Result<Vec<u8>, DownloadError> {
     let response = crate::http::client()
         .get(req_url)
         // Artwork is already compressed (WebP/JPEG/PNG); ask proxies not to re-encode it.
         .header(reqwest::header::ACCEPT_ENCODING, "identity")
-        .timeout(Duration::from_secs(20))
+        .timeout(timeout)
         .send()
         .await
         .map_err(|err| {
@@ -1400,7 +1535,7 @@ async fn download(req_url: &str) -> Result<Vec<u8>, DownloadError> {
         log::debug!("artwork request returned HTTP {status}");
         return Err(classify_http_error(status));
     }
-    crate::http::body(response, LIMIT).await.map_err(|_| {
+    crate::http::body(response, COVER_LIMIT).await.map_err(|_| {
         log::debug!("could not read artwork response body");
         DownloadError::Transient
     })
@@ -1567,8 +1702,8 @@ async fn fetch(
         log::debug!("skipped artwork from a host YouTube does not use");
         return None;
     }
-    let (flight_key, flight_tier) =
-        flight_key_and_tier(&url, cache_canonical_key(&url), edge, pixels);
+    let canon = cache_canonical_key(&url);
+    let (flight_key, flight_tier) = flight_key_and_tier(&url, &canon, edge, pixels);
     rt.spawn(async move {
         let _permit = permit;
         let disk = || {
@@ -2256,7 +2391,7 @@ mod tests {
     #[tokio::test]
     async fn video_cover_reuses_card_download_that_finished_during_a_disk_miss() {
         let url = "https://i.ytimg.com/vi/shared-card/hqdefault.jpg";
-        let flight = |edge| flight_key_and_tier(url, cache_canonical_key(url), edge, edge);
+        let flight = |edge| flight_key_and_tier(url, &cache_canonical_key(url), edge, edge);
         let (key, tier) = flight(CARD);
         let Claim::Owned(guard) = claim_in_flight(&key, tier) else {
             panic!()
@@ -2292,7 +2427,7 @@ mod tests {
         assert_eq!(flight(ROW), flight(TOP));
         assert!(flight(ROW).1 < cover_tier, "mqdefault cannot serve covers");
         let fife = "https://lh3.googleusercontent.com/sized=w120-h120-l80-rj";
-        let sized = |edge| flight_key_and_tier(fife, cache_canonical_key(fife), edge, edge);
+        let sized = |edge| flight_key_and_tier(fife, &cache_canonical_key(fife), edge, edge);
         assert!(
             sized(CARD).1 < sized(COVER).1,
             "FIFE is resized on the wire"
@@ -2518,7 +2653,7 @@ mod tests {
             (signed_a.to_owned(), None)
         );
         assert_eq!(
-            cache_canonical_key(signed_a),
+            &*cache_canonical_key(signed_a),
             "https://i.ytimg.com/vi/dQw4w9WgXcQ/sddefault.jpg?sqp=-oaymwEW"
         );
         assert_eq!(cache_canonical_key(signed_a), cache_canonical_key(signed_b));
@@ -2630,5 +2765,46 @@ mod tests {
         assert!(skip_failed(webp, Some(jpeg)));
 
         clear_failed_for(&canon);
+    }
+
+    #[test]
+    fn fetch_or_join_bytes_joins_in_flight_transcodes_and_evict_clears_disk() {
+        use std::io::Cursor;
+
+        assert_eq!(PREFETCH_TIMEOUT, Duration::from_secs(3));
+        assert_eq!(TIER_KEYS_CAP, 128);
+
+        let img = image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(
+            16,
+            16,
+            image::Rgb([20, 120, 200]),
+        ));
+        let mut webp = Cursor::new(Vec::new());
+        img.write_to(&mut webp, image::ImageFormat::WebP).unwrap();
+        let webp = webp.into_inner();
+
+        let url = "https://lh3.googleusercontent.com/join-download=w544-h544-l80-rj";
+        let canon = cache_canonical_key(url);
+        let (flight_key, flight_tier) = flight_key_and_tier(url, &canon, COVER, TOP_TIER);
+        let Claim::Owned(guard) = claim_in_flight(&flight_key, flight_tier) else {
+            panic!("claim should own in-flight slot");
+        };
+        guard.finish(Arc::new(Downloaded {
+            url: url.to_owned(),
+            bytes: webp.clone(),
+        }));
+        let joined = fetch_or_join_bytes(url).expect("joins active in-flight transfer");
+        assert!(joined.starts_with(&[0xFF, 0xD8, 0xFF]));
+        assert_eq!(valid_image_dimensions(&joined), Some((16, 16)));
+        drop(guard);
+
+        let dir = std::env::temp_dir().join(format!("lily-evict-disk-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (top_webp, _) = tier_urls(url, TOP_TIER);
+        save(&dir, &top_webp, &webp);
+        assert!(read_disk(&dir, &top_webp).is_some());
+        evict_disk_entry_in(&dir, url);
+        assert!(read_disk(&dir, &top_webp).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

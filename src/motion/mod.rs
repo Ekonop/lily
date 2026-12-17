@@ -15,7 +15,10 @@ use std::{
     ffi::{OsStr, OsString},
     io::Write,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    sync::{
+        Arc, Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -39,7 +42,7 @@ const MISS_FILE_LIMIT: u64 = 1 << 20;
 /// About 25 Apple covers at 8 MB, or 50 Canvases at 4 MB.
 const DISK_BUDGET: u64 = 200 << 20;
 /// Far past any clip, so a hostile answer can't fill the disk.
-const CLIP_LIMIT: usize = 64 << 20;
+const CLIP_LIMIT: usize = 32 << 20;
 /// Batches incoming clip bytes before flushing on a blocking thread.
 const DOWNLOAD_BUF: usize = 64 << 10;
 
@@ -201,6 +204,20 @@ fn keep_failed(e: std::io::Error) -> String {
     format!("could not keep a clip: {e}")
 }
 
+/// Renames `partial` into `final_path` unless a Spotify sign-out invalidated `session_guard`.
+fn commit_partial(
+    partial: &Path,
+    final_path: &Path,
+    session_guard: Option<&(Arc<AtomicU64>, u64)>,
+) -> Result<(), String> {
+    if let Some((gen_counter, expected)) = session_guard
+        && gen_counter.load(Ordering::Acquire) != *expected
+    {
+        return Err("clip download aborted".to_owned());
+    }
+    std::fs::rename(partial, final_path).map_err(keep_failed)
+}
+
 pub struct Motion {
     dir: PathBuf,
     misses_path: PathBuf,
@@ -209,6 +226,8 @@ pub struct Motion {
     tidal: tidal::Tidal,
     /// The `sp_dc` cookie, while signed in to Spotify.
     cookie: Mutex<Option<String>>,
+    /// Bumped on Spotify sign-out so in-flight Canvas downloads don't rename into the cache.
+    spotify_session: Arc<AtomicU64>,
     /// By song (a Canvas, or Tidal's unless for the album) or album (Apple,
     /// Tidal), the clip's address or none; one that couldn't be asked isn't
     /// kept, so the next play asks again.
@@ -301,6 +320,7 @@ impl Motion {
             apple: apple::Apple::new(storefront, dir.join("apple-token.txt")),
             spotify: spotify::Spotify::new(dir.join("spotify.json")),
             cookie: Mutex::new(crate::platform::secret::read(&cookie_path())),
+            spotify_session: Arc::new(AtomicU64::new(0)),
             lookups: Mutex::new(LruCache::new(LOOKUP_LIMIT)),
             misses: Arc::new(Mutex::new(MissStore::new())),
             misses_path: dir.join("misses.json"),
@@ -349,10 +369,17 @@ impl Motion {
 
     /// Answers had under another session aren't this one's.
     fn set_cookie(&self, cookie: Option<String>) {
-        if cookie.is_none() {
+        let signed_out = cookie.is_none();
+        {
+            let mut slot = lock(&self.cookie);
+            if signed_out {
+                self.spotify_session.fetch_add(1, Ordering::AcqRel);
+            }
+            *slot = cookie;
+        }
+        if signed_out {
             self.spotify.forget();
         }
-        *lock(&self.cookie) = cookie;
         lock(&self.lookups).retain(|key, _| !key.starts_with(CANVAS));
         let cleared = lock(&self.misses).remove_prefix(CANVAS, &self.misses_path, unix_secs());
         if cleared {
@@ -367,7 +394,10 @@ impl Motion {
         if track.is_local() || track.upload || track.is_episode() {
             return Ok(None);
         }
-        let cookie = lock(&self.cookie).clone();
+        let (cookie, session_gen) = {
+            let slot = lock(&self.cookie);
+            (slot.clone(), self.spotify_session.load(Ordering::Acquire))
+        };
         if let Some(cookie) = cookie
             && let Some(name) = file_name(&track.id, "canvas")
         {
@@ -377,7 +407,14 @@ impl Motion {
                 let Some(url) = self.lookup(key, self.canvas(&cookie, track)).await? else {
                     return Ok(false);
                 };
-                self.download(&url, &path, None).await.map(|()| true)
+                self.download(
+                    &url,
+                    &path,
+                    None,
+                    Some((Arc::clone(&self.spotify_session), session_gen)),
+                )
+                .await
+                .map(|()| true)
             };
             // Spotify failing still leaves Apple's cover.
             match once(&self.finding, &path, find).await {
@@ -407,7 +444,7 @@ impl Motion {
             if let Some(master) = self.lookup(apple_key.clone(), search).await? {
                 if let Some(media) = apple::clip_media(client, &master).await? {
                     return self
-                        .download(&media.url, &path, media.byte_end)
+                        .download(&media.url, &path, media.byte_end, None)
                         .await
                         .map(|()| true);
                 }
@@ -419,7 +456,7 @@ impl Motion {
             let Some(clip) = self.tidal_cover(track, album, &artist.name).await? else {
                 return Ok(false);
             };
-            self.download(&clip, &path, None).await?;
+            self.download(&clip, &path, None, None).await?;
             Ok(true)
         };
         let found = once(&self.finding, &path, find).await?;
@@ -622,7 +659,13 @@ impl Motion {
     /// Streamed to a file of its own on a blocking writer task and renamed in,
     /// so Tokio workers never block on NTFS writes and an aborted download
     /// never leaks its `.part` file.
-    async fn download(&self, url: &Url, path: &Path, byte_end: Option<u64>) -> Result<(), String> {
+    async fn download(
+        &self,
+        url: &Url,
+        path: &Path,
+        byte_end: Option<u64>,
+        session_guard: Option<(Arc<AtomicU64>, u64)>,
+    ) -> Result<(), String> {
         let ranged = byte_end.filter(|&end| end > 0 && end <= CLIP_LIMIT as u64);
         let mut response = get_range(crate::http::motion_client(), url.as_str(), ranged)
             .await
@@ -665,7 +708,7 @@ impl Motion {
             if !finished {
                 return Err("clip download aborted".to_owned());
             }
-            std::fs::rename(&partial, &final_path).map_err(keep_failed)?;
+            commit_partial(&partial, &final_path, session_guard.as_ref())?;
             guard.0 = None;
             if let Some(name) = final_path.file_name() {
                 lock(&clips).files.insert(name.to_os_string());
@@ -1059,10 +1102,56 @@ mod tests {
 
     #[test]
     fn formats_byterange_header_within_clip_limit() {
+        assert_eq!(CLIP_LIMIT, 32 * 1024 * 1024);
         assert_eq!(range_header(None), None);
         assert_eq!(range_header(Some(0)), None);
         assert_eq!(range_header(Some(1024)).as_deref(), Some("bytes=0-1023"));
         assert_eq!(range_header(Some(CLIP_LIMIT as u64 + 1)), None);
+    }
+
+    #[test]
+    fn spotify_sign_out_bumps_session_and_aborts_inflight_canvas_rename() {
+        let dir = std::env::temp_dir().join(format!("lily-motion-session-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let motion = Motion::new();
+        let before = motion.spotify_session.load(Ordering::Acquire);
+        motion.set_cookie(Some("token".to_owned()));
+        assert_eq!(motion.spotify_session.load(Ordering::Acquire), before);
+
+        let partial = dir.join("track-canvas.part");
+        let final_path = dir.join("track-canvas.mp4");
+        std::fs::write(&partial, b"clip").unwrap();
+
+        // Sign-out bumps generation so an in-flight rename is aborted before touching the cache.
+        motion.set_cookie(None);
+        let after = motion.spotify_session.load(Ordering::Acquire);
+        assert_eq!(after, before + 1);
+        {
+            let guard = PartialFileGuard(Some(partial.clone()));
+            let err = commit_partial(
+                &partial,
+                &final_path,
+                Some(&(Arc::clone(&motion.spotify_session), before)),
+            )
+            .unwrap_err();
+            assert_eq!(err, "clip download aborted");
+            assert!(guard.0.is_some());
+        }
+        assert!(!partial.exists());
+        assert!(!final_path.exists());
+
+        // Matching generation commits cleanly.
+        std::fs::write(&partial, b"clip").unwrap();
+        commit_partial(
+            &partial,
+            &final_path,
+            Some(&(Arc::clone(&motion.spotify_session), after)),
+        )
+        .unwrap();
+        assert!(final_path.exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

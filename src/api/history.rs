@@ -168,17 +168,28 @@ pub struct Watchtime {
 }
 
 impl Watchtime {
+    /// Wider ping interval used when coalescing watch-time updates.
+    pub const COALESCED_INTERVAL_SECS: u32 = 120;
+
     pub fn login(&self) -> u64 {
         self.login
     }
 
-    /// When ping `n` is due, since the play started, with ping `n - 1`
-    /// sent at `sent`.
-    pub fn due(&self, n: usize, sent: Duration) -> Duration {
-        self.scheduled.get(n).map_or(
-            sent + Duration::from_secs(self.every.max(1).into()),
-            |&at| Duration::from_secs(at.into()),
-        )
+    /// When ping `n` is due since the play started, with ping `n - 1` sent at `sent`,
+    /// skipping stale scheduled offsets `<= sent`.
+    pub fn due_coalesced(&self, n: usize, sent: Duration, coalesced: bool) -> Duration {
+        if coalesced {
+            return sent
+                + Duration::from_secs(self.every.max(Self::COALESCED_INTERVAL_SECS).into());
+        }
+        if let Some(rest) = self.scheduled.get(n..)
+            && let Some(&next) = rest.iter().find(|&&at| {
+                (n == 0 && at == 0 && sent.is_zero()) || Duration::from_secs(at.into()) > sent
+            })
+        {
+            return Duration::from_secs(next.into());
+        }
+        sent + Duration::from_secs(self.every.max(1).into())
     }
 
     /// The ping reporting `watched`.
@@ -457,13 +468,37 @@ mod tests {
             login: 0,
         };
         let secs = Duration::from_secs;
-        assert_eq!(watch.due(0, Duration::ZERO), secs(10));
+        assert_eq!(watch.due_coalesced(0, Duration::ZERO, false), secs(10));
         assert_eq!(
-            watch.due(1, secs(5)),
+            watch.due_coalesced(1, secs(5), false),
             secs(20),
             "a pause ping keeps the schedule"
         );
-        assert_eq!(watch.due(3, secs(31)), secs(71), "then 40 s after the last");
+        assert_eq!(
+            watch.due_coalesced(3, secs(31), false),
+            secs(71),
+            "then 40 s after the last"
+        );
+    }
+
+    #[test]
+    fn due_coalesced_skips_stale_offsets_and_uses_120s_interval() {
+        let watch = Watchtime {
+            url: Url::parse("https://s.youtube.com/api/stats/watchtime").unwrap(),
+            scheduled: vec![10, 20, 30],
+            every: 40,
+            login: 0,
+        };
+        let secs = Duration::from_secs;
+        // Skips scheduled offsets already passed by `sent`.
+        assert_eq!(watch.due_coalesced(0, secs(20), false), secs(30));
+        assert_eq!(watch.due_coalesced(0, secs(30), false), secs(70));
+        // Coalesced mode stretches the steady-state interval to at least 120s.
+        assert_eq!(watch.due_coalesced(0, secs(30), true), secs(150));
+        assert_eq!(
+            watch.due_coalesced(3, secs(100), true),
+            secs(100 + u64::from(Watchtime::COALESCED_INTERVAL_SECS))
+        );
     }
 
     #[test]

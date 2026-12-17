@@ -291,9 +291,14 @@ pub(in crate::api) fn all_artists(track: &Track, artist: &str) -> bool {
     !theirs.is_empty() && theirs.iter().all(|name| ours.contains(name))
 }
 
+/// Normalised work title with editions stripped, hoistable across loops.
+pub(in crate::api) fn work_key(title: &str) -> String {
+    parts(title).0
+}
+
 /// The same album name, editions aside.
 pub(in crate::api) fn same_album(album: &str, other: &str) -> bool {
-    parts(album).0 == parts(other).0
+    work_key(album) == work_key(other)
 }
 
 /// Editions a playlist keeps apart though their lyrics match.
@@ -320,6 +325,9 @@ pub(in crate::api) fn song_title(track: &Track) -> &str {
             .any(|a| credits(&a.name).iter().any(|name| lead.contains(name)));
     if credited { rest } else { &track.title }
 }
+
+/// Bounds alignment memory against hostile or huge lyric submissions.
+const MAX_TOKENS: usize = 6_000;
 
 /// YouTube's lyrics tokenised once, to hold each site's against.
 pub(super) struct Reference {
@@ -348,12 +356,12 @@ impl Reference {
     pub(super) fn agrees(&self, candidate: &Lyrics) -> bool {
         let ours = &self.tokens;
         let count = ours.ids.len();
-        if count == 0 {
+        if count == 0 || count > MAX_TOKENS {
             return false;
         }
         // A far longer answer is another text, and would only cost memory to
         // align. Its words ours lack share an id that matches nothing.
-        let most = 4 * count + 64;
+        let most = (4 * count + 64).min(MAX_TOKENS);
         let theirs = tokens(candidate, most, |text| {
             self.interned.get(text).copied().unwrap_or(usize::MAX)
         });
@@ -1307,5 +1315,14 @@ mod tests {
             ..track("!!! - Song", &["Artist"], 200)
         };
         assert_eq!(song_title(&symbols), "!!! - Song");
+    }
+
+    #[test]
+    fn reference_agrees_enforces_absolute_max_token_cap() {
+        let huge = std::iter::repeat_n("word", MAX_TOKENS + 1)
+            .collect::<Vec<_>>()
+            .join(" ");
+        let plain = Lyrics::plain(&huge, "Source: Test".to_owned());
+        assert!(!Reference::new(&plain).agrees(&plain));
     }
 }

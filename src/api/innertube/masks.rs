@@ -161,14 +161,19 @@ macro_rules! mask {
             ")"
         )
     };
-    (list_item_core, $text:ident, $badges:ident, $item_data:expr) => {
+    (row_thumb) => {
+        concat!(",thumbnail", mask!(thumb_renderer))
+    };
+    (no_thumb) => {
+        ""
+    };
+    (list_item_core, $text:ident, $thumb:ident, $badges:ident, $item_data:expr) => {
         concat!(
             "flexColumns.musicResponsiveListItemFlexColumnRenderer.text",
             mask!($text),
             ",fixedColumns.musicResponsiveListItemFixedColumnRenderer.text",
             mask!(text_plain),
-            ",thumbnail",
-            mask!(thumb_renderer),
+            mask!($thumb),
             ",",
             mask!($badges),
             ",",
@@ -184,6 +189,7 @@ macro_rules! mask {
         mask!(
             list_item_core,
             text_nav,
+            row_thumb,
             row_badges,
             "playlistItemData.videoId"
         )
@@ -193,6 +199,7 @@ macro_rules! mask {
         mask!(
             list_item_core,
             text_nav,
+            row_thumb,
             search_row_badges,
             "playlistItemData.videoId"
         )
@@ -202,6 +209,7 @@ macro_rules! mask {
         mask!(
             list_item_core,
             text_nav,
+            row_thumb,
             row_badges,
             "playlistItemData(videoId,playlistSetVideoId)"
         )
@@ -213,6 +221,7 @@ macro_rules! mask {
             mask!(
                 list_item_core,
                 home_text_nav,
+                row_thumb,
                 row_badges,
                 "playlistItemData.videoId"
             ),
@@ -339,13 +348,25 @@ macro_rules! mask {
             ")"
         )
     };
+    // Album rows inherit the album cover, so drop row thumbnail and add credits browseId.
+    (list_item_album_core) => {
+        mask!(
+            list_item_core,
+            text_nav,
+            no_thumb,
+            row_badges,
+            "playlistItemData.videoId"
+        )
+    };
+    (credits_menu) => {
+        "menu.menuRenderer.items.menuNavigationItemRenderer.navigationEndpoint.browseEndpoint.browseId"
+    };
     (list_item_index) => {
         concat!(
             "musicResponsiveListItemRenderer(",
-            mask!(list_item_track_core),
-            ",",
-            mask!(like_status),
-            ",index",
+            mask!(list_item_album_core),
+            ",menu.menuRenderer(topLevelButtons.likeButtonRenderer.likeStatus,",
+            "items.menuNavigationItemRenderer.navigationEndpoint.browseEndpoint.browseId),index",
             mask!(text_plain),
             ")"
         )
@@ -353,7 +374,9 @@ macro_rules! mask {
     (list_item_index_anon) => {
         concat!(
             "musicResponsiveListItemRenderer(",
-            mask!(list_item_track_core),
+            mask!(list_item_album_core),
+            ",",
+            mask!(credits_menu),
             ",index",
             mask!(text_plain),
             ")"
@@ -362,7 +385,7 @@ macro_rules! mask {
     (list_item_index_delete) => {
         concat!(
             "musicResponsiveListItemRenderer(",
-            mask!(list_item_track_core),
+            mask!(list_item_album_core),
             ",",
             mask!(like_status),
             ",index",
@@ -375,7 +398,7 @@ macro_rules! mask {
     (list_item_index_delete_anon) => {
         concat!(
             "musicResponsiveListItemRenderer(",
-            mask!(list_item_track_core),
+            mask!(list_item_album_core),
             ",index",
             mask!(text_plain),
             ",",
@@ -707,17 +730,18 @@ macro_rules! mask {
             "),messageRenderer"
         )
     };
+    // `visitorData` is appended dynamically in `InnerTube` only when signed out with none cached.
     (ctx_auth) => {
-        "responseContext(visitorData,serviceTrackingParams)"
+        "responseContext.serviceTrackingParams,"
     };
     (ctx_anon) => {
-        "responseContext.visitorData"
+        ""
     };
     // Split first page from continuations to keep the header compact.
     (track_list_first, $ctx:ident, $p_shelf:ident, $m_shelf:ident) => {
         concat!(
             mask!($ctx),
-            ",contents(twoColumnBrowseResultsRenderer.secondaryContents.sectionListRenderer.contents(",
+            "contents(twoColumnBrowseResultsRenderer.secondaryContents.sectionListRenderer.contents(",
             "musicPlaylistShelfRenderer",
             mask!($p_shelf),
             ",musicShelfRenderer",
@@ -733,7 +757,7 @@ macro_rules! mask {
     (track_list_cont, $ctx:ident, $p_shelf:ident, $m_shelf:ident, $appended:ident) => {
         concat!(
             mask!($ctx),
-            ",continuationContents(musicPlaylistShelfContinuation",
+            "continuationContents(musicPlaylistShelfContinuation",
             mask!($p_shelf),
             ",musicShelfContinuation",
             mask!($m_shelf),
@@ -745,7 +769,7 @@ macro_rules! mask {
     (playlist_page_with, $ctx:ident, $buttons:ident, $row:ident) => {
         concat!(
             mask!($ctx),
-            ",header(musicResponsiveHeaderRenderer(",
+            "header(musicResponsiveHeaderRenderer(",
             mask!(responsive_core),
             ",",
             mask!(facepile),
@@ -785,7 +809,7 @@ macro_rules! mask {
     (album_with, $ctx:ident, $buttons:ident, $row:ident) => {
         concat!(
             mask!($ctx),
-            ",microformat.microformatDataRenderer.urlCanonical,",
+            "microformat.microformatDataRenderer.urlCanonical,",
             "header(musicResponsiveHeaderRenderer(",
             mask!(responsive_core),
             ",",
@@ -817,7 +841,7 @@ macro_rules! mask {
     (artist_songs_with, $ctx:ident, $row:ident) => {
         concat!(
             mask!($ctx),
-            ",header(musicImmersiveHeaderRenderer(title",
+            "header(musicImmersiveHeaderRenderer(title",
             mask!(text_plain),
             ",shareEndpoint.shareEntityEndpoint.serializedShareEntity),musicVisualHeaderRenderer)",
             ",contents.singleColumnBrowseResultsRenderer.tabs.tabRenderer.content.sectionListRenderer.contents(",
@@ -840,7 +864,7 @@ macro_rules! mask {
     (artist_with, $ctx:ident, $row:ident) => {
         concat!(
             mask!($ctx),
-            ",header(musicImmersiveHeaderRenderer(title",
+            "header(musicImmersiveHeaderRenderer(title",
             mask!(text_plain),
             ",description",
             mask!(text_plain),
@@ -874,7 +898,7 @@ macro_rules! mask {
     (podcast_header_with, $ctx:ident, $buttons:ident) => {
         concat!(
             mask!($ctx),
-            ",header(musicResponsiveHeaderRenderer(title",
+            "header(musicResponsiveHeaderRenderer(title",
             mask!(text_plain),
             ",straplineTextOne",
             mask!(text_plain),
@@ -986,7 +1010,7 @@ macro_rules! mask {
 /// Signed-in Home's first page with the mood chips over it.
 pub const HOME_FEED: &str = concat!(
     mask!(ctx_auth),
-    ",contents.singleColumnBrowseResultsRenderer.tabs.tabRenderer.content.sectionListRenderer(",
+    "contents.singleColumnBrowseResultsRenderer.tabs.tabRenderer.content.sectionListRenderer(",
     "header.chipCloudRenderer.chips.chipCloudChipRenderer(text",
     mask!(text_plain),
     ",navigationEndpoint.browseEndpoint(browseId,params)),",
@@ -998,7 +1022,7 @@ pub const HOME_FEED: &str = concat!(
 
 const BROWSE_AUTH: &str = concat!(
     mask!(ctx_auth),
-    ",contents.singleColumnBrowseResultsRenderer.tabs.tabRenderer.content.sectionListRenderer(",
+    "contents.singleColumnBrowseResultsRenderer.tabs.tabRenderer.content.sectionListRenderer(",
     mask!(cont_data),
     ",contents(",
     mask!(home_shelves),
@@ -1011,7 +1035,7 @@ const BROWSE_AUTH: &str = concat!(
 
 const BROWSE_ANON: &str = concat!(
     mask!(ctx_anon),
-    ",contents.singleColumnBrowseResultsRenderer.tabs.tabRenderer.content.sectionListRenderer(",
+    "contents.singleColumnBrowseResultsRenderer.tabs.tabRenderer.content.sectionListRenderer(",
     mask!(cont_data),
     ",contents(",
     mask!(explore_shelves),
@@ -1031,25 +1055,74 @@ pub fn browse(authenticated: bool) -> &'static str {
     }
 }
 
-/// Signed-out Explore, Charts and New Releases browse pages (first page alone, no continuations).
-pub const EXPLORE_BROWSE: &str = concat!(
+/// Signed-out Explore feed (`FEmusic_explore`): albums, trending tracks and genre chips.
+pub const EXPLORE_HOME: &str = concat!(
     mask!(ctx_anon),
-    ",contents.singleColumnBrowseResultsRenderer.tabs.tabRenderer.content.sectionListRenderer.contents(",
-    mask!(explore_shelves),
+    "contents.singleColumnBrowseResultsRenderer.tabs.tabRenderer.content.sectionListRenderer.contents(",
+    "musicCarouselShelfRenderer(header.",
+    mask!(carousel_header_plain),
+    ",contents(",
+    mask!(two_row_card),
+    ",",
+    mask!(list_item_anon),
+    ",",
+    mask!(nav_button),
+    ")),musicShelfRenderer(title",
+    mask!(text_plain),
+    ",bottomEndpoint.",
+    mask!(browse_ep),
+    ",contents.",
+    mask!(list_item_anon),
+    "),gridRenderer(header.gridHeaderRenderer.title",
+    mask!(text_plain),
+    ",items(",
+    mask!(two_row_card),
+    ",",
+    mask!(nav_button),
+    ")))"
+);
+
+/// Charts browse page (`FEmusic_charts`): trending tracks, chart playlists and top artists.
+pub const CHARTS_BROWSE: &str = concat!(
+    mask!(ctx_anon),
+    "contents.singleColumnBrowseResultsRenderer.tabs.tabRenderer.content.sectionListRenderer.contents(",
+    "musicCarouselShelfRenderer(header.",
+    mask!(carousel_header_plain),
+    ",contents(",
+    mask!(two_row_card),
+    ",",
+    mask!(list_item_anon),
+    ")),musicShelfRenderer(title",
+    mask!(text_plain),
+    ",bottomEndpoint.",
+    mask!(browse_ep),
+    ",contents.",
+    mask!(list_item_anon),
+    "))"
+);
+
+/// New release album shelves (`FEmusic_new_releases`) without tracks or navigation chips.
+pub const RELEASE_TILES: &str = concat!(
+    mask!(ctx_anon),
+    "contents.singleColumnBrowseResultsRenderer.tabs.tabRenderer.content.sectionListRenderer.contents(",
+    "musicCarouselShelfRenderer.contents.",
+    mask!(two_row_card),
+    ",gridRenderer.items.",
+    mask!(two_row_card),
     ")"
 );
 
 /// New albums & singles grid (`FEmusic_new_releases_albums`) alone.
 pub const EXPLORE_GRID_ALBUMS: &str = concat!(
     mask!(ctx_anon),
-    ",contents.singleColumnBrowseResultsRenderer.tabs.tabRenderer.content.sectionListRenderer.contents.gridRenderer.items.",
+    "contents.singleColumnBrowseResultsRenderer.tabs.tabRenderer.content.sectionListRenderer.contents.gridRenderer.items.",
     mask!(two_row_card)
 );
 
 /// New music videos grid (`FEmusic_new_releases_videos`) alone.
 pub const EXPLORE_GRID_VIDEOS: &str = concat!(
     mask!(ctx_anon),
-    ",contents.singleColumnBrowseResultsRenderer.tabs.tabRenderer.content.sectionListRenderer.contents.gridRenderer.items.",
+    "contents.singleColumnBrowseResultsRenderer.tabs.tabRenderer.content.sectionListRenderer.contents.gridRenderer.items.",
     mask!(two_row)
 );
 
@@ -1072,14 +1145,14 @@ pub const RELATED: &str = concat!(
 /// Moods & genres grid chips alone.
 pub const MOODS_AND_GENRES: &str = concat!(
     mask!(ctx_anon),
-    ",contents.singleColumnBrowseResultsRenderer.tabs.tabRenderer.content.sectionListRenderer.contents.gridRenderer.items.",
+    "contents.singleColumnBrowseResultsRenderer.tabs.tabRenderer.content.sectionListRenderer.contents.gridRenderer.items.",
     mask!(nav_button)
 );
 
 /// Single genre page: title header plus playlist cards alone (no track/video/nav fields).
 pub const GENRE_PAGE: &str = concat!(
     mask!(ctx_anon),
-    ",header.musicHeaderRenderer.title",
+    "header.musicHeaderRenderer.title",
     mask!(text_plain),
     ",contents.singleColumnBrowseResultsRenderer.tabs.tabRenderer.content.sectionListRenderer.contents(",
     "musicCarouselShelfRenderer(header.",
@@ -1102,7 +1175,7 @@ pub const GENRE_PAGE: &str = concat!(
 /// Artist discography (`MPAD`) continuation batch: album cards alone, always asked signed out.
 pub const ARTIST_DISCOGRAPHY_CONT: &str = concat!(
     mask!(ctx_anon),
-    ",continuationContents.gridContinuation(",
+    "continuationContents.gridContinuation(",
     mask!(cont_data),
     ",items(",
     mask!(two_row_card),
@@ -1318,10 +1391,13 @@ pub fn artist_top_songs(authenticated: bool) -> &'static str {
     }
 }
 
+/// Artist header thumbnail and share entity alone for portrait lookups.
+pub const ARTIST_THUMBNAIL: &str = "header(musicImmersiveHeaderRenderer(thumbnail.musicThumbnailRenderer.thumbnail.thumbnails(url,width),shareEndpoint.shareEntityEndpoint.serializedShareEntity),musicVisualHeaderRenderer)";
+
 /// Artist releases alone for Release Radar, skipping top songs, bio, banner and radio buttons.
 pub const ARTIST_RELEASES: &str = concat!(
     mask!(ctx_anon),
-    ",header(musicImmersiveHeaderRenderer(title",
+    "header(musicImmersiveHeaderRenderer(title",
     mask!(text_plain),
     ",shareEndpoint.shareEntityEndpoint.serializedShareEntity),musicVisualHeaderRenderer(title",
     mask!(text_plain),
@@ -1337,7 +1413,7 @@ pub const ARTIST_RELEASES: &str = concat!(
 /// Artist discography grid (`MPAD`) for full album and single lists.
 pub const ARTIST_DISCOGRAPHY: &str = concat!(
     mask!(ctx_anon),
-    ",header.musicHeaderRenderer.title",
+    "header.musicHeaderRenderer.title",
     mask!(text_plain),
     ",contents.singleColumnBrowseResultsRenderer.tabs.tabRenderer.content.sectionListRenderer.contents.gridRenderer(",
     mask!(cont_data),
@@ -1365,7 +1441,7 @@ pub fn podcast_header(authenticated: bool) -> &'static str {
 /// Unfiltered search top-result card, including the artist mix button.
 pub const SEARCH_TOP_RESULT: &str = concat!(
     mask!(ctx_anon),
-    ",contents.tabbedSearchResultsRenderer.tabs.tabRenderer.content.sectionListRenderer.contents.musicCardShelfRenderer(",
+    "contents.tabbedSearchResultsRenderer.tabs.tabRenderer.content.sectionListRenderer.contents.musicCardShelfRenderer(",
     "title",
     mask!(text_plain),
     ",subtitle",
@@ -1382,7 +1458,7 @@ pub const SEARCH_TOP_RESULT: &str = concat!(
 /// Filtered search shelf for track kinds (Songs, Videos, Episodes), always signed out.
 pub const SEARCH_FILTERED_TRACKS: &str = concat!(
     mask!(ctx_anon),
-    ",contents.tabbedSearchResultsRenderer.tabs.tabRenderer(selected,content.sectionListRenderer.contents.musicShelfRenderer(",
+    "contents.tabbedSearchResultsRenderer.tabs.tabRenderer(selected,content.sectionListRenderer.contents.musicShelfRenderer(",
     mask!(cont_data),
     ",contents.",
     mask!(list_item_search_track_anon),
@@ -1392,7 +1468,7 @@ pub const SEARCH_FILTERED_TRACKS: &str = concat!(
 /// Filtered search shelf for card kinds (Artists, Albums, Playlists, Podcasts), signed out.
 pub const SEARCH_FILTERED_CARDS: &str = concat!(
     mask!(ctx_anon),
-    ",contents.tabbedSearchResultsRenderer.tabs.tabRenderer(selected,content.sectionListRenderer.contents.musicShelfRenderer(",
+    "contents.tabbedSearchResultsRenderer.tabs.tabRenderer(selected,content.sectionListRenderer.contents.musicShelfRenderer(",
     mask!(cont_data),
     ",contents.",
     mask!(list_item_card),
@@ -1402,7 +1478,7 @@ pub const SEARCH_FILTERED_CARDS: &str = concat!(
 /// Account-scoped search (Library / Uploads), signed in with shelf titles and mixed rows.
 pub const SEARCH_FILTERED_SCOPED: &str = concat!(
     mask!(ctx_auth),
-    ",contents.tabbedSearchResultsRenderer.tabs.tabRenderer(selected,content.sectionListRenderer.contents.musicShelfRenderer(title",
+    "contents.tabbedSearchResultsRenderer.tabs.tabRenderer(selected,content.sectionListRenderer.contents.musicShelfRenderer(title",
     mask!(text_plain),
     ",contents.",
     mask!(list_item_search),
@@ -1412,7 +1488,7 @@ pub const SEARCH_FILTERED_SCOPED: &str = concat!(
 /// Continuation batch for track `/search` (`SearchResponse` has no `onResponseReceivedActions`).
 pub const SEARCH_CONT_TRACKS: &str = concat!(
     mask!(ctx_anon),
-    ",continuationContents.musicShelfContinuation(",
+    "continuationContents.musicShelfContinuation(",
     mask!(cont_data),
     ",contents.",
     mask!(list_item_search_track_anon),
@@ -1422,7 +1498,7 @@ pub const SEARCH_CONT_TRACKS: &str = concat!(
 /// Continuation batch for card `/search`.
 pub const SEARCH_CONT_CARDS: &str = concat!(
     mask!(ctx_anon),
-    ",continuationContents.musicShelfContinuation(",
+    "continuationContents.musicShelfContinuation(",
     mask!(cont_data),
     ",contents.",
     mask!(list_item_card),
@@ -1448,7 +1524,7 @@ pub const SEARCH_HISTORY: &str = concat!(
 /// Library card lists (playlists, albums, artists, podcasts) — browse cards alone.
 pub const LIBRARY_CARDS_SHELF: &str = concat!(
     mask!(ctx_auth),
-    ",continuationContents(sectionListContinuation.contents(",
+    "continuationContents(sectionListContinuation.contents(",
     mask!(library_cards_grid),
     ",",
     mask!(library_cards_music_shelf),
@@ -1478,7 +1554,7 @@ pub const LIBRARY_CARDS_SHELF: &str = concat!(
 /// Library songs shelf (`FEmusic_liked_videos`) — track rows alone.
 pub const LIBRARY_SONGS_SHELF: &str = concat!(
     mask!(ctx_auth),
-    ",continuationContents(sectionListContinuation.contents(",
+    "continuationContents(sectionListContinuation.contents(",
     mask!(library_songs_music_shelf),
     ",itemSectionRenderer.contents(",
     mask!(library_songs_music_shelf),
@@ -1496,7 +1572,7 @@ pub const LIBRARY_SONGS_SHELF: &str = concat!(
 /// Minimal Library songs crawl for Explore's "Your artists": artist names and channel IDs alone.
 pub const LIBRARY_SONG_ARTISTS_SHELF: &str = concat!(
     mask!(ctx_auth),
-    ",continuationContents(sectionListContinuation.contents(",
+    "continuationContents(sectionListContinuation.contents(",
     mask!(library_song_artists_music_shelf),
     ",itemSectionRenderer.contents(",
     mask!(library_song_artists_music_shelf),
@@ -1514,7 +1590,7 @@ pub const LIBRARY_SONG_ARTISTS_SHELF: &str = concat!(
 /// Liked music card (`VLLM`) cover and count without full track metadata or entry IDs.
 pub const LIKED_MUSIC_CARD: &str = concat!(
     mask!(ctx_auth),
-    ",header(musicResponsiveHeaderRenderer(secondSubtitle",
+    "header(musicResponsiveHeaderRenderer(secondSubtitle",
     mask!(text_plain),
     ",thumbnail",
     mask!(thumb_renderer),
@@ -1568,12 +1644,12 @@ pub const LIKED_MUSIC_CARD: &str = concat!(
 /// Listening history shelves with each row's remove-from-history feedback token.
 pub const HISTORY: &str = concat!(
     mask!(ctx_auth),
-    ",contents.singleColumnBrowseResultsRenderer.tabs.tabRenderer.content.sectionListRenderer.contents.musicShelfRenderer.contents.",
+    "contents.singleColumnBrowseResultsRenderer.tabs.tabRenderer.content.sectionListRenderer.contents.musicShelfRenderer.contents.",
     mask!(list_item_history)
 );
 
-const UPLOADS_WITH_DELETE: &str = concat!(mask!(ctx_auth), ",", mask!(uploads_tabs_songs));
-const UPLOADS_WITHOUT_DELETE: &str = concat!(mask!(ctx_auth), ",", mask!(uploads_tabs_cards));
+const UPLOADS_WITH_DELETE: &str = concat!(mask!(ctx_auth), mask!(uploads_tabs_songs));
+const UPLOADS_WITHOUT_DELETE: &str = concat!(mask!(ctx_auth), mask!(uploads_tabs_cards));
 
 /// Library uploads tabs, keeping the delete confirmation entity only on uploaded songs.
 pub fn uploads(include_delete_menu: bool) -> &'static str {
@@ -1587,7 +1663,7 @@ pub fn uploads(include_delete_menu: bool) -> &'static str {
 /// Uploaded artist page with its title header and deletable songs shelf.
 pub const UPLOADED_ARTIST: &str = concat!(
     mask!(ctx_auth),
-    ",header.musicHeaderRenderer.title",
+    "header.musicHeaderRenderer.title",
     mask!(text_plain),
     ",",
     mask!(uploads_tabs_songs)
@@ -1602,12 +1678,8 @@ pub const RATING: &str = concat!(
     mask!(watch_next_tabs_endpoint)
 );
 
-const RADIO_AUTH: &str = concat!(mask!(ctx_auth), ",", mask!(watch_next_panel, panel_item));
-const RADIO_ANON: &str = concat!(
-    mask!(ctx_anon),
-    ",",
-    mask!(watch_next_panel, panel_item_anon)
-);
+const RADIO_AUTH: &str = concat!(mask!(ctx_auth), mask!(watch_next_panel, panel_item));
+const RADIO_ANON: &str = concat!(mask!(ctx_anon), mask!(watch_next_panel, panel_item_anon));
 
 /// Radio queue from `/next`, piggybacking the Lyrics tab endpoint.
 pub fn radio(authenticated: bool) -> &'static str {
@@ -1666,7 +1738,8 @@ pub const SIGNED_IN_ONLY: &str = "responseContext.serviceTrackingParams";
 pub const CREATE_PLAYLIST_RESPONSE: &str = "responseContext.serviceTrackingParams,playlistId";
 
 /// Write calls checked only for engagement-panel refusals.
-pub const EDIT_RESPONSE: &str = "responseContext.serviceTrackingParams,actions";
+pub const EDIT_RESPONSE: &str =
+    "responseContext.serviceTrackingParams,actions.showEngagementPanelEndpoint";
 
 /// `browse/edit_playlist` status and refusal actions without `playlistEditResults`.
 pub const EDIT_PLAYLIST_RESPONSE: &str = "responseContext.serviceTrackingParams,status,actions";
@@ -1738,7 +1811,9 @@ mod tests {
             ("HOME_FEED", HOME_FEED),
             ("browse(auth)", browse(true)),
             ("browse(anon)", browse(false)),
-            ("EXPLORE_BROWSE", EXPLORE_BROWSE),
+            ("EXPLORE_HOME", EXPLORE_HOME),
+            ("CHARTS_BROWSE", CHARTS_BROWSE),
+            ("RELEASE_TILES", RELEASE_TILES),
             ("EXPLORE_GRID_ALBUMS", EXPLORE_GRID_ALBUMS),
             ("EXPLORE_GRID_VIDEOS", EXPLORE_GRID_VIDEOS),
             ("RELATED", RELATED),
@@ -1778,6 +1853,7 @@ mod tests {
             ("artist(anon)", artist(false)),
             ("artist_top_songs(auth)", artist_top_songs(true)),
             ("artist_top_songs(anon)", artist_top_songs(false)),
+            ("ARTIST_THUMBNAIL", ARTIST_THUMBNAIL),
             ("ARTIST_RELEASES", ARTIST_RELEASES),
             ("ARTIST_DISCOGRAPHY", ARTIST_DISCOGRAPHY),
             ("podcast_header(auth)", podcast_header(true)),
@@ -1859,6 +1935,14 @@ mod tests {
         for (name, mask) in all_masks() {
             assert!(!mask.is_empty(), "{name} must not be empty");
             assert!(
+                !mask.starts_with(',') && !mask.ends_with(',') && !mask.contains(",,"),
+                "{name} has stray comma"
+            );
+            assert!(
+                !mask.contains("visitorData"),
+                "{name} hardcodes visitorData instead of appending dynamically"
+            );
+            assert!(
                 !mask.bytes().any(|b| b.is_ascii_whitespace()),
                 "{name} contains whitespace"
             );
@@ -1928,7 +2012,9 @@ mod tests {
     fn unauthenticated_masks_omit_service_tracking_params() {
         for mask in [
             browse(false),
-            EXPLORE_BROWSE,
+            EXPLORE_HOME,
+            CHARTS_BROWSE,
+            RELEASE_TILES,
             EXPLORE_GRID_ALBUMS,
             EXPLORE_GRID_VIDEOS,
             MOODS_AND_GENRES,
@@ -1943,6 +2029,7 @@ mod tests {
             RADAR_ALBUM,
             artist(false),
             artist_top_songs(false),
+            ARTIST_THUMBNAIL,
             ARTIST_RELEASES,
             ARTIST_DISCOGRAPHY,
             podcast_header(false),
@@ -1967,9 +2054,9 @@ mod tests {
         ] {
             assert!(!mask.contains("serviceTrackingParams"));
         }
-        assert!(HOME_FEED.contains("responseContext(visitorData,serviceTrackingParams)"));
-        assert!(browse(true).contains("responseContext(visitorData,serviceTrackingParams)"));
-        assert!(radio(true).contains("responseContext(visitorData,serviceTrackingParams)"));
+        assert!(HOME_FEED.contains("responseContext.serviceTrackingParams"));
+        assert!(browse(true).contains("responseContext.serviceTrackingParams"));
+        assert!(radio(true).contains("responseContext.serviceTrackingParams"));
     }
 
     #[test]
@@ -2028,6 +2115,24 @@ mod tests {
                     && r.contains("watchEndpoint(videoId,playlistId,")
             }));
         }
+
+        // Album rows drop per-row thumbnails and include credits browseId for OMV rewrites.
+        for mask in [album(true, false), album(false, false)] {
+            let rows = bodies("musicResponsiveListItemRenderer(", mask);
+            assert!(!rows.is_empty());
+            assert!(
+                rows.iter()
+                    .all(|r| !r.contains("thumbnail.musicThumbnailRenderer"))
+            );
+            assert!(
+                rows.iter()
+                    .all(|r| r.contains("navigationEndpoint.browseEndpoint.browseId"))
+            );
+        }
+        assert_eq!(
+            EDIT_RESPONSE,
+            "responseContext.serviceTrackingParams,actions.showEngagementPanelEndpoint"
+        );
 
         // Search masks never include browse-only `onResponseReceivedActions`.
         for mask in [

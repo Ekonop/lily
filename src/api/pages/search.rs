@@ -13,7 +13,7 @@ use crate::api::{
     err,
     innertube::{Query, masks},
     is_song_version,
-    lyrics::matching::{Recording, bare_title, same_album, song_title},
+    lyrics::matching::{Recording, bare_title, song_title, work_key},
     parse::{
         ContinuationContents, Item, List, ListItem, Navigation, Runs, Tabs, ThumbnailRenderer,
         browse_card_in, each,
@@ -69,33 +69,6 @@ async fn first_page(q: &Query, query: &str, kind: SearchKind) -> Result<List> {
     shelf(&ask(q, query, Some(kind)).await?)
 }
 
-/// Converts a search shelf into the standalone chip page cached for filter switches.
-fn as_search_chip(section: Section, more: Option<String>) -> Page {
-    let section = match section {
-        Section::Tracks {
-            tracks,
-            mode,
-            numbered,
-            ..
-        } => Section::Tracks {
-            title: String::new(),
-            tracks,
-            mode,
-            numbered,
-        },
-        Section::Cards { cards, .. } => Section::Cards {
-            title: String::new(),
-            cards,
-            layout: CardLayout::Grid,
-        },
-    };
-    Page {
-        sections: vec![section],
-        more: more.map(More::Search),
-        ..Default::default()
-    }
-}
-
 /// Restores a cached chip page back into an `All`-view shelf (title + carousel for cards).
 fn from_cached_chip(page: Page, title: &str) -> Option<Section> {
     let section = match page.sections.into_iter().next()? {
@@ -119,23 +92,38 @@ fn from_cached_chip(page: Page, title: &str) -> Option<Section> {
     (!section.is_empty()).then_some(section)
 }
 
-enum ShelfSource {
-    Cached(Box<Page>),
-    Fetched(Box<List>),
+fn top_page(json: &str, language: &str) -> Result<Page> {
+    let Some((card, header)) = top(json, language)? else {
+        return Ok(Page::default());
+    };
+    Ok(Page {
+        header,
+        sections: Vec::from_iter(card_section(tr!("Top result"), vec![card], CardLayout::Top)),
+        ..Default::default()
+    })
 }
 
-async fn shelf_or_cached(
+async fn cached_or_fetch_shelf(
     q: &Query,
     query: &str,
-    kind: SearchKind,
-    cached: Option<Page>,
-) -> Result<ShelfSource> {
-    match cached {
-        Some(page) => Ok(ShelfSource::Cached(Box::new(page))),
-        None => Ok(ShelfSource::Fetched(Box::new(
-            first_page(q, query, kind).await?,
-        ))),
+    kind: Option<SearchKind>,
+    cache: &ApiCache,
+) -> Result<Page> {
+    let locale = q.resolved_locale();
+    let lang = locale.hl();
+    let gl = locale.gl().unwrap_or_default();
+    if let Some(cached) = cache.search_shelf(query, kind, lang, gl) {
+        return Ok(cached);
     }
+    cache
+        .coalesce_search_shelf(query, kind, lang, gl, || async {
+            let body = ask(q, query, kind).await?;
+            match kind {
+                None => top_page(&body, lang),
+                Some(kind) => kind_page(&shelf(&body)?, query, kind, lang),
+            }
+        })
+        .await
 }
 
 fn kind_page(shelf: &List, query: &str, kind: SearchKind, language: &str) -> Result<Page> {
@@ -164,100 +152,41 @@ fn kind_page(shelf: &List, query: &str, kind: SearchKind, language: &str) -> Res
     })
 }
 
-/// Each kind asked for alone, all at once, as the unfiltered answer holds few
-/// of each; only the songs must come. Caches each non-empty shelf for chip switches.
+/// Fetches Top result and Songs first, deferring Videos/Artists/Albums/Playlists to `More::SearchShelves`.
 pub(super) async fn search(q: &Query, query: &str, cache: &ApiCache) -> Result<Page> {
-    let generation = cache.generation();
     let q = q.pinned();
-    let locale = q.resolved_locale();
-    let lang = locale.hl();
-    let gl = locale.gl().unwrap_or_default();
-    let cached_songs = cache.search_shelf(query, SearchKind::Songs, lang, gl);
-    let cached_videos = cache.search_shelf(query, SearchKind::Videos, lang, gl);
-    let cached_artists = cache.search_shelf(query, SearchKind::Artists, lang, gl);
-    let cached_albums = cache.search_shelf(query, SearchKind::Albums, lang, gl);
-    let cached_playlists = cache.search_shelf(query, SearchKind::Playlists, lang, gl);
-    let (top_res, songs, videos, artists, albums, playlists) = tokio::join!(
-        async { top(&ask(&q, query, None).await?, lang) },
-        shelf_or_cached(&q, query, SearchKind::Songs, cached_songs),
-        shelf_or_cached(&q, query, SearchKind::Videos, cached_videos),
-        shelf_or_cached(&q, query, SearchKind::Artists, cached_artists),
-        shelf_or_cached(&q, query, SearchKind::Albums, cached_albums),
-        shelf_or_cached(&q, query, SearchKind::Playlists, cached_playlists),
+    let no_retry = q.clone().no_retries();
+    let (top_res, songs_res) = tokio::join!(
+        cached_or_fetch_shelf(&no_retry, query, None, cache),
+        cached_or_fetch_shelf(&q, query, Some(SearchKind::Songs), cache),
     );
-    let songs_source = songs?;
     let mut sections = Vec::new();
     let mut header = None;
-    if let Ok(Some((card, artist))) = top_res {
-        // Kept first beneath an artist's banner, so the header's tracks stay none.
-        header = artist;
-        sections.extend(card_section(tr!("Top result"), vec![card], CardLayout::Top));
+    if let Ok(top_page) = top_res {
+        header = top_page.header;
+        sections.extend(top_page.sections);
     }
-    let track_shelf = |title: &str, kind: SearchKind, source: ShelfSource| -> Option<Section> {
-        match source {
-            ShelfSource::Cached(page) => from_cached_chip(*page, title),
-            ShelfSource::Fetched(list) => {
-                let mut chip = Section::Tracks {
-                    title: title.to_owned(),
-                    tracks: Vec::new(),
-                    mode: QueueMode::Radio,
-                    numbered: false,
-                };
-                let more = add_to_in(&list, &mut chip, lang);
-                if chip.is_empty() {
-                    return None;
-                }
-                cache.store_search_shelf(
-                    query,
-                    kind,
-                    lang,
-                    gl,
-                    as_search_chip(chip.clone(), more),
-                    generation,
-                );
-                Some(chip)
+    let has_songs = match songs_res {
+        Ok(page) => {
+            if let Some(section) = from_cached_chip(page, tr!("Songs")) {
+                sections.push(section);
+                true
+            } else {
+                false
             }
         }
+        Err(e) if e == no_results(query) => false,
+        Err(e) => return Err(e),
     };
-    let card_shelf = |title: &str, kind: SearchKind, source: ShelfSource| -> Option<Section> {
-        match source {
-            ShelfSource::Cached(page) => from_cached_chip(*page, title),
-            ShelfSource::Fetched(list) => {
-                let mut chip = Section::Cards {
-                    title: title.to_owned(),
-                    cards: Vec::new(),
-                    layout: CardLayout::Carousel,
-                };
-                let more = add_to_in(&list, &mut chip, lang);
-                if chip.is_empty() {
-                    return None;
-                }
-                cache.store_search_shelf(
-                    query,
-                    kind,
-                    lang,
-                    gl,
-                    as_search_chip(chip.clone(), more),
-                    generation,
-                );
-                Some(chip)
-            }
-        }
-    };
-    sections.extend(track_shelf(tr!("Songs"), SearchKind::Songs, songs_source));
-    // Uploads too, as edits, mashups and live versions are videos there.
-    if let Ok(source) = videos {
-        sections.extend(track_shelf(tr!("Videos"), SearchKind::Videos, source));
+    if has_songs {
+        return Ok(Page {
+            header,
+            sections,
+            more: Some(More::SearchShelves(query.to_owned())),
+            ..Default::default()
+        });
     }
-    if let Ok(source) = artists {
-        sections.extend(card_shelf(tr!("Artists"), SearchKind::Artists, source));
-    }
-    if let Ok(source) = albums {
-        sections.extend(card_shelf(tr!("Albums"), SearchKind::Albums, source));
-    }
-    if let Ok(source) = playlists {
-        sections.extend(card_shelf(tr!("Playlists"), SearchKind::Playlists, source));
-    }
+    sections.extend(remaining_shelves(&q, query, cache).await);
     if sections.is_empty() {
         return Err(no_results(query));
     }
@@ -268,6 +197,32 @@ pub(super) async fn search(q: &Query, query: &str, cache: &ApiCache) -> Result<P
     })
 }
 
+/// Loads the deferred secondary search shelves (Videos, Artists, Albums, Playlists) concurrently.
+pub(super) async fn remaining_shelves(q: &Query, query: &str, cache: &ApiCache) -> Vec<Section> {
+    let q = q.pinned().no_retries();
+    let (videos, artists, albums, playlists) = tokio::join!(
+        cached_or_fetch_shelf(&q, query, Some(SearchKind::Videos), cache),
+        cached_or_fetch_shelf(&q, query, Some(SearchKind::Artists), cache),
+        cached_or_fetch_shelf(&q, query, Some(SearchKind::Albums), cache),
+        cached_or_fetch_shelf(&q, query, Some(SearchKind::Playlists), cache),
+    );
+    let mut sections = Vec::new();
+    // Uploads too, as edits, mashups and live versions are videos there.
+    if let Ok(page) = videos {
+        sections.extend(from_cached_chip(page, tr!("Videos")));
+    }
+    if let Ok(page) = artists {
+        sections.extend(from_cached_chip(page, tr!("Artists")));
+    }
+    if let Ok(page) = albums {
+        sections.extend(from_cached_chip(page, tr!("Albums")));
+    }
+    if let Ok(page) = playlists {
+        sections.extend(from_cached_chip(page, tr!("Playlists")));
+    }
+    sections
+}
+
 /// One kind's first page, reusing a warm `All` shelf when present within TTL.
 pub(super) async fn search_kind(
     q: &Query,
@@ -276,22 +231,14 @@ pub(super) async fn search_kind(
     cache: &ApiCache,
 ) -> Result<Page> {
     let q = q.pinned();
-    let locale = q.resolved_locale();
-    let lang = locale.hl();
-    let gl = locale.gl().unwrap_or_default();
+    let lang = q.hl();
     // The account's own matches change with its library, so only the app's
     // page cache keeps them, where a library edit can drop them.
     if kind.scoped() {
         let mine = crate::api::signed_in(&q)?;
-        return scoped_page(&ask(&mine, query, Some(kind)).await?, query, lang);
+        return scoped_page(&ask(&mine, query, Some(kind)).await?, query, &lang);
     }
-    if let Some(cached) = cache.search_shelf(query, kind, lang, gl) {
-        return Ok(cached);
-    }
-    let generation = cache.generation();
-    let page = kind_page(&first_page(&q, query, kind).await?, query, kind, lang)?;
-    cache.store_search_shelf(query, kind, lang, gl, page.clone(), generation);
-    Ok(page)
+    cached_or_fetch_shelf(&q, query, Some(kind), cache).await
 }
 
 /// The account's own matches, a section per shelf. Each holds its first
@@ -350,30 +297,64 @@ pub(super) async fn search_more(
     Ok(add_to_in(&shelf(&json)?, section, &lang))
 }
 
-pub(super) async fn song_version(q: &Query, video: &Track) -> Result<Option<Track>> {
+/// Fetches one track shelf; when `bulk` is false, reuses warm cache hits read-only.
+async fn track_shelf_for(
+    q: &Query,
+    query: &str,
+    kind: SearchKind,
+    cache: &ApiCache,
+    bulk: bool,
+) -> Result<Vec<Track>> {
+    let locale = q.resolved_locale();
+    let lang = locale.hl();
+    let gl = locale.gl().unwrap_or_default();
+    if !bulk && let Some(cached) = cache.search_shelf(query, Some(kind), lang, gl) {
+        return Ok(cached_shelf_tracks(cached));
+    }
+    let shelf = first_page(q, query, kind).await?;
+    Ok(tracks_in(&shelf, lang).collect())
+}
+
+/// `kind_page` builds no header, so a cached shelf's one section is read directly.
+fn cached_shelf_tracks(page: Page) -> Vec<Track> {
+    match page.sections.into_iter().next() {
+        Some(Section::Tracks { tracks, .. }) => tracks,
+        _ => Vec::new(),
+    }
+}
+
+pub(super) async fn song_version(
+    q: &Query,
+    video: &Track,
+    cache: &ApiCache,
+    bulk: bool,
+) -> Result<Option<Track>> {
     let q = q.pinned();
-    let lang = q.hl();
     let query = format!("{} {}", video.title, video.artist_names());
-    let shelf = first_page(&q, &query, SearchKind::Songs).await?;
+    let songs = track_shelf_for(&q, &query, SearchKind::Songs, cache, bulk).await?;
     let wanted = Recording::new(video);
-    Ok(tracks_in(&shelf, &lang).find(|song| !song.video && is_song_version(video, &wanted, song)))
+    Ok(songs
+        .into_iter()
+        .find(|song| !song.video && is_song_version(video, &wanted, song)))
 }
 
 /// Other takes of `track` (songs first, then videos as live versions often are).
-pub(super) async fn other_versions(q: &Query, track: &Track) -> Result<Vec<Track>> {
+pub(super) async fn other_versions(
+    q: &Query,
+    track: &Track,
+    cache: &ApiCache,
+    bulk: bool,
+) -> Result<Vec<Track>> {
     let q = q.pinned();
-    let lang = q.hl();
     let title = song_title(track);
     let query = format!("{} {}", bare_title(title), track.artist_names());
     let no_retry = q.clone().no_retries();
     let (songs_res, videos_res) = tokio::join!(
-        first_page(&q, &query, SearchKind::Songs),
-        first_page(&no_retry, &query, SearchKind::Videos),
+        track_shelf_for(&q, &query, SearchKind::Songs, cache, bulk),
+        track_shelf_for(&no_retry, &query, SearchKind::Videos, cache, bulk),
     );
-    let songs: Vec<Track> = tracks_in(&songs_res?, &lang).collect();
-    let videos: Vec<Track> = videos_res
-        .map(|s| tracks_in(&s, &lang).collect())
-        .unwrap_or_default();
+    let songs = songs_res?;
+    let videos = videos_res.unwrap_or_default();
     Ok(filter_other_versions(
         track,
         songs.into_iter().chain(videos),
@@ -381,12 +362,12 @@ pub(super) async fn other_versions(q: &Query, track: &Track) -> Result<Vec<Track
 }
 
 fn filter_other_versions(track: &Track, candidates: impl IntoIterator<Item = Track>) -> Vec<Track> {
-    let title = song_title(track);
+    let target = work_key(song_title(track));
     let mut seen = HashSet::from([track.id.clone()]);
     candidates
         .into_iter()
         .filter(|version| {
-            same_album(song_title(version), title)
+            work_key(song_title(version)) == target
                 && version.is_by_any(&track.artists)
                 && seen.insert(version.id.clone())
         })
@@ -394,13 +375,15 @@ fn filter_other_versions(track: &Track, candidates: impl IntoIterator<Item = Tra
 }
 
 /// The songs filter's first page, music videos left out.
-pub(super) async fn songs(q: &Query, query: &str) -> Result<Vec<Track>> {
+pub(super) async fn songs(
+    q: &Query,
+    query: &str,
+    cache: &ApiCache,
+    bulk: bool,
+) -> Result<Vec<Track>> {
     let q = q.pinned();
-    let lang = q.hl();
-    let shelf = first_page(&q, query, SearchKind::Songs).await?;
-    Ok(tracks_in(&shelf, &lang)
-        .filter(|song| !song.video)
-        .collect())
+    let tracks = track_shelf_for(&q, query, SearchKind::Songs, cache, bulk).await?;
+    Ok(tracks.into_iter().filter(|song| !song.video).collect())
 }
 
 /// Adds those of `new` not in `list` already, as YouTube repeats some from
@@ -942,42 +925,47 @@ mod tests {
     }
 
     #[test]
-    fn as_search_chip_strips_title_sets_grid_and_keeps_continuation() {
-        let cards = Section::Cards {
-            title: "Albums".into(),
-            cards: vec![Card::bare(CardKind::Album, "MPREb_1", "Album")],
-            layout: CardLayout::Carousel,
-        };
-        let page = as_search_chip(cards, Some("TOK".into()));
-        assert!(matches!(
-            page.sections.as_slice(),
-            [Section::Cards {
-                title,
+    fn from_cached_chip_restores_title_and_carousel_layout() {
+        let cards_page = Page {
+            sections: vec![Section::Cards {
+                title: String::new(),
+                cards: vec![Card::bare(CardKind::Album, "MPREb_1", "Album")],
                 layout: CardLayout::Grid,
-                ..
-            }] if title.is_empty()
-        ));
-        assert!(matches!(page.more, Some(More::Search(ref tok)) if tok == "TOK"));
-
-        let tracks = Section::Tracks {
-            title: "Songs".into(),
-            tracks: vec![Track {
-                id: "s1".into(),
-                ..Track::default()
             }],
-            mode: QueueMode::Radio,
-            numbered: false,
+            more: Some(More::Search("TOK".into())),
+            ..Default::default()
         };
-        let page = as_search_chip(tracks, None);
+        let restored = from_cached_chip(cards_page, "Albums").unwrap();
         assert!(matches!(
-            page.sections.as_slice(),
-            [Section::Tracks {
-                title,
+            restored,
+            Section::Cards {
+                ref title,
+                layout: CardLayout::Carousel,
+                ..
+            } if title == "Albums"
+        ));
+
+        let tracks_page = Page {
+            sections: vec![Section::Tracks {
+                title: String::new(),
+                tracks: vec![Track {
+                    id: "s1".into(),
+                    ..Track::default()
+                }],
+                mode: QueueMode::Radio,
+                numbered: false,
+            }],
+            ..Default::default()
+        };
+        let restored = from_cached_chip(tracks_page, "Songs").unwrap();
+        assert!(matches!(
+            restored,
+            Section::Tracks {
+                ref title,
                 mode: QueueMode::Radio,
                 ..
-            }] if title.is_empty()
+            } if title == "Songs"
         ));
-        assert!(page.more.is_none());
     }
 
     #[test]
@@ -990,15 +978,17 @@ mod tests {
         )]);
         let parsed = shelf(&shelf_json).unwrap();
         let page = kind_page(&parsed, "aespa", SearchKind::Songs, "en").unwrap();
-        cache.store_search_shelf("aespa", SearchKind::Songs, "en", "", page, g);
+        cache.store_search_shelf("aespa", Some(SearchKind::Songs), "en", "", page, g);
         let hit = cache
-            .search_shelf("  AESPA ", SearchKind::Songs, "en", "")
+            .search_shelf("  AESPA ", Some(SearchKind::Songs), "en", "")
             .unwrap();
         assert!(matches!(
             hit.sections.as_slice(),
             [Section::Tracks { tracks, .. }] if tracks.len() == 1 && tracks[0].id == "song1"
         ));
         assert!(matches!(hit.more, Some(More::Search(ref tok)) if tok == "NEXT"));
+        let tracks = cached_shelf_tracks(hit);
+        assert!(matches!(tracks.as_slice(), [track] if track.id == "song1"));
     }
 
     #[test]

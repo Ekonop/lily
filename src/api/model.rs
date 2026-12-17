@@ -1,4 +1,5 @@
 use std::collections::HashSet;
+use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
 
 use super::convert::{CARD_THUMB, HEADER_THUMB, join_artists, resize_thumb};
 use crate::i18n::tr_noop;
@@ -355,11 +356,15 @@ impl Section {
         }
     }
 
-    pub fn is_empty(&self) -> bool {
+    pub fn item_count(&self) -> usize {
         match self {
-            Self::Tracks { tracks, .. } => tracks.is_empty(),
-            Self::Cards { cards, .. } => cards.is_empty(),
+            Self::Tracks { tracks, .. } => tracks.len(),
+            Self::Cards { cards, .. } => cards.len(),
         }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.item_count() == 0
     }
 
     /// A card section's cards; none for tracks.
@@ -488,6 +493,8 @@ pub enum More {
     Tracks(MoreTracks),
     /// The home feed's further shelves.
     Shelves(super::home_feed::Feed),
+    /// The shelves below Songs on All, deferred so the first results show sooner.
+    SearchShelves(String),
     /// One kind of search result's rest, from this token.
     Search(String),
     /// Library's further saved albums, artists and shows: each list's kind
@@ -509,6 +516,21 @@ pub struct MoreTracks {
     pub(super) cap: usize,
 }
 
+impl More {
+    /// Whether two continuations point at the same next step.
+    pub fn same_step(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Tracks(a), Self::Tracks(b)) => a.token == b.token,
+            (Self::Search(a), Self::Search(b)) => a == b,
+            (Self::SearchShelves(a), Self::SearchShelves(b)) => a == b,
+            (Self::Cards(a, ak), Self::Cards(b, bk)) => a == b && ak == bk,
+            (Self::Library(a), Self::Library(b)) => a == b,
+            (Self::Shelves(_), Self::Shelves(_)) => true,
+            _ => false,
+        }
+    }
+}
+
 impl MoreTracks {
     pub(super) fn new(token: String, count: Option<u64>, seen: HashSet<String>) -> Self {
         Self {
@@ -519,6 +541,27 @@ impl MoreTracks {
             cap: usize::MAX,
         }
     }
+
+    /// True when `later` has already followed this step's continuation token.
+    pub fn followed_by(&self, later: &Self) -> bool {
+        later.used.contains(&token_hash(&self.token))
+    }
+
+    #[cfg(test)]
+    pub fn test_step(token: &str, followed: &[&str]) -> Self {
+        Self {
+            token: token.to_owned(),
+            count: None,
+            seen: HashSet::new(),
+            used: followed.iter().map(|t| token_hash(t)).collect(),
+            cap: usize::MAX,
+        }
+    }
+}
+
+/// Tokens kept as hashes, as each can run to hundreds of bytes.
+pub(super) fn token_hash(token: &str) -> u64 {
+    BuildHasherDefault::<DefaultHasher>::default().hash_one(token)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -587,7 +630,7 @@ pub enum LibrarySort {
     Duration,
 }
 
-/// The orders a playlist or album can list its songs in.
+/// The orders a playlist, album or song list can list its songs in.
 pub const LIST_SORTS: [LibrarySort; 5] = [
     LibrarySort::Added,
     LibrarySort::Title,
@@ -595,6 +638,9 @@ pub const LIST_SORTS: [LibrarySort; 5] = [
     LibrarySort::Album,
     LibrarySort::Duration,
 ];
+
+/// The orders a card grid (folders, uploaded artists) can list its cards in.
+pub const CARD_SORTS: [LibrarySort; 2] = [LibrarySort::Added, LibrarySort::Title];
 
 impl LibraryList {
     pub fn browse_id(self) -> &'static str {
@@ -638,7 +684,7 @@ impl LibraryList {
                 LibrarySort::Artist,
                 LibrarySort::Year,
             ],
-            Self::Songs => &[LibrarySort::Added, LibrarySort::Title, LibrarySort::Artist],
+            Self::Songs => &LIST_SORTS,
             Self::Playlists | Self::Artists | Self::Podcasts => {
                 &[LibrarySort::Added, LibrarySort::Title]
             }
@@ -1020,8 +1066,8 @@ mod tests {
         assert_eq!((album.kind, album.id.as_str()), (CardKind::Album, "MPREb1"));
         assert_eq!(
             album.thumb.as_deref(),
-            Some("https://lh3.googleusercontent.com/a=w240-h240-l80-rj"),
-            "square, at the card's size"
+            Some("https://lh3.googleusercontent.com/a=w240-h240-p-l80-rj"),
+            "square, at the card's size with smart crop preserved"
         );
         let show = Card::pinning(&Route::Podcast("PLshow".into()), &header).unwrap();
         assert_eq!((show.kind, show.id.as_str()), (CardKind::Podcast, "PLshow"));
@@ -1362,5 +1408,49 @@ mod tests {
         for route in &not_searchable {
             assert!(!route.searches_rows(), "{route:?} should not search rows");
         }
+    }
+
+    #[test]
+    fn library_song_sorts_card_sorts_item_count_and_continuation_tracking() {
+        use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
+
+        assert_eq!(
+            LibraryList::Songs.sorts(),
+            &[
+                LibrarySort::Added,
+                LibrarySort::Title,
+                LibrarySort::Artist,
+                LibrarySort::Album,
+                LibrarySort::Duration,
+            ]
+        );
+        assert_eq!(CARD_SORTS, [LibrarySort::Added, LibrarySort::Title]);
+
+        let tracks = Section::Tracks {
+            title: String::new(),
+            tracks: vec![Track::default(), Track::default()],
+            mode: QueueMode::Section,
+            numbered: false,
+        };
+        assert_eq!(tracks.item_count(), 2);
+        assert!(!tracks.is_empty());
+
+        let empty_cards = Section::Cards {
+            title: String::new(),
+            cards: Vec::new(),
+            layout: CardLayout::Grid,
+        };
+        assert_eq!(empty_cards.item_count(), 0);
+        assert!(empty_cards.is_empty());
+
+        let first = MoreTracks::new("tok_1".into(), None, HashSet::new());
+        let mut later = MoreTracks::new("tok_2".into(), None, HashSet::new());
+        assert!(!first.followed_by(&later));
+        later
+            .used
+            .insert(BuildHasherDefault::<DefaultHasher>::default().hash_one("tok_1"));
+        assert!(first.followed_by(&later));
+        assert!(More::Tracks(first.clone()).same_step(&More::Tracks(first)));
+        assert!(More::SearchShelves("jazz".into()).same_step(&More::SearchShelves("jazz".into())));
     }
 }

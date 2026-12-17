@@ -15,8 +15,8 @@ use std::{
 };
 
 pub use credits::Credit;
-pub(super) use explore::{Genre, MoodsCache};
-pub(super) use next::{TabIds, extract_tab_ids};
+pub(super) use explore::{Charts, Genre, MoodsCache};
+pub(super) use next::{Details, TabIds, extract_tab_ids};
 pub(super) use playlist::playlist_video_ids;
 pub use replays::{Chapter, Markers, Replays, chapter_at};
 pub use search::no_results;
@@ -165,24 +165,33 @@ impl Api {
                 return Ok(Arc::clone(list));
             }
         }
-        let moods = Arc::clone(&self.moods);
-        let disk_locale = locale.clone();
-        if let Ok(Some(cached)) =
-            tokio::task::spawn_blocking(move || moods.load(&disk_locale)).await
-        {
-            let cached = Arc::new(cached);
-            *self.genres.lock().unwrap_or_else(PoisonError::into_inner) =
-                Some((locale, Arc::clone(&cached)));
-            return Ok(cached);
-        }
-        let q = q.clone().locale(locale.clone());
-        let fetched = Arc::new(explore::genres(&q).await?);
-        *self.genres.lock().unwrap_or_else(PoisonError::into_inner) =
-            Some((locale.clone(), Arc::clone(&fetched)));
-        let moods = Arc::clone(&self.moods);
-        let to_save = Arc::clone(&fetched);
-        tokio::task::spawn_blocking(move || moods.save(&locale, &to_save));
-        Ok(fetched)
+        let hl = locale.hl().to_owned();
+        let gl = locale.gl().unwrap_or_default().to_owned();
+        self.cache
+            .coalesce_moods(&hl, &gl, || {
+                let locale = locale.clone();
+                async move {
+                    let moods = Arc::clone(&self.moods);
+                    let disk_locale = locale.clone();
+                    if let Ok(Some(cached)) =
+                        tokio::task::spawn_blocking(move || moods.load(&disk_locale)).await
+                    {
+                        let cached = Arc::new(cached);
+                        *self.genres.lock().unwrap_or_else(PoisonError::into_inner) =
+                            Some((locale, Arc::clone(&cached)));
+                        return Ok(cached);
+                    }
+                    let q = q.clone().locale(locale.clone());
+                    let fetched = Arc::new(explore::genres(&q).await?);
+                    *self.genres.lock().unwrap_or_else(PoisonError::into_inner) =
+                        Some((locale.clone(), Arc::clone(&fetched)));
+                    let moods = Arc::clone(&self.moods);
+                    let to_save = Arc::clone(&fetched);
+                    tokio::task::spawn_blocking(move || moods.save(&locale, &to_save));
+                    Ok(fetched)
+                }
+            })
+            .await
     }
 
     /// The personal feed signed in (the app picks a stand-in should it fail),
@@ -217,7 +226,14 @@ impl Api {
     /// Single-wave signed-out Home via masked `FEmusic_explore` + `FEmusic_charts`,
     /// falling back lazily per shelf only when Explore omits one.
     async fn public_home(&self, q: &Query) -> Result<Page> {
-        let (feed_res, charts_res) = tokio::join!(explore::explore_feed(q), explore::charts(q));
+        let q = &q.pinned();
+        let locale = q.resolved_locale();
+        let hl = locale.hl();
+        let gl = locale.gl().unwrap_or_default();
+        let (feed_res, charts_res) = tokio::join!(
+            explore::explore_feed(q),
+            self.cache.coalesce_charts(hl, gl, || explore::charts(q))
+        );
         let feed = feed_res.unwrap_or_default();
         let charts = charts_res?;
 
@@ -446,7 +462,8 @@ impl Api {
                 let shown = tracks_now.len();
                 let include_delete_menu = tracks_now.iter().any(|t| t.upload);
                 let (extra, next, all) =
-                    playlist::playlist_rest(q, rest, shown, own, include_delete_menu).await;
+                    playlist::playlist_rest(q, &self.cache, rest, shown, own, include_delete_menu)
+                        .await;
                 whole = all;
                 if let Some(Section::Tracks { tracks, .. }) = page.sections.first_mut() {
                     tracks.extend(extra);
@@ -473,6 +490,10 @@ impl Api {
                         }
                     }
                 }
+            }
+            Some(More::SearchShelves(query)) => {
+                let extra = search::remaining_shelves(q, &query, &self.cache).await;
+                page.sections.extend(extra);
             }
             Some(More::Shelves(mut feed)) => {
                 match feed
@@ -587,6 +608,7 @@ impl Api {
         })?;
         let json = self
             .query()
+            .without_visitor()
             .field_mask(masks::PUBLISH_DATE)
             .locale(ContentLocale::ENGLISH)
             .post("player", serde_json::json!({ "videoId": id }))
@@ -602,38 +624,48 @@ impl Api {
     /// Credits sections for a song (`MPTC` browse); empty when YouTube has none.
     pub async fn credits(&self, video_id: &str) -> Result<Vec<Credit>> {
         let q = self.query().pinned();
-        let hl = q.hl();
-        if let Some(cached) = self.cache.credits(&hl, video_id) {
+        let locale = q.resolved_locale();
+        let hl = locale.hl();
+        let gl = locale.gl().unwrap_or_default();
+        if let Some(cached) = self.cache.credits(hl, gl, video_id) {
             return Ok(cached);
         }
         self.cache
-            .coalesce_credits(&hl, video_id, || credits::credits(&q, video_id))
+            .coalesce_credits(hl, gl, video_id, || credits::credits(&q, video_id))
             .await
     }
 
     /// Other song and video takes of `track`, filtered by work title and artist.
     pub async fn other_versions(&self, track: &Track) -> Result<Vec<Track>> {
-        search::other_versions(&self.query(), track).await
+        search::other_versions(&self.query(), track, &self.cache, false).await
     }
 
     pub async fn radio(&self, radio_id: &str) -> Result<Vec<Track>> {
-        next::radio(&self.query(), radio_id).await
+        let q = self.query().pinned();
+        let locale = q.resolved_locale();
+        let hl = locale.hl();
+        let gl = locale.gl().unwrap_or_default();
+        let signed_in = self.tube.has_login();
+        self.cache
+            .coalesce_playlist_radio(signed_in, hl, gl, radio_id, || next::radio(&q, radio_id))
+            .await
     }
 
     // starts a song's radio on the song itself and caches its Lyrics and Related tab IDs when harvested
     pub async fn track_radio(&self, video_id: &str) -> Result<Vec<Track>> {
-        let generation = self.cache.generation();
-        let (tracks, tabs) = next::track_radio(&self.query(), video_id).await?;
-        if let Some(tabs) = tabs {
-            self.cache.store_tab_ids(video_id, tabs, generation);
-        }
-        Ok(tracks)
+        let q = self.query().pinned();
+        let locale = q.resolved_locale();
+        let hl = locale.hl();
+        let gl = locale.gl().unwrap_or_default();
+        self.cache
+            .coalesce_radio(hl, gl, video_id, || next::track_radio(&q, video_id))
+            .await
     }
 
     /// A music video's song, by title and artists; uploads (slowed edits and
     /// the like) have none.
     pub async fn song_version(&self, video: &Track) -> Result<Option<Track>> {
-        search::song_version(&self.query(), video).await
+        search::song_version(&self.query(), video, &self.cache, false).await
     }
 
     /// One search for `rows`, which share a title and artist, and the song
@@ -642,7 +674,7 @@ impl Api {
         let Some(first) = rows.first() else {
             return Ok(Vec::new());
         };
-        let songs = search::songs(&self.query(), &first.query()).await?;
+        let songs = search::songs(&self.query(), &first.query(), &self.cache, true).await?;
         Ok(rows.iter().map(|row| row.song(&songs).cloned()).collect())
     }
 
@@ -666,9 +698,16 @@ impl Api {
     /// The song's Related tab: songs, playlists and artists like it; none when it has no tab.
     pub async fn related(&self, video_id: &str) -> Result<Vec<Section>> {
         let id = super::video_id(video_id)?;
-        let q = &self.query();
-        match self.resolve_related_browse_id(q, id).await? {
-            Some(related_id) => next::related(q, &related_id).await,
+        let q = self.query().pinned();
+        let locale = q.resolved_locale();
+        let hl = locale.hl();
+        let gl = locale.gl().unwrap_or_default();
+        match self.resolve_related_browse_id(&q, id).await? {
+            Some(related_id) => {
+                self.cache
+                    .coalesce_related(hl, gl, &related_id, || next::related(&q, &related_id))
+                    .await
+            }
             None => Ok(Vec::new()),
         }
     }
@@ -707,12 +746,17 @@ impl Api {
             }
             Err(e) => log::debug!("timed lyrics failed: {e}"),
         }
-        let generation = self.cache.generation();
-        let plain = next::lyrics(q, &lyrics_id).await?;
-        let lyrics = plain.map(|(body, footer)| Lyrics::plain(&body, footer));
+        let plain = self
+            .cache
+            .coalesce_plain_lyrics(&lyrics_id, || next::lyrics(q, &lyrics_id))
+            .await?;
+        Ok(plain.map(|(body, footer)| Lyrics::plain(&body, footer)))
+    }
+
+    async fn cached_captions(&self, video_id: &str) -> Option<Option<Lyrics>> {
         self.cache
-            .store_timed_lyrics(&lyrics_id, lyrics.clone(), generation);
-        Ok(lyrics)
+            .coalesce_captions(video_id, || lyrics::captions::fetch(self, video_id))
+            .await
     }
 
     /// Fetches lyrics for `track`, reusing any already-fetched `existing` providers without re-querying them.
@@ -728,8 +772,19 @@ impl Api {
             return Ok(lyrics::Found::default());
         }
         let q = &self.query();
+        let known_duration = track.duration.or_else(|| self.cache.duration(&track.id));
         // Only other sites need the length, and a music video never asks them.
-        if track.duration.is_some() || track.video {
+        if known_duration.is_some() || track.video {
+            let owned;
+            let track = if track.duration.is_none() && known_duration.is_some() {
+                owned = Track {
+                    duration: known_duration,
+                    ..track.clone()
+                };
+                &owned
+            } else {
+                track
+            };
             let own = async {
                 let id = self.resolve_lyrics_browse_id(q, &track.id).await?;
                 self.youtube_lyrics(q, id).await
@@ -737,21 +792,17 @@ impl Api {
             return lyrics::find_with_existing(
                 track,
                 own,
-                || lyrics::captions::fetch(self, &track.id),
+                || self.cached_captions(&track.id),
                 existing,
                 excluding,
             )
             .await;
         }
         // Home's rows lack duration, so ask `/next` for length plus both tab IDs first.
-        let generation = self.cache.generation();
-        let details = next::lyrics_and_length(q, &track.id).await?;
-        let (cache, lyrics_id) = (&self.cache, details.lyrics_id.clone());
-        match details.related_id {
-            related @ Some(_) => cache.store_tab_ids(&track.id, (lyrics_id, related), generation),
-            // A missing Related tab may be a bare answer, so it isn't cached as none.
-            None => cache.store_lyrics_browse_id(&track.id, lyrics_id, generation),
-        }
+        let details = self
+            .cache
+            .coalesce_length(&track.id, || next::lyrics_and_length(q, &track.id))
+            .await?;
         let track = Track {
             duration: details.duration,
             ..track.clone()
@@ -760,7 +811,7 @@ impl Api {
         lyrics::find_with_existing(
             &track,
             own,
-            || lyrics::captions::fetch(self, &track.id),
+            || self.cached_captions(&track.id),
             existing,
             excluding,
         )
@@ -784,7 +835,10 @@ impl Api {
 
     /// Whether YouTube Music labels the song AI.
     pub async fn ai_labelled(&self, id: &str) -> Result<bool> {
-        lyrics::ai_labelled(super::video_id(id)?).await
+        let id = super::video_id(id)?;
+        self.cache
+            .coalesce_ai_tag(id, || lyrics::ai_labelled(id))
+            .await
     }
 
     /// Replays heat map, with chapter markers included only when requested.
@@ -796,6 +850,17 @@ impl Api {
                 replays::markers(&q, id, include_chapters)
             })
             .await
+    }
+
+    /// Synchronous cache check for autocomplete suggestions before the debounce timer fires.
+    pub fn peek_suggestions(&self, query: &str) -> Option<Vec<String>> {
+        if query.trim().is_empty() {
+            return None;
+        }
+        let locale = self.tube.current_locale();
+        let hl = locale.hl();
+        let gl = locale.gl().unwrap_or_default();
+        self.cache.suggestions(hl, gl, query)
     }
 
     pub async fn suggestions(&self, query: &str) -> Vec<String> {
@@ -812,6 +877,102 @@ impl Api {
         self.cache
             .coalesce_suggestions(hl, gl, query, || next::suggestions(&q, query))
             .await
+    }
+
+    /// Resolves portrait URLs for artist channel IDs, bounded to 4 concurrent fetches.
+    /// Returns `(found_urls, confirmed_missing)`; transient errors stay unconfirmed.
+    pub async fn artist_thumbnails(
+        &self,
+        ids: &[String],
+        allow_network: bool,
+    ) -> (HashMap<String, String>, HashSet<String>) {
+        let mut found = HashMap::new();
+        let mut missing = HashSet::new();
+        let mut uncached = Vec::new();
+        let mut seen = HashSet::with_capacity(ids.len());
+        let generation = self.cache.generation();
+
+        for id in ids {
+            if !seen.insert(id.as_str()) {
+                continue;
+            }
+            match self.cache.artist_thumbnail(id) {
+                Some(Some(url)) => {
+                    found.insert(id.clone(), url);
+                }
+                Some(None) => {
+                    missing.insert(id.clone());
+                }
+                None => uncached.push(id.clone()),
+            }
+        }
+
+        // Each probe reads and parses a kept page, so all run off the async workers.
+        let probed: Vec<(String, Option<String>)> = if uncached.is_empty() {
+            Vec::new()
+        } else {
+            let ids = uncached.clone();
+            let probe = tokio::task::spawn_blocking(move || {
+                (ids.into_iter())
+                    .map(|id| {
+                        let url =
+                            crate::settings::cached_header_thumbnail(&Route::Artist(id.clone()));
+                        (id, url)
+                    })
+                    .collect()
+            });
+            // A failed probe falls back to the network rather than dropping these artists.
+            match probe.await {
+                Ok(probed) => probed,
+                Err(_) => uncached.into_iter().map(|id| (id, None)).collect(),
+            }
+        };
+        let mut pending = Vec::new();
+        for (id, url) in probed {
+            match url {
+                Some(url) => {
+                    self.cache
+                        .store_artist_thumbnail(&id, Some(url.clone()), generation);
+                    found.insert(id, url);
+                }
+                None if allow_network => pending.push(id),
+                None => {}
+            }
+        }
+
+        if !pending.is_empty() {
+            let sem = Arc::new(tokio::sync::Semaphore::new(4));
+            let mut set = tokio::task::JoinSet::new();
+            let q = self.query().pinned();
+            for id in pending {
+                let permit_sem = Arc::clone(&sem);
+                let cache = Arc::clone(&self.cache);
+                let q = q.clone();
+                set.spawn(async move {
+                    let Ok(_permit) = permit_sem.acquire_owned().await else {
+                        return (id, None);
+                    };
+                    let res = cache
+                        .coalesce_artist_thumbnail(&id, || artist::fetch_artist_thumbnail(&q, &id))
+                        .await;
+                    (id, res.ok())
+                });
+            }
+            while let Some(joined) = set.join_next().await {
+                if let Ok((id, Some((_, thumb)))) = joined {
+                    match thumb {
+                        Some(url) => {
+                            found.insert(id, url);
+                        }
+                        None => {
+                            missing.insert(id);
+                        }
+                    }
+                }
+            }
+        }
+
+        (found, missing)
     }
 }
 

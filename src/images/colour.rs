@@ -43,6 +43,41 @@ pub(super) fn is_webp(bytes: &[u8]) -> bool {
     bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP"
 }
 
+// Rejects truncated JPEG, WebP and PNG streams before they reach the disk cache.
+fn is_complete_image(bytes: &[u8]) -> bool {
+    if bytes.len() >= 2 && bytes[0] == 0xFF && bytes[1] == 0xD8 {
+        if bytes.len() < 4 {
+            return false;
+        }
+        return bytes[bytes.len() - 2..] == [0xFF, 0xD9]
+            || bytes[2..]
+                .windows(2)
+                .rposition(|w| w == [0xFF, 0xD9])
+                .is_some();
+    }
+    if bytes.len() >= 4 && &bytes[..4] == b"RIFF" {
+        if bytes.len() < 12 {
+            return false;
+        }
+        if &bytes[8..12] == b"WEBP" {
+            let riff_size = u64::from(u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]));
+            return riff_size >= 4 && (bytes.len() as u64) >= riff_size + 8;
+        }
+        return true;
+    }
+    if bytes.len() >= 8 && &bytes[..8] == b"\x89PNG\r\n\x1a\n" {
+        if bytes.len() < 20 {
+            return false;
+        }
+        return &bytes[bytes.len() - 12..bytes.len() - 4] == b"\0\0\0\0IEND"
+            || bytes[8..]
+                .windows(8)
+                .rposition(|w| w == b"\0\0\0\0IEND")
+                .is_some_and(|pos| pos + 8 + 12 <= bytes.len());
+    }
+    true
+}
+
 /// Transcodes WebP artwork bytes into JPEG for Windows WIC consumers (SMTC and Toasts),
 /// which fail on WebP when the optional Store WebP extension is absent.
 pub(super) fn webp_to_jpeg(bytes: &[u8]) -> Option<Vec<u8>> {
@@ -56,8 +91,11 @@ pub(super) fn webp_to_jpeg(bytes: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// Checks image header dimensions without decoding pixels to block 16M-pixel and aspect bombs.
+/// Checks image completeness and header dimensions without decoding pixels to block bombs.
 pub(crate) fn valid_image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    if !is_complete_image(bytes) {
+        return None;
+    }
     image::ImageReader::new(Cursor::new(bytes))
         .with_guessed_format()
         .ok()?
@@ -1320,5 +1358,36 @@ mod tests {
         assert!(!is_webp(&jpeg));
         assert_eq!(valid_image_dimensions(&jpeg), Some((16, 16)));
         assert!(webp_to_jpeg(b"RIFF\x00\x00\x00\x00WEBPbad").is_none());
+    }
+
+    #[test]
+    fn valid_image_dimensions_rejects_truncated_jpeg_webp_and_png() {
+        let img = image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(
+            16,
+            16,
+            image::Rgb([80, 140, 220]),
+        ));
+
+        let mut jpeg = Cursor::new(Vec::new());
+        img.write_to(&mut jpeg, image::ImageFormat::Jpeg).unwrap();
+        let jpeg = jpeg.into_inner();
+        assert_eq!(valid_image_dimensions(&jpeg), Some((16, 16)));
+        assert_eq!(valid_image_dimensions(&jpeg[..jpeg.len() - 2]), None);
+        // Trailing metadata after EOI still passes.
+        let mut jpeg_trailing = jpeg.clone();
+        jpeg_trailing.extend_from_slice(b"exif");
+        assert_eq!(valid_image_dimensions(&jpeg_trailing), Some((16, 16)));
+
+        let mut webp = Cursor::new(Vec::new());
+        img.write_to(&mut webp, image::ImageFormat::WebP).unwrap();
+        let webp = webp.into_inner();
+        assert_eq!(valid_image_dimensions(&webp), Some((16, 16)));
+        assert_eq!(valid_image_dimensions(&webp[..webp.len() - 1]), None);
+        assert_eq!(valid_image_dimensions(&webp[..10]), None);
+
+        let png = encode_png(&img);
+        assert_eq!(valid_image_dimensions(&png), Some((16, 16)));
+        assert_eq!(valid_image_dimensions(&png[..png.len() - 4]), None);
+        assert_eq!(valid_image_dimensions(&png[..png.len() - 12]), None);
     }
 }

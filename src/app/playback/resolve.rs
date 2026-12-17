@@ -12,12 +12,15 @@ use std::{
 use tokio::sync::watch;
 
 use super::premium_state::{
-    PREMIUM_NO, PREMIUM_YES, PremiumShared, premium_dry_run, premium_player,
+    PREMIUM_NO, PREMIUM_YES, PremiumShared, premium_dry_run, premium_player, premium_player_fresh,
 };
 use crate::app::App;
 use crate::{
     api::{self, Api, Track},
-    audio::{AutomixKey, Input, Opening, Refresh, Source, StreamSpec},
+    audio::{
+        AutomixKey, Input, Opening, Refresh, Source, StreamSpec, TransferGuard, TransferKey,
+        TransferScope,
+    },
     audio_cache::AudioCache,
     downloads::DownloadError,
     http::FetchError,
@@ -57,6 +60,11 @@ fn wants_premium_copy(want_premium: bool, upload: bool, status: u8) -> bool {
     want_premium && (upload || status != PREMIUM_NO)
 }
 
+/// Signed-out users must never play cached private uploads left behind by a prior account.
+fn may_use_audio_cache(upload: bool, signed_in: bool) -> bool {
+    !upload || signed_in
+}
+
 /// The web client's stream for `video_id` through the Premium path's
 /// solver, preparing the player first: a Premium one, or with `any_format`
 /// the best there is.
@@ -66,8 +74,14 @@ async fn solved_stream(
     visitor: &str,
     any_format: bool,
     max_kbps: Option<u64>,
+    keep_tracking: bool,
+    await_fresh: bool,
 ) -> Result<ResolvedStream, FetchError> {
-    let player = premium_player().await?;
+    let player = if await_fresh {
+        premium_player_fresh(true).await?
+    } else {
+        premium_player().await?
+    };
     match premium::resolve(
         video_id,
         Some(cookie),
@@ -75,7 +89,7 @@ async fn solved_stream(
         &player,
         any_format,
         max_kbps,
-        false,
+        keep_tracking,
     )
     .await?
     {
@@ -91,8 +105,18 @@ async fn web_fallback(
     cookie: &str,
     visitor: &str,
     max_kbps: Option<u64>,
+    keep_tracking: bool,
 ) -> Result<ResolvedStream, FetchError> {
-    let stream = solved_stream(video_id, cookie, visitor, true, max_kbps).await?;
+    let stream = solved_stream(
+        video_id,
+        cookie,
+        visitor,
+        true,
+        max_kbps,
+        keep_tracking,
+        false,
+    )
+    .await?;
     premium::diag(format!(
         "{video_id}: no client gave a plain URL; playing through the web client"
     ));
@@ -255,19 +279,54 @@ struct Resolver {
     upload: bool,
 }
 
-/// Coalesces identical in-flight `/player` resolves (e.g. clicking Next while
-/// `resolve_ahead` is still running) so we never fire duplicate `/player` POSTs.
+/// Tracks whether the signed-in web client was already attempted in this resolve.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WebAttempt {
+    NotTried,
+    Refused,
+    Failed,
+}
+
+/// Decides whether `free()` should fall back to the signed-in web client or adjust `lasting`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FallbackAction {
+    AskWeb,
+    KeepError,
+    ClearLasting,
+}
+
+fn web_fallback_action(attempt: WebAttempt, signed_in: bool) -> FallbackAction {
+    match attempt {
+        WebAttempt::NotTried if signed_in => FallbackAction::AskWeb,
+        WebAttempt::Failed => FallbackAction::ClearLasting,
+        WebAttempt::NotTried | WebAttempt::Refused => FallbackAction::KeepError,
+    }
+}
+
+/// Key for coalescing plain-URL client resolves across playback, Cast, and downloads.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct InFlightKey {
-    video_id: String,
-    /// `settings::Quality` has no `Hash` derive, so map its variants to a tag.
-    quality: u8,
-    want_premium: bool,
-    keep_tracking: bool,
-    guess: bool,
-    video: bool,
-    upload: bool,
+struct PlainKey {
     account_epoch: u64,
+    video_id: String,
+    quality: u8,
+    signed_in: bool,
+    guess: bool,
+}
+
+/// Key for coalescing signed-in web/Premium resolves; untracked callers can join tracked ones.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct PremiumKey {
+    account_epoch: u64,
+    video_id: String,
+    any_format: bool,
+    max_kbps: Option<u64>,
+    want_tracking: bool,
+}
+
+#[derive(Clone)]
+enum PremiumCoalesced {
+    Stream(Box<ResolvedStream>),
+    NoPremiumFormats,
 }
 
 fn quality_tag(quality: Quality) -> u8 {
@@ -278,35 +337,54 @@ fn quality_tag(quality: Quality) -> u8 {
     }
 }
 
-type CoalescedOutcome = Result<(ResolvedStream, bool), FetchError>;
-
-#[derive(Default)]
-struct ResolveFlights {
+struct Coalescer<K, V> {
     seq: u64,
-    active: HashMap<InFlightKey, (u64, watch::Receiver<Option<CoalescedOutcome>>)>,
+    active: HashMap<K, (u64, watch::Receiver<Option<V>>)>,
 }
 
-static RESOLVE_FLIGHTS: OnceLock<Mutex<ResolveFlights>> = OnceLock::new();
-
-fn resolve_flights() -> &'static Mutex<ResolveFlights> {
-    RESOLVE_FLIGHTS.get_or_init(|| Mutex::new(ResolveFlights::default()))
+impl<K, V> Default for Coalescer<K, V> {
+    fn default() -> Self {
+        Self {
+            seq: 0,
+            active: HashMap::new(),
+        }
+    }
 }
 
-async fn coalesce_resolve<F, Fut>(
-    flights: &Mutex<ResolveFlights>,
-    key: InFlightKey,
-    mut work: F,
-) -> CoalescedOutcome
-where
-    F: FnMut() -> Fut,
-    Fut: Future<Output = CoalescedOutcome>,
+static PLAIN_REQUESTS: OnceLock<Mutex<Coalescer<PlainKey, Result<ResolvedStream, FetchError>>>> =
+    OnceLock::new();
+static PREMIUM_REQUESTS: OnceLock<
+    Mutex<Coalescer<PremiumKey, Result<PremiumCoalesced, FetchError>>>,
+> = OnceLock::new();
+
+fn plain_requests() -> &'static Mutex<Coalescer<PlainKey, Result<ResolvedStream, FetchError>>> {
+    PLAIN_REQUESTS.get_or_init(|| Mutex::new(Coalescer::default()))
+}
+
+fn premium_requests() -> &'static Mutex<Coalescer<PremiumKey, Result<PremiumCoalesced, FetchError>>>
 {
-    struct FlightGuard<'a> {
-        flights: &'a Mutex<ResolveFlights>,
-        key: InFlightKey,
+    PREMIUM_REQUESTS.get_or_init(|| Mutex::new(Coalescer::default()))
+}
+
+/// Coalesces concurrent requests for `key`, optionally joining an in-flight `join_alt` flight.
+async fn coalesce_request<K, V, F, Fut>(
+    flights: &Mutex<Coalescer<K, V>>,
+    key: K,
+    join_alt: Option<K>,
+    mut work: F,
+) -> V
+where
+    K: Eq + std::hash::Hash + Clone,
+    V: Clone,
+    F: FnMut() -> Fut,
+    Fut: Future<Output = V>,
+{
+    struct FlightGuard<'a, K: Eq + std::hash::Hash, V> {
+        flights: &'a Mutex<Coalescer<K, V>>,
+        key: K,
         seq: u64,
     }
-    impl Drop for FlightGuard<'_> {
+    impl<K: Eq + std::hash::Hash, V> Drop for FlightGuard<'_, K, V> {
         fn drop(&mut self) {
             let mut map = self.flights.lock().unwrap_or_else(PoisonError::into_inner);
             if map
@@ -323,6 +401,10 @@ where
         let action = {
             let mut map = flights.lock().unwrap_or_else(PoisonError::into_inner);
             if let Some((_, rx)) = map.active.get(&key) {
+                Err(rx.clone())
+            } else if let Some(alt) = join_alt.as_ref()
+                && let Some((_, rx)) = map.active.get(alt)
+            {
                 Err(rx.clone())
             } else {
                 map.seq = map.seq.wrapping_add(1);
@@ -357,28 +439,63 @@ where
     }
 }
 
+struct PremiumAsk<'a> {
+    cookie: &'a str,
+    visitor: &'a str,
+    any_format: bool,
+    max_kbps: Option<u64>,
+    want_tracking: bool,
+    await_fresh: bool,
+    reopening: bool,
+}
+
 impl Resolver {
-    /// Premium when the account has it, else the free stream; with whether the
-    /// Premium path settled it, as a copy kept otherwise is asked for again.
-    /// A song refused lately fails at once.
-    async fn resolve(&self) -> Result<(ResolvedStream, bool), FetchError> {
-        if self.reopening {
-            return self.resolve_uncached().await;
-        }
-        let key = InFlightKey {
-            video_id: self.video_id.clone(),
-            quality: quality_tag(self.quality),
-            want_premium: self.want_premium,
-            keep_tracking: self.reports_play && !self.guess && self.api.signs_in_as_primary(),
-            guess: self.guess,
-            video: self.video,
-            upload: self.upload,
-            account_epoch: self.premium.epoch(),
+    async fn fetch_premium_coalesced(
+        &self,
+        req: PremiumAsk<'_>,
+    ) -> Result<PremiumCoalesced, FetchError> {
+        let ask = || async {
+            let player = if req.await_fresh {
+                premium_player_fresh(true).await?
+            } else {
+                premium_player().await?
+            };
+            match premium::resolve(
+                &self.video_id,
+                Some(req.cookie),
+                req.visitor,
+                &player,
+                req.any_format,
+                req.max_kbps,
+                req.want_tracking,
+            )
+            .await?
+            {
+                premium::Outcome::Stream(stream) => Ok(PremiumCoalesced::Stream(stream)),
+                premium::Outcome::NoPremiumFormats => Ok(PremiumCoalesced::NoPremiumFormats),
+            }
         };
-        coalesce_resolve(resolve_flights(), key, || self.resolve_uncached()).await
+        if req.reopening || req.await_fresh {
+            return ask().await;
+        }
+        let key = PremiumKey {
+            account_epoch: self.premium.epoch(),
+            video_id: self.video_id.clone(),
+            any_format: req.any_format,
+            max_kbps: req.max_kbps,
+            want_tracking: req.want_tracking,
+        };
+        // Untracked downloads and hovers can share an in-flight tracked resolve, never the reverse.
+        let join_alt = (!req.want_tracking).then(|| PremiumKey {
+            want_tracking: true,
+            ..key.clone()
+        });
+        coalesce_request(premium_requests(), key, join_alt, ask).await
     }
 
-    async fn resolve_uncached(&self) -> Result<(ResolvedStream, bool), FetchError> {
+    /// Resolves Premium when available else free, failing early on a recent refusal.
+    /// Returns `(stream, settled)` so non-Premium copies kept can be re-asked when needed.
+    async fn resolve(&self) -> Result<(ResolvedStream, bool), FetchError> {
         let Self {
             api,
             premium,
@@ -394,80 +511,77 @@ impl Resolver {
         if !api::is_video_id(video_id) {
             return Err("not a YouTube song".into());
         }
+        let counts = !guess;
+        let want_tracking = *reports_play && counts && !reopening && api.signs_in_as_primary();
         if self.upload {
             // Settled by the Premium path, so a copy kept counts as its.
-            return Ok((self.uploaded().await?, true));
+            return Ok((
+                self.uploaded_with(want_tracking, false, *reopening).await?,
+                true,
+            ));
         }
-        let counts = !guess;
         let refusal_epoch = streams::refusal(video_id)?;
         let account_epoch = premium.epoch();
         let started = Instant::now();
         let visitor = api.visitor_data(false).await?;
         let cookie = api.cookie().filter(|_| *want_premium && !*video);
         let mut settled = false;
-        let mut web_refused = false;
+        let mut web_attempt = WebAttempt::NotTried;
         if let Some(cookie) = cookie.as_deref().filter(|_| !premium.skipped()) {
-            match premium_player().await {
-                Ok(player) => {
-                    let known = premium.status() == PREMIUM_YES;
-                    match premium::resolve(
-                        video_id,
-                        Some(cookie),
-                        &visitor,
-                        &player,
-                        known,
-                        None,
-                        // A reopened song's play was reported already, and a
-                        // brand channel's or another login's play must be
-                        // reported as it, not as this request asked.
-                        *reports_play && counts && !reopening && api.signs_in_as_primary(),
-                    )
-                    .await
-                    {
-                        Ok(premium::Outcome::Stream(stream)) => {
-                            if stream.premium {
-                                premium.clear_soft_misses();
-                            }
-                            if counts {
-                                if stream.premium {
-                                    premium.record_hit(account_epoch);
-                                    streams::evict_po_tokens();
-                                } else if !*video {
-                                    premium.record_miss(account_epoch);
-                                }
-                            }
-                            log::info!(
-                                "{video_id}: {} stream resolved in {} ms",
-                                if stream.premium { "Premium" } else { "web" },
-                                started.elapsed().as_millis()
-                            );
-                            return Ok((*stream, true));
-                        }
-                        Ok(premium::Outcome::NoPremiumFormats) => {
-                            if counts && !*video {
-                                premium.record_miss(account_epoch);
-                            }
-                            settled = true;
-                        }
-                        // Offline: don't poison Premium or wait on the free clients.
-                        Err(e) if e.offline => return Err(e),
-                        // The song's fault, not the account's or the player's.
-                        Err(e) if e.lasting => {
-                            premium::diag(format!("{video_id}: Premium path refused it: {e}"));
-                            web_refused = true;
-                        }
-                        Err(e) => {
-                            premium::diag(format!(
-                                "{video_id}: Premium path failed, using the free stream: {e}"
-                            ));
-                            if counts && !reopening {
-                                premium.record_error(account_epoch);
-                            }
+            let known = premium.status() == PREMIUM_YES;
+            match self
+                .fetch_premium_coalesced(PremiumAsk {
+                    cookie,
+                    visitor: &visitor,
+                    any_format: known,
+                    max_kbps: None,
+                    want_tracking,
+                    await_fresh: false,
+                    reopening: *reopening,
+                })
+                .await
+            {
+                Ok(PremiumCoalesced::Stream(stream)) => {
+                    if stream.premium {
+                        premium.clear_soft_misses();
+                    }
+                    if counts {
+                        if stream.premium {
+                            premium.record_hit(account_epoch);
+                            streams::evict_po_tokens();
+                        } else if !*video {
+                            premium.record_miss(account_epoch);
                         }
                     }
+                    log::info!(
+                        "{video_id}: {} stream resolved in {} ms",
+                        if stream.premium { "Premium" } else { "web" },
+                        started.elapsed().as_millis()
+                    );
+                    return Ok((*stream, true));
                 }
+                Ok(PremiumCoalesced::NoPremiumFormats) => {
+                    if counts && !*video {
+                        premium.record_miss(account_epoch);
+                    }
+                    settled = true;
+                }
+                // Offline: don't poison Premium or wait on the free clients.
                 Err(e) if e.offline => return Err(e),
-                Err(e) => premium::diag(format!("could not prepare the player: {e}")),
+                // The song's fault, not the account's or the player's.
+                Err(e) if e.lasting => {
+                    premium::diag(format!("{video_id}: Premium path refused it: {e}"));
+                    web_attempt = WebAttempt::Refused;
+                }
+                Err(e) => {
+                    premium::diag(format!(
+                        "{video_id}: Premium path failed, using the free stream: {e}"
+                    ));
+                    web_attempt = WebAttempt::Failed;
+                    if counts && !reopening {
+                        premium.record_error(account_epoch);
+                    }
+                }
             }
         } else if let Some(cookie) = cookie.filter(|_| counts && !*video)
             && let Some(recheck_epoch) = premium.take_recheck()
@@ -517,7 +631,9 @@ impl Resolver {
                 dry.elapsed().as_millis()
             ));
         }
-        let result = self.free(&visitor, None, !web_refused).await;
+        let result = self
+            .free(&visitor, None, web_attempt, want_tracking, *reopening)
+            .await;
         if let Err(e) = &result
             && e.lasting
         {
@@ -526,16 +642,25 @@ impl Resolver {
         Ok((result?, settled))
     }
 
-    /// The stream to download. Uses session-only soft misses so batch downloads
-    /// never flip persistent `no_premium` whilst still skipping repeated double-resolves.
+    /// The stream to download, sharing coalesced resolves and refusal checks with playback.
     async fn for_keeping(&self) -> Result<ResolvedStream, DownloadError> {
         let video_id = self.video_id.as_str();
         if !api::is_video_id(video_id) {
             return Err(DownloadError::Unavailable);
         }
         if self.upload {
-            return self.uploaded().await.map_err(download_error);
+            return self
+                .uploaded_with(false, false, false)
+                .await
+                .map_err(download_error);
         }
+        let refusal_epoch = streams::refusal(video_id).map_err(|message| {
+            download_error(FetchError {
+                message,
+                offline: false,
+                lasting: true,
+            })
+        })?;
         let epoch = self.premium.epoch();
         let visitor = self.api.visitor_data(false).await.map_err(download_error)?;
         let cookie = self.api.cookie().filter(|_| {
@@ -544,51 +669,50 @@ impl Resolver {
                 && !self.premium.skipped()
                 && !self.premium.soft_skipped()
         });
-        if let Some(cookie) = cookie {
-            match premium_player().await {
-                Ok(player) => {
-                    let any_format = self.premium.status() == PREMIUM_YES;
-                    match premium::resolve(
-                        video_id,
-                        Some(&cookie),
-                        &visitor,
-                        &player,
-                        any_format,
-                        None,
-                        false,
-                    )
-                    .await
-                    {
-                        Ok(premium::Outcome::Stream(stream)) => {
-                            if stream.premium {
-                                self.premium.clear_soft_misses();
-                            } else if !self.video {
-                                self.premium.record_soft_miss(epoch);
-                            }
-                            return Ok(*stream);
-                        }
-                        Ok(premium::Outcome::NoPremiumFormats) => {
-                            if !self.video {
-                                self.premium.record_soft_miss(epoch);
-                            }
-                        }
-                        Err(e) if e.offline => return Err(DownloadError::Offline),
-                        Err(_) => {}
+        let mut web_attempt = WebAttempt::NotTried;
+        if let Some(cookie) = cookie.as_deref() {
+            let any_format = self.premium.status() == PREMIUM_YES;
+            match self
+                .fetch_premium_coalesced(PremiumAsk {
+                    cookie,
+                    visitor: &visitor,
+                    any_format,
+                    max_kbps: None,
+                    want_tracking: false,
+                    await_fresh: false,
+                    reopening: false,
+                })
+                .await
+            {
+                Ok(PremiumCoalesced::Stream(stream)) => {
+                    if stream.premium {
+                        self.premium.clear_soft_misses();
+                    } else if !self.video {
+                        self.premium.record_soft_miss(epoch);
+                    }
+                    return Ok(*stream);
+                }
+                Ok(PremiumCoalesced::NoPremiumFormats) => {
+                    if !self.video {
+                        self.premium.record_soft_miss(epoch);
                     }
                 }
                 Err(e) if e.offline => return Err(DownloadError::Offline),
-                Err(_) => {}
+                Err(e) if e.lasting => web_attempt = WebAttempt::Refused,
+                Err(_) => web_attempt = WebAttempt::Failed,
             }
         }
-        self.free(&visitor, None, true)
-            .await
-            .map_err(download_error)
+        let result = self.free(&visitor, None, web_attempt, false, false).await;
+        if let Err(e) = &result
+            && e.lasting
+        {
+            streams::refuse(video_id, &e.message, refusal_epoch);
+        }
+        result.map_err(download_error)
     }
 
-    /// A fresh URL for the same file. A free stream, web-client ones too, is
-    /// asked of the plain-URL clients in format `itag`, so one googlevideo
-    /// refuses still plays. Counts nothing towards the Premium counters, as
-    /// the song already counted, but has the player checked sooner.
+    /// Fetches a fresh URL for the same format without altering Premium counters.
+    /// Awaits any in-flight player script refresh so a mid-stream 403 recovers cleanly.
     async fn refresh(&self, was_premium: bool, itag: u32) -> Result<ResolvedStream, String> {
         let video_id = self.video_id.as_str();
         premium::diag(format!(
@@ -597,18 +721,21 @@ impl Resolver {
         if self.upload {
             // Its URLs are solved by the Premium path's player too.
             self.premium.suspect_player();
-            return self.uploaded().await.map_err(Into::into);
+            return self
+                .uploaded_with(false, true, true)
+                .await
+                .map_err(Into::into);
         }
         let visitor = self.api.visitor_data(false).await?;
         if !was_premium {
             return self
-                .free(&visitor, Some(itag), true)
+                .free(&visitor, Some(itag), WebAttempt::NotTried, false, true)
                 .await
                 .map_err(Into::into);
         }
         self.premium.suspect_player();
         let cookie = self.api.cookie().ok_or("signed out")?;
-        solved_stream(video_id, &cookie, &visitor, false, None)
+        solved_stream(video_id, &cookie, &visitor, false, None, false, true)
             .await
             .map_err(Into::into)
     }
@@ -616,24 +743,44 @@ impl Resolver {
     /// An upload's best stream at the quality asked, from the signed-in web
     /// client, as no other plays it; counted nowhere, as it says nothing
     /// about Premium or the song.
-    async fn uploaded(&self) -> Result<ResolvedStream, FetchError> {
+    async fn uploaded_with(
+        &self,
+        want_tracking: bool,
+        await_fresh: bool,
+        reopening: bool,
+    ) -> Result<ResolvedStream, FetchError> {
         let cookie = self.api.cookie().ok_or("Sign in to play your uploads")?;
         let visitor = self.api.visitor_data(false).await?;
-        let (id, max_kbps) = (self.video_id.as_str(), self.quality.max_kbps());
-        let stream = solved_stream(id, &cookie, &visitor, true, max_kbps).await?;
-        Ok(ResolvedStream {
-            premium: false,
-            ..stream
-        })
+        let max_kbps = self.quality.max_kbps();
+        match self
+            .fetch_premium_coalesced(PremiumAsk {
+                cookie: &cookie,
+                visitor: &visitor,
+                any_format: true,
+                max_kbps,
+                want_tracking,
+                await_fresh,
+                reopening,
+            })
+            .await?
+        {
+            PremiumCoalesced::Stream(stream) => Ok(ResolvedStream {
+                premium: false,
+                ..*stream
+            }),
+            PremiumCoalesced::NoPremiumFormats => Err("no playable audio stream".into()),
+        }
     }
 
     /// The first plain-URL client to answer (at `itag`, if given), then,
-    /// signed in and with `ask_web`, the web client.
+    /// signed in and if web was not yet tried, the web client.
     async fn free(
         &self,
         visitor: &str,
         itag: Option<u32>,
-        ask_web: bool,
+        web_attempt: WebAttempt,
+        want_tracking: bool,
+        reopening: bool,
     ) -> Result<ResolvedStream, FetchError> {
         let Self {
             api,
@@ -643,31 +790,45 @@ impl Resolver {
         } = self;
         let (video_id, max_kbps) = (video_id.as_str(), quality.max_kbps());
         let free = Instant::now();
-        let initial = if self.guess {
-            streams::resolve_speculative(video_id, visitor, max_kbps, itag).await
-        } else {
-            streams::resolve(video_id, visitor, max_kbps, itag).await
-        };
-        let result = match initial {
-            Ok(stream) => Ok(stream),
-            // A fresh visitor ID helps neither offline nor a song refused for good.
-            Err(e) if e.offline || e.lasting => Err(e),
-            // YouTube sometimes bot-checks a visitor ID; retry with a fresh one.
-            Err(e) => {
-                log::debug!("retrying with a new visitor ID: {}", e.message);
-                let fresh = api.visitor_data(true).await?;
-                let result = if self.guess {
-                    streams::resolve_speculative(video_id, &fresh, max_kbps, itag).await
-                } else {
-                    streams::resolve(video_id, &fresh, max_kbps, itag).await
-                };
-                // Only a fresh ID working shows the old one was at fault;
-                // both failing points at the song instead.
-                if result.is_ok() {
-                    api.forget_visitor(visitor);
+        let ask_plain = || async {
+            let initial = if self.guess {
+                streams::resolve_speculative(video_id, visitor, max_kbps, itag).await
+            } else {
+                streams::resolve(video_id, visitor, max_kbps, itag).await
+            };
+            match initial {
+                Ok(stream) => Ok(stream),
+                // A fresh visitor ID helps neither offline nor a song refused for good.
+                Err(e) if e.offline || e.lasting => Err(e),
+                // YouTube sometimes bot-checks a visitor ID; retry with a fresh one.
+                Err(e) => {
+                    log::debug!("retrying with a new visitor ID: {}", e.message);
+                    let fresh = api.visitor_data(true).await?;
+                    let result = if self.guess {
+                        streams::resolve_speculative(video_id, &fresh, max_kbps, itag).await
+                    } else {
+                        streams::resolve(video_id, &fresh, max_kbps, itag).await
+                    };
+                    // Only a fresh ID working shows the old one was at fault;
+                    // both failing points at the song instead.
+                    if result.is_ok() {
+                        api.forget_visitor(visitor);
+                    }
+                    result
                 }
-                result
             }
+        };
+        let result = if reopening || itag.is_some() {
+            ask_plain().await
+        } else {
+            let key = PlainKey {
+                account_epoch: self.premium.epoch(),
+                video_id: self.video_id.clone(),
+                quality: quality_tag(*quality),
+                signed_in: api.cookie().is_some(),
+                guess: self.guess,
+            };
+            coalesce_request(plain_requests(), key, None, ask_plain).await
         };
         log::info!(
             "{video_id}: free stream resolved in {} ms",
@@ -676,20 +837,28 @@ impl Resolver {
         match result {
             Ok(stream) => Ok(stream),
             Err(e) if e.offline => Err(e),
-            // Signed in, the web client's scrambled URLs are a last resort,
-            // read by the Premium solver whether or not the account has Premium.
-            Err(e) => match api.cookie().filter(|_| ask_web) {
-                Some(cookie) => web_fallback(video_id, &cookie, visitor, max_kbps)
-                    .await
-                    .map_err(|web| {
-                        log::debug!("{video_id}: web client fallback failed: {web}");
-                        FetchError {
-                            lasting: e.lasting && web.lasting,
-                            ..e
-                        }
-                    }),
-                None => Err(e),
-            },
+            Err(mut e) => {
+                let cookie = api.cookie();
+                match web_fallback_action(web_attempt, cookie.is_some()) {
+                    FallbackAction::AskWeb => {
+                        let cookie = cookie.expect("checked signed_in");
+                        web_fallback(video_id, &cookie, visitor, max_kbps, want_tracking)
+                            .await
+                            .map_err(|web| {
+                                log::debug!("{video_id}: web client fallback failed: {web}");
+                                FetchError {
+                                    lasting: e.lasting && web.lasting,
+                                    ..e
+                                }
+                            })
+                    }
+                    FallbackAction::ClearLasting => {
+                        e.lasting = false;
+                        Err(e)
+                    }
+                    FallbackAction::KeepError => Err(e),
+                }
+            }
         }
     }
 }
@@ -783,13 +952,20 @@ impl App {
         let held = prefetched
             .as_ref()
             .is_some_and(|s| self.player.holds(&s.url));
-        let quality = self.state.borrow().settings.quality_now(network::metered);
+        let (quality, signed_in) = {
+            let state = self.state.borrow();
+            (
+                state.settings.quality_now(network::metered),
+                state.signed_in,
+            )
+        };
         let resolver = Resolver {
             guess,
             ..self.resolver_for(track, quality)
         };
         let want_premium = resolver.want_premium;
         let premium_copy = wants_premium_copy(want_premium, resolver.upload, self.premium.status());
+        let use_cache = may_use_audio_cache(resolver.upload, signed_in);
         async move {
             if let Some(own) = own
                 && let Some(stream) = own.await
@@ -804,7 +980,7 @@ impl App {
                 prefetched => prefetched.filter(|s| asked_at(s, quality)),
             };
             let cache = AudioCache::default();
-            if cache.may_hold(&resolver.video_id) {
+            if use_cache && cache.may_hold(&resolver.video_id) {
                 let id = resolver.video_id.clone();
                 // Off Tokio's workers, as a sleeping disk can take a while.
                 let kept =
@@ -823,7 +999,7 @@ impl App {
                     // Offline, any whole cached copy plays rather than failing.
                     Err(e) if e.offline => {
                         let cache = AudioCache::default();
-                        if !cache.may_hold(&resolver.video_id) {
+                        if !use_cache || !cache.may_hold(&resolver.video_id) {
                             return Err(e.into());
                         }
                         let id = resolver.video_id;
@@ -865,6 +1041,43 @@ impl App {
         async move { resolver.resolve().await.map(|(stream, _)| stream) }
     }
 
+    fn transfer_scope(&self, quality: Quality) -> TransferScope {
+        TransferScope {
+            account_epoch: self.premium.epoch(),
+            signed_in: self.state.borrow().signed_in,
+            quality,
+        }
+    }
+
+    /// Drops shared live transfer slots belonging to stale account or quality scopes.
+    pub(in crate::app) fn retain_live_transfers_for_current_scope(&self) {
+        let quality = self.state.borrow().settings.quality_now(network::metered);
+        self.audio_transfers
+            .retain_scope(self.transfer_scope(quality));
+    }
+
+    /// Joins or creates a shared live transfer slot for direct HTTP audio streams.
+    pub(in crate::app) fn join_live_transfer(
+        &self,
+        video_id: &str,
+        stream: &ResolvedStream,
+        quality: Quality,
+    ) -> Option<TransferGuard> {
+        if stream.file.is_some() || stream.sabr.is_some() || stream.itag == 0 || stream.size == 0 {
+            return None;
+        }
+        self.audio_transfers.join(
+            self.transfer_scope(quality),
+            TransferKey {
+                video_id: video_id.to_owned(),
+                itag: stream.itag,
+            },
+            &stream.url,
+            &stream.headers,
+            stream.size,
+        )
+    }
+
     /// The player's spec for `video_id`'s stream.
     pub(in crate::app) fn stream_spec(
         &self,
@@ -879,6 +1092,12 @@ impl App {
         let keep = should_keep_stream(file.is_some(), start_at)
             .then(|| AudioCache::default().keep(video_id, &stream))
             .flatten();
+        let quality = (stream.asked).map_or(self.state.borrow().settings.quality, |(q, _)| q);
+        let transfer = file
+            .is_none()
+            .then(|| self.join_live_transfer(video_id, &stream, quality))
+            .flatten();
+        let redirected_url = stream.redirected_url.get().cloned();
         let opening = Opening {
             item_id,
             from_copy: false,
@@ -890,7 +1109,13 @@ impl App {
             Some(path) => Input::File(path),
             None => {
                 let (source, refresh) = self.remote_source_for(video_id, stream, item_id);
-                Input::Stream(source, refresh, keep)
+                Input::Stream(Box::new(crate::audio::StreamInput {
+                    source,
+                    refresh,
+                    keep,
+                    transfer,
+                    redirected_url,
+                }))
             }
         };
         StreamSpec { input, opening }
@@ -1166,26 +1391,57 @@ mod tests {
     }
 
     #[test]
-    fn coalesces_concurrent_identical_resolves_and_recovers_on_leader_abort() {
+    fn bypasses_audio_cache_for_uploads_when_signed_out() {
+        assert!(!may_use_audio_cache(true, false));
+        assert!(may_use_audio_cache(true, true));
+        assert!(may_use_audio_cache(false, false));
+        assert!(may_use_audio_cache(false, true));
+    }
+
+    #[test]
+    fn web_fallback_action_avoids_duplicate_web_attempts_and_clears_lasting_on_transient_failure() {
+        assert_eq!(
+            web_fallback_action(WebAttempt::NotTried, true),
+            FallbackAction::AskWeb
+        );
+        assert_eq!(
+            web_fallback_action(WebAttempt::NotTried, false),
+            FallbackAction::KeepError
+        );
+        assert_eq!(
+            web_fallback_action(WebAttempt::Refused, true),
+            FallbackAction::KeepError
+        );
+        assert_eq!(
+            web_fallback_action(WebAttempt::Failed, true),
+            FallbackAction::ClearLasting
+        );
+    }
+
+    #[test]
+    fn coalesces_concurrent_identical_resolves_and_joins_asymmetric_tracking() {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
         let rt = tokio::runtime::Builder::new_current_thread()
             .build()
             .unwrap();
         rt.block_on(async {
-            let flights = Arc::new(Mutex::new(ResolveFlights::default()));
+            let flights = Arc::new(Mutex::new(
+                Coalescer::<PremiumKey, Result<u32, FetchError>>::default(),
+            ));
             let calls = Arc::new(AtomicUsize::new(0));
             let gate = Arc::new(tokio::sync::Notify::new());
             let started = Arc::new(tokio::sync::Notify::new());
-            let key = InFlightKey {
+            let tracked = PremiumKey {
+                account_epoch: 1,
                 video_id: "dQw4w9WgXcQ".into(),
-                quality: quality_tag(Quality::High),
-                want_premium: false,
-                keep_tracking: false,
-                guess: false,
-                video: false,
-                upload: false,
-                account_epoch: 0,
+                any_format: true,
+                max_kbps: None,
+                want_tracking: true,
+            };
+            let untracked = PremiumKey {
+                want_tracking: false,
+                ..tracked.clone()
             };
 
             let (f1, c1, g1, s1, k1) = (
@@ -1193,86 +1449,101 @@ mod tests {
                 Arc::clone(&calls),
                 Arc::clone(&gate),
                 Arc::clone(&started),
-                key.clone(),
+                tracked.clone(),
             );
             let t1 = tokio::spawn(async move {
-                coalesce_resolve(&f1, k1, || {
+                coalesce_request(&f1, k1, None, || {
                     let (c, g, s) = (Arc::clone(&c1), Arc::clone(&g1), Arc::clone(&s1));
                     async move {
                         c.fetch_add(1, Ordering::SeqCst);
                         s.notify_one();
                         g.notified().await;
-                        Ok((
-                            ResolvedStream {
-                                url: "https://rr1.googlevideo.com/v?itag=251".into(),
-                                itag: 251,
-                                ..Default::default()
-                            },
-                            false,
-                        ))
+                        Ok(251)
                     }
                 })
                 .await
             });
             started.notified().await;
 
-            let (f2, c2, k2) = (Arc::clone(&flights), Arc::clone(&calls), key.clone());
+            // Untracked follower joins the active tracked request via `join_alt`.
+            let (f2, c2, ku, kt) = (
+                Arc::clone(&flights),
+                Arc::clone(&calls),
+                untracked.clone(),
+                tracked.clone(),
+            );
             let t2 = tokio::spawn(async move {
-                coalesce_resolve(&f2, k2, || {
+                coalesce_request(&f2, ku, Some(kt), || {
                     let c = Arc::clone(&c2);
                     async move {
                         c.fetch_add(1, Ordering::SeqCst);
-                        Err(FetchError::from("follower should not execute"))
+                        Err(FetchError::from("untracked follower should not execute"))
                     }
                 })
                 .await
             });
-            // Single-threaded runtime runs `t2` right into its watch wait before returning here.
             tokio::task::yield_now().await;
             gate.notify_one();
 
             let (r1, r2) = tokio::join!(t1, t2);
-            assert_eq!(r1.unwrap().unwrap().0.itag, 251);
-            assert_eq!(r2.unwrap().unwrap().0.itag, 251);
+            assert_eq!(r1.unwrap().unwrap(), 251);
+            assert_eq!(r2.unwrap().unwrap(), 251);
             assert_eq!(
                 calls.load(Ordering::SeqCst),
                 1,
-                "concurrent resolves share one /player request"
+                "untracked resolve shares in-flight tracked request"
             );
+
+            // Tracked caller never joins an active untracked request (different key, join_alt = None).
+            let started_u = Arc::new(tokio::sync::Notify::new());
+            let gate_u = Arc::new(tokio::sync::Notify::new());
+            let (fu, su, gu, ku2) = (
+                Arc::clone(&flights),
+                Arc::clone(&started_u),
+                Arc::clone(&gate_u),
+                untracked.clone(),
+            );
+            let u_task = tokio::spawn(async move {
+                coalesce_request(&fu, ku2, None, || {
+                    let (s, g) = (Arc::clone(&su), Arc::clone(&gu));
+                    async move {
+                        s.notify_one();
+                        g.notified().await;
+                        Ok(140)
+                    }
+                })
+                .await
+            });
+            started_u.notified().await;
+            let tracked_res =
+                coalesce_request(&flights, tracked.clone(), None, || async { Ok(774) }).await;
+            assert_eq!(tracked_res.unwrap(), 774);
+            gate_u.notify_one();
+            assert_eq!(u_task.await.unwrap().unwrap(), 140);
 
             // Aborting the leader lets a waiting follower take over cleanly.
             let started2 = Arc::new(tokio::sync::Notify::new());
-            let (f3, s3, k3) = (Arc::clone(&flights), Arc::clone(&started2), key.clone());
+            let (f3, s3, k3) = (Arc::clone(&flights), Arc::clone(&started2), tracked.clone());
             let leader = tokio::spawn(async move {
-                coalesce_resolve(&f3, k3, || {
+                coalesce_request(&f3, k3, None, || {
                     let s = Arc::clone(&s3);
                     async move {
                         s.notify_one();
-                        std::future::pending::<CoalescedOutcome>().await
+                        std::future::pending::<Result<u32, FetchError>>().await
                     }
                 })
                 .await
             });
             started2.notified().await;
 
-            let (f4, k4) = (Arc::clone(&flights), key);
-            let follower = tokio::spawn(async move {
-                coalesce_resolve(&f4, k4, || async {
-                    Ok((
-                        ResolvedStream {
-                            itag: 140,
-                            ..Default::default()
-                        },
-                        true,
-                    ))
-                })
-                .await
-            });
+            let (f4, k4) = (Arc::clone(&flights), tracked);
+            let follower =
+                tokio::spawn(
+                    async move { coalesce_request(&f4, k4, None, || async { Ok(140) }).await },
+                );
             tokio::task::yield_now().await;
             leader.abort();
-            let (stream, settled) = follower.await.unwrap().unwrap();
-            assert_eq!(stream.itag, 140);
-            assert!(settled);
+            assert_eq!(follower.await.unwrap().unwrap(), 140);
         });
     }
 }

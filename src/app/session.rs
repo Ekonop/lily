@@ -14,6 +14,8 @@ use crate::{
 /// How long after the last change the session and history are written.
 /// Skipping through songs then costs one write, after the sound starts.
 const PERSIST_AFTER: Duration = Duration::from_secs(2);
+/// Sub-second skip watch-time pings are dropped when moving on to another track.
+const MIN_SKIP_WATCH_SECS: f64 = 1.0;
 
 /// The song playing, and how much of it has been heard.
 #[derive(Default)]
@@ -108,8 +110,8 @@ pub(super) struct Watch {
     /// Where they go, once the play's report is answered.
     ping: Option<Watchtime>,
     sent: usize,
-    /// Since `started`.
-    next_at: Duration,
+    /// Elapsed time since `started` when the last ping went out.
+    last_sent: Duration,
     /// Stretches heard since the last ping, in song seconds.
     segments: Vec<(f64, f64)>,
     /// The end of the last stretch heard.
@@ -155,11 +157,24 @@ pub(super) enum Flush {
     Last,
 }
 
-/// Whether a watch-time ping goes out for `flush`; empty stretches send none, even at the end.
-fn watchtime_due(flush: Flush, heard: bool, elapsed: Duration, next_at: Duration) -> bool {
+/// Total seconds heard across unsent stretches.
+fn watched_secs(segments: &[(f64, f64)]) -> f64 {
+    segments.iter().map(|&(a, b)| (b - a).max(0.0)).sum()
+}
+
+/// Whether a watch-time ping goes out for `flush`; empty stretches and sub-1 s skips send none.
+fn watchtime_due(
+    flush: Flush,
+    heard: bool,
+    sent: usize,
+    watched: f64,
+    elapsed: Duration,
+    next_at: Duration,
+) -> bool {
     match flush {
         Flush::Due => heard && elapsed >= next_at,
-        Flush::Now | Flush::Last => heard,
+        Flush::Now => heard,
+        Flush::Last => heard && (sent > 0 || watched >= MIN_SKIP_WATCH_SECS),
     }
 }
 
@@ -195,13 +210,18 @@ fn play_counts(heard: Duration, length: Duration, after: Duration) -> bool {
 impl App {
     /// Run as the track's sound starts: the one place a play is recorded.
     pub(super) fn record_play(self: &Rc<Self>) {
+        if self.is_playing_story_soundtrack() {
+            return;
+        }
         // Gapless, repeat and restarting start a play without stopping.
         self.report_watchtime(Flush::Last);
+        let offline = crate::platform::network::offline();
         let reported = {
             let mut state = self.state.borrow_mut();
             let reports = state.reports_plays();
             let State {
                 history,
+                history_plays,
                 played,
                 queue,
                 playback,
@@ -216,16 +236,17 @@ impl App {
             if kept {
                 history.record(track);
             }
+            *history_plays = history_plays.wrapping_add(1);
             played.record(&track.id);
             // As YouTube Music does, so the account's recommendations and
             // Listen again follow what plays here too.
-            let reported = reports && !track.is_local();
+            let reported = reports && !offline && !track.is_local();
             let watch = reported.then(|| Watch {
                 account: *account,
                 started: Instant::now(),
                 ping: None,
                 sent: 0,
-                next_at: Duration::ZERO,
+                last_sent: Duration::ZERO,
                 segments: Vec::new(),
                 position: 0.0,
             });
@@ -277,6 +298,9 @@ impl App {
     /// Listen again and Replay once it counts; saved with the next play or
     /// on exit, Replay's later. Time heard with history paused leaves Replay out.
     pub(super) fn listened(self: &Rc<Self>, position: f64) {
+        if self.is_playing_story_soundtrack() {
+            return;
+        }
         let (heard, length, unsaved, minute) = self.record_listened(position);
         if unsaved {
             self.save_replay_soon();
@@ -299,6 +323,9 @@ impl App {
     }
 
     fn report_play(self: &Rc<Self>, id: String, started: Instant) {
+        if crate::platform::network::offline() {
+            return;
+        }
         let api = self.api.clone();
         self.spawn(
             async move { api.report_play(&id).await },
@@ -309,7 +336,6 @@ impl App {
                 };
                 match result {
                     Ok(Some(ping)) => {
-                        watch.next_at = ping.due(0, Duration::ZERO);
                         watch.ping = Some(ping);
                     }
                     Ok(None) => listening.watch = None,
@@ -322,16 +348,19 @@ impl App {
         );
     }
 
-    /// Tells YouTube how much of the play was heard since the last ping, as
-    /// the web player does. shortcut: quitting mid-song loses what was heard
-    /// since the last ping, as the runtime stops with the window; flush from
-    /// `persist` should that matter.
+    /// Tells YouTube how much of the play was heard since the last ping, coalescing
+    /// pings on battery saver, metered links, hidden windows, or disk-backed audio.
     pub(super) fn report_watchtime(self: &Rc<Self>, flush: Flush) {
         let paused = self.is_paused();
         let sending = {
             let mut state = self.state.borrow_mut();
             let reporting = state.reports_plays();
             let account = state.account;
+            let from_disk = state
+                .playback
+                .playing
+                .as_ref()
+                .is_some_and(|(_, s, _)| s.file.is_some());
             let listening = &mut state.playback.listening;
             let Some(watch) = listening.watch.as_mut() else {
                 return;
@@ -341,34 +370,47 @@ impl App {
                 listening.watch = None;
                 return;
             }
-            let elapsed = watch.started.elapsed();
             let last = flush == Flush::Last;
+            let elapsed = watch.started.elapsed();
             let heard = !watch.segments.is_empty();
-            let due = watchtime_due(flush, heard, elapsed, watch.next_at);
+            let watched = watched_secs(&watch.segments);
             let pending = match &watch.ping {
-                Some(ping) if due => {
-                    let watched = Watched {
-                        segments: std::mem::take(&mut watch.segments),
-                        position: watch.position,
-                        elapsed,
-                        paused,
-                        last,
-                    };
-                    watch.sent += 1;
-                    watch.next_at = ping.due(watch.sent, elapsed);
-                    // What it reports, without the URL's tokens.
-                    log::debug!(
-                        "watch time {} at {:.0} s: heard {:?}, at {:.1} s{}{}",
-                        watch.sent,
-                        elapsed.as_secs_f64(),
-                        watched.segments,
-                        watched.position,
-                        if paused { ", paused" } else { "" },
-                        if last { ", final" } else { "" }
-                    );
-                    Some((ping.url(&watched), ping.login()))
+                Some(ping) => {
+                    // shortcut: quitting loses up to 120 s coalesced; flush on exit if counts must be exact.
+                    let coalesces = from_disk
+                        || self.saving_power.get()
+                        || !self.ui_visible()
+                        || crate::platform::network::metered();
+                    let next_at = ping.due_coalesced(watch.sent, watch.last_sent, coalesces);
+                    // Offline, stretches wait for the next ping, and a final one is dropped.
+                    if watchtime_due(flush, heard, watch.sent, watched, elapsed, next_at)
+                        && !crate::platform::network::offline()
+                    {
+                        let watched = Watched {
+                            segments: std::mem::take(&mut watch.segments),
+                            position: watch.position,
+                            elapsed,
+                            paused,
+                            last,
+                        };
+                        watch.sent += 1;
+                        watch.last_sent = elapsed;
+                        // What it reports, without the URL's tokens.
+                        log::debug!(
+                            "watch time {} at {:.0} s: heard {:?}, at {:.1} s{}{}",
+                            watch.sent,
+                            elapsed.as_secs_f64(),
+                            watched.segments,
+                            watched.position,
+                            if paused { ", paused" } else { "" },
+                            if last { ", final" } else { "" }
+                        );
+                        Some((ping.url(&watched), ping.login()))
+                    } else {
+                        None
+                    }
                 }
-                _ => None,
+                None => None,
             };
             if last {
                 listening.watch = None;
@@ -490,6 +532,15 @@ impl App {
         }
     }
 
+    /// Flushes the real queue session right away before Replay's soundtrack takes over.
+    pub(super) fn save_session_now(self: &Rc<Self>) {
+        self.persist_timer.stop();
+        self.keep_place();
+        if let Some(session) = self.session() {
+            self.rt.spawn_blocking(move || session.save());
+        }
+    }
+
     pub(super) fn persist_soon(self: &Rc<Self>) {
         self.after(&self.persist_timer, PERSIST_AFTER, |app| {
             app.persist_in_background()
@@ -560,7 +611,7 @@ impl App {
     pub(super) fn persist(&self) {
         self.persist_timer.stop();
         // The time since the last tick, before the sound stops and Replay saves.
-        if self.is_playing_active() {
+        if !self.is_playing_story_soundtrack() && self.is_playing_active() {
             let _ = self.record_listened(self.position());
         }
         let session = self.session();
@@ -608,15 +659,19 @@ impl App {
         drop(state);
         self.flush_downloads_now();
         self.save_replay_now();
-        self.save_automix_now();
         self.save_song_versions_now();
         self.save_segments_now();
         self.api.save_session();
+        // Flush Automix last so any final audio-thread write finishes after `player.stop()`.
+        self.save_automix_now();
     }
 
     /// Marks the playing episode finished, or forgets a long track's place,
     /// when playback reaches its natural end.
     pub(super) fn mark_ended(self: &Rc<Self>) {
+        if self.is_playing_story_soundtrack() {
+            return;
+        }
         let changed = {
             let state = &mut *self.state.borrow_mut();
             let duration = state.playback.duration;
@@ -648,6 +703,9 @@ impl App {
     /// (whole-second changes) unless `force` is set (e.g. minute boundary).
     fn keep_place_at(&self, position: f64, force: bool) -> bool {
         let state = &mut *self.state.borrow_mut();
+        if state.is_playing_story_soundtrack() {
+            return false;
+        }
         let playback = &state.playback;
         let Some(track) = (state.queue.current()).filter(|t| Episodes::keeps(t, playback.duration))
         else {
@@ -667,6 +725,9 @@ impl App {
     pub(super) fn keep_place(&self) -> bool {
         let cast_pos = self.is_casting().then(|| self.cast_position());
         let state = &mut *self.state.borrow_mut();
+        if state.is_playing_story_soundtrack() {
+            return false;
+        }
         let playback = &state.playback;
         let Some(track) = (state.queue.current()).filter(|t| Episodes::keeps(t, playback.duration))
         else {
@@ -711,6 +772,9 @@ impl App {
 
     fn session(&self) -> Option<settings::SessionSave> {
         let state = self.state.borrow();
+        if state.is_playing_story_soundtrack() {
+            return None;
+        }
         self.session_cache.borrow_mut().capture(
             &state.queue,
             self.position(),
@@ -719,10 +783,12 @@ impl App {
     }
 
     pub(super) fn restore_session(self: &Rc<Self>) {
-        let Some(session) = settings::Session::load() else {
+        let Some(mut session) = settings::Session::load() else {
             return;
         };
-        let track = session.queue[session.index].clone();
+        let tracks = std::mem::take(&mut session.queue);
+        let saved_len = tracks.len();
+        let track = tracks[session.index].clone();
         let position = {
             let mut state = self.state.borrow_mut();
             // An episode's or long track's place may have been kept since, as by a pause.
@@ -731,11 +797,16 @@ impl App {
             } else {
                 session.position
             };
-            state.set_queue(session.queue, session.index, false);
-            state.queue.mark_recommended(session.recommended);
-            state.queue.mark_queued(session.queued);
+            state.set_queue(tracks, session.index, false);
+            state
+                .queue
+                .mark_recommended(session.recommended.iter().copied());
+            state.queue.mark_queued(session.queued.iter().copied());
             state.playback.resume = Some((track.id.clone(), position));
             state.playback.duration = track.duration.map_or(session.duration, f64::from);
+            self.session_cache
+                .borrow_mut()
+                .adopt(&state.queue, &session, saved_len, position);
             position
         };
         self.apply_speed();
@@ -828,15 +899,26 @@ mod tests {
     }
 
     #[test]
-    fn skips_final_watchtime_ping_when_nothing_was_heard() {
+    fn skips_final_watchtime_ping_when_nothing_was_heard_or_sub_second_skip() {
         let secs = Duration::from_secs;
-        assert!(!watchtime_due(Flush::Last, false, secs(10), secs(5)));
-        assert!(watchtime_due(Flush::Last, true, secs(0), secs(5)));
-        assert!(!watchtime_due(Flush::Now, false, secs(10), secs(5)));
-        assert!(watchtime_due(Flush::Now, true, secs(0), secs(5)));
-        assert!(!watchtime_due(Flush::Due, false, secs(10), secs(5)));
-        assert!(!watchtime_due(Flush::Due, true, secs(4), secs(5)));
-        assert!(watchtime_due(Flush::Due, true, secs(5), secs(5)));
+        assert!(!watchtime_due(
+            Flush::Last,
+            false,
+            0,
+            0.0,
+            secs(10),
+            secs(5)
+        ));
+        assert!(!watchtime_due(Flush::Last, true, 0, 0.75, secs(1), secs(5)));
+        assert!(watchtime_due(Flush::Last, true, 0, 1.0, secs(1), secs(5)));
+        // Once an earlier ping went out, even a tiny trailing stretch still flushes final.
+        assert!(watchtime_due(Flush::Last, true, 1, 0.25, secs(15), secs(5)));
+        assert!(!watchtime_due(Flush::Now, false, 0, 0.0, secs(10), secs(5)));
+        assert!(watchtime_due(Flush::Now, true, 0, 0.25, secs(0), secs(5)));
+        assert!(!watchtime_due(Flush::Due, false, 0, 0.0, secs(10), secs(5)));
+        assert!(!watchtime_due(Flush::Due, true, 0, 4.0, secs(4), secs(5)));
+        assert!(watchtime_due(Flush::Due, true, 0, 5.0, secs(5), secs(5)));
+        assert_eq!(watched_secs(&[(0.0, 0.5), (10.0, 10.75)]), 1.25);
     }
 
     fn utc(year: i32, month: u8, day: u8, hour: u8, min: u8, sec: u8) -> time::OffsetDateTime {
@@ -868,7 +950,7 @@ mod tests {
                 started: t0,
                 ping: None,
                 sent: 0,
-                next_at: Duration::ZERO,
+                last_sent: Duration::ZERO,
                 segments: Vec::new(),
                 position: 0.0,
             }),
