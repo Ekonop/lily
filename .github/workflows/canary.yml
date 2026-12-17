@@ -49,8 +49,8 @@ jobs:
           title="Canary: a stream path stopped working"
           run="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
           body="The daily check against YouTube failed. The log names the client or the player step that broke: $run"
-          existing=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open \
-            --search "in:title \"$title\"" --json number --jq '.[0].number')
+          existing=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --app github-actions \
+            --search "in:title \"$title\"" --json number --jq '.[0].number // ""')
           if [ -n "$existing" ]; then
             gh issue comment "$existing" --repo "$GITHUB_REPOSITORY" --body "Still failing: $run"
           else
