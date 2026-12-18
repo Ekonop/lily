@@ -204,6 +204,8 @@ component HeaderActions inherits HorizontalLayout {
 
 export component PageHeader {
     in property <length> full-width;
+    /// How far the artwork reaches up under the page's filters.
+    in property <length> bleed;
     property <length> art-height: Layout.header-art-height();
     property <bool> inline: Layout.header-inline(root.width);
     // The text sits level with the artwork's foot.
@@ -334,9 +336,9 @@ export component PageHeader {
 
     if PageHeaderState.banner: Rectangle {
         x: -Theme.page-padding;
-        y: 0;
+        y: -root.bleed;
         width: root.full-width;
-        height: root.art-height;
+        height: root.art-height + root.bleed;
         clip: true;
         Image {
             width: 100%;
@@ -352,7 +354,16 @@ export component PageHeader {
             background: @linear-gradient(180deg, #00000000 35%, #000000b0 100%);
         }
 
+        // Shades the top, so the filters over it read on bright artwork.
+        if root.bleed > 0: Rectangle {
+            y: 0;
+            height: root.bleed + 32px;
+            background: @linear-gradient(180deg, #00000080 0%, #00000000 100%);
+        }
+
         if PageHeaderState.opens-artist: TouchArea {
+            y: root.bleed;
+            height: root.art-height;
             mouse-cursor: pointer;
             clicked => { Api.header-action("open"); }
         }
@@ -361,8 +372,9 @@ export component PageHeader {
     // The artwork blurred across the header, under its own copy.
     if !PageHeaderState.banner: Rectangle {
         x: -Theme.page-padding;
+        y: -root.bleed;
         width: root.full-width;
-        height: root.height;
+        height: root.height + root.bleed;
         clip: true;
         opacity: PageHeaderState.backdrop.width > 0 ? 1 : 0;
         visible: self.opacity > 0;

@@ -8,6 +8,8 @@ export component ListView {
     in-out property <length> content-height;
     in-out property <length> content-width;
     in property <bool> letter-scroller;
+    /// Keeps the scrollbar below a bar pinned over the list's top.
+    in property <length> bar-inset;
     callback scroll-letter(fraction: float) -> string;
     out property <length> visible-width: flick.width;
     out property <length> visible-height: flick.height;
@@ -118,11 +120,13 @@ export component ListView {
     }
 
     bar := TouchArea {
-        property <length> thumb-height: max(32px, root.height * root.visible-height / max(root.content-height, 1px));
+        property <length> thumb-height: max(32px, self.height * root.visible-height / max(root.content-height, 1px));
         property <length> thumb-y: (self.height - self.thumb-height) * clamp(-root.content-y / max(root.max-scroll, 1px), 0, 1);
         property <length> pressed-scroll;
         x: root.width - self.width;
+        y: root.bar-inset;
         width: 14px;
+        height: root.height - root.bar-inset;
         visible: root.max-scroll > 0;
 
         pointer-event(ev) => {
@@ -161,7 +165,7 @@ export component ListView {
     // Floating letter badge beside the thumb while scrubbing long sorted lists.
     if bar.pressed && root.letter-scroller && root.hud-letter != "": Rectangle {
         x: bar.x - self.width - 10px;
-        y: clamp(bar.thumb-y + (bar.thumb-height - self.height) / 2, 8px, max(8px, root.height - self.height - 8px));
+        y: clamp(bar.y + bar.thumb-y + (bar.thumb-height - self.height) / 2, 8px, max(8px, root.height - self.height - 8px));
         width: 48px;
         height: 48px;
         border-radius: 12px;

@@ -212,6 +212,8 @@ export component PageRow {
     in property <length> view-height;
     /// Home's shelf titles are quieter, as its wash already heads the page.
     in property <bool> home;
+    /// Space above the row that a header's artwork fills.
+    in property <length> bleed;
     property <length> inner: root.content-width - 2 * Theme.page-padding;
     // Only rows on screen exist, so each asks for its own artwork, and again
     // once the list hands it another row; with art too while `more-paused`,
@@ -285,6 +287,7 @@ export component PageRow {
         width: root.inner;
         height: root.height;
         full-width: root.content-width;
+        bleed: root.bleed;
     }
     if root.data.kind == RowKind.title: SectionTitle {
         x: Theme.page-padding;

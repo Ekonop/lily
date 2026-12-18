@@ -61,6 +61,16 @@ component Glow inherits Rectangle {
     background: @radial-gradient(circle, Theme.tint(root.colour).with-alpha(root.strength) 0%, Theme.tint(root.colour).with-alpha(0) 70%);
 }
 
+/// The page's colour behind a bar pinned over the rows, softening into them below.
+component Backing inherits Rectangle {
+    background: Theme.panel;
+    Rectangle {
+        y: parent.height;
+        height: 20px;
+        background: @linear-gradient(180deg, Theme.panel 0%, Theme.panel.with-alpha(0) 100%);
+    }
+}
+
 export component PageView inherits Rectangle {
     in property <[RowItem]> rows;
     in property <bool> page-loading;
@@ -109,34 +119,6 @@ export component PageView inherits Rectangle {
     background: Theme.panel;
     clip: true;
 
-    Rectangle {
-        y: root.page-scroll;
-        height: root.home ? 560px : 420px;
-        // Home's base is fainter, so its glows stand out of it.
-        background: @linear-gradient(180deg, Theme.tint(root.home ? root.tint.mix(Theme.panel, 0.35) : root.tint) 0%, Theme.panel 100%);
-        animate background { duration: 500ms; }
-        // Hidden under a header's blurred artwork, as it runs further down.
-        opacity: PageHeaderState.backdrop.width > 0 ? 0 : 1;
-        visible: self.opacity > 0 && -root.page-scroll < self.height;
-        animate opacity { duration: 400ms; }
-
-        // Two soft glows, the accent's and a violet's, after the icon's gradient.
-        if root.home: Glow {
-            x: root.width * 0.18 - self.width / 2;
-            y: -self.height / 2 + 40px;
-            size: 960px;
-            colour: Theme.accent;
-            strength: 0.26;
-        }
-        if root.home: Glow {
-            x: root.width * 0.82 - self.width / 2;
-            y: -self.height / 2 + 100px;
-            size: 820px;
-            colour: Theme.home-glow;
-            strength: 0.22;
-        }
-    }
-
     property <length> pills-height: filters.visible ? filters.height + 24px : 0;
     property <length> filters-height: root.pills-height + (PageFind.open ? find-bar.height + 16px : 0);
     // The page left keeps its place while it fades, as the filters come or go.
@@ -170,9 +152,20 @@ export component PageView inherits Rectangle {
         loading: root.page-loading;
     }
 
+    // The row at the top of the view. Slint guesses `page-scroll` from an average
+    // row height once row 0 is recycled, so it is exact only while this is 0.
+    property <int> top-row;
+    changed rows => { root.top-row = 0; }
+    function note-top(i: int, top: length, height: length) {
+        if top >= 0 && top < height {
+            root.top-row = i;
+        }
+    }
+
+    // Rows run under the filters, which overlay them.
     Rectangle {
-        y: root.banner-height + root.rows-top;
-        height: root.height - root.banner-height - root.rows-top;
+        y: root.banner-height;
+        height: root.height - root.banner-height;
         clip: true;
 
         content := Rectangle {
@@ -189,18 +182,66 @@ export component PageView inherits Rectangle {
                 width: 100%;
                 height: 100%;
                 content-y <=> root.page-scroll;
+                bar-inset: root.rows-top;
                 letter-scroller: Api.letter-scroller;
                 scroll-letter(f) => { Api.scroll-letter(f) }
-                for row[i] in root.rows: PageRow {
-                    data: row;
-                    index: i;
+                for row[i] in root.rows: Rectangle {
+                    // Row 0 starts below the filters.
+                    property <length> inset: i == 0 ? root.rows-top : 0px;
                     // A row's `y` is its place in the content, so the scroll comes off here.
-                    view-top: -list.content-y - self.y;
-                    view-height: list.visible-height;
-                    home: root.home;
-                    // Skip full-row fade layers once scrolled so entering rows stay smooth.
-                    fade-in: root.settling && content.opacity >= 1 && root.page-scroll >= -4px && !list.scrolling;
-                    content-width: list.visible-width;
+                    property <length> view-top: -list.content-y - self.y;
+                    height: self.inset + item.height;
+                    // Not on `init`, which runs before the list places the row.
+                    changed view-top => { root.note-top(i, self.view-top, self.height); }
+
+                    // The page's wash, on row 0 so it leaves with it; it fades out
+                    // by row 0's end, as rows below would otherwise see it vanish.
+                    // Faded through alpha rather than opacity, which would draw a layer each frame.
+                    if i == 0: wash := Rectangle {
+                        property <float> fade: clamp((parent.height - max(0px, parent.view-top)) / min(parent.height, 160px), 0, 1);
+                        // Home's base is fainter, so its glows stand out of it.
+                        property <color> base: Theme.tint(root.home ? root.tint.mix(Theme.panel, 0.35) : root.tint);
+                        animate base { duration: 500ms; }
+                        y: 0;
+                        height: root.home ? 560px : 420px;
+                        visible: self.fade > 0;
+                        Rectangle {
+                            background: @linear-gradient(180deg, wash.base.with-alpha(wash.fade) 0%, Theme.panel.with-alpha(wash.fade) 100%);
+                            // Hidden under a header's blurred artwork, as it runs further down.
+                            opacity: PageHeaderState.backdrop.width > 0 ? 0 : 1;
+                            visible: self.opacity > 0;
+                            animate opacity { duration: 400ms; }
+
+                            // Two soft glows, the accent's and a violet's, after the icon's gradient.
+                            if root.home: Glow {
+                                x: root.width * 0.18 - self.width / 2;
+                                y: -self.height / 2 + 40px;
+                                size: 960px;
+                                colour: Theme.accent;
+                                strength: 0.26 * wash.fade;
+                            }
+                            if root.home: Glow {
+                                x: root.width * 0.82 - self.width / 2;
+                                y: -self.height / 2 + 100px;
+                                size: 820px;
+                                colour: Theme.home-glow;
+                                strength: 0.22 * wash.fade;
+                            }
+                        }
+                    }
+
+                    item := PageRow {
+                        y: parent.inset;
+                        data: row;
+                        index: i;
+                        bleed: parent.inset;
+                        view-top: parent.view-top - parent.inset;
+                        view-height: list.visible-height;
+                        home: root.home;
+                        // Skip full-row fade layers once scrolled so entering rows stay smooth.
+                        fade-in: root.settling && content.opacity >= 1 && root.page-scroll >= -4px && !list.scrolling;
+                        content-width: list.visible-width;
+                    }
                 }
             }
 
@@ -209,7 +250,7 @@ export component PageView inherits Rectangle {
                 size: root.has-nav-chips ? 40px : 32px;
                 icon-size: root.has-nav-chips ? 24px : 20px;
                 x: root.width - self.width - Theme.page-padding + (root.has-nav-chips ? (root.show-library-more ? -36px : 8px) : 0px);
-                y: root.page-scroll + (root.has-nav-chips ? 4px : 24px);
+                y: root.rows-top + root.page-scroll + (root.has-nav-chips ? 4px : 24px);
                 icon: Icons.search;
                 accessible-label: @tr("Find on this page");
                 clicked => { PageFind.show(); }
@@ -218,7 +259,7 @@ export component PageView inherits Rectangle {
             // library More button sits top-right over nav chips and scrolls with the rows
             if root.show-library-more: IconButton {
                 x: root.width - self.width - Theme.page-padding + 8px;
-                y: root.page-scroll + 4px;
+                y: root.rows-top + root.page-scroll + 4px;
                 size: 40px;
                 icon-size: 24px;
                 icon: Icons.more;
@@ -226,6 +267,15 @@ export component PageView inherits Rectangle {
                 clicked => { library-menu.show(); }
             }
         }
+    }
+
+    // Clear at the top, so a header's artwork runs behind the filters. Once row 0
+    // is recycled, `page-scroll` is at least an average row's height below 0.
+    Backing {
+        y: root.banner-height;
+        height: root.filters-height;
+        opacity: clamp(-root.page-scroll / 48px, 0, 1);
+        visible: root.filters-height > 0 && self.opacity > 0;
     }
 
     // A search's filters or Replay's periods, over the rows rather than among
@@ -350,11 +400,10 @@ export component PageView inherits Rectangle {
     }
 
     // Sticky title once the header scrolls away; not over a page's filters.
-    Rectangle {
+    Backing {
         y: root.banner-height;
         height: 64px;
-        background: Theme.tint(root.tint.darker(0.35));
-        opacity: root.page-title != "" && -root.page-scroll > 280px && !root.page-loading && !filters.visible && !PageFind.open ? 1 : 0;
+        opacity: root.page-title != "" && (root.top-row > 0 || -root.page-scroll > 280px) && !root.page-loading && !filters.visible && !PageFind.open ? 1 : 0;
         visible: self.opacity > 0;
         animate opacity { duration: Theme.normal; }
         TouchArea { }
