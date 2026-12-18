@@ -1165,7 +1165,7 @@ impl Default for AutomixAnalyses {
 
 impl AutomixAnalyses {
     /// Bumped whenever the analysis format changes so stale entries are rebuilt.
-    pub const CURRENT: u32 = 9;
+    pub const CURRENT: u32 = 10;
 
     pub fn mark(&mut self, window: Window, modelled: bool) {
         let bit = window_bit(window);
@@ -1188,9 +1188,10 @@ impl AutomixAnalyses {
         self.mark(window, false);
     }
 
-    /// Migrates v6..=v9 entries to `CURRENT`, dropping invalid tail ends and stale cues.
+    /// Migrates v6..=v8 entries to `CURRENT`, dropping invalid tail ends and stale cues.
+    /// v9 is rebuilt: some of its tempos came from a less exact sum.
     pub fn compatible(&self) -> Option<Self> {
-        if !(6..=Self::CURRENT).contains(&self.version) {
+        if !(6..=Self::CURRENT).contains(&self.version) || self.version == 9 {
             return None;
         }
         let mut result = self.clone();
@@ -6794,7 +6795,7 @@ pub(super) mod tests {
         assert!(both_read.fresh(true).unwrap().intro.is_some());
         assert!(both_read.fresh(true).unwrap().tail.is_some());
         let null_mod: AutomixAnalyses =
-            serde_json::from_str(r#"{"version":9,"modelled":null}"#).unwrap();
+            serde_json::from_str(r#"{"version":10,"modelled":null}"#).unwrap();
         assert_eq!(null_mod, AutomixAnalyses::default());
         kept.mark(Window::Tail, false);
         assert!(kept.fresh(true).unwrap().tail.is_none());
@@ -6816,6 +6817,9 @@ pub(super) mod tests {
             serde_json::to_string(&base).unwrap()
         );
         let v6: AutomixAnalyses = serde_json::from_str(&v6_json).unwrap();
+        let v9: AutomixAnalyses =
+            serde_json::from_str(&v6_json.replacen("\"version\":6", "\"version\":9", 1)).unwrap();
+        assert!(v9.compatible().is_none());
         let migrated_v6 = v6.compatible().unwrap();
         assert_eq!(migrated_v6.version, AutomixAnalyses::CURRENT);
         assert!(migrated_v6.intro.as_ref().unwrap().cues.is_none());

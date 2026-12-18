@@ -280,11 +280,11 @@ mod tests {
         let start = 1_700_000_000u64;
         let mut memory = AutomixMemory::default();
         let tail_only: AutomixAnalyses = serde_json::from_str(
-            r#"{"version":9,"tail":{"end":96000,"analysis":{"frames":0,"bass":false,"voice":"unsung","outro":0,"build":0,"ends_loud":false}},"modelled":["tail"]}"#,
+            r#"{"version":10,"tail":{"end":96000,"analysis":{"frames":0,"bass":false,"voice":"unsung","outro":0,"build":0,"ends_loud":false}},"modelled":["tail"]}"#,
         )
         .unwrap();
         let intro_only: AutomixAnalyses = serde_json::from_str(
-            r#"{"version":9,"intro":{"frames":0,"bass":false,"voice":{"sung":{"first":1000,"last":2000}},"outro":0,"build":0,"ends_loud":false},"modelled":[]}"#,
+            r#"{"version":10,"intro":{"frames":0,"bass":false,"voice":{"sung":{"first":1000,"last":2000}},"outro":0,"build":0,"ends_loud":false},"modelled":[]}"#,
         )
         .unwrap();
 
