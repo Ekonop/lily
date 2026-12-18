@@ -11,7 +11,7 @@ use std::{
         LazyLock, Mutex, PoisonError,
         atomic::{AtomicU64, Ordering},
     },
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime},
 };
 
 use serde::{Deserialize, Serialize};
@@ -24,9 +24,10 @@ use crate::{
     lru::LruCache,
     motion::names::normalised,
     settings::{
-        data_dir, read_etag, read_json_within, save_json, time_left, touch, write_atomic,
+        Saves, data_dir, read_etag, read_json_within, save_json, time_left, touch, write_atomic,
         write_etag,
     },
+    streams::premium::unix_secs as now_secs,
 };
 
 const HOST: &str = "raw.githubusercontent.com";
@@ -75,10 +76,33 @@ pub fn trim_cache() {
     *SEARCH_INDEX.lock().unwrap_or_else(PoisonError::into_inner) = None;
 }
 
-fn now_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs())
+/// Packs `line`'s model into the index; false once offsets outgrow `u32`.
+fn push_entry(
+    blob: &mut String,
+    entries: &mut Vec<(Range<u32>, Range<u32>, Range<u32>)>,
+    line: &str,
+) -> bool {
+    let Some((name, model_path)) = parse_model_line(line) else {
+        return true;
+    };
+    let norm = normalised(name);
+    let Ok(n0) = u32::try_from(blob.len()) else {
+        return false;
+    };
+    blob.push_str(name);
+    let Ok(n1) = u32::try_from(blob.len()) else {
+        return false;
+    };
+    blob.push_str(&norm);
+    let Ok(r1) = u32::try_from(blob.len()) else {
+        return false;
+    };
+    blob.push_str(model_path);
+    let Ok(p1) = u32::try_from(blob.len()) else {
+        return false;
+    };
+    entries.push((n0..n1, n1..r1, r1..p1));
+    true
 }
 
 impl AutoEqIndex {
@@ -89,24 +113,8 @@ impl AutoEqIndex {
         let mut blob = String::new();
         let mut entries = Vec::new();
         for line in lines {
-            if let Some((name, model_path)) = parse_model_line(line) {
-                let norm = normalised(name);
-                let Ok(n0) = u32::try_from(blob.len()) else {
-                    break;
-                };
-                blob.push_str(name);
-                let Ok(n1) = u32::try_from(blob.len()) else {
-                    break;
-                };
-                blob.push_str(&norm);
-                let Ok(r1) = u32::try_from(blob.len()) else {
-                    break;
-                };
-                blob.push_str(model_path);
-                let Ok(p1) = u32::try_from(blob.len()) else {
-                    break;
-                };
-                entries.push((n0..n1, n1..r1, r1..p1));
+            if !push_entry(&mut blob, &mut entries, line) {
+                break;
             }
         }
         blob.shrink_to_fit();
@@ -135,27 +143,8 @@ impl AutoEqIndex {
         let mut line = String::new();
         loop {
             line.clear();
-            if reader.read_line(&mut line)? == 0 {
+            if reader.read_line(&mut line)? == 0 || !push_entry(&mut blob, &mut entries, &line) {
                 break;
-            }
-            if let Some((name, model_path)) = parse_model_line(&line) {
-                let norm = normalised(name);
-                let Ok(n0) = u32::try_from(blob.len()) else {
-                    break;
-                };
-                blob.push_str(name);
-                let Ok(n1) = u32::try_from(blob.len()) else {
-                    break;
-                };
-                blob.push_str(&norm);
-                let Ok(r1) = u32::try_from(blob.len()) else {
-                    break;
-                };
-                blob.push_str(model_path);
-                let Ok(p1) = u32::try_from(blob.len()) else {
-                    break;
-                };
-                entries.push((n0..n1, n1..r1, r1..p1));
             }
         }
         if reader.get_ref().limit() == 0 {
@@ -225,15 +214,18 @@ fn load_gains_disk(path: &Path) -> Vec<StoredGains> {
         .collect()
 }
 
-fn save_gains_disk(path: &Path, entries: &[StoredGains]) {
-    if let Some(dir) = path.parent()
-        && !dir.as_os_str().is_empty()
-        && let Err(e) = std::fs::create_dir_all(dir)
-    {
-        log::warn!("could not save AutoEq gains cache: {e}");
-        return;
-    }
-    let _ = save_json(path, &entries, "AutoEq gains cache");
+/// In ticket order, so a late snapshot never overwrites a newer one.
+fn save_gains_disk(saves: &Saves, ticket: u64, path: &Path, entries: &[StoredGains]) -> bool {
+    saves.save_with(ticket, || {
+        if let Some(dir) = path.parent()
+            && !dir.as_os_str().is_empty()
+            && let Err(e) = std::fs::create_dir_all(dir)
+        {
+            log::warn!("could not save AutoEq gains cache: {e}");
+            return false;
+        }
+        save_json(path, &entries, "AutoEq gains cache")
+    })
 }
 
 static GAINS_STATE: LazyLock<Mutex<GainsState>> = LazyLock::new(|| {
@@ -245,6 +237,7 @@ static GAINS_STATE: LazyLock<Mutex<GainsState>> = LazyLock::new(|| {
     })
 });
 static NEXT_INFLIGHT_ID: AtomicU64 = AtomicU64::new(1);
+static GAINS_SAVES: Saves = Saves::new();
 
 struct InFlightGuard<'a> {
     state: &'a Mutex<GainsState>,
@@ -518,7 +511,7 @@ where
                                 .iter()
                                 .map(|(k, &(g, at))| StoredGains(k.clone(), g, at))
                                 .collect();
-                            (p.clone(), snapshot)
+                            (GAINS_SAVES.ticket(), p.clone(), snapshot)
                         })
                     } else {
                         None
@@ -528,9 +521,9 @@ where
                 let result = fetched.or_else(|e| stale.ok_or(e));
                 cleanup.key = None;
                 let _ = tx.send(Some(result.clone()));
-                if let Some((path, snapshot)) = persist {
-                    let _ = tokio::task::spawn_blocking(move || save_gains_disk(&path, &snapshot))
-                        .await;
+                if let Some((ticket, path, snapshot)) = persist {
+                    let save = move || save_gains_disk(&GAINS_SAVES, ticket, &path, &snapshot);
+                    let _ = tokio::task::spawn_blocking(save).await;
                 }
                 return result;
             }
@@ -768,7 +761,7 @@ Filter 10: ON PK Fc 16000 Hz Gain -3.6 dB Q 1.41
         assert_eq!(read_etag(&path).as_deref(), Some("\"e1\""));
 
         // 304 touches mtime and updates the ETag when provided.
-        let old = UNIX_EPOCH + Duration::from_secs(1_000);
+        let old = std::time::UNIX_EPOCH + Duration::from_secs(1_000);
         std::fs::File::options()
             .write(true)
             .open(&path)
@@ -970,6 +963,21 @@ Filter 10: ON PK Fc 16000 Hz Gain -3.6 dB Q 1.41
         );
         let refetched = state.lock().unwrap().cache.peek("stale").copied();
         assert!(refetched.is_some_and(|(_, at)| gains_fresh(at, now_secs())));
+    }
+
+    #[test]
+    fn a_late_gains_save_never_overwrites_a_newer() {
+        let dir = std::env::temp_dir().join(format!("lily-autoeq-g-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("autoeq-gains.json");
+        let saves = Saves::new();
+        let (older, newer) = (saves.ticket(), saves.ticket());
+        let entry = |k: &str| vec![StoredGains(k.into(), [1.0; 10], 1)];
+        assert!(save_gains_disk(&saves, newer, &path, &entry("b")));
+        assert!(save_gains_disk(&saves, older, &path, &entry("a")));
+        let kept: Vec<String> = load_gains_disk(&path).into_iter().map(|s| s.0).collect();
+        assert_eq!(kept, ["b"]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// `cargo test --locked live_autoeq_still_reads -- --ignored`

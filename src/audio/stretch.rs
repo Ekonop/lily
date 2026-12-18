@@ -455,11 +455,20 @@ fn pick_best(
         // SAFETY: `use_avx2` is set only after `crate::audio::has_avx2_fma()` saw AVX2 and FMA.
         return unsafe { pick_best_avx2(input, weighted, prefix, search) };
     }
-    let _ = use_avx2;
-    pick_best_scalar(input, weighted, prefix, search)
+    search_best(input, weighted, prefix, search, |a, b| {
+        a.iter().zip(b).fold(0.0f32, |d, (&w, &s)| d + w * s)
+    })
 }
 
-fn pick_best_scalar(input: &[f32], weighted: &[f32], prefix: &[f64], search: Search) -> usize {
+/// The splice search, with the dot product inlined per instruction set.
+#[inline(always)]
+fn search_best(
+    input: &[f32],
+    weighted: &[f32],
+    prefix: &[f64],
+    search: Search,
+    dot: impl Fn(&[f32], &[f32]) -> f32,
+) -> usize {
     let c = search.channels;
     let win_len = search.overlap * c;
     let mut best_at = search.from;
@@ -468,13 +477,9 @@ fn pick_best_scalar(input: &[f32], weighted: &[f32], prefix: &[f64], search: Sea
     let mut at = search.from;
     while at <= search.to {
         let candidate = &input[at * c..at * c + win_len];
-        let dot = weighted
-            .iter()
-            .zip(candidate)
-            .fold(0.0f32, |d, (&w, &s)| d + w * s);
         let idx = at - search.base_lo;
         let energy = (prefix[idx + search.overlap] - prefix[idx]).max(0.0) as f32;
-        let score = dot / (energy + 1e-9).sqrt();
+        let score = dot(weighted, candidate) / (energy + 1e-9).sqrt();
         if first || score > best_score {
             best_score = score;
             best_at = at;
@@ -494,26 +499,10 @@ unsafe fn pick_best_avx2(input: &[f32], weighted: &[f32], prefix: &[f64], search
     assert!(search.from >= search.base_lo && search.to >= search.base_lo);
     assert!((search.to + search.overlap) * c <= input.len());
     assert!(search.to - search.base_lo + search.overlap < prefix.len());
-
-    let mut best_at = search.from;
-    let mut best_score = f32::NEG_INFINITY;
-    let mut first = true;
-    let mut at = search.from;
-    while at <= search.to {
-        let candidate = &input[at * c..at * c + win_len];
-        // SAFETY: caller verified AVX2+FMA, and `weighted` and `candidate` have length `win_len`.
-        let dot = unsafe { dot_f32_avx2(weighted, candidate) };
-        let idx = at - search.base_lo;
-        let energy = (prefix[idx + search.overlap] - prefix[idx]).max(0.0) as f32;
-        let score = dot / (energy + 1e-9).sqrt();
-        if first || score > best_score {
-            best_score = score;
-            best_at = at;
-            first = false;
-        }
-        at += search.step;
-    }
-    best_at
+    search_best(input, weighted, prefix, search, |w, s| {
+        // SAFETY: caller verified AVX2+FMA; `w` and `s` both hold `win_len` floats.
+        unsafe { dot_f32_avx2(w, s) }
+    })
 }
 
 #[cfg(target_arch = "x86_64")]

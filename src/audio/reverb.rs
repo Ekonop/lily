@@ -258,13 +258,13 @@ impl Stage {
                 }
             }
 
-            if channels == 2 {
-                let frames = chunk.as_chunks_mut::<2>().0;
-                for (ch, line) in self.lines.iter_mut().enumerate() {
-                    if !line.run_block(&inputs[..b], &mut wet_buf[..b], feedback, damp, use_avx2) {
-                        line.clear();
-                        wet_buf[..b].fill(0.0);
-                    }
+            for (ch, line) in self.lines.iter_mut().enumerate() {
+                if !line.run_block(&inputs[..b], &mut wet_buf[..b], feedback, damp, use_avx2) {
+                    line.clear();
+                    wet_buf[..b].fill(0.0);
+                }
+                if channels == 2 {
+                    let frames = chunk.as_chunks_mut::<2>().0;
                     if steady {
                         if wet != 0.0 {
                             for (frame, &y) in frames.iter_mut().zip(&wet_buf[..b]) {
@@ -278,27 +278,19 @@ impl Stage {
                             frame[ch] += w * y;
                         }
                     }
-                }
-            } else {
-                for (ch, line) in self.lines.iter_mut().enumerate() {
-                    if !line.run_block(&inputs[..b], &mut wet_buf[..b], feedback, damp, use_avx2) {
-                        line.clear();
-                        wet_buf[..b].fill(0.0);
+                } else if steady {
+                    if wet != 0.0 {
+                        for (frame, &y) in chunk.chunks_exact_mut(channels).zip(&wet_buf[..b]) {
+                            frame[ch] += wet * y;
+                        }
                     }
-                    if steady {
-                        if wet != 0.0 {
-                            for (frame, &y) in chunk.chunks_exact_mut(channels).zip(&wet_buf[..b]) {
-                                frame[ch] += wet * y;
-                            }
-                        }
-                    } else {
-                        for ((frame, &y), &w) in chunk
-                            .chunks_exact_mut(channels)
-                            .zip(&wet_buf[..b])
-                            .zip(&wet_ramp[..b])
-                        {
-                            frame[ch] += w * y;
-                        }
+                } else {
+                    for ((frame, &y), &w) in chunk
+                        .chunks_exact_mut(channels)
+                        .zip(&wet_buf[..b])
+                        .zip(&wet_ramp[..b])
+                    {
+                        frame[ch] += w * y;
                     }
                 }
             }
@@ -391,7 +383,6 @@ impl Line {
             // SAFETY: `use_avx2` comes from `crate::audio::has_avx2_fma()`, proving AVX2+FMA.
             return unsafe { self.run_block_avx2(inputs, out, feedback, damp) };
         }
-        let _ = use_avx2;
         self.run_block_scalar(inputs, out, feedback, damp)
     }
 
@@ -416,10 +407,8 @@ impl Line {
         let inp_base = inputs.as_ptr();
         let out_base = out.as_mut_ptr();
 
-        // SAFETY: caller verified AVX2+FMA; every `span` in `combs`/`allpasses` points into
-        // disjoint non-overlapping slices of `self.slab` with `span.at < span.len`; `k` is
-        // bounded by `min(span.len - span.at)` and `b - done`, so all pointer offsets stay in
-        // bounds; `tmp_ptr` is 32-byte-aligned for 8 floats.
+        // SAFETY: AVX2+FMA verified; each span is a disjoint `slab` slice with `at < len`, and
+        // `k <= min(len - at, b - done)` keeps every offset in bounds; `tmp_ptr` is 32-aligned.
         unsafe {
             let mut v_low = _mm256_loadu_ps(self.lows.as_ptr());
             let v_damp = _mm256_set1_ps(damp);

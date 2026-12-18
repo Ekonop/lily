@@ -4,10 +4,7 @@ use std::{
     arch::x86_64::*,
     fs,
     path::Path,
-    sync::{
-        Mutex, PoisonError,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::atomic::{AtomicBool, Ordering},
 };
 
 use super::infer::{SendMutPtr, WorkerPool, worker_count};
@@ -742,26 +739,11 @@ const EVENTS_SPECS: [EventsBlockSpec; 15] = [
     },
 ];
 
+#[derive(Default)]
 struct EventsWorkspace {
     buf_a: Vec<f32>,
     buf_b: Vec<f32>,
     buf_c: Vec<f32>,
-}
-
-impl EventsWorkspace {
-    fn new() -> Self {
-        Self {
-            buf_a: Vec::new(),
-            buf_b: Vec::new(),
-            buf_c: Vec::new(),
-        }
-    }
-
-    fn release(&mut self) {
-        self.buf_a = Vec::new();
-        self.buf_b = Vec::new();
-        self.buf_c = Vec::new();
-    }
 }
 
 /// Loaded `LilyEvents` (EfficientSED FMN10) neural network ready for repeated 10 s predictions.
@@ -773,7 +755,6 @@ pub(super) struct EventsModel {
     head_w: Vec<f32>,
     use_avx2: bool,
     pool: WorkerPool,
-    workspace: Mutex<EventsWorkspace>,
 }
 
 impl EventsModel {
@@ -852,15 +833,7 @@ impl EventsModel {
             head_w,
             use_avx2: has_avx2_fma(),
             pool: WorkerPool::new(worker_count()),
-            workspace: Mutex::new(EventsWorkspace::new()),
         })
-    }
-
-    pub(super) fn release_workspace(&self) {
-        self.workspace
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .release();
     }
 
     /// Runs a `[128, 1000]` log-mel spectrogram and returns 250 singing probabilities in `[0, 1]`.
@@ -876,11 +849,7 @@ impl EventsModel {
             ));
         }
         check_cancel(&is_cancelled)?;
-        let mut ws = self
-            .workspace
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let ws = &mut *ws;
+        let mut ws = EventsWorkspace::default();
 
         // Stem: [1, 128, 1000] -> [16, 64, 500].
         let mut h = 64usize;
@@ -1497,6 +1466,7 @@ struct BiLstmLayer {
     bwd: LstmDirection,
 }
 
+#[derive(Default)]
 struct VocalsWorkspace {
     fc1: Vec<f32>,
     lstm_a: Vec<f32>,
@@ -1507,32 +1477,6 @@ struct VocalsWorkspace {
     dir_out: Vec<f32>,
     fc2: Vec<f32>,
     mask: Vec<f32>,
-}
-
-impl VocalsWorkspace {
-    fn new() -> Self {
-        Self {
-            fc1: Vec::new(),
-            lstm_a: Vec::new(),
-            lstm_b: Vec::new(),
-            proj_fwd: Vec::new(),
-            proj_bwd: Vec::new(),
-            dir_out: Vec::new(),
-            fc2: Vec::new(),
-            mask: Vec::new(),
-        }
-    }
-
-    fn release(&mut self) {
-        self.fc1 = Vec::new();
-        self.lstm_a = Vec::new();
-        self.lstm_b = Vec::new();
-        self.proj_fwd = Vec::new();
-        self.proj_bwd = Vec::new();
-        self.dir_out = Vec::new();
-        self.fc2 = Vec::new();
-        self.mask = Vec::new();
-    }
 }
 
 /// Loaded `LilyVocals` (Open-Unmix HQ) neural network for 30 s stereo vocal energy scoring.
@@ -1548,7 +1492,6 @@ pub(super) struct VocalsModel {
     fc3_b: Vec<f32>,
     use_avx2: bool,
     pool: WorkerPool,
-    workspace: Mutex<VocalsWorkspace>,
 }
 
 impl VocalsModel {
@@ -1603,15 +1546,7 @@ impl VocalsModel {
             fc3_b,
             use_avx2: has_avx2_fma(),
             pool: WorkerPool::new(worker_count()),
-            workspace: Mutex::new(VocalsWorkspace::new()),
         })
-    }
-
-    pub(super) fn release_workspace(&self) {
-        self.workspace
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .release();
     }
 
     /// Runs a `[1292, 2974]` magnitude spectrogram and returns 1,292 vocal energy scores in `[0, 1]`.
@@ -1627,11 +1562,7 @@ impl VocalsModel {
             ));
         }
         check_cancel(&is_cancelled)?;
-        let mut ws = self
-            .workspace
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let ws = &mut *ws;
+        let mut ws = VocalsWorkspace::default();
 
         let cols = 2 * VOCALS_BINS;
         // FC1 + tanh on rows normalised as (x + offset) * scale: [1292, 2974] -> [1292, 512].
@@ -2071,7 +2002,6 @@ mod tests {
         for &s in &scores {
             assert!((s - expected).abs() < 1e-5, "got {s}, want {expected}");
         }
-        model.release_workspace();
 
         cancel.store(true, Ordering::Relaxed);
         assert_eq!(
@@ -2122,7 +2052,6 @@ mod tests {
         );
         // Silent frames have 0 energy -> score 0.0.
         assert_eq!(scores[1], 0.0);
-        model.release_workspace();
     }
 
     #[test]

@@ -401,47 +401,6 @@ fn process_steady_stereo(
         }
         process_steady_stereo_sse2(frames, filters, mem_l, mem_r, active, preamp);
     }
-    #[cfg(not(target_arch = "x86_64"))]
-    {
-        let last = active.len() - 1;
-        for (idx, &band) in active.iter().enumerate() {
-            let f = filters[band];
-            let (b0, b2, a1, a2) = (f.b0, f.b2, f.a1, f.a2);
-            let [mut z1_l, mut z2_l] = mem_l[band];
-            let [mut z1_r, mut z2_r] = mem_r[band];
-            if idx == last && preamp != 1.0 {
-                for frame in frames.iter_mut() {
-                    let xl = frame[0];
-                    let yl = b0 * xl + z1_l;
-                    z1_l = a1 * (xl - yl) + z2_l;
-                    z2_l = b2 * xl - a2 * yl;
-                    frame[0] = yl * preamp;
-
-                    let xr = frame[1];
-                    let yr = b0 * xr + z1_r;
-                    z1_r = a1 * (xr - yr) + z2_r;
-                    z2_r = b2 * xr - a2 * yr;
-                    frame[1] = yr * preamp;
-                }
-            } else {
-                for frame in frames.iter_mut() {
-                    let xl = frame[0];
-                    let yl = b0 * xl + z1_l;
-                    z1_l = a1 * (xl - yl) + z2_l;
-                    z2_l = b2 * xl - a2 * yl;
-                    frame[0] = yl;
-
-                    let xr = frame[1];
-                    let yr = b0 * xr + z1_r;
-                    z1_r = a1 * (xr - yr) + z2_r;
-                    z2_r = b2 * xr - a2 * yr;
-                    frame[1] = yr;
-                }
-            }
-            mem_l[band] = [z1_l, z2_l];
-            mem_r[band] = [z1_r, z2_r];
-        }
-    }
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -554,9 +513,8 @@ fn process_steady_stereo_sse2(
     }
 }
 
-/// Single-pass pipelined AVX2+SSE2 stereo cascade: runs 4 cascaded stereo bands per `__m256`
-/// (pipelined by 1 frame per band) with zero FMA contraction so output is bit-for-bit identical
-/// to scalar mono while overlapping all active bands in a single pass over `frames`.
+/// One pass of 4 stereo bands per `__m256`, pipelined a frame per band; no FMA, so it
+/// matches scalar mono bit for bit.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 unsafe fn run_steady_stereo_avx2<const N256: usize, const REM: usize>(

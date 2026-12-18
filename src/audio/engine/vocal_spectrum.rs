@@ -1,10 +1,9 @@
 //! STFT / Kaldi log-mel feature extraction, two-pass vocal activity fusion, and `SingingReader`.
 
 use std::{
-    f64::consts::TAU,
     sync::{
-        Arc, LazyLock, Mutex, PoisonError, TryLockError,
-        atomic::{AtomicBool, Ordering, fence},
+        Arc, LazyLock,
+        atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -13,6 +12,7 @@ use super::{
     beat_mel::Resampler,
     fft::RealFft,
     music_cues::{CueDetail, MUSIC_RATES, MusicCues, VocalAudio},
+    periodic_hann,
 };
 
 pub(crate) const EVENTS_BANDS: usize = 128;
@@ -138,21 +138,15 @@ static EVENTS_WINDOW: LazyLock<[f32; 512]> = LazyLock::new(|| {
     let mut window = [0.0f32; 512];
     let width = 400usize;
     let pad = (512 - width) / 2;
-    let period = (width - 1) as f64;
+    // Symmetric 400-point Hann: periodic over width - 1.
     for i in 0..width {
-        window[pad + i] = (0.5 - 0.5 * (TAU * i as f64 / period).cos()) as f32;
+        window[pad + i] = periodic_hann(i, width - 1, 1.0);
     }
     window
 });
 
-static VOCALS_WINDOW: LazyLock<[f32; 4_096]> = LazyLock::new(|| {
-    let mut window = [0.0f32; 4_096];
-    let period = 4_096.0_f64;
-    for (i, slot) in window.iter_mut().enumerate() {
-        *slot = (0.5 - 0.5 * (TAU * i as f64 / period).cos()) as f32;
-    }
-    window
-});
+static VOCALS_WINDOW: LazyLock<[f32; 4_096]> =
+    LazyLock::new(|| std::array::from_fn(|i| periodic_hann(i, 4_096, 1.0)));
 
 /// Reusable STFT scratch buffers for either `LilyEvents` or `LilyVocals`.
 pub(super) struct VocalSpectrum {
@@ -437,20 +431,11 @@ impl VocalActivity {
 /// Drives local EfficientSED + optional Open-Unmix HQ vocal detection off the playback thread.
 pub(super) struct SingingReader {
     tracker: Arc<dyn VocalTracking>,
-    events_spectrum: Mutex<Option<VocalSpectrum>>,
-    vocals_spectrum: Mutex<Option<VocalSpectrum>>,
-    // Set while an unload waits on a spectrum in use, which the pass then frees.
-    unload_pending: AtomicBool,
 }
 
 impl SingingReader {
     pub(super) fn new(tracker: Arc<dyn VocalTracking>) -> Self {
-        Self {
-            tracker,
-            events_spectrum: Mutex::new(None),
-            vocals_spectrum: Mutex::new(None),
-            unload_pending: AtomicBool::new(false),
-        }
+        Self { tracker }
     }
 
     pub(super) fn wants_stereo(&self) -> bool {
@@ -533,20 +518,18 @@ impl SingingReader {
         let frames = samples.len().div_ceil(hop);
         let mut result = Vec::with_capacity(frames);
         let mut input = vec![0.0f32; VocalModelKind::Events.input_len()];
-        self.with_spectrum(&self.events_spectrum, VocalModelKind::Events, |spectrum| {
-            let mut first = 0;
-            while first < frames {
-                // Give a short final block real music on its left instead of mostly padding.
-                let start = first.min(frames.saturating_sub(EVENTS_OUTPUT));
-                spectrum.fill(samples, start * hop, 0, &mut input, false, cancel)?;
-                let preds = self.run_events(&input, cancel)?;
-                let lo = first - start;
-                let hi = (frames - start).min(EVENTS_OUTPUT);
-                result.extend_from_slice(&preds[lo..hi]);
-                first += EVENTS_OUTPUT;
-            }
-            Ok(())
-        })?;
+        let mut spectrum = VocalSpectrum::new(VocalModelKind::Events);
+        let mut first = 0;
+        while first < frames {
+            // Give a short final block real music on its left instead of mostly padding.
+            let start = first.min(frames.saturating_sub(EVENTS_OUTPUT));
+            spectrum.fill(samples, start * hop, 0, &mut input, false, cancel)?;
+            let preds = self.run_events(&input, cancel)?;
+            let lo = first - start;
+            let hi = (frames - start).min(EVENTS_OUTPUT);
+            result.extend_from_slice(&preds[lo..hi]);
+            first += EVENTS_OUTPUT;
+        }
         Ok(result)
     }
 
@@ -559,46 +542,25 @@ impl SingingReader {
         let channels = if mono_only { 1 } else { 2 };
         let mut input = vec![0.0f32; VocalModelKind::Vocals.input_len()];
         let tail_limit = VocalModelKind::Vocals.length();
-        self.with_spectrum(&self.vocals_spectrum, VocalModelKind::Vocals, |spectrum| {
-            let mut scratch = Vec::new();
-            for channel in 0..channels {
-                let samples = resample_channel(
-                    &audio.mono,
-                    audio.side.as_deref(),
-                    audio.rate,
-                    VocalModelKind::Vocals.rate() as f64,
-                    Some(channel),
-                    Some(tail_limit),
-                    &mut scratch,
-                    cancel,
-                )?;
-                let start = samples.len().saturating_sub(tail_limit);
-                spectrum.fill(samples, start, channel, &mut input, mono_only, cancel)?;
-            }
-            // Drop the 5.3 MB channel scratch buffer before model inference runs.
-            Ok(())
-        })?;
-        self.run_vocals(&input, cancel)
-    }
-
-    /// Runs `fill` on the spectrum in `slot`, then frees it should an `unload` have missed it.
-    fn with_spectrum(
-        &self,
-        slot: &Mutex<Option<VocalSpectrum>>,
-        kind: VocalModelKind,
-        fill: impl FnOnce(&mut VocalSpectrum) -> Result<(), VocalError>,
-    ) -> Result<(), VocalError> {
-        let result = fill(
-            slot.lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .get_or_insert_with(|| VocalSpectrum::new(kind)),
-        );
-        // Catch an `unload` that missed `try_lock` just before the lock was released.
-        fence(Ordering::SeqCst);
-        if self.unload_pending.load(Ordering::Acquire) {
-            self.free_spectra();
+        let mut spectrum = VocalSpectrum::new(VocalModelKind::Vocals);
+        let mut scratch = Vec::new();
+        for channel in 0..channels {
+            let samples = resample_channel(
+                &audio.mono,
+                audio.side.as_deref(),
+                audio.rate,
+                VocalModelKind::Vocals.rate() as f64,
+                Some(channel),
+                Some(tail_limit),
+                &mut scratch,
+                cancel,
+            )?;
+            let start = samples.len().saturating_sub(tail_limit);
+            spectrum.fill(samples, start, channel, &mut input, mono_only, cancel)?;
         }
-        result
+        // Drop the 5.3 MB channel scratch buffer before model inference runs.
+        drop((scratch, spectrum));
+        self.run_vocals(&input, cancel)
     }
 
     fn run_events(&self, input: &[f32], cancel: &AtomicBool) -> Result<Vec<f32>, VocalError> {
@@ -627,7 +589,6 @@ impl SingingReader {
 
     pub(super) fn unload(&self) {
         self.tracker.unload();
-        self.free_spectra();
     }
 
     pub(super) fn unload_if_idle(
@@ -636,29 +597,7 @@ impl SingingReader {
         events_idle: Duration,
         vocals_idle: Duration,
     ) -> Option<Duration> {
-        let next = self.tracker.unload_if_idle(now, events_idle, vocals_idle);
-        if next.is_none() {
-            self.free_spectra();
-        }
-        next
-    }
-
-    /// Frees both spectra without blocking; a pass still filling one frees it once done.
-    fn free_spectra(&self) {
-        self.unload_pending.store(true, Ordering::SeqCst);
-        let free = |slot: &Mutex<Option<VocalSpectrum>>| {
-            let mut guard = match slot.try_lock() {
-                Ok(guard) => guard,
-                Err(TryLockError::Poisoned(e)) => e.into_inner(),
-                Err(TryLockError::WouldBlock) => return false,
-            };
-            *guard = None;
-            true
-        };
-        // `&` frees an idle slot even while the other is busy.
-        if free(&self.events_spectrum) & free(&self.vocals_spectrum) {
-            self.unload_pending.store(false, Ordering::Release);
-        }
+        self.tracker.unload_if_idle(now, events_idle, vocals_idle)
     }
 }
 
@@ -1009,16 +948,6 @@ mod tests {
         // Cancelled returns Cancelled immediately.
         cancel.store(true, Ordering::Relaxed);
         assert_eq!(reader.read(&valid, &cancel), Err(VocalError::Cancelled));
-
-        // An unload never waits on a spectrum in use; the pass frees it once done.
-        let busy = reader.with_spectrum(&reader.events_spectrum, VocalModelKind::Events, |_| {
-            reader.unload();
-            assert!(reader.unload_pending.load(Ordering::Acquire));
-            Ok(())
-        });
-        assert_eq!(busy, Ok(()));
-        assert!(reader.events_spectrum.lock().unwrap().is_none());
-        assert!(!reader.unload_pending.load(Ordering::Acquire));
 
         // With refinement (when not on Battery Saver) returns Singing cues.
         cancel.store(false, Ordering::Relaxed);

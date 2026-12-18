@@ -275,7 +275,7 @@ impl<'a> Sink<'a> {
             return false;
         };
         if !paced
-            || at > INITIAL_RANGE_LEN
+            || at >= INITIAL_RANGE_LEN
             || end <= INITIAL_RANGE_LEN
             || (incoming as u64) < INITIAL_RANGE_LEN - at
         {

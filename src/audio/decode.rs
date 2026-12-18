@@ -1,10 +1,7 @@
 //! Demuxes WebM or MP4 audio with Symphonia and decodes it to interleaved
 //! f32 samples: AAC through Symphonia, Opus through libopus.
 
-use super::{
-    opus::{self, OpusDecoder},
-    stretch::Stretch,
-};
+use super::{opus::OpusDecoder, stretch::Stretch};
 use crate::mp4;
 use std::io::{Read, Seek, SeekFrom};
 use symphonia::core::{
@@ -39,7 +36,6 @@ enum Codec {
     },
     Opus {
         decoder: OpusDecoder,
-        buf: Vec<f32>,
         /// Samples still to drop: the encoder delay at the start, or a
         /// seek's pre-roll up to its target.
         pre_skip: usize,
@@ -110,11 +106,7 @@ impl Decoder {
                 .as_deref()
                 .and_then(opus_pre_skip)
                 .unwrap_or(0);
-            let codec = Codec::Opus {
-                decoder,
-                buf: Vec::new(),
-                pre_skip,
-            };
+            let codec = Codec::Opus { decoder, pre_skip };
             (codec, OPUS_RATE, None)
         } else {
             let decoder = symphonia::default::get_codecs()
@@ -233,37 +225,13 @@ impl Decoder {
                     }
                     Err(e) => return Err(format!("decode failed: {e}")),
                 },
-                Codec::Opus {
-                    decoder,
-                    buf,
-                    pre_skip,
-                } => {
+                Codec::Opus { decoder, pre_skip } => {
                     // End padding (Ogg's, or WebM's via the patched demuxer), in
                     // 48 kHz frames like every Opus length.
                     let trim_end = packet.trim_end.get() as usize;
-                    if *pre_skip == 0 {
-                        if let Err(e) = decoder.decode_into(&packet.data, out, trim_end) {
-                            log::debug!("skipped undecodable Opus packet: {e}");
-                            continue;
-                        }
-                    } else {
-                        if buf.is_empty() {
-                            buf.resize(opus::MAX_FRAME * self.channels, 0.0);
-                        }
-                        match decoder.decode(&packet.data, buf) {
-                            Ok(frames) => {
-                                let skip = (*pre_skip).min(frames);
-                                *pre_skip -= skip;
-                                let end = frames.saturating_sub(trim_end).max(skip);
-                                out.extend_from_slice(
-                                    &buf[skip * self.channels..end * self.channels],
-                                );
-                            }
-                            Err(e) => {
-                                log::debug!("skipped undecodable Opus packet: {e}");
-                                continue;
-                            }
-                        }
+                    if let Err(e) = decoder.decode_into(&packet.data, out, pre_skip, trim_end) {
+                        log::debug!("skipped undecodable Opus packet: {e}");
+                        continue;
                     }
                 }
             }

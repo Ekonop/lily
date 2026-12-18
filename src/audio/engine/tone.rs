@@ -47,10 +47,7 @@ impl TryFrom<RawTone> for Tone {
             .chroma
             .try_into()
             .map_err(|_| "chroma must hold 12 pitch classes")?;
-        if !raw.cents.is_finite()
-            || raw.cents.abs() > 100.0
-            || !chroma.iter().all(|&v| v.is_finite() && v >= 0.0)
-        {
+        if !sane(&chroma, raw.cents) {
             return Err("tone values must be finite and in range");
         }
         Ok(Self {
@@ -58,6 +55,11 @@ impl TryFrom<RawTone> for Tone {
             cents: raw.cents,
         })
     }
+}
+
+/// Finite, non-negative chroma and a tuning offset within a semitone.
+fn sane(chroma: &[f32; 12], cents: f32) -> bool {
+    cents.is_finite() && cents.abs() <= 100.0 && chroma.iter().all(|&v| v.is_finite() && v >= 0.0)
 }
 
 /// Best of the 24 Krumhansl keys with its confidence and tuning offset.
@@ -119,10 +121,7 @@ impl Tone {
 
     /// Best of the 24 keys by Pearson correlation with the profiles, or `None` if malformed.
     pub fn key(&self) -> Option<Key> {
-        if !self.cents.is_finite()
-            || self.cents.abs() > 100.0
-            || !self.chroma.iter().all(|&v| v.is_finite() && v >= 0.0)
-        {
+        if !sane(&self.chroma, self.cents) {
             return None;
         }
         // Correlation ignores flatness, so noise would still pick a key without a spread check.

@@ -25,7 +25,7 @@ const ATTN_QKV_MAX_FLOATS: usize = 6 * 1024 * 1024 / 4;
 // Caps MLP hidden scratch at 4 MiB (chunks transformer M=1500 into 3 x 500).
 const MLP_HIDDEN_MAX_FLOATS: usize = 4 * 1024 * 1024 / 4;
 
-/// Reusable ping-pong activation arena held by `Model` to eliminate per-window OS churn.
+/// Ping-pong activation arena reused across layers, released after each window to free memory.
 struct Workspace {
     buf_a: Vec<f32>,
     buf_b: Vec<f32>,
@@ -110,29 +110,7 @@ impl Model {
                 mel.len()
             ));
         }
-        self.predict_frames(mel, WINDOW_FRAMES, is_cancelled)
-    }
-
-    /// Runs a variable-length `[t_frames, 128]` mel window (`1..=WINDOW_FRAMES`) and returns
-    /// `(beats, downbeats)` logits without attending over zero-padding.
-    pub fn predict_frames(
-        &self,
-        mel: &[f32],
-        t_frames: usize,
-        is_cancelled: impl Fn() -> bool + Sync,
-    ) -> Result<(Vec<f32>, Vec<f32>), String> {
-        if t_frames == 0 || t_frames > WINDOW_FRAMES {
-            return Err(format!(
-                "expected 1..={WINDOW_FRAMES} frames, got {t_frames}"
-            ));
-        }
-        if mel.len() != t_frames * BANDS {
-            return Err(format!(
-                "expected {} mel floats, got {}",
-                t_frames * BANDS,
-                mel.len()
-            ));
-        }
+        let t_frames = WINDOW_FRAMES;
         check_cancel(&is_cancelled)?;
         // The caller runs chunks and all the glue too; it's a throwaway beat thread so this can stick.
         lower_thread_priority();
@@ -145,10 +123,6 @@ impl Model {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         let ws = &mut *ws_guard;
-        // Keep the larger capacity in `buf_b` (used for 9 MiB QKV) even after a mid-window cancel.
-        if ws.buf_a.capacity() > ws.buf_b.capacity() {
-            std::mem::swap(&mut ws.buf_a, &mut ws.buf_b);
-        }
 
         self.run_stem(mel, t_frames, ws);
 
@@ -2472,10 +2446,8 @@ unsafe fn sdpa_core_avx2(
     let mut m_buf = [MaybeUninit::<f32>::uninit(); SDPA_BQ];
     let mut l_buf = [MaybeUninit::<f32>::uninit(); SDPA_BQ];
 
-    // SAFETY: caller verified AVX2+FMA, `seq_len >= 1`, slice lengths for `q`, `k_packed`, `v`,
-    // `gate_b`, and exclusive writes to `out_ptr[qi * out_stride .. + HEAD_DIM]`.
-    // `scores_buf` and `acc_buf` are 64-byte-aligned; `k0 == 0` runs first and initialises all
-    // `m_buf[..bq]`, `l_buf[..bq]`, and `acc_buf[..bq]` before any subsequent read.
+    // SAFETY: caller checked AVX2+FMA, `seq_len >= 1`, slice lengths and exclusive `out_ptr` rows;
+    // buffers are 64-byte aligned and the `k0 == 0` block initialises m, l and acc before reads.
     unsafe {
         let scores_ptr = scores_buf.as_mut_ptr().cast::<f32>();
         let acc_ptr = acc_buf.as_mut_ptr().cast::<f32>();
@@ -2664,36 +2636,13 @@ unsafe fn sdpa_core_avx2(
                         }
                     }
 
-                    // 2. Vectorised `blk_max`, conditional rescale, lossless zero-block skip,
-                    // and 4x-interleaved inlined base-2 softmax.
+                    // 2. Vectorised `blk_max`, conditional rescale, skipping blocks over 26 bits
+                    // under the running max, and 4x-interleaved base-2 softmax.
                     let mut active_mask = 0u8;
                     for r in 0..mr {
                         let idx = rq + r;
                         let rp = scores_ptr.add(r * SDPA_BK);
-                        let blk_max = if bk == SDPA_BK {
-                            let m0 = _mm256_max_ps(_mm256_load_ps(rp), _mm256_load_ps(rp.add(8)));
-                            let m1 = _mm256_max_ps(
-                                _mm256_load_ps(rp.add(16)),
-                                _mm256_load_ps(rp.add(24)),
-                            );
-                            let m2 = _mm256_max_ps(
-                                _mm256_load_ps(rp.add(32)),
-                                _mm256_load_ps(rp.add(40)),
-                            );
-                            let m3 = _mm256_max_ps(
-                                _mm256_load_ps(rp.add(48)),
-                                _mm256_load_ps(rp.add(56)),
-                            );
-                            let v = _mm256_max_ps(_mm256_max_ps(m0, m1), _mm256_max_ps(m2, m3));
-                            let m128 = _mm_max_ps(
-                                _mm256_castps256_ps128(v),
-                                _mm256_extractf128_ps::<1>(v),
-                            );
-                            let m64 = _mm_max_ps(m128, _mm_movehl_ps(m128, m128));
-                            _mm_cvtss_f32(_mm_max_ss(m64, _mm_shuffle_ps::<0x55>(m64, m64)))
-                        } else {
-                            row_max_avx2(rp, bk)
-                        };
+                        let blk_max = row_max_avx2(rp, bk);
 
                         if is_first_k {
                             *m_ptr.add(idx) = blk_max;
@@ -2732,90 +2681,20 @@ unsafe fn sdpa_core_avx2(
                         let mut sum_v1 = _mm256_setzero_ps();
                         let mut j = 0usize;
                         while j + 32 <= bk {
-                            let neg127 = _mm256_set1_ps(-127.0);
-                            let xc0 =
-                                _mm256_max_ps(_mm256_sub_ps(_mm256_load_ps(rp.add(j)), mv), neg127);
-                            let xc1 = _mm256_max_ps(
-                                _mm256_sub_ps(_mm256_load_ps(rp.add(j + 8)), mv),
-                                neg127,
-                            );
-                            let xc2 = _mm256_max_ps(
-                                _mm256_sub_ps(_mm256_load_ps(rp.add(j + 16)), mv),
-                                neg127,
-                            );
-                            let xc3 = _mm256_max_ps(
-                                _mm256_sub_ps(_mm256_load_ps(rp.add(j + 24)), mv),
-                                neg127,
-                            );
-
-                            let fx0 = _mm256_round_ps::<
-                                { _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC },
-                            >(xc0);
-                            let fx1 = _mm256_round_ps::<
-                                { _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC },
-                            >(xc1);
-                            let fx2 = _mm256_round_ps::<
-                                { _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC },
-                            >(xc2);
-                            let fx3 = _mm256_round_ps::<
-                                { _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC },
-                            >(xc3);
-
-                            let r0 = _mm256_sub_ps(xc0, fx0);
-                            let r1 = _mm256_sub_ps(xc1, fx1);
-                            let r2 = _mm256_sub_ps(xc2, fx2);
-                            let r3 = _mm256_sub_ps(xc3, fx3);
-
-                            let i127 = _mm256_set1_epi32(127);
-                            let pow0 = _mm256_castsi256_ps(_mm256_slli_epi32::<23>(
-                                _mm256_add_epi32(_mm256_cvtps_epi32(fx0), i127),
+                            let e0 =
+                                exp2_neg_f32x8_avx2(_mm256_sub_ps(_mm256_load_ps(rp.add(j)), mv));
+                            let e1 = exp2_neg_f32x8_avx2(_mm256_sub_ps(
+                                _mm256_load_ps(rp.add(j + 8)),
+                                mv,
                             ));
-                            let pow1 = _mm256_castsi256_ps(_mm256_slli_epi32::<23>(
-                                _mm256_add_epi32(_mm256_cvtps_epi32(fx1), i127),
+                            let e2 = exp2_neg_f32x8_avx2(_mm256_sub_ps(
+                                _mm256_load_ps(rp.add(j + 16)),
+                                mv,
                             ));
-                            let pow2 = _mm256_castsi256_ps(_mm256_slli_epi32::<23>(
-                                _mm256_add_epi32(_mm256_cvtps_epi32(fx2), i127),
+                            let e3 = exp2_neg_f32x8_avx2(_mm256_sub_ps(
+                                _mm256_load_ps(rp.add(j + 24)),
+                                mv,
                             ));
-                            let pow3 = _mm256_castsi256_ps(_mm256_slli_epi32::<23>(
-                                _mm256_add_epi32(_mm256_cvtps_epi32(fx3), i127),
-                            ));
-
-                            let c5 = _mm256_set1_ps(1.340_03e-3);
-                            let c4 = _mm256_set1_ps(9.675_892e-3);
-                            let p0 = _mm256_fmadd_ps(c5, r0, c4);
-                            let p1 = _mm256_fmadd_ps(c5, r1, c4);
-                            let p2 = _mm256_fmadd_ps(c5, r2, c4);
-                            let p3 = _mm256_fmadd_ps(c5, r3, c4);
-
-                            let c3 = _mm256_set1_ps(5.550_327_4e-2);
-                            let p0 = _mm256_fmadd_ps(p0, r0, c3);
-                            let p1 = _mm256_fmadd_ps(p1, r1, c3);
-                            let p2 = _mm256_fmadd_ps(p2, r2, c3);
-                            let p3 = _mm256_fmadd_ps(p3, r3, c3);
-
-                            let c2 = _mm256_set1_ps(2.402_210_9e-1);
-                            let p0 = _mm256_fmadd_ps(p0, r0, c2);
-                            let p1 = _mm256_fmadd_ps(p1, r1, c2);
-                            let p2 = _mm256_fmadd_ps(p2, r2, c2);
-                            let p3 = _mm256_fmadd_ps(p3, r3, c2);
-
-                            let c1 = _mm256_set1_ps(6.931_472e-1);
-                            let p0 = _mm256_fmadd_ps(p0, r0, c1);
-                            let p1 = _mm256_fmadd_ps(p1, r1, c1);
-                            let p2 = _mm256_fmadd_ps(p2, r2, c1);
-                            let p3 = _mm256_fmadd_ps(p3, r3, c1);
-
-                            let one = _mm256_set1_ps(1.0);
-                            let p0 = _mm256_fmadd_ps(p0, r0, one);
-                            let p1 = _mm256_fmadd_ps(p1, r1, one);
-                            let p2 = _mm256_fmadd_ps(p2, r2, one);
-                            let p3 = _mm256_fmadd_ps(p3, r3, one);
-
-                            let e0 = _mm256_mul_ps(p0, pow0);
-                            let e1 = _mm256_mul_ps(p1, pow1);
-                            let e2 = _mm256_mul_ps(p2, pow2);
-                            let e3 = _mm256_mul_ps(p3, pow3);
-
                             _mm256_store_ps(rp.add(j), e0);
                             _mm256_store_ps(rp.add(j + 8), e1);
                             _mm256_store_ps(rp.add(j + 16), e2);
@@ -2831,11 +2710,7 @@ unsafe fn sdpa_core_avx2(
                             sum_v0 = _mm256_add_ps(sum_v0, e);
                             j += 8;
                         }
-                        let sv = _mm256_add_ps(sum_v0, sum_v1);
-                        let s4 =
-                            _mm_add_ps(_mm256_castps256_ps128(sv), _mm256_extractf128_ps::<1>(sv));
-                        let s2 = _mm_add_ps(s4, _mm_movehl_ps(s4, s4));
-                        let mut sum_p = _mm_cvtss_f32(_mm_add_ss(s2, _mm_shuffle_ps::<1>(s2, s2)));
+                        let mut sum_p = hsum_f32x8_avx2(_mm256_add_ps(sum_v0, sum_v1));
                         while j < bk {
                             let e = (*rp.add(j) - m_cur).exp2();
                             *rp.add(j) = e;

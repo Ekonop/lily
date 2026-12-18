@@ -812,7 +812,7 @@ impl crate::audio::BeatTracking for Tracker {
     }
 }
 
-/// Manages lazy CPU loading, workspace release, and idle eviction for `LilyEvents` + `LilyVocals`.
+/// Manages lazy CPU loading and idle eviction for `LilyEvents` + `LilyVocals`.
 pub struct VocalTracker {
     events: ModelSlot<EventsModel>,
     vocals: Option<ModelSlot<VocalsModel>>,
@@ -825,55 +825,50 @@ impl VocalTracker {
             vocals: vocals_path.map(|p| ModelSlot::new("LilyVocals", p)),
         }
     }
+}
 
-    pub fn has_refinement(&self) -> bool {
+// Both models keep their scratch buffers local to each predict, so there's nothing to release.
+impl crate::audio::VocalTracking for VocalTracker {
+    fn has_refinement(&self) -> bool {
         self.vocals.is_some()
     }
 
-    pub fn predict_events(
-        &self,
-        spectrum: &[f32],
-        cancel: &AtomicBool,
-    ) -> Result<Vec<f32>, String> {
+    fn predict_events(&self, spectrum: &[f32], cancel: &AtomicBool) -> Result<Vec<f32>, String> {
         self.events.with_model(
             cancel,
             EventsModel::load,
-            EventsModel::release_workspace,
+            |_| {},
             |model| model.predict(spectrum, || self.events.should_stop(cancel)),
         )
     }
 
-    pub fn predict_vocals(
-        &self,
-        spectrum: &[f32],
-        cancel: &AtomicBool,
-    ) -> Result<Vec<f32>, String> {
+    fn predict_vocals(&self, spectrum: &[f32], cancel: &AtomicBool) -> Result<Vec<f32>, String> {
         let Some(vocals) = &self.vocals else {
             return Err("LilyVocals not installed".to_owned());
         };
         vocals.with_model(
             cancel,
             VocalsModel::load,
-            VocalsModel::release_workspace,
+            |_| {},
             |model| model.predict(spectrum, || vocals.should_stop(cancel)),
         )
     }
 
-    pub fn unload(&self) {
+    fn unload(&self) {
         self.events.unload();
         if let Some(vocals) = &self.vocals {
             vocals.unload();
         }
     }
 
-    pub fn retire_and_unload(&self) {
+    fn retire_and_unload(&self) {
         self.events.retire_and_unload();
         if let Some(vocals) = &self.vocals {
             vocals.retire_and_unload();
         }
     }
 
-    pub fn unload_if_idle(
+    fn unload_if_idle(
         &self,
         now: Instant,
         events_idle: Duration,
@@ -889,37 +884,6 @@ impl VocalTracker {
             (Some(x), None) | (None, Some(x)) => Some(x),
             (None, None) => None,
         }
-    }
-}
-
-impl crate::audio::VocalTracking for VocalTracker {
-    fn has_refinement(&self) -> bool {
-        VocalTracker::has_refinement(self)
-    }
-
-    fn predict_events(&self, spectrum: &[f32], cancel: &AtomicBool) -> Result<Vec<f32>, String> {
-        VocalTracker::predict_events(self, spectrum, cancel)
-    }
-
-    fn predict_vocals(&self, spectrum: &[f32], cancel: &AtomicBool) -> Result<Vec<f32>, String> {
-        VocalTracker::predict_vocals(self, spectrum, cancel)
-    }
-
-    fn unload(&self) {
-        VocalTracker::unload(self);
-    }
-
-    fn retire_and_unload(&self) {
-        VocalTracker::retire_and_unload(self);
-    }
-
-    fn unload_if_idle(
-        &self,
-        now: Instant,
-        events_idle: Duration,
-        vocals_idle: Duration,
-    ) -> Option<Duration> {
-        VocalTracker::unload_if_idle(self, now, events_idle, vocals_idle)
     }
 }
 
@@ -1110,6 +1074,7 @@ mod tests {
 
     #[test]
     fn vocal_tracker_handles_missing_refinement_and_retire() {
+        use crate::audio::VocalTracking;
         let tracker = VocalTracker::new(PathBuf::from("missing_events.bin"), None);
         assert!(!tracker.has_refinement());
         let cancel = AtomicBool::new(false);

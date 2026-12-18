@@ -1749,21 +1749,18 @@ pub fn seed(beats: &[f32], downbeats: &[f32]) -> Option<Seed> {
         .into_iter()
         .map(|p| p / BeatMel::FRAMES_PER_SEC)
         .collect();
-    seed_from_times(&found, &downs)
-}
-
-/// Validates a steady beat grid from timestamp lists before decks can stretch to it.
-pub fn seed_from_times(found: &[f64], downs: &[f64]) -> Option<Seed> {
-    let whole = grid_from_times(found, downs, None, false);
+    let whole = grid_from_times(&found, &downs, None, false);
     if found.len() < MIN_BEATS || whole.as_ref().is_some_and(|w| w.drift > MAX_STRAY) {
         return None;
     }
+    let (times, gap) = match whole {
+        Some(w) => (w.times, Some(w.gap)),
+        None => (found, None),
+    };
     Some(Seed {
-        times: whole
-            .as_ref()
-            .map_or_else(|| found.to_vec(), |w| w.times.clone()),
-        downbeats: downs.to_vec(),
-        gap: whole.map(|w| w.gap),
+        times,
+        downbeats: downs,
+        gap,
     })
 }
 
@@ -2194,74 +2191,6 @@ fn downbeat(hits: &[f32], (period, first): (f64, f64)) -> Option<f64> {
     (sorted[0] > BAR_CLARITY * sorted[1]).then_some(first + p as f64 * period)
 }
 
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,fma")]
-unsafe fn autocorr_lag4_avx2(d: &[f32], lag: usize) -> [f64; 4] {
-    use std::arch::x86_64::*;
-    let n = d.len();
-    debug_assert!(lag + 3 < n);
-    let len = n - (lag + 3);
-    let ptr = d.as_ptr();
-    let mut acc0 = _mm256_setzero_ps();
-    let mut acc1 = _mm256_setzero_ps();
-    let mut acc2 = _mm256_setzero_ps();
-    let mut acc3 = _mm256_setzero_ps();
-    let mut i = 0;
-    while i + 8 <= len {
-        // SAFETY: `i + lag + 3 + 8 <= len + lag + 3 == n`, so all five 8-float unaligned loads are in bounds of `d`.
-        unsafe {
-            let a = _mm256_loadu_ps(ptr.add(i));
-            acc0 = _mm256_fmadd_ps(a, _mm256_loadu_ps(ptr.add(i + lag)), acc0);
-            acc1 = _mm256_fmadd_ps(a, _mm256_loadu_ps(ptr.add(i + lag + 1)), acc1);
-            acc2 = _mm256_fmadd_ps(a, _mm256_loadu_ps(ptr.add(i + lag + 2)), acc2);
-            acc3 = _mm256_fmadd_ps(a, _mm256_loadu_ps(ptr.add(i + lag + 3)), acc3);
-        }
-        i += 8;
-    }
-    // SAFETY: `avx2` target feature is enabled on this function.
-    let mut s0 = f64::from(unsafe { super::hsum_f32x8_avx2(acc0) });
-    // SAFETY: `avx2` target feature is enabled on this function.
-    let mut s1 = f64::from(unsafe { super::hsum_f32x8_avx2(acc1) });
-    // SAFETY: `avx2` target feature is enabled on this function.
-    let mut s2 = f64::from(unsafe { super::hsum_f32x8_avx2(acc2) });
-    // SAFETY: `avx2` target feature is enabled on this function.
-    let mut s3 = f64::from(unsafe { super::hsum_f32x8_avx2(acc3) });
-    for k in i..len {
-        let a = f64::from(d[k]);
-        s0 += a * f64::from(d[k + lag]);
-        s1 += a * f64::from(d[k + lag + 1]);
-        s2 += a * f64::from(d[k + lag + 2]);
-        s3 += a * f64::from(d[k + lag + 3]);
-    }
-    for k in len..n - lag {
-        s0 += f64::from(d[k]) * f64::from(d[k + lag]);
-    }
-    for k in len..n - (lag + 1) {
-        s1 += f64::from(d[k]) * f64::from(d[k + lag + 1]);
-    }
-    for k in len..n - (lag + 2) {
-        s2 += f64::from(d[k]) * f64::from(d[k + lag + 2]);
-    }
-    [s0, s1, s2, s3]
-}
-
-fn autocorr_lag_scalar(d: &[f32], lag: usize) -> f64 {
-    let n = d.len();
-    let (mut s0, mut s1, mut s2, mut s3) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
-    let (a_chunks, a_rem) = d[..n - lag].as_chunks::<4>();
-    let (b_chunks, b_rem) = d[lag..].as_chunks::<4>();
-    for (ac, bc) in a_chunks.iter().zip(b_chunks) {
-        s0 += f64::from(ac[0]) * f64::from(bc[0]);
-        s1 += f64::from(ac[1]) * f64::from(bc[1]);
-        s2 += f64::from(ac[2]) * f64::from(bc[2]);
-        s3 += f64::from(ac[3]) * f64::from(bc[3]);
-    }
-    for (&x, &y) in a_rem.iter().zip(b_rem) {
-        s0 += f64::from(x) * f64::from(y);
-    }
-    (s0 + s1) + (s2 + s3)
-}
-
 fn beats(onsets: &[f32], hits: &[f32], hops_per_sec: f64, speed: f64) -> Option<(f64, f64)> {
     let n = onsets.len();
     let per_lag = 60.0 * hops_per_sec / speed;
@@ -2272,50 +2201,26 @@ fn beats(onsets: &[f32], hits: &[f32], hops_per_sec: f64, speed: f64) -> Option<
     }
     let blurred = spread(onsets);
     let average = total(&blurred) / n as f64;
-    let d: Vec<f32> = blurred
-        .iter()
-        .map(|&o| (f64::from(o) - average) as f32)
-        .collect();
-    let power: f64 = d
-        .iter()
-        .map(|&x| {
-            let v = f64::from(x);
-            v * v
-        })
-        .sum();
+    // Kept in f64 with in-order sums: the chosen lag must not shift between versions or CPUs.
+    let d: Vec<f64> = blurred.iter().map(|&o| f64::from(o) - average).collect();
+    let power: f64 = d.iter().map(|x| x * x).sum();
     if power <= 0.0 {
         return None;
     }
-    let inv_power = n as f64 / power;
+    let corr = |lag: usize| {
+        let sum: f64 = d[..n - lag].iter().zip(&d[lag..]).map(|(a, b)| a * b).sum();
+        sum / power * n as f64 / (n - lag) as f64
+    };
     let prior = |lag: usize| {
         let octaves = (per_lag / lag as f64 / LIKELY_BPM).log2();
         (-0.5 * octaves * octaves).exp()
     };
-    let mut best_lag: Option<(usize, f64, f64)> = None;
-    let mut consider = |lag: usize, sum: f64| {
-        let c = sum * inv_power / (n - lag) as f64;
-        let score = c * prior(lag);
-        if best_lag.is_none_or(|(_, _, bs)| score.total_cmp(&bs) != std::cmp::Ordering::Less) {
-            best_lag = Some((lag, c, score));
-        }
-    };
-    let mut lag = min_lag;
-    #[cfg(target_arch = "x86_64")]
-    if super::has_avx2_fma() {
-        while lag + 3 <= max_lag {
-            // SAFETY: `has_avx2_fma()` verified AVX2+FMA support and `lag + 3 <= max_lag < n`.
-            let sums = unsafe { autocorr_lag4_avx2(&d, lag) };
-            for (j, sum) in sums.into_iter().enumerate() {
-                consider(lag + j, sum);
-            }
-            lag += 4;
-        }
-    }
-    while lag <= max_lag {
-        consider(lag, autocorr_lag_scalar(&d, lag));
-        lag += 1;
-    }
-    let (lag, pulse, _) = best_lag?;
+    let (lag, pulse, _) = (min_lag..=max_lag)
+        .map(|lag| {
+            let c = corr(lag);
+            (lag, c, c * prior(lag))
+        })
+        .max_by(|a, b| a.2.total_cmp(&b.2))?;
     if pulse < MIN_PULSE {
         return None;
     }
@@ -2358,28 +2263,9 @@ fn finer(onsets: &[f32], blurred: &[f32], lag: f64, min_lag: usize) -> Option<(f
 }
 
 fn near(of: &[f32], (period, anchor): (f64, f64), shift: f64) -> f64 {
-    if of.is_empty() || !(period > 0.0 && period.is_finite() && anchor.is_finite()) {
-        return 0.0;
-    }
-    let last = of.len() as f64 - 1.0;
-    let anchor = anchor + shift * period;
-    let from = (-anchor / period).ceil();
-    let to = ((last - anchor) / period).floor();
-    if from > to || to - from > last {
-        return 0.0;
-    }
     let mut sum = 0.0;
-    for k in from as i64..=to as i64 {
-        let beat = anchor + k as f64 * period;
-        let first = (beat - CENTRE_HOPS).ceil().max(0.0) as usize;
-        let final_hop = (beat + CENTRE_HOPS).floor().min(last) as usize;
-        if first > final_hop {
-            continue;
-        }
-        let mut mass = 0.0;
-        for &v in &of[first..=final_hop] {
-            mass += f64::from(v);
-        }
+    for (_, hops) in beat_windows(of.len(), (period, anchor + shift * period)) {
+        let mass = of[hops].iter().fold(0.0, |m, &v| m + f64::from(v));
         if mass > 0.0 {
             sum += mass;
         }
@@ -2553,26 +2439,36 @@ struct Tooth {
     mass: f64,
 }
 
-fn centres(onsets: &[f32], (period, anchor): (f64, f64)) -> Vec<Tooth> {
-    if onsets.is_empty() || !(period > 0.0 && period.is_finite() && anchor.is_finite()) {
-        return Vec::new();
-    }
-    let last = onsets.len() as f64 - 1.0;
-    let from = (-anchor / period).ceil();
-    let to = ((last - anchor) / period).floor();
-    if from > to || to - from > last {
-        return Vec::new();
-    }
-    (from as i64..=to as i64)
-        .filter_map(|k| {
-            let k = k as f64;
-            let beat = anchor + k * period;
-            let first = (beat - CENTRE_HOPS).ceil().max(0.0) as usize;
-            let final_hop = (beat + CENTRE_HOPS).floor().min(last) as usize;
-            if first > final_hop {
-                return None;
-            }
-            let (mass, moment) = (first..=final_hop).fold((0.0, 0.0), |(mass, moment), i| {
+/// Each beat `k` of the grid over `len` hops, with the hops within CENTRE_HOPS of it.
+fn beat_windows(
+    len: usize,
+    (period, anchor): (f64, f64),
+) -> impl Iterator<Item = (f64, std::ops::RangeInclusive<usize>)> {
+    let last = len as f64 - 1.0;
+    let ks = if len == 0 || !(period > 0.0 && period.is_finite() && anchor.is_finite()) {
+        None
+    } else {
+        let from = (-anchor / period).ceil();
+        let to = ((last - anchor) / period).floor();
+        if from > to || to - from > last {
+            None
+        } else {
+            Some(from as i64..=to as i64)
+        }
+    };
+    ks.into_iter().flatten().filter_map(move |k| {
+        let k = k as f64;
+        let beat = anchor + k * period;
+        let first = (beat - CENTRE_HOPS).ceil().max(0.0) as usize;
+        let final_hop = (beat + CENTRE_HOPS).floor().min(last) as usize;
+        (first <= final_hop).then_some((k, first..=final_hop))
+    })
+}
+
+fn centres(onsets: &[f32], grid: (f64, f64)) -> Vec<Tooth> {
+    beat_windows(onsets.len(), grid)
+        .filter_map(|(k, hops)| {
+            let (mass, moment) = hops.fold((0.0, 0.0), |(mass, moment), i| {
                 let o = f64::from(onsets[i]);
                 (mass + o, moment + o * i as f64)
             });
@@ -4613,6 +4509,29 @@ pub(super) mod tests {
     use std::path::PathBuf;
 
     const RATE: u32 = 48_000;
+
+    #[test]
+    fn near_sums_the_same_beat_windows_as_centres() {
+        let mut noise = white(7);
+        let onsets: Vec<f32> = (0..400).map(|_| noise().max(0.0)).collect();
+        let grids = [
+            (23.4, 5.2),
+            (17.0, -30.0),
+            (9.5, 390.0),
+            (f64::NAN, 1.0),
+            (500.0, 0.0),
+        ];
+        for grid in grids {
+            for shift in [0.0, 0.25, 0.5] {
+                let shifted = (grid.0, grid.1 + shift * grid.0);
+                let expected = centres(&onsets, shifted)
+                    .iter()
+                    .fold(0.0, |s, t| s + t.mass);
+                assert_eq!(near(&onsets, grid, shift).to_bits(), expected.to_bits());
+            }
+        }
+        assert_eq!(near(&[], (10.0, 0.0), 0.0), 0.0);
+    }
 
     pub(in crate::audio::engine) fn mix_files() -> Vec<PathBuf> {
         let dir = std::env::var_os("LILY_MIX_DIR").map_or_else(

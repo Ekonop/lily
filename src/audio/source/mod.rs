@@ -89,10 +89,6 @@ impl DerefMut for DownloadState {
 }
 
 impl DownloadState {
-    pub(super) fn next_range(&self) -> Option<u64> {
-        self.inner.next_range()
-    }
-
     pub(super) fn allowed_end(&self) -> u64 {
         if !self.pacing.paced {
             return u64::MAX;

@@ -162,29 +162,18 @@ impl CacheIndex {
         }
     }
 
+    // The index is swept once, at startup.
     fn finish_sweep(&mut self, mut present: HashMap<String, CachedMeta>) {
-        match self {
-            Self::Pending { added, removed } => {
-                present.retain(|id, _| !removed.contains(id));
-                present.extend(added.drain());
-                let total_bytes = present.values().map(|m| m.size).sum();
-                *self = Self::Ready {
-                    entries: present,
-                    total_bytes,
-                };
-            }
-            Self::Ready {
-                entries,
-                total_bytes,
-            } => {
-                for (id, meta) in present {
-                    if let Some(old) = entries.insert(id, meta) {
-                        *total_bytes = total_bytes.saturating_sub(old.size);
-                    }
-                    *total_bytes = total_bytes.saturating_add(meta.size);
-                }
-            }
-        }
+        let Self::Pending { added, removed } = self else {
+            return;
+        };
+        present.retain(|id, _| !removed.contains(id));
+        present.extend(added.drain());
+        let total_bytes = present.values().map(|m| m.size).sum();
+        *self = Self::Ready {
+            entries: present,
+            total_bytes,
+        };
     }
 }
 

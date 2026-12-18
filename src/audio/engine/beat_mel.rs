@@ -194,19 +194,17 @@ impl BeatMel {
         if first >= self.base as isize && (first as usize) + LENGTH <= self.count {
             let start = first as usize - self.base;
             let slice = &self.samples[start..start + LENGTH];
-            #[cfg(target_arch = "x86_64")]
             if self.use_avx2 {
-                // SAFETY: `self.use_avx2` checked `has_avx2_fma()`, and all three slices
-                // hold `LENGTH` (1,024, multiple of 8) floats.
-                unsafe { window_mul_avx2(slice, window, &mut self.frame) };
+                #[cfg(target_arch = "x86_64")]
+                {
+                    // SAFETY: `self.use_avx2` checked `has_avx2_fma()`, and all three slices
+                    // hold `LENGTH` (1,024, multiple of 8) floats.
+                    unsafe { window_mul_avx2(slice, window, &mut self.frame) };
+                }
             } else {
                 for ((dst, &s), &w) in self.frame.iter_mut().zip(slice).zip(window) {
                     *dst = s * w;
                 }
-            }
-            #[cfg(not(target_arch = "x86_64"))]
-            for ((dst, &s), &w) in self.frame.iter_mut().zip(slice).zip(window) {
-                *dst = s * w;
             }
         } else {
             let (base, count) = (self.base, self.count);
@@ -218,24 +216,14 @@ impl BeatMel {
 
         self.fft
             .forward(&self.frame, &mut self.real, &mut self.imag);
-        #[cfg(target_arch = "x86_64")]
         if self.use_avx2 {
-            // SAFETY: `self.use_avx2` checked `has_avx2_fma()`, `real`/`imag` hold `HALF`
-            // (512, multiple of 8) floats, and `magnitudes` holds `HALF + 1` floats.
-            unsafe { magnitudes_avx2(&self.real, &self.imag, &mut self.magnitudes) };
-        } else {
-            self.magnitudes[0] = self.real[0].abs();
-            self.magnitudes[HALF] = self.imag[0].abs();
-            for ((dst, &r), &i) in self.magnitudes[1..HALF]
-                .iter_mut()
-                .zip(&self.real[1..HALF])
-                .zip(&self.imag[1..HALF])
+            #[cfg(target_arch = "x86_64")]
             {
-                *dst = (r * r + i * i).sqrt();
+                // SAFETY: `self.use_avx2` checked `has_avx2_fma()`, `real`/`imag` hold `HALF`
+                // (512, multiple of 8) floats, and `magnitudes` holds `HALF + 1` floats.
+                unsafe { magnitudes_avx2(&self.real, &self.imag, &mut self.magnitudes) };
             }
-        }
-        #[cfg(not(target_arch = "x86_64"))]
-        {
+        } else {
             self.magnitudes[0] = self.real[0].abs();
             self.magnitudes[HALF] = self.imag[0].abs();
             for ((dst, &r), &i) in self.magnitudes[1..HALF]
@@ -262,18 +250,17 @@ impl BeatMel {
             }
             *dst = sum;
         }
-        #[cfg(target_arch = "x86_64")]
         if self.use_avx2 {
-            // SAFETY: `self.use_avx2` checked `has_avx2_fma()`, and `BANDS` (128) is a multiple of 8.
-            unsafe { ln_1p_slice_avx2(&mut bands) };
+            #[cfg(target_arch = "x86_64")]
+            {
+                // SAFETY: `self.use_avx2` checked `has_avx2_fma()`, and `BANDS` (128)
+                // is a multiple of 8.
+                unsafe { ln_1p_slice_avx2(&mut bands) };
+            }
         } else {
             for v in &mut bands {
                 *v = v.ln_1p();
             }
-        }
-        #[cfg(not(target_arch = "x86_64"))]
-        for v in &mut bands {
-            *v = v.ln_1p();
         }
         self.mel.extend_from_slice(&bands);
     }

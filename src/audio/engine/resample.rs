@@ -38,9 +38,8 @@ impl PhaseCursor {
     }
 }
 
-/// Kaiser-windowed sinc taps, DC-normalised, either exact rational phases (padded
-/// to a multiple of 8 taps for branchless AVX2) or `phases + 1` rows for linear
-/// phase interpolation; shared by playback and the beat model's resampler.
+/// DC-normalised Kaiser-sinc taps: exact rational phases padded to 8 taps for AVX2, or
+/// `phases + 1` rows for linear interpolation; shared by playback and the beat model.
 pub(super) struct Kernel {
     phases: usize,
     pub(super) half_width: usize,
@@ -53,52 +52,30 @@ pub(super) struct Kernel {
 
 impl Kernel {
     pub(super) fn new(phases: usize, beta: f64, half_width: usize, cutoff: f64) -> Self {
-        let taps = 2 * half_width;
-        let inv_i0 = 1.0 / bessel_i0(beta);
-        let half = half_width as f64;
-        let mut table = Vec::with_capacity((phases + 1) * taps);
-        let mut row = vec![0.0f64; taps];
-        for p in 0..=phases {
-            let frac = p as f64 / phases as f64;
-            let mut sum = 0.0;
-            for (j, slot) in row.iter_mut().enumerate() {
-                let d = (j as f64 + 1.0 - half) - frac;
-                let u = d / half;
-                let w = if u.abs() >= 1.0 {
-                    0.0
-                } else {
-                    bessel_i0(beta * (1.0 - u * u).max(0.0).sqrt()) * inv_i0
-                };
-                let val = cutoff * sinc(cutoff * d) * w;
-                *slot = val;
-                sum += val;
-            }
-            let norm = if sum > 0.0 { 1.0 / sum } else { 1.0 };
-            for &val in &row {
-                table.push((val * norm) as f32);
-            }
-        }
-        Self {
-            phases,
-            half_width,
-            taps,
-            table,
-            exact: false,
-            use_avx2: has_avx2_fma(),
-        }
+        Self::build(phases, beta, half_width, cutoff, false)
     }
 
     /// Exact `phases`-row polyphase kernel with `taps` padded to a multiple of 8.
     pub(super) fn new_exact(phases: usize, beta: f64, half_width: usize, cutoff: f64) -> Self {
         assert!(phases >= 1);
+        Self::build(phases, beta, half_width, cutoff, true)
+    }
+
+    fn build(phases: usize, beta: f64, half_width: usize, cutoff: f64, exact: bool) -> Self {
         let active = 2 * half_width;
-        let taps = active.next_multiple_of(8);
+        let taps = if exact {
+            active.next_multiple_of(8)
+        } else {
+            active
+        };
         let pad = taps - active;
+        // Interpolated kernels carry the `frac == 1` row too.
+        let rows = phases + usize::from(!exact);
         let inv_i0 = 1.0 / bessel_i0(beta);
         let half = half_width as f64;
-        let mut table = Vec::with_capacity(phases * taps);
+        let mut table = Vec::with_capacity(rows * taps);
         let mut row = vec![0.0f64; active];
-        for p in 0..phases {
+        for p in 0..rows {
             let frac = p as f64 / phases as f64;
             let mut sum = 0.0;
             for (j, slot) in row.iter_mut().enumerate() {
@@ -124,7 +101,7 @@ impl Kernel {
             half_width,
             taps,
             table,
-            exact: true,
+            exact,
             use_avx2: has_avx2_fma(),
         }
     }
@@ -652,9 +629,8 @@ unsafe fn emit_mono_exact_interior_avx2(
             break;
         }
         let start = (first - base) as usize;
-        // SAFETY: caller verified AVX2+FMA and exact-table invariants; `first >= base` and
-        // `first + taps <= total` guarantee `start + taps <= buf.len()`, `phase < phases`
-        // guarantees `phase * taps + taps <= table.len()`, and `taps` is a multiple of 8.
+        // SAFETY: caller checked AVX2+FMA; the loop guard keeps `start + taps <= buf.len()`,
+        // `phase < phases` keeps the row inside `table`, and `taps % 8 == 0`.
         let sample =
             unsafe { dot_mono_exact_aligned8_avx2(tbl_p.add(phase * taps), bp.add(start), taps) };
         out.push(sample);
@@ -700,9 +676,8 @@ unsafe fn emit_stereo_exact_interior_avx2(
             break;
         }
         let start = (first - base) as usize;
-        // SAFETY: caller verified AVX2+FMA and exact-table invariants; `first >= base` and
-        // `first + taps <= total` guarantee `start + taps <= buf_l.len() == buf_r.len()`,
-        // `phase < phases` guarantees `phase * taps + taps <= table.len()`, and `taps % 8 == 0`.
+        // SAFETY: caller checked AVX2+FMA; the loop guard keeps `start + taps <= buf_l.len() ==
+        // buf_r.len()`, `phase < phases` keeps the row inside `table`, and `taps % 8 == 0`.
         let (sl, sr) = unsafe {
             dot_stereo_exact_aligned8_avx2(
                 tbl_p.add(phase * taps),

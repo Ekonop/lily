@@ -403,9 +403,8 @@ unsafe fn unpack_forward_avx2(
     quarter: usize,
 ) -> usize {
     let mut k = 1;
-    // SAFETY: caller verified AVX2+FMA; loop guard `k + 8 <= quarter` guarantees
-    // `[k..k+8]` and `[half-k-7..half-k+1]` are disjoint and within `0..half`,
-    // and `[k..k+8]` is within `0..quarter+1`.
+    // SAFETY: caller checked AVX2+FMA; `k + 8 <= quarter` keeps `[k..k+8]` and
+    // `[half-k-7..half-k+1]` disjoint and inside `0..half` (and `[k..k+8]` inside the tables).
     unsafe {
         let re_p = real.as_mut_ptr();
         let im_p = imag.as_mut_ptr();

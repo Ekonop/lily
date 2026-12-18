@@ -9,22 +9,19 @@ use std::{
     os::windows::{fs::OpenOptionsExt, io::AsRawHandle},
     path::Path,
     ptr,
-    sync::{Arc, OnceLock},
+    sync::Arc,
 };
 
-use windows_sys::{
-    Win32::{
-        Foundation::{CloseHandle, HANDLE},
-        Storage::FileSystem::FILE_SHARE_READ,
-        System::{
-            Memory::{
-                CreateFileMappingW, FILE_MAP_READ, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile,
-                PAGE_READONLY, UnmapViewOfFile,
-            },
-            Threading::GetCurrentProcess,
+use windows_sys::Win32::{
+    Foundation::CloseHandle,
+    Storage::FileSystem::FILE_SHARE_READ,
+    System::{
+        Memory::{
+            CreateFileMappingW, FILE_MAP_READ, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile,
+            PAGE_READONLY, PrefetchVirtualMemory, UnmapViewOfFile, WIN32_MEMORY_RANGE_ENTRY,
         },
+        Threading::GetCurrentProcess,
     },
-    core::w,
 };
 
 use super::{BANDS, DOWNLOAD_BYTES, WINDOW_FRAMES};
@@ -114,39 +111,16 @@ impl Drop for ReadOnlyMapping {
     }
 }
 
-#[repr(C)]
-struct Win32MemoryRangeEntry {
-    virtual_address: *mut c_void,
-    number_of_bytes: usize,
-}
-
-type PrefetchVirtualMemoryFn =
-    unsafe extern "system" fn(HANDLE, usize, *const Win32MemoryRangeEntry, u32) -> i32;
-
 // Best-effort sequential page-in hint so cold weight loads issue large sequential reads
 // instead of thousands of 4 KB demand faults.
 fn prefetch_view(addr: *mut c_void, len: usize) {
-    static PREFETCH: OnceLock<Option<PrefetchVirtualMemoryFn>> = OnceLock::new();
-    let Some(prefetch) = *PREFETCH.get_or_init(|| {
-        // SAFETY: `kernel32.dll` is a NUL-terminated System32 library name, and
-        // `PrefetchVirtualMemoryFn` matches Win32 `PrefetchVirtualMemory`.
-        unsafe {
-            crate::platform::system_function::<PrefetchVirtualMemoryFn>(
-                w!("kernel32.dll"),
-                c"PrefetchVirtualMemory",
-            )
-        }
-    }) else {
-        return;
+    let entry = WIN32_MEMORY_RANGE_ENTRY {
+        VirtualAddress: addr,
+        NumberOfBytes: len,
     };
-    let entry = Win32MemoryRangeEntry {
-        virtual_address: addr,
-        number_of_bytes: len,
-    };
-    // SAFETY: `GetCurrentProcess` returns a valid pseudo-handle and `entry` describes a
-    // live mapped view `[addr, addr + len)` for the duration of the call.
+    // SAFETY: a valid pseudo-handle, and `entry` describes the live mapped view for the call.
     unsafe {
-        let _ = prefetch(GetCurrentProcess(), 1, ptr::from_ref(&entry), 0);
+        let _ = PrefetchVirtualMemory(GetCurrentProcess(), 1, ptr::from_ref(&entry), 0);
     }
 }
 
