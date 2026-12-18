@@ -119,19 +119,6 @@ pub(crate) fn sapisid(cookie: &str) -> Option<&str> {
     cookie_value(cookie, "SAPISID").or_else(|| cookie_value(cookie, "__Secure-3PAPISID"))
 }
 
-fn format_u64_stack(mut n: u64, buf: &mut [u8; 20]) -> &str {
-    let mut i = buf.len();
-    loop {
-        i -= 1;
-        buf[i] = b'0' + (n % 10) as u8;
-        n /= 10;
-        if n == 0 {
-            break;
-        }
-    }
-    std::str::from_utf8(&buf[i..]).unwrap_or("0")
-}
-
 /// The `Authorization` header YouTube's web player sends: SHA-1 hashes of
 /// the session cookies, the time and the origin.
 pub(crate) fn authorization(cookie: &str, origin: &str, now: u64) -> Option<String> {
@@ -140,8 +127,7 @@ pub(crate) fn authorization(cookie: &str, origin: &str, now: u64) -> Option<Stri
         ("SAPISID1PHASH", cookie_value(cookie, "__Secure-1PAPISID")),
         ("SAPISID3PHASH", cookie_value(cookie, "__Secure-3PAPISID")),
     ];
-    let mut ts_buf = [0u8; 20];
-    let ts = format_u64_stack(now, &mut ts_buf);
+    let ts = now.to_string();
     let mut out = String::new();
     for (scheme, sid) in schemes {
         let Some(sid) = sid else { continue };

@@ -438,7 +438,13 @@ impl App {
     }
 
     fn restore_hidden_track_art(self: &Rc<Self>, ui: &AppWindow, track: Track) {
-        if !has(&ui.get_np_backdrop())
+        let art = ui.get_np_art().size();
+        // Uncached hidden skips leave row-size art and the last accent, so load it in place.
+        if track.thumb.is_some()
+            && art.width.min(art.height) < images::target_pixels(images::PLAYER)
+        {
+            self.load_np_art(&track, self.matched_local_file(&track));
+        } else if !has(&ui.get_np_backdrop())
             && let Some(url) = track.thumb.clone()
         {
             if let Some(backdrop) = images::backdrop(&url, images::PLAYER) {

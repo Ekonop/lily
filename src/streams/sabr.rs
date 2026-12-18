@@ -1037,6 +1037,11 @@ impl SabrSession {
             }
             let mut answer = Answer::default();
             let mut stopped = false;
+            let mut sink = |off: u64, slice: &[u8]| {
+                let go = on_bytes(off, slice);
+                stopped |= !go;
+                go
+            };
             let resumed = parked.take();
             let was_resumed = resumed.is_some();
             let step_result = if let Some(active) = resumed {
@@ -1054,13 +1059,7 @@ impl SabrSession {
                     &mut answer,
                     cancel,
                     buf,
-                    &mut |off, slice| {
-                        if !on_bytes(off, slice) {
-                            stopped = true;
-                            return false;
-                        }
-                        true
-                    },
+                    &mut sink,
                 )
             } else {
                 let (url, body) = {
@@ -1091,13 +1090,7 @@ impl SabrSession {
                     &mut answer,
                     cancel,
                     buf,
-                    &mut |off, slice| {
-                        if !on_bytes(off, slice) {
-                            stopped = true;
-                            return false;
-                        }
-                        true
-                    },
+                    &mut sink,
                 )
             };
             match step_result {
@@ -1266,6 +1259,72 @@ impl SabrSession {
         )
     }
 
+    /// Records a segment header. False when it starts past `at`, so the caller restarts there.
+    fn accept_header(
+        &self,
+        header: MediaHeader,
+        at: i64,
+        segments: &mut Vec<(usize, MediaHeader, i64)>,
+        answer: &mut Answer,
+    ) -> bool {
+        {
+            let mut state = self.lock();
+            if header.is_init {
+                state.init_length = Some(header.length);
+            } else if header.sequence.is_some() {
+                state.record_segment(header.start, header.length, header.start_ms);
+            }
+        }
+        if !header.is_init && header.start > at {
+            answer.restart = Some(self.start_ms(at));
+            return false;
+        }
+        if let Some(slot) = segments.iter_mut().find(|(id, _, _)| *id == header.id) {
+            slot.1 = header;
+            slot.2 = 0;
+        } else {
+            segments.push((header.id, header, 0));
+        }
+        true
+    }
+
+    /// Parks the open stream with its unread bytes so the next read resumes it.
+    #[allow(clippy::too_many_arguments)]
+    fn park(
+        &self,
+        stream: Box<dyn io::Read + Send>,
+        ump: StreamingUmp,
+        segments: Vec<(usize, MediaHeader, i64)>,
+        pending_header: Option<MediaHeader>,
+        rest: &[u8],
+        end: i64,
+        run: &Option<Run>,
+        run_byte_end: Option<i64>,
+        leftover: Option<Leftover>,
+        delivery_id: u64,
+        cancel: &Arc<Cancel>,
+    ) {
+        let active = ActiveStream {
+            stream,
+            ump,
+            segments,
+            pending_header,
+            pending_buf: rest.to_vec(),
+            run: run.clone(),
+            run_byte_end,
+            next_byte: leftover.as_ref().map_or(end, Leftover::end),
+            parked_at: Instant::now(),
+        };
+        self.save_state(
+            run.clone(),
+            run_byte_end,
+            leftover,
+            Some(active),
+            delivery_id,
+            cancel,
+        );
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn drain_stream(
         &self,
@@ -1288,25 +1347,10 @@ impl SabrSession {
         let mut finishing_id: Option<usize> = None;
         let mut pending_drained = pending_buf.is_empty();
 
-        if let Some(header) = pending_header {
-            {
-                let mut state = self.lock();
-                if header.is_init {
-                    state.init_length = Some(header.length);
-                } else if header.sequence.is_some() {
-                    state.record_segment(header.start, header.length, header.start_ms);
-                }
-            }
-            if !header.is_init && header.start > *at {
-                answer.restart = Some(self.start_ms(*at));
-                return Ok(());
-            }
-            if let Some(slot) = segments.iter_mut().find(|(id, _, _)| *id == header.id) {
-                slot.1 = header;
-                slot.2 = 0;
-            } else {
-                segments.push((header.id, header, 0));
-            }
+        if let Some(header) = pending_header
+            && !self.accept_header(header, *at, &mut segments, answer)
+        {
+            return Ok(());
         }
 
         loop {
@@ -1447,56 +1491,23 @@ impl SabrSession {
                                 continue;
                             }
                             if *at >= end {
-                                let next_byte = leftover.as_ref().map_or(end, Leftover::end);
-                                let rem = if pos < chunk.len() {
-                                    chunk[pos..].to_vec()
-                                } else {
-                                    Vec::new()
-                                };
-                                let active = ActiveStream {
+                                self.park(
                                     stream,
                                     ump,
                                     segments,
-                                    pending_header: Some(header),
-                                    pending_buf: rem,
-                                    run: run.clone(),
-                                    run_byte_end: *run_byte_end,
-                                    next_byte,
-                                    parked_at: Instant::now(),
-                                };
-                                self.save_state(
-                                    run.clone(),
+                                    Some(header),
+                                    chunk.get(pos..).unwrap_or_default(),
+                                    end,
+                                    run,
                                     *run_byte_end,
                                     leftover,
-                                    Some(active),
                                     delivery_id,
                                     cancel,
                                 );
                                 return Ok(());
                             }
-                            {
-                                let mut state = self.lock();
-                                if header.is_init {
-                                    state.init_length = Some(header.length);
-                                } else if header.sequence.is_some() {
-                                    state.record_segment(
-                                        header.start,
-                                        header.length,
-                                        header.start_ms,
-                                    );
-                                }
-                            }
-                            if !header.is_init && header.start > *at {
-                                answer.restart = Some(self.start_ms(*at));
+                            if !self.accept_header(header, *at, &mut segments, answer) {
                                 return Ok(());
-                            }
-                            if let Some(slot) =
-                                segments.iter_mut().find(|(id, _, _)| *id == header.id)
-                            {
-                                slot.1 = header;
-                                slot.2 = 0;
-                            } else {
-                                segments.push((header.id, header, 0));
                             }
                         }
                         part::MEDIA_END => {
@@ -1537,28 +1548,16 @@ impl SabrSession {
                                 }
                             }
                             if *at >= end && (finishing_id.is_none() || finishing_id == Some(id)) {
-                                let next_byte = leftover.as_ref().map_or(end, Leftover::end);
-                                let rem = if pos < chunk.len() {
-                                    chunk[pos..].to_vec()
-                                } else {
-                                    Vec::new()
-                                };
-                                let active = ActiveStream {
+                                self.park(
                                     stream,
                                     ump,
                                     segments,
-                                    pending_header: None,
-                                    pending_buf: rem,
-                                    run: run.clone(),
-                                    run_byte_end: *run_byte_end,
-                                    next_byte,
-                                    parked_at: Instant::now(),
-                                };
-                                self.save_state(
-                                    run.clone(),
+                                    None,
+                                    chunk.get(pos..).unwrap_or_default(),
+                                    end,
+                                    run,
                                     *run_byte_end,
                                     leftover,
-                                    Some(active),
                                     delivery_id,
                                     cancel,
                                 );

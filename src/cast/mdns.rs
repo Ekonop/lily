@@ -817,7 +817,6 @@ fn expiry(now: Instant, ttl: u32) -> Instant {
 struct ServiceEntry {
     full_name: String,
     instance_display: String,
-    seen_order: u64,
     expires: Instant,
     friendly_name: Option<String>,
     model: Option<String>,
@@ -861,7 +860,6 @@ impl HostAddrs {
 struct DiscoveryCache {
     services: HashMap<String, ServiceEntry>,
     hosts: HashMap<String, HostAddrs>,
-    next_order: u64,
     last_prune: Option<Instant>,
 }
 
@@ -887,14 +885,12 @@ impl DiscoveryCache {
                 .map(|(k, _)| k.clone())?;
             self.services.remove(&victim);
         }
-        self.next_order += 1;
         let mut created = false;
         let svc = self.services.entry(key).or_insert_with(|| {
             created = true;
             ServiceEntry {
                 full_name: trimmed.to_owned(),
                 instance_display: service_instance_name(trimmed).to_owned(),
-                seen_order: self.next_order,
                 expires,
                 friendly_name: None,
                 model: None,
@@ -1092,13 +1088,10 @@ impl DiscoveryCache {
         (followups, changed)
     }
 
-    /// First-seen wins when one device answers on two interfaces.
+    /// Services are keyed by full name, so one device answering on two interfaces is already one entry.
     fn snapshot(&self) -> Vec<CastDevice> {
-        let mut entries: Vec<&ServiceEntry> = self.services.values().collect();
-        entries.sort_by_key(|entry| entry.seen_order);
-        let mut seen_ids = HashSet::new();
         let mut devices = Vec::new();
-        for entry in entries {
+        for entry in self.services.values() {
             let Some(port) = entry.port.filter(|&p| p != 0) else {
                 continue;
             };
@@ -1110,9 +1103,6 @@ impl DiscoveryCache {
             };
             // Derive ID from the DNS-SD instance name, not spoofable TXT `id`.
             let id = entry.instance_display.clone();
-            if !seen_ids.insert(id.clone()) {
-                continue;
-            }
             let name = entry
                 .friendly_name
                 .clone()

@@ -72,17 +72,13 @@ struct PublishedState {
     at: Instant,
 }
 
-// Skips redundant COM playback/timeline calls while metadata and drift stay within tolerance.
+// Skips redundant COM playback/timeline calls while the drift stays within tolerance.
 fn should_publish_state(
     published: Option<PublishedState>,
-    metadata_dirty: bool,
     playing: Option<bool>,
     clamped: f64,
     now: Instant,
 ) -> bool {
-    if metadata_dirty {
-        return true;
-    }
     let Some(prev) = published else {
         return true;
     };
@@ -113,8 +109,7 @@ pub struct Controls {
     modes: Option<(bool, Repeat)>,
     // Tracks pending display_updater.Update() calls coalesced across a single UI turn.
     display_dirty: bool,
-    // Forces the next set_state call through after metadata or thumbnail changes.
-    metadata_dirty: bool,
+    // None forces the next set_state through, as after a new track or thumbnail.
     published: Option<PublishedState>,
 }
 
@@ -192,7 +187,6 @@ impl Controls {
             repeat_token: None,
             modes: None,
             display_dirty: false,
-            metadata_dirty: false,
             published: None,
         };
 
@@ -304,7 +298,6 @@ impl Controls {
             self.display_updater.SetThumbnail(None)?;
         }
         self.display_dirty = true;
-        self.metadata_dirty = true;
         self.published = None;
 
         let zero = TimeSpan::default();
@@ -335,7 +328,7 @@ impl Controls {
     fn update_thumbnail(&mut self, thumb: Option<&MediaThumbnail>) -> Result<()> {
         self.display_updater.SetThumbnail(thumb.map(|t| &t.0))?;
         self.display_dirty = true;
-        self.metadata_dirty = true;
+        self.published = None;
         Ok(())
     }
 
@@ -353,7 +346,6 @@ impl Controls {
     // Clears SMTC metadata and sets Closed state when returning to an empty queue.
     pub fn clear(&mut self) {
         self.display_dirty = false;
-        self.metadata_dirty = false;
         self.published = None;
         let zero = TimeSpan::default();
         self.end = zero;
@@ -394,7 +386,7 @@ impl Controls {
         };
         let clamped = pos.Duration as f64 / TICKS_PER_SEC;
         let now = Instant::now();
-        if !should_publish_state(self.published, self.metadata_dirty, playing, clamped, now) {
+        if !should_publish_state(self.published, playing, clamped, now) {
             return Ok(());
         }
         let status = match playing {
@@ -406,7 +398,6 @@ impl Controls {
         self.pos = pos;
         self.timeline.SetPosition(pos)?;
         self.controls.UpdateTimelineProperties(&self.timeline)?;
-        self.metadata_dirty = false;
         self.published = Some(PublishedState {
             playing,
             position: clamped,
@@ -489,21 +480,20 @@ mod tests {
     fn skips_redundant_smtc_state_updates_within_drift_tolerance() {
         let t0 = Instant::now();
         // First publish always goes through.
-        assert!(should_publish_state(None, false, Some(true), 10.0, t0));
+        assert!(should_publish_state(None, Some(true), 10.0, t0));
         let playing = Some(PublishedState {
             playing: Some(true),
             position: 10.0,
             at: t0,
         });
-        // Within 100 ms of expected playing position is skipped when metadata is clean.
+        // Within 100 ms of expected playing position is skipped.
         let t1 = t0 + Duration::from_secs(2);
-        assert!(!should_publish_state(playing, false, Some(true), 12.0, t1));
-        assert!(!should_publish_state(playing, false, Some(true), 12.05, t1));
-        // Drift past 100 ms, a dirty metadata flag, or a status flip publishes immediately.
-        assert!(should_publish_state(playing, false, Some(true), 12.15, t1));
-        assert!(should_publish_state(playing, true, Some(true), 12.0, t1));
-        assert!(should_publish_state(playing, false, Some(false), 12.0, t1));
-        assert!(should_publish_state(playing, false, None, 0.0, t1));
+        assert!(!should_publish_state(playing, Some(true), 12.0, t1));
+        assert!(!should_publish_state(playing, Some(true), 12.05, t1));
+        // Drift past 100 ms or a status flip publishes immediately.
+        assert!(should_publish_state(playing, Some(true), 12.15, t1));
+        assert!(should_publish_state(playing, Some(false), 12.0, t1));
+        assert!(should_publish_state(playing, None, 0.0, t1));
 
         // Paused state expects position to stand still rather than advance with wall time.
         let paused = Some(PublishedState {
@@ -511,8 +501,8 @@ mod tests {
             position: 30.0,
             at: t0,
         });
-        assert!(!should_publish_state(paused, false, Some(false), 30.0, t1));
-        assert!(should_publish_state(paused, false, Some(false), 30.2, t1));
-        assert!(should_publish_state(paused, false, Some(true), 30.0, t1));
+        assert!(!should_publish_state(paused, Some(false), 30.0, t1));
+        assert!(should_publish_state(paused, Some(false), 30.2, t1));
+        assert!(should_publish_state(paused, Some(true), 30.0, t1));
     }
 }

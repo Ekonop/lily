@@ -297,8 +297,17 @@ impl Transliterator {
     }
 
     fn apply_with(&self, text: &str, scratch: &mut Vec<u16>) -> Option<String> {
+        self.run(scratch, |s| s.extend(text.encode_utf16()))
+    }
+
+    fn apply_utf16(&self, input: &[u16], scratch: &mut Vec<u16>) -> Option<String> {
+        self.run(scratch, |s| s.extend_from_slice(input))
+    }
+
+    /// Transliterates what `fill` writes into `scratch`, refilling it on a retry.
+    fn run(&self, scratch: &mut Vec<u16>, fill: impl Fn(&mut Vec<u16>)) -> Option<String> {
         scratch.clear();
-        scratch.extend(text.encode_utf16());
+        fill(scratch);
         let input_len = scratch.len();
         // Room for Han's syllables at the first try, more should it ask.
         let mut capacity = input_len * 8 + 16;
@@ -322,42 +331,8 @@ impl Transliterator {
                 BUFFER_OVERFLOW if (length as usize) > capacity => {
                     capacity = length as usize;
                     scratch.clear();
-                    scratch.extend(text.encode_utf16());
+                    fill(scratch);
                 }
-                ..=0 => {
-                    let len = usize::try_from(length).ok()?.min(capacity);
-                    return Some(String::from_utf16_lossy(&scratch[..len]));
-                }
-                _ => return None,
-            }
-        }
-    }
-
-    fn apply_utf16(&self, input: &[u16], scratch: &mut Vec<u16>) -> Option<String> {
-        let input_len = input.len();
-        // Room for Han's syllables at the first try, more should it ask.
-        let mut capacity = input_len * 8 + 16;
-        loop {
-            scratch.clear();
-            scratch.reserve(capacity);
-            scratch.extend_from_slice(input);
-            scratch.resize(capacity, 0);
-            let (mut length, mut limit, mut status) = (input_len as i32, input_len as i32, 0);
-            // SAFETY: `scratch` holds `capacity` units, the first `length` of
-            // them the text; ICU writes within it and reports the new length.
-            unsafe {
-                (self.icu.transliterate)(
-                    self.handle.as_ptr(),
-                    scratch.as_mut_ptr(),
-                    &mut length,
-                    capacity as i32,
-                    0,
-                    &mut limit,
-                    &mut status,
-                );
-            }
-            match status {
-                BUFFER_OVERFLOW if (length as usize) > capacity => capacity = length as usize,
                 ..=0 => {
                     let len = usize::try_from(length).ok()?.min(capacity);
                     return Some(String::from_utf16_lossy(&scratch[..len]));

@@ -680,14 +680,18 @@ impl BotGuardRuntime {
             + 1024;
         let mut script = String::with_capacity(cap);
         push_eval_prefix(&mut script);
-        script.push_str("const config = ");
-        push_json_str(&mut script, &challenge.config);
-        script.push_str("; const interpreter = ");
-        push_json_str(&mut script, interpreter);
-        script.push_str("; const program = ");
-        push_json_str(&mut script, &challenge.program);
-        script.push_str("; const globalName = ");
-        push_json_str(&mut script, &challenge.global_name);
+        // Escape the literals straight into the buffer, skipping a copy of the large interpreter.
+        let mut bytes = script.into_bytes();
+        for (prefix, value) in [
+            ("const config = ", challenge.config.as_str()),
+            ("; const interpreter = ", interpreter),
+            ("; const program = ", challenge.program.as_str()),
+            ("; const globalName = ", challenge.global_name.as_str()),
+        ] {
+            bytes.extend_from_slice(prefix.as_bytes());
+            serde_json::to_writer(&mut bytes, value).map_err(|_| BotGuardError::Vm)?;
+        }
+        let mut script = String::from_utf8(bytes).map_err(|_| BotGuardError::Vm)?;
         script.push_str(
             "; window.yt = { config_: JSON.parse(config) }; \
              new Function(interpreter)(); \
@@ -745,42 +749,6 @@ impl BotGuardRuntime {
             .then_some(token)
             .ok_or(BotGuardError::Vm)
     }
-}
-
-/// Writes an RFC 8259 JSON-quoted string directly into `out` in bulk spans.
-fn push_json_str(out: &mut String, s: &str) {
-    out.push('"');
-    let bytes = s.as_bytes();
-    let mut start = 0;
-    for (i, &b) in bytes.iter().enumerate() {
-        let esc = match b {
-            b'"' => "\\\"",
-            b'\\' => "\\\\",
-            b'\n' => "\\n",
-            b'\r' => "\\r",
-            b'\t' => "\\t",
-            0x08 => "\\b",
-            0x0c => "\\f",
-            0x00..=0x1f => {
-                if start < i {
-                    out.push_str(&s[start..i]);
-                }
-                let _ = write!(out, "\\u{b:04x}");
-                start = i + 1;
-                continue;
-            }
-            _ => continue,
-        };
-        if start < i {
-            out.push_str(&s[start..i]);
-        }
-        out.push_str(esc);
-        start = i + 1;
-    }
-    if start < s.len() {
-        out.push_str(&s[start..]);
-    }
-    out.push('"');
 }
 
 fn push_eval_prefix(out: &mut String) {
@@ -1603,28 +1571,26 @@ async fn fetch_challenge(
 }
 
 /// Validates an interpreter via `run_snapshot` before persisting to disk, evicting broken disk copies.
-/// Spawns the disk write asynchronously off the critical playback path.
-async fn validated_snapshot_bg<Fut>(
+/// The disk write is detached so it stays off the playback path.
+async fn validated_snapshot<Fut>(
     dir: PathBuf,
     interpreter: &Interpreter,
     source: InterpreterSource,
     run_snapshot: Fut,
-) -> Result<(String, Option<tokio::task::JoinHandle<()>>), BotGuardError>
+) -> Result<String, BotGuardError>
 where
     Fut: std::future::Future<Output = Result<String, BotGuardError>>,
 {
     match run_snapshot.await {
         Ok(attestation) => {
-            let bg = if source == InterpreterSource::Network {
+            if source == InterpreterSource::Network {
                 let url = interpreter.url.clone();
                 let script = interpreter.script.clone();
-                Some(tokio::task::spawn_blocking(move || {
+                tokio::task::spawn_blocking(move || {
                     write_cached_interpreter(&dir, &url, &script);
-                }))
-            } else {
-                None
-            };
-            Ok((attestation, bg))
+                });
+            }
+            Ok(attestation)
         }
         Err(err) => {
             if source == InterpreterSource::Disk {
@@ -1637,23 +1603,6 @@ where
             Err(err)
         }
     }
-}
-
-#[cfg(test)]
-async fn validated_snapshot<Fut>(
-    dir: PathBuf,
-    interpreter: &Interpreter,
-    source: InterpreterSource,
-    run_snapshot: Fut,
-) -> Result<String, BotGuardError>
-where
-    Fut: std::future::Future<Output = Result<String, BotGuardError>>,
-{
-    let (attestation, bg) = validated_snapshot_bg(dir, interpreter, source, run_snapshot).await?;
-    if let Some(handle) = bg {
-        let _ = handle.await;
-    }
-    Ok(attestation)
 }
 
 async fn fetch_integrity_token(
@@ -1711,7 +1660,7 @@ async fn build_minter() -> Result<Minter, BotGuardError> {
         (runtime, fetched)
     };
     let (challenge, mut interpreter, source) = fetched;
-    let attestation = match validated_snapshot_bg(
+    let attestation = match validated_snapshot(
         dir.clone(),
         &interpreter,
         source,
@@ -1719,7 +1668,7 @@ async fn build_minter() -> Result<Minter, BotGuardError> {
     )
     .await
     {
-        Ok((attestation, _bg_write)) => attestation,
+        Ok(attestation) => attestation,
         Err(_) if source == InterpreterSource::Disk && !runtime.has_terminated() => {
             // Evicted a broken disk copy; retry once with a fresh download.
             let script = crate::http::botguard_script(
@@ -1732,14 +1681,13 @@ async fn build_minter() -> Result<Minter, BotGuardError> {
                 url: challenge.interpreter.clone(),
                 script,
             };
-            validated_snapshot_bg(
+            validated_snapshot(
                 dir,
                 &interpreter,
                 InterpreterSource::Network,
                 runtime.snapshot(&challenge, &interpreter.script),
             )
             .await?
-            .0
         }
         Err(err) => return Err(err),
     };
@@ -2443,6 +2391,13 @@ mod tests {
             async { Ok("attestation".into()) },
         ));
         assert_eq!(ok.as_deref(), Ok("attestation"));
+        // The write is detached, so wait for it to land.
+        for _ in 0..500 {
+            if path.exists() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "// valid");
 
         // Disk failure evicts the broken copy.
@@ -2512,12 +2467,6 @@ mod tests {
         std::fs::write(ua_cache_path(&dir), "bad\r\nheader").unwrap();
         assert!(read_cached_ua(&dir).is_none());
         let _ = std::fs::remove_dir_all(&dir);
-
-        // `push_json_str` matches `serde_json::to_string` across escapes.
-        let sample = "a\"b\\c\nd\re\tf\x08\x0c\x01ok";
-        let mut built = String::new();
-        push_json_str(&mut built, sample);
-        assert_eq!(built, serde_json::to_string(sample).unwrap());
     }
 
     #[test]

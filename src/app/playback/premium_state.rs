@@ -323,15 +323,9 @@ pub(in crate::app) fn premium_dry_run() -> bool {
     std::env::var_os("YTM_PREMIUM_DRYRUN").is_some()
 }
 
-/// The shared trimmed player, rechecked behind the song when due.
-pub(super) async fn premium_player() -> Result<Arc<premium::Player>, FetchError> {
-    premium::cached_player(false).await
-}
-
-/// Like `premium_player`, awaiting a fresh script on mid-stream URL refreshes.
-pub(super) async fn premium_player_fresh(
-    await_fresh: bool,
-) -> Result<Arc<premium::Player>, FetchError> {
+/// The shared trimmed player, rechecked behind the song when due, or with
+/// `await_fresh` (mid-stream URL refreshes) awaiting a fresh script.
+pub(super) async fn premium_player(await_fresh: bool) -> Result<Arc<premium::Player>, FetchError> {
     premium::cached_player(await_fresh).await
 }
 

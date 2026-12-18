@@ -418,16 +418,9 @@ impl SegmentMemory {
 
     /// Saves in ticket order so an older background write can't overwrite a newer one.
     pub fn save(&self, ticket: u64) -> bool {
-        crate::settings::SEGMENTS_SAVES.save_with(ticket, || {
-            let written = crate::settings::try_write_json_gz(&Self::path(), self);
-            if let Err(e) = &written {
-                log::warn!("could not save SponsorBlock segments: {e}");
-            }
-            written.is_ok()
-        })
+        crate::settings::SEGMENTS_SAVES.save_with(ticket, || self.save_to(&Self::path()))
     }
 
-    #[cfg(test)]
     pub fn save_to(&self, path: &Path) -> bool {
         let written = crate::settings::try_write_json_gz(path, self);
         if let Err(e) = &written {

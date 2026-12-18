@@ -5,7 +5,6 @@ use std::{collections::HashSet, rc::Rc};
 
 use slint::{ComponentHandle, SharedString};
 
-use super::smart_shuffle::Smart;
 use crate::{
     Api as ApiGlobal,
     api::Track,
@@ -17,7 +16,7 @@ use crate::{
 
 /// Active Replay Story soundtrack session, either adopting the playing track or isolating its own queue.
 pub(in crate::app) enum StorySoundtrack {
-    Adopted { track_id: String },
+    Adopted,
     Saved(Box<SavedSoundtrack>),
 }
 
@@ -30,7 +29,6 @@ pub(in crate::app) struct SavedSoundtrack {
     was_play_recorded: bool,
     loop_a: f32,
     loop_b: f32,
-    smart_seed: Smart,
     picked: String,
     failed_ids: HashSet<String>,
     paused_for_background: bool,
@@ -167,8 +165,8 @@ impl App {
             let was_play_recorded = state.playback.started
                 || state.playback.play_recorded == Some(state.playback.generation);
             let duration = state.playback.duration;
+            // Smart stays put: its top-up skips the story queue, and a fetch in flight still lands.
             let picked = std::mem::take(&mut state.playback.picked);
-            let smart_seed = std::mem::take(&mut state.smart);
             let mut temp_queue = Queue::new();
             // Temporary soundtrack always cycles candidates rather than honouring Repeat::One.
             temp_queue.repeat = Repeat::All;
@@ -188,7 +186,6 @@ impl App {
                 was_play_recorded,
                 loop_a,
                 loop_b,
-                smart_seed,
                 picked,
                 failed_ids: HashSet::new(),
                 paused_for_background: false,
@@ -204,12 +201,7 @@ impl App {
             // Load paused without fetching audio until the user unmutes the story soundtrack.
             self.stop();
             self.state.borrow_mut().playback.duration = lead.seconds();
-            self.apply_speed();
-            self.present_as(&lead, 0.0, false);
-            self.show_loading(false);
-            ui.set_np_quality(SharedString::new());
-            ui.set_np_premium(false);
-            self.report_playback_at(0.0);
+            self.present_paused(&lead, 0.0);
         } else {
             self.start_current();
         }
@@ -219,20 +211,13 @@ impl App {
 
     /// Toggles soundtrack audibility: mutes an adopted track without pausing, or pauses a saved soundtrack.
     pub(in crate::app) fn toggle_story_soundtrack_mute(self: &Rc<Self>) {
-        let kind = {
-            let state = self.state.borrow();
-            match &state.story_soundtrack {
-                Some(StorySoundtrack::Adopted { track_id }) => Some(Some(track_id.clone())),
-                Some(StorySoundtrack::Saved(_)) => Some(None),
-                None => None,
-            }
-        };
-        let Some(adopted) = kind else {
-            return;
+        let adopted = match self.state.borrow().story_soundtrack {
+            Some(StorySoundtrack::Adopted) => true,
+            Some(StorySoundtrack::Saved(_)) => false,
+            None => return,
         };
         let muted_now = self.story_soundtrack_muted();
-        if let Some(track_id) = adopted {
-            log::debug!("toggling Replay soundtrack mute for adopted track {track_id}");
+        if adopted {
             if !muted_now {
                 self.set_story_mute_override(true);
             } else {
@@ -268,7 +253,7 @@ impl App {
             let state = self.state.borrow();
             match &state.story_soundtrack {
                 Some(StorySoundtrack::Saved(_)) => true,
-                Some(StorySoundtrack::Adopted { .. }) => false,
+                Some(StorySoundtrack::Adopted) => false,
                 None => return,
             }
         };
@@ -289,9 +274,12 @@ impl App {
         let Some(active) = self.take_story_soundtrack() else {
             return;
         };
-        // The temporary queue becomes the user's, so it takes back their repeat mode.
+        // The temporary queue becomes the user's, so it takes back their repeat mode
+        // and Smart drops what it gathered for the old queue.
         if let StorySoundtrack::Saved(saved) = active {
-            self.state.borrow_mut().queue.repeat = saved.queue.repeat;
+            let mut state = self.state.borrow_mut();
+            state.queue.repeat = saved.queue.repeat;
+            state.smart.reset();
         }
         self.sync_story_soundtrack_ui();
     }
@@ -311,9 +299,7 @@ impl App {
         if !(playing && self.is_current(id)) {
             return false;
         }
-        self.state.borrow_mut().story_soundtrack = Some(StorySoundtrack::Adopted {
-            track_id: id.to_owned(),
-        });
+        self.state.borrow_mut().story_soundtrack = Some(StorySoundtrack::Adopted);
         self.sync_story_soundtrack_ui();
         true
     }
@@ -441,6 +427,18 @@ impl App {
         self.player.set_volume(if muted { 0.0 } else { volume });
     }
 
+    /// Shows `track` paused at `position` without loading its audio.
+    pub(super) fn present_paused(self: &Rc<Self>, track: &Track, position: f64) {
+        self.apply_speed();
+        self.present_as(track, position, false);
+        self.show_loading(false);
+        // Unknown until it plays.
+        let ui = self.ui();
+        ui.set_np_quality(SharedString::new());
+        ui.set_np_premium(false);
+        self.report_playback_at(position);
+    }
+
     fn restore_saved_soundtrack(self: &Rc<Self>, saved: SavedSoundtrack, resume: bool) {
         self.drop_queue_work();
 
@@ -448,7 +446,6 @@ impl App {
         let restored = {
             let mut state = self.state.borrow_mut();
             state.queue = saved.queue;
-            state.smart = saved.smart_seed;
             state.playback.picked = saved.picked;
             state.playback.force_free = None;
             state.playback.skip_waits = None;
@@ -474,20 +471,11 @@ impl App {
         if let Some(track) = restored {
             if should_resume {
                 self.start_current();
-                if saved.loop_a >= 0.0 || saved.loop_b >= 0.0 {
-                    self.set_loop(saved.loop_a, saved.loop_b);
-                }
             } else {
-                self.apply_speed();
-                self.present_as(&track, saved.position, false);
-                self.show_loading(false);
-                let ui = self.ui();
-                ui.set_np_quality(SharedString::new());
-                ui.set_np_premium(false);
-                if saved.loop_a >= 0.0 || saved.loop_b >= 0.0 {
-                    self.set_loop(saved.loop_a, saved.loop_b);
-                }
-                self.report_playback_at(saved.position);
+                self.present_paused(&track, saved.position);
+            }
+            if saved.loop_a >= 0.0 || saved.loop_b >= 0.0 {
+                self.set_loop(saved.loop_a, saved.loop_b);
             }
             self.persist_soon();
         } else {
@@ -542,7 +530,6 @@ mod tests {
             was_play_recorded: true,
             loop_a: -1.0,
             loop_b: -1.0,
-            smart_seed: Smart::default(),
             picked: String::new(),
             failed_ids: HashSet::new(),
             paused_for_background: false,

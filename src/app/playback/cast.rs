@@ -28,8 +28,8 @@ use crate::{
 
 // tracks queued ahead on the receiver so playback carries on without gaps
 const CAST_AHEAD: usize = 3;
-// Max concurrent stream resolves during Cast queue sync.
-const CAST_SYNC_CONCURRENCY: usize = 4;
+// a receiver that drops again this soon after a rejoin is given up on
+const REJOIN_GRACE: Duration = Duration::from_secs(30);
 // keeps a couple of played entries before current so quick Previous jumps stay warm
 const CAST_BEHIND: usize = 2;
 // ignore receiver volume echoes straight after a local drag so the slider stays put
@@ -256,6 +256,7 @@ pub(in crate::app) struct CastLink {
     syncing: Option<AbortHandle>,
     resync: bool,
     rejoin_restart: bool,
+    rejoined_at: Option<Instant>,
     sent: Vec<Sent>,
     spare: Vec<Sent>,
     skipped: HashSet<u64>,
@@ -281,6 +282,7 @@ impl CastLink {
             syncing: None,
             resync: false,
             rejoin_restart: false,
+            rejoined_at: None,
             sent: Vec::new(),
             spare: Vec::new(),
             skipped: HashSet::new(),
@@ -346,16 +348,12 @@ enum SyncPlan<F> {
     },
 }
 
-/// Resolves Cast lookahead items concurrently up to `max_concurrency`, preserving exact `pending` order.
-async fn resolve_sync_steps<F>(
-    pending: Vec<SyncPlan<F>>,
-    max_concurrency: usize,
-) -> (Vec<Sent>, Vec<(u64, String, String)>)
+// resolves the lookahead at once (at most CAST_AHEAD) and keeps `pending` order
+async fn resolve_sync_steps<F>(pending: Vec<SyncPlan<F>>) -> (Vec<Sent>, Vec<(u64, String, String)>)
 where
     F: Future<Output = Result<CastItem, String>> + Send + 'static,
 {
     type SyncSlot = Option<Result<Sent, (u64, String, String)>>;
-    let limit = max_concurrency.max(1);
     let len = pending.len();
     let mut slots: Vec<SyncSlot> = vec![None; len];
     let mut set = JoinSet::new();
@@ -368,11 +366,6 @@ where
                 title,
                 future,
             } => {
-                while set.len() >= limit {
-                    if let Some(Ok((done_idx, res))) = set.join_next().await {
-                        slots[done_idx] = Some(res);
-                    }
-                }
                 set.spawn(async move {
                     let res = match future.await {
                         Ok(item) => Ok(Sent::new(entry, video, item)),
@@ -711,11 +704,21 @@ impl App {
             old.rejoin_restart || old.loading.is_some() || old.expecting.is_some()
         });
         let wanted = rejoining.as_ref().and_then(|old| old.wanted);
+        // seek and volume set while the link was down went to the dead session
+        let seek = rejoining
+            .as_ref()
+            .and_then(|old| old.seek)
+            .filter(|_| !restart);
+        let volume_set_at = rejoining.as_ref().and_then(|old| old.volume_set_at);
         let mut link = CastLink::new(session.clone());
         if let Some(mut old) = rejoining {
             old.abort_work();
             link.hold(old.now(), old.state);
             link.skipped = old.skipped;
+            link.rejoined_at = Some(Instant::now());
+            link.seeked = seek.map(|at| (Instant::now(), at));
+            // restart the echo guard, as the resend lands only now
+            link.volume_set_at = volume_set_at.map(|_| Instant::now());
             if restart {
                 link.spare = old.sent;
             } else {
@@ -765,8 +768,17 @@ impl App {
 
         if restart {
             self.cast_current(position, playing, recorded);
-        } else if let Some(wanted) = wanted {
-            session.set_playing(wanted);
+        } else {
+            if let Some(wanted) = wanted {
+                session.set_playing(wanted);
+            }
+            if let Some(at) = seek {
+                session.seek(at);
+            }
+        }
+        let volume = self.casting.borrow().as_ref().and_then(|c| c.volume);
+        if let Some(volume) = volume.filter(|_| volume_set_at.is_some()) {
+            session.set_volume(volume);
         }
     }
 
@@ -777,9 +789,13 @@ impl App {
             self.cast_ended(true);
             return;
         };
-        let has_link = {
+        let rejoin = {
             let mut link = self.cast_link.borrow_mut();
-            if let Some(link) = link.as_mut() {
+            if let Some(link) = link.as_mut()
+                && link
+                    .rejoined_at
+                    .is_none_or(|at| at.elapsed() > REJOIN_GRACE)
+            {
                 let had_loading = if let Some(loading) = link.loading.take() {
                     loading.abort();
                     true
@@ -791,12 +807,14 @@ impl App {
                     syncing.abort();
                 }
                 link.resync = false;
+                // only a volume set from here on needs resending to the rejoined session
+                link.volume_set_at = None;
                 true
             } else {
                 false
             }
         };
-        if !has_link {
+        if !rejoin {
             self.cast_ended(true);
             return;
         }
@@ -1078,27 +1096,32 @@ impl App {
     pub(super) fn cast_seek(self: &Rc<Self>, secs: f64) {
         let duration = self.state.borrow().playback.duration;
         let target = clamped_seek(secs, duration);
-        let (session, parked, in_flight) = {
+        let connected = self.is_cast_connected();
+        let (session, parked, deferred) = {
             let mut link = self.cast_link.borrow_mut();
             let Some(link) = link.as_mut() else {
                 return;
             };
             let in_flight = !link.settled();
             let parked = link.state == CastMediaState::Idle && !in_flight;
-            if in_flight {
-                link.seek = Some(target);
-            } else if !parked {
-                link.seeked = Some((Instant::now(), target));
+            // a rejoin replays it, as the old session is gone
+            let deferred = in_flight || !connected;
+            if !parked {
+                if deferred {
+                    link.seek = Some(target);
+                } else {
+                    link.seeked = Some((Instant::now(), target));
+                }
             }
             link.hold(target, link.state);
-            (link.session.clone(), parked, in_flight)
+            (link.session.clone(), parked, deferred)
         };
         if parked {
             let mut state = self.state.borrow_mut();
             if let Some(id) = state.queue.current().map(|t| t.id.clone()) {
                 state.playback.resume = Some((id, target));
             }
-        } else if !in_flight {
+        } else if !deferred {
             session.seek(target);
         }
         if self.is_paused() {
@@ -1644,14 +1667,13 @@ impl App {
         let need_ids = dropping || trim > 0;
         let ask_session = session.clone();
         let task = self.rt.spawn(async move {
-            let ((items, failed), item_ids) =
-                tokio::join!(resolve_sync_steps(pending, CAST_SYNC_CONCURRENCY), async {
-                    if need_ids {
-                        ask_session.item_ids().await
-                    } else {
-                        None
-                    }
-                });
+            let ((items, failed), item_ids) = tokio::join!(resolve_sync_steps(pending), async {
+                if need_ids {
+                    ask_session.item_ids().await
+                } else {
+                    None
+                }
+            });
             (items, failed, item_ids)
         });
         let abort = task.abort_handle();
@@ -2437,14 +2459,13 @@ mod tests {
                 },
             ];
 
-            let (items, failed) = resolve_sync_steps(pending, CAST_SYNC_CONCURRENCY).await;
+            let (items, failed) = resolve_sync_steps(pending).await;
             let item_entries: Vec<u64> = items.iter().map(|s| s.entry).collect();
             assert_eq!(item_entries, [1, 2, 4, 5, 6]);
             assert_eq!(failed, vec![(3, "Three".into(), "403".into())]);
             assert!(
-                peak.load(Ordering::SeqCst) >= 2
-                    && peak.load(Ordering::SeqCst) <= CAST_SYNC_CONCURRENCY,
-                "runs resolves concurrently within the concurrency cap"
+                peak.load(Ordering::SeqCst) >= 2,
+                "runs resolves concurrently"
             );
         });
     }

@@ -53,6 +53,8 @@ impl Smart {
         self.pool.clear();
         self.tried_seeds.clear();
         self.gap = 0;
+        // A swapped-in queue can reuse a revision number, so rebuild the known IDs.
+        self.known_revision = None;
     }
 
     /// Merges a finished radio batch into the pool, recording exhausted seeds.
@@ -134,7 +136,6 @@ impl App {
         if self.is_playing_story_soundtrack() || self.queue_edit_held() {
             return;
         }
-        let allow_fetch = !crate::platform::network::offline() && !self.skips_prefetch();
         let (before, inserted, fetch) = {
             let mut state = self.state.borrow_mut();
             if !state.settings.smart_shuffle {
@@ -193,7 +194,8 @@ impl App {
                 index += 1;
             }
             smart.known_revision = Some(queue.revision());
-            let fetch = (dry && allow_fetch)
+            // Asked only when dry, as the prefetch check queries Windows.
+            let fetch = (dry && !self.skips_prefetch())
                 .then(|| seed(queue, settings, ratings, &smart.tried_seeds))
                 .flatten()
                 .map(|seed| {

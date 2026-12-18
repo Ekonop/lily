@@ -388,66 +388,29 @@ impl App {
         if matched.is_some() {
             self.keep_matched_cover(track);
         }
+        self.load_np_art(track, matched);
+        cover_deferred
+    }
+
+    /// Puts `track`'s player-size art and accent in the player bar and mini player.
+    pub(in crate::app) fn load_np_art(self: &Rc<Self>, track: &Track, matched: Option<PathBuf>) {
         let Some(url) = track.thumb.clone() else {
-            if let Some(local_file) = matched {
-                let id = track.id.clone();
-                self.load_matched_offline_cover(
-                    id.clone(),
-                    local_file,
-                    images::PLAYER,
-                    move |app, image, accent| {
-                        if !app.is_current(&id) {
-                            return;
-                        }
-                        let ui = app.ui();
-                        ui.set_np_art(image);
-                        app.sync_mini();
-                        if let Some(color) = accent {
-                            ui.set_np_accent(color);
-                            app.set_artwork_accent(images::vivid(color));
-                        }
-                    },
-                );
-            } else {
-                self.set_artwork_accent(None);
+            match matched {
+                Some(local_file) => self.load_matched_np_art(track.id.clone(), local_file),
+                None => self.set_artwork_accent(None),
             }
-            return cover_deferred;
+            return;
         };
+        let art_cached = images::cached(&url, images::PLAYER).is_some();
+        // Hidden, only the mini player shows it, so without one skips stay off the network.
+        if !art_cached && self.art_hidden.get() && self.mini.borrow().is_none() {
+            if let Some(local_file) = matched {
+                self.load_matched_np_art(track.id.clone(), local_file);
+            }
+            return;
+        }
         let id = track.id.clone();
         let fallback_id = id.clone();
-        // While hidden/minimised, use cache-only for player art so background skips avoid network fetches.
-        if self.art_hidden.get() {
-            if let Some(image) = images::cached(&url, images::PLAYER) {
-                let ui = self.ui();
-                ui.set_np_art(image);
-                self.sync_mini();
-                if let Some(color) = images::accent(&url, images::PLAYER) {
-                    ui.set_np_accent(color);
-                    self.set_artwork_accent(images::vivid(color));
-                }
-                ui.set_np_backdrop(images::backdrop(&url, images::PLAYER).unwrap_or_default());
-            } else if let Some(local_file) = matched {
-                self.load_matched_offline_cover(
-                    id.clone(),
-                    local_file,
-                    images::PLAYER,
-                    move |app, image, accent| {
-                        if !app.is_current(&id) {
-                            return;
-                        }
-                        let ui = app.ui();
-                        ui.set_np_art(image);
-                        app.sync_mini();
-                        if let Some(color) = accent {
-                            ui.set_np_accent(color);
-                            app.set_artwork_accent(images::vivid(color));
-                        }
-                    },
-                );
-            }
-            return cover_deferred;
-        }
-        let art_cached = images::cached(&url, images::PLAYER).is_some();
         self.load_image_or(
             Some(url.clone()),
             images::PLAYER,
@@ -470,28 +433,32 @@ impl App {
             },
             move |app| {
                 if let Some(local_file) = matched {
-                    let check_id = fallback_id.clone();
-                    app.load_matched_offline_cover(
-                        fallback_id,
-                        local_file,
-                        images::PLAYER,
-                        move |app, image, accent| {
-                            if !app.is_current(&check_id) {
-                                return;
-                            }
-                            let ui = app.ui();
-                            ui.set_np_art(image);
-                            app.sync_mini();
-                            if let Some(color) = accent {
-                                ui.set_np_accent(color);
-                                app.set_artwork_accent(images::vivid(color));
-                            }
-                        },
-                    );
+                    app.load_matched_np_art(fallback_id, local_file);
                 }
             },
         );
-        cover_deferred
+    }
+
+    /// The matched local file's embedded cover, for when YouTube's art is missing or fails.
+    fn load_matched_np_art(self: &Rc<Self>, id: String, local_file: PathBuf) {
+        let check_id = id.clone();
+        self.load_matched_offline_cover(
+            id,
+            local_file,
+            images::PLAYER,
+            move |app, image, accent| {
+                if !app.is_current(&check_id) {
+                    return;
+                }
+                let ui = app.ui();
+                ui.set_np_art(image);
+                app.sync_mini();
+                if let Some(color) = accent {
+                    ui.set_np_accent(color);
+                    app.set_artwork_accent(images::vivid(color));
+                }
+            },
+        );
     }
 
     /// Probes disk once for a cached motion clip while full-player animated art is active.

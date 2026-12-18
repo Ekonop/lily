@@ -90,14 +90,12 @@ impl App {
     /// True when the full player isn't actually visible to the user (minimised, covered by an
     /// overlay, cloaked onto another virtual desktop, or occluded behind another window).
     fn motion_view_hidden(&self, ui: &crate::AppWindow) -> bool {
-        if !super::super::window::is_shown(ui) {
-            return true;
-        }
-        let covered = ui.get_settings_open()
-            || ui.global::<LyricShare>().get_open()
-            || ui.global::<ReplayStory>().get_open();
-        covered
-            || super::super::window::is_cloaked(ui)
+        !super::super::window::is_shown(ui) || motion_covered(ui) || self.motion_obscured(ui)
+    }
+
+    /// Cloaked onto another virtual desktop, or behind another window.
+    fn motion_obscured(&self, ui: &crate::AppWindow) -> bool {
+        super::super::window::is_cloaked(ui)
             || (!self.in_front() && crate::app::window::is_occluded(ui))
     }
 
@@ -305,18 +303,14 @@ impl App {
         }
         // Uncloaking or uncovering sends no event, so poll slowly instead of decoding unseen.
         if clip.shown {
-            let covered = ui.get_settings_open()
-                || ui.global::<LyricShare>().get_open()
-                || ui.global::<ReplayStory>().get_open();
-            if covered {
+            if motion_covered(&ui) {
                 clip.drop_decoder();
                 return playing.then_some(CLOAKED_POLL);
             }
             let hidden = match clip.cloaked {
                 Some((at, hidden)) if now.duration_since(at) < CLOAKED_POLL => hidden,
                 _ => {
-                    let hidden = super::super::window::is_cloaked(&ui)
-                        || (!self.in_front() && crate::app::window::is_occluded(&ui));
+                    let hidden = self.motion_obscured(&ui);
                     clip.cloaked = Some((now, hidden));
                     hidden
                 }
@@ -392,6 +386,13 @@ impl App {
             None => FRAME_TICK,
         })
     }
+}
+
+/// A full-window overlay sits over the player.
+fn motion_covered(ui: &crate::AppWindow) -> bool {
+    ui.get_settings_open()
+        || ui.global::<LyricShare>().get_open()
+        || ui.global::<ReplayStory>().get_open()
 }
 
 #[cfg(test)]

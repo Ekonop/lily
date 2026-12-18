@@ -12,7 +12,7 @@ use std::{
 use tokio::sync::watch;
 
 use super::premium_state::{
-    PREMIUM_NO, PREMIUM_YES, PremiumShared, premium_dry_run, premium_player, premium_player_fresh,
+    PREMIUM_NO, PREMIUM_YES, PremiumShared, premium_dry_run, premium_player,
 };
 use crate::app::App;
 use crate::{
@@ -77,11 +77,7 @@ async fn solved_stream(
     keep_tracking: bool,
     await_fresh: bool,
 ) -> Result<ResolvedStream, FetchError> {
-    let player = if await_fresh {
-        premium_player_fresh(true).await?
-    } else {
-        premium_player().await?
-    };
+    let player = premium_player(await_fresh).await?;
     match premium::resolve(
         video_id,
         Some(cookie),
@@ -455,11 +451,7 @@ impl Resolver {
         req: PremiumAsk<'_>,
     ) -> Result<PremiumCoalesced, FetchError> {
         let ask = || async {
-            let player = if req.await_fresh {
-                premium_player_fresh(true).await?
-            } else {
-                premium_player().await?
-            };
+            let player = premium_player(req.await_fresh).await?;
             match premium::resolve(
                 &self.video_id,
                 Some(req.cookie),
@@ -591,7 +583,7 @@ impl Resolver {
             let premium = Arc::clone(premium);
             let (video_id, visitor) = (video_id.to_owned(), visitor.clone());
             tokio::spawn(async move {
-                let Ok(player) = premium_player().await else {
+                let Ok(player) = premium_player(false).await else {
                     return;
                 };
                 match premium::resolve(
@@ -618,7 +610,7 @@ impl Resolver {
         } else if !want_premium
             && !*video
             && premium_dry_run()
-            && let Ok(player) = premium_player().await
+            && let Ok(player) = premium_player(false).await
         {
             // Times the Premium path without an account; the result is
             // discarded as YouTube won't serve it anonymously.

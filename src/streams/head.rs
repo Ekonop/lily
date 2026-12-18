@@ -249,8 +249,7 @@ fn head_response_ok(
         && content_length.is_some_and(|n| n <= HEAD_LEN as u64)
 }
 
-/// Reads up to `HEAD_LEN` bytes without doubling `Vec` capacity at EOF, then
-/// probes one stack byte to reject oversized responses. Stops early if `still_wanted`
+/// Reads at most `HEAD_LEN` bytes and bails if more follow, or once `still_wanted`
 /// turns false so evicted prefetches don't drain the rest of the body.
 fn read_head(
     mut reader: impl Read,

@@ -867,12 +867,18 @@ impl App {
         let id = track.id.clone();
         let matched = self.matched_local_file(&track);
         let (track, downloaded, pick) = {
-            let state = self.state.borrow();
+            let mut state = self.state.borrow_mut();
             let known = known_duration(&state, &track);
+            let mut pick = state.lyrics.picks.get(&id);
+            // A private track is never searched, so a restored record for it would never match.
+            if pick.record.is_some() && !can_search_track(&track) {
+                pick.record = None;
+                state.lyrics.picks.set(&id, pick.clone());
+            }
             (
                 api::with_known_duration(track, known),
                 state.downloads.contains(&id),
-                state.lyrics.picks.get(&id),
+                pick,
             )
         };
         let wanted_record = wanted_record(&track, &pick);

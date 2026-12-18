@@ -110,17 +110,17 @@ impl<T: Clone + Spread> Queue<T> {
     }
 
     /// User-queued songs go right after the current one, ahead of earlier
-    /// queued songs when `next` and behind them otherwise.
-    pub fn enqueue(&mut self, items: impl IntoIterator<Item = T>, next: bool) {
-        let mut items = items.into_iter().peekable();
-        if items.peek().is_none() {
-            return;
-        }
+    /// queued songs when `next` and behind them otherwise. Returns where they went.
+    pub fn enqueue(&mut self, items: impl IntoIterator<Item = T>, next: bool) -> usize {
         let at = if next {
             self.current.map_or(self.entries.len(), |c| c + 1)
         } else {
             self.queued_end()
         };
+        let mut items = items.into_iter().peekable();
+        if items.peek().is_none() {
+            return at;
+        }
         let had_current = self.current.is_some();
         let mut added = Vec::new();
         for item in items {
@@ -132,6 +132,7 @@ impl<T: Clone + Spread> Queue<T> {
         if !had_current {
             self.current = Some(at);
         }
+        at
     }
 
     #[cfg(test)]
@@ -440,13 +441,8 @@ impl<T: Clone + Spread + Identity> Queue<T> {
         if removed {
             self.remove_many(dupes);
         }
-        let at = if next {
-            self.current.map_or(self.entries.len(), |c| c + 1)
-        } else {
-            self.queued_end()
-        };
         let added = items.len();
-        self.enqueue(items, next);
+        let at = self.enqueue(items, next);
         (at..at + added, removed)
     }
 }

@@ -326,7 +326,7 @@ impl App {
         let save = move |picture: Picture| {
             let result = settings::write_atomic_parts(&path, |file| {
                 let mut out = BufWriter::new(file);
-                png(&picture, &mut out)?;
+                png(&picture, PngEncoder::new(&mut out))?;
                 out.flush()
             })
             .map_err(|e| e.to_string());
@@ -873,19 +873,8 @@ fn file_name(title: &str, video: bool) -> String {
     format!("{}.{ext}", tr!("{} lyrics", file_dialog::file_stem(title)))
 }
 
-fn png(picture: &Picture, out: impl Write) -> io::Result<()> {
-    PngEncoder::new(out)
-        .write_image(
-            picture.as_bytes(),
-            picture.width(),
-            picture.height(),
-            ExtendedColorType::Rgba8,
-        )
-        .map_err(io::Error::other)
-}
-
-fn png_fast(picture: &Picture, out: impl Write) -> io::Result<()> {
-    PngEncoder::new_with_quality(out, CompressionType::Fast, FilterType::Sub)
+fn png(picture: &Picture, encoder: PngEncoder<impl Write>) -> io::Result<()> {
+    encoder
         .write_image(
             picture.as_bytes(),
             picture.width(),
@@ -899,7 +888,8 @@ fn png_fast(picture: &Picture, out: impl Write) -> io::Result<()> {
 /// apps prefer.
 fn copy(picture: Picture) -> Result<(), String> {
     let mut encoded = Vec::new();
-    png_fast(&picture, &mut encoded).map_err(|e| e.to_string())?;
+    let fast = PngEncoder::new_with_quality(&mut encoded, CompressionType::Fast, FilterType::Sub);
+    png(&picture, fast).map_err(|e| e.to_string())?;
     let bitmap = dib(&picture);
     // Drop the full RGBA snapshot before holding the clipboard open.
     drop(picture);
@@ -1202,7 +1192,11 @@ mod tests {
             (size.width, size.height)
         );
         let path = std::env::temp_dir().join(name);
-        png(&picture, std::fs::File::create(&path).unwrap()).unwrap();
+        png(
+            &picture,
+            PngEncoder::new(std::fs::File::create(&path).unwrap()),
+        )
+        .unwrap();
         println!("{}", path.display());
     }
 }

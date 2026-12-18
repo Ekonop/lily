@@ -311,8 +311,7 @@ struct MediaUstreamerRequestConfig {
     video_playback_ustreamer_config: Option<String>,
 }
 
-#[derive(Deserialize, Debug, Clone)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone)]
 pub(crate) struct Format {
     pub itag: u32,
     pub url: Option<String>,
@@ -323,12 +322,20 @@ pub(crate) struct Format {
     content_length: Option<String>,
     approx_duration_ms: Option<String>,
     loudness_db: Option<f32>,
-    #[serde(default)]
     is_drc: bool,
     audio_track: Option<AudioTrack>,
     audio_channels: Option<u32>,
     last_modified: Option<String>,
     pub xtags: Option<String>,
+}
+
+// One deserialiser: a lone format reads through the same visitor as a response.
+impl<'de> Deserialize<'de> for Format {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        AudioFormatEntry::deserialize(deserializer)?
+            .0
+            .ok_or_else(|| de::Error::custom("not an audio format"))
+    }
 }
 
 #[derive(Deserialize, Debug, Clone)]

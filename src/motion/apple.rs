@@ -350,11 +350,8 @@ fn should_back_off(offline: bool, host_held: bool) -> bool {
     !offline && !host_held
 }
 
-/// The one MP4 file the master's chosen variant is byte ranges of, plus its
-/// exclusive end byte when every segment is ranged. Returns `Ok(None)` when
-/// the playlist has no single-file H.264 stream (such as HEVC-only covers) so
-/// callers can record the miss and fall through to Tidal, and `Err` on network
-/// failures.
+/// The chosen variant's single MP4 and its end byte; `Ok(None)` when there's no
+/// single-file H.264 stream (HEVC-only covers), so callers fall through to Tidal.
 pub async fn clip_media(
     client: &reqwest::Client,
     master: &Url,

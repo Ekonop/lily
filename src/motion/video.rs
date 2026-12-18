@@ -558,9 +558,7 @@ mod simd {
     }
 
     /// Packs 16 signed i16 R/G/B lanes + alpha 255 into 64 RGBA bytes at `dst`.
-    ///
-    /// # Safety
-    /// Caller must ensure AVX2 is supported and `dst` has at least 64 writable bytes.
+    /// Safety: needs AVX2 and 64 writable bytes at `dst`.
     #[inline]
     #[target_feature(enable = "avx2")]
     unsafe fn pack_store_16_rgba_avx2(
@@ -587,9 +585,7 @@ mod simd {
     }
 
     /// Packs 8 signed i16 R/G/B lanes + alpha 255 into 32 RGBA bytes at `dst`.
-    ///
-    /// # Safety
-    /// Caller must ensure SSSE3 is supported and `dst` has at least 32 writable bytes.
+    /// Safety: needs SSSE3 and 32 writable bytes at `dst`.
     #[inline]
     #[target_feature(enable = "ssse3")]
     unsafe fn pack_store_8_rgba_ssse3(
@@ -611,10 +607,8 @@ mod simd {
         }
     }
 
-    /// Converts a 2-row NV12 pair (16 px/row AVX2 + 8 px/row VEX tail), returning pixels converted.
-    ///
-    /// # Safety
-    /// Caller must ensure AVX2 is supported on the current CPU.
+    /// Converts a 2-row NV12 pair (16 px/row AVX2 + SSSE3 tail), returning pixels converted.
+    /// Safety: the CPU must support AVX2.
     #[target_feature(enable = "avx2")]
     pub(super) unsafe fn convert_pair_avx2(
         y0: &[u8],
@@ -638,8 +632,8 @@ mod simd {
         let o1_ptr = o1.as_mut_ptr();
         let mut x = 0usize;
 
-        // SAFETY: AVX2 is guaranteed by the caller, and each iteration checks `x + 16 <= w`
-        // or `x + 8 <= w`, keeping every luma, chroma, and RGBA read/write strictly in bounds.
+        // SAFETY: AVX2 is guaranteed by the caller, and `x + 16 <= w` keeps every
+        // luma, chroma and RGBA read and write in bounds.
         unsafe {
             let u8_mask_128 = _mm_set1_epi16(0x00FF);
             let bias128_128 = _mm_set1_epi16(128);
@@ -711,66 +705,23 @@ mod simd {
 
                 x += 16;
             }
-
-            if x + 8 <= w {
-                let zero = _mm_setzero_si128();
-                let y_off_128 = _mm_set1_epi16(c.y_offset);
-                let k_y_128 = _mm_set1_epi16(c.y_scale);
-                let a255_128 = _mm_set1_epi16(255);
-                let interleave_128 =
-                    _mm_setr_epi8(0, 8, 1, 9, 2, 10, 3, 11, 4, 12, 5, 13, 6, 14, 7, 15);
-
-                let uv_v = _mm_loadl_epi64(uv_ptr.add(x).cast::<__m128i>());
-                let u_16 = _mm_and_si128(uv_v, u8_mask_128);
-                let v_16 = _mm_srli_epi16(uv_v, 8);
-                let du = _mm_slli_epi16(_mm_sub_epi16(u_16, bias128_128), 7);
-                let dv = _mm_slli_epi16(_mm_sub_epi16(v_16, bias128_128), 7);
-
-                let r_uv4 = _mm_add_epi16(_mm_mulhrs_epi16(dv, k_cr_r_128), round16_128);
-                let g_uv4 = _mm_add_epi16(
-                    _mm_add_epi16(
-                        _mm_mulhrs_epi16(du, k_cb_g_128),
-                        _mm_mulhrs_epi16(dv, k_cr_g_128),
-                    ),
-                    round16_128,
-                );
-                let b_uv4 = _mm_add_epi16(_mm_mulhrs_epi16(du, k_cb_b_128), round16_128);
-
-                let r_uv8 = _mm_unpacklo_epi16(r_uv4, r_uv4);
-                let g_uv8 = _mm_unpacklo_epi16(g_uv4, g_uv4);
-                let b_uv8 = _mm_unpacklo_epi16(b_uv4, b_uv4);
-
-                for (y_ptr, out_ptr) in [(y0_ptr, o0_ptr), (y1_ptr, o1_ptr)] {
-                    let y_16 =
-                        _mm_unpacklo_epi8(_mm_loadl_epi64(y_ptr.add(x).cast::<__m128i>()), zero);
-                    let y_q5 = _mm_mulhrs_epi16(
-                        _mm_slli_epi16(_mm_sub_epi16(y_16, y_off_128), 6),
-                        k_y_128,
-                    );
-                    let r = _mm_srai_epi16(_mm_add_epi16(y_q5, r_uv8), 5);
-                    let g = _mm_srai_epi16(_mm_add_epi16(y_q5, g_uv8), 5);
-                    let b = _mm_srai_epi16(_mm_add_epi16(y_q5, b_uv8), 5);
-                    let rg = _mm_shuffle_epi8(_mm_packus_epi16(r, g), interleave_128);
-                    let ba = _mm_shuffle_epi8(_mm_packus_epi16(b, a255_128), interleave_128);
-                    _mm_storeu_si128(
-                        out_ptr.add(x * 4).cast::<__m128i>(),
-                        _mm_unpacklo_epi16(rg, ba),
-                    );
-                    _mm_storeu_si128(
-                        out_ptr.add(x * 4 + 16).cast::<__m128i>(),
-                        _mm_unpackhi_epi16(rg, ba),
-                    );
-                }
-                x += 8;
-            }
         }
-        x
+        // SAFETY: AVX2 implies SSSE3; the 8-px tail runs on the same rows from `x`.
+        let tail = unsafe {
+            convert_pair_ssse3(
+                &y0[x..],
+                &y1[x..],
+                &uv[x..],
+                &mut o0[x * 4..],
+                &mut o1[x * 4..],
+                color,
+            )
+        };
+        x + tail
     }
 
     /// Converts a 2-row NV12 pair (8 px/row SSSE3), returning pixels converted.
-    ///
-    /// # Safety
-    /// Caller must ensure SSSE3 is supported on the current CPU.
+    /// Safety: the CPU must support SSSE3.
     #[target_feature(enable = "ssse3")]
     pub(super) unsafe fn convert_pair_ssse3(
         y0: &[u8],

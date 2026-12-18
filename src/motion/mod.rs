@@ -656,9 +656,8 @@ impl Motion {
         });
     }
 
-    /// Streamed to a file of its own on a blocking writer task and renamed in,
-    /// so Tokio workers never block on NTFS writes and an aborted download
-    /// never leaks its `.part` file.
+    /// Streamed on a blocking writer and renamed in, so Tokio workers never
+    /// block on disk and no `.part` file outlives an abort.
     async fn download(
         &self,
         url: &Url,
@@ -728,56 +727,36 @@ impl Motion {
         let mut net_err: Option<String> = None;
         let mut write_closed = false;
 
-        if let Some(cap) = truncate_to {
-            while total < cap {
-                match response.chunk().await {
-                    Ok(Some(chunk)) => {
-                        let take = chunk.len().min(cap - total);
-                        buf.extend_from_slice(&chunk[..take]);
-                        total += take;
-                        if buf.len() >= DOWNLOAD_BUF {
-                            let batch =
-                                std::mem::replace(&mut buf, Vec::with_capacity(DOWNLOAD_BUF));
-                            if tx.send(DownloadChunk::Data(batch)).await.is_err() {
-                                write_closed = true;
-                                break;
-                            }
-                        }
-                    }
-                    Ok(None) => break,
-                    Err(e) => {
-                        net_err = Some(format!("could not download a clip: {}", e.without_url()));
+        // A body past `cap` is cut there when truncating, else rejected.
+        let (cap, truncate) = truncate_to.map_or((limit, false), |cap| (cap, true));
+        while !truncate || total < cap {
+            match response.chunk().await {
+                Ok(Some(chunk)) => {
+                    let room = cap - total;
+                    let take = if chunk.len() <= room {
+                        chunk.len()
+                    } else if truncate {
+                        room
+                    } else {
+                        net_err = Some(
+                            "could not download a clip: the answer was far too large".to_owned(),
+                        );
                         break;
-                    }
-                }
-            }
-        } else {
-            loop {
-                match response.chunk().await {
-                    Ok(Some(chunk)) => {
-                        total = total.saturating_add(chunk.len());
-                        if total > limit {
-                            net_err = Some(
-                                "could not download a clip: the answer was far too large"
-                                    .to_owned(),
-                            );
+                    };
+                    buf.extend_from_slice(&chunk[..take]);
+                    total += take;
+                    if buf.len() >= DOWNLOAD_BUF {
+                        let batch = std::mem::replace(&mut buf, Vec::with_capacity(DOWNLOAD_BUF));
+                        if tx.send(DownloadChunk::Data(batch)).await.is_err() {
+                            write_closed = true;
                             break;
                         }
-                        buf.extend_from_slice(&chunk);
-                        if buf.len() >= DOWNLOAD_BUF {
-                            let batch =
-                                std::mem::replace(&mut buf, Vec::with_capacity(DOWNLOAD_BUF));
-                            if tx.send(DownloadChunk::Data(batch)).await.is_err() {
-                                write_closed = true;
-                                break;
-                            }
-                        }
                     }
-                    Ok(None) => break,
-                    Err(e) => {
-                        net_err = Some(format!("could not download a clip: {}", e.without_url()));
-                        break;
-                    }
+                }
+                Ok(None) => break,
+                Err(e) => {
+                    net_err = Some(format!("could not download a clip: {}", e.without_url()));
+                    break;
                 }
             }
         }
