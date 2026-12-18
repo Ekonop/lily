@@ -49,39 +49,39 @@ pub fn with_known_duration(mut track: Track, duration_secs: Option<f64>) -> Trac
 pub struct Lyrics {
     pub lines: Vec<String>,
     /// Each line's start in seconds when synced, else empty.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub starts: Vec<f64>,
     /// Each line's end where every line has one, else empty.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub ends: Vec<f64>,
     /// Each line's words when sung word by word, else empty; a line may still
     /// have none.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub words: Vec<Vec<Word>>,
     /// Each line's translation, `""` where it has none; empty without any.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub translations: Vec<String>,
     /// Each line in Latin letters, likewise.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub romanised: Vec<String>,
     /// A duet's second singer's lines, by index, drawn on the right.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub trailing: Vec<usize>,
     /// Each line's background vocals, sung apart from its words, `""` where
     /// it has none; empty without any.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub background: Vec<String>,
     /// Their words, likewise.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub background_words: Vec<Vec<Word>>,
     /// Where they come from, such as "Source: Musixmatch".
     pub source: String,
     /// The other form of each line with a censored word, so the setting can
     /// flip them without a refetch.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub refills: BTreeMap<usize, String>,
     /// Whether `lines` hold the filled-in forms.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub filled: bool,
 }
 
@@ -97,31 +97,6 @@ pub struct Word {
 impl Serialize for Word {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         (self.byte_start, self.byte_end, self.start, self.end).serialize(serializer)
-    }
-}
-
-impl<'de> Deserialize<'de> for Word {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        #[derive(Deserialize)]
-        #[serde(untagged)]
-        enum Repr {
-            Tuple((u16, u16, f32, f32)),
-            Compact(WordStruct),
-        }
-        Ok(match Repr::deserialize(deserializer)? {
-            Repr::Tuple((byte_start, byte_end, start, end)) => Self {
-                byte_start,
-                byte_end,
-                start,
-                end,
-            },
-            Repr::Compact(w) => Self {
-                byte_start: w.byte_start,
-                byte_end: w.byte_end,
-                start: w.start,
-                end: w.end,
-            },
-        })
     }
 }
 

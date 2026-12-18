@@ -1,4 +1,4 @@
-//! Native jewel-tone colour worlds, stage backdrops and anti-aliased visualisations for Replay Story.
+//! Replay Story palettes, stage backdrops and charts, drawn in software.
 
 use std::{f32::consts::PI, sync::OnceLock};
 
@@ -106,7 +106,6 @@ pub(super) struct StoryPalette {
     pub secondary_accent: Rgb,
     pub glow: Rgb,
     pub text: Rgb,
-    pub text_secondary: Rgb,
     pub mesh: [Rgb; 16],
     pub motif: MotifStyle,
     pub chapter_ramp: [Rgb; 4],
@@ -125,10 +124,10 @@ impl StoryPalette {
             infuse_accent(world.secondary_accent, hint, world.is_light_chrome, 0.14);
         let glow = infuse_glow(world.glow, vivid_artwork, world.is_light_chrome);
         let mesh = infuse_mesh(world.mesh, vivid_artwork, world.is_light_chrome);
-        let (text, text_secondary) = if world.is_light_chrome {
-            (Rgb::LIGHT_INK, Rgb::LIGHT_SECONDARY)
+        let text = if world.is_light_chrome {
+            Rgb::LIGHT_INK
         } else {
-            (Rgb::WHITE, Rgb::WHITE.mix(Rgb::BLACK, 0.76))
+            Rgb::WHITE
         };
         Self {
             is_light_chrome: world.is_light_chrome,
@@ -136,7 +135,6 @@ impl StoryPalette {
             secondary_accent,
             glow,
             text,
-            text_secondary,
             mesh,
             motif: world.motif,
             chapter_ramp: world.chapter_ramp,
@@ -161,7 +159,7 @@ impl StoryPalette {
     #[inline]
     pub fn text_secondary_color(&self) -> Color {
         if self.is_light_chrome {
-            self.text_secondary.to_color()
+            Rgb::LIGHT_SECONDARY.to_color()
         } else {
             Rgb::WHITE.with_alpha(0.76)
         }
@@ -179,11 +177,13 @@ impl StoryPalette {
 
     #[inline]
     pub fn hairline_color(&self) -> Color {
-        if self.is_light_chrome {
-            self.text.with_alpha(0.14)
-        } else {
-            Rgb::WHITE.with_alpha(0.18)
-        }
+        self.text.with_alpha(self.hairline_alpha())
+    }
+
+    /// Shared by the UI hairline and the chart rails so they always match.
+    #[inline]
+    pub fn hairline_alpha(&self) -> f32 {
+        if self.is_light_chrome { 0.14 } else { 0.18 }
     }
 
     #[inline]
@@ -755,11 +755,7 @@ pub(super) fn render_backdrop(
             let d1 = (dx1 * dx1 + dy1_sq).sqrt();
             if d1 < b1_r1 {
                 let t = ((d1 - b1_r0) * b1_inv_span).clamp(0.0, 1.0);
-                let a = if t < 0.5 {
-                    lerp(b1_a0, b1_a1, t * 2.0)
-                } else {
-                    lerp(b1_a1, 0.0, (t - 0.5) * 2.0)
-                };
+                let a = bloom_alpha(t, b1_a0, b1_a1);
                 let inv = 1.0 - a;
                 r = r * inv + b1_col.r * a;
                 g = g * inv + b1_col.g * a;
@@ -771,11 +767,7 @@ pub(super) fn render_backdrop(
                 let d2 = (dx2 * dx2 + dy2_sq).sqrt();
                 if d2 < b2_r1 {
                     let t = ((d2 - b2_r0) * b2_inv_span).clamp(0.0, 1.0);
-                    let a = if t < 0.5 {
-                        lerp(0.22, 0.06, t * 2.0)
-                    } else {
-                        lerp(0.06, 0.0, (t - 0.5) * 2.0)
-                    };
+                    let a = bloom_alpha(t, 0.22, 0.06);
                     let inv = 1.0 - a;
                     r = r * inv + palette.glow.r * a;
                     g = g * inv + palette.glow.g * a;
@@ -1205,7 +1197,7 @@ fn draw_motif(canvas: &mut Canvas<'_>, palette: &StoryPalette, scale: f32) {
     }
 }
 
-/// Renders the 28-segment logarithmic studio VU meter for Slide 2 (`Totals`).
+/// The `Totals` VU meter.
 pub(super) fn render_vu_meter(
     total_minutes: u64,
     palette: &StoryPalette,
@@ -1279,7 +1271,7 @@ pub(super) fn render_vu_meter(
 
     // Scale rail and 5 quarter ticks beneath the segments.
     let rail_y = baseline_y + 2.5 * scale;
-    let hairline_a = if palette.is_light_chrome { 0.14 } else { 0.18 };
+    let hairline_a = palette.hairline_alpha();
     canvas.stroke_line(
         0.0,
         rail_y,
@@ -1306,7 +1298,7 @@ pub(super) fn render_vu_meter(
     buf
 }
 
-/// Renders the 12-month aurora spectrum with reflections, peak playhead and era strip (`MonthlyArc`).
+/// The `MonthlyArc` month bars with their era strip.
 pub(super) fn render_monthly_spectrum(
     months: &[u64; 12],
     best_index: usize,
@@ -1334,7 +1326,7 @@ pub(super) fn render_monthly_spectrum(
     let peak_mins = months.iter().copied().max().unwrap_or(1).max(1) as f32;
 
     // Guide lines and studio baseline.
-    let hairline_a = if palette.is_light_chrome { 0.14 } else { 0.18 };
+    let hairline_a = palette.hairline_alpha();
     for step in [0.33f32, 0.67, 1.0] {
         let gy = baseline_y - max_bar_h * step;
         canvas.stroke_line(0.0, gy, w, gy, 0.6 * scale, palette.text, hairline_a * 0.55);
@@ -1465,7 +1457,7 @@ pub(super) fn render_monthly_spectrum(
     buf
 }
 
-/// Renders the 24-hour radial starlight dial for Slide 9 (`Rhythm`).
+/// The `Rhythm` 24-hour dial.
 pub(super) fn render_rhythm_dial(
     hours: &[f64; 24],
     peak_hour: u8,
@@ -1497,7 +1489,7 @@ pub(super) fn render_rhythm_dial(
     canvas.fill_radial_glow(cx, cy, hub_r * 0.7, d * 0.5, palette.glow, 0.24);
 
     // Guide rings.
-    let hairline_a = if palette.is_light_chrome { 0.14 } else { 0.18 };
+    let hairline_a = palette.hairline_alpha();
     for frac in [0.50f32, 1.0] {
         canvas.stroke_circle(
             cx,
@@ -1687,7 +1679,7 @@ pub(super) fn render_consistency_pulse(
     }
 
     // Baseline rail and quarter ticks.
-    let hairline_a = if palette.is_light_chrome { 0.14 } else { 0.18 };
+    let hairline_a = palette.hairline_alpha();
     let line_y = baseline_y + 2.0 * scale;
     canvas.stroke_line(
         0.0,
@@ -1890,11 +1882,7 @@ impl<'a> Canvas<'a> {
                 let d = (dx * dx + dy2).sqrt();
                 if d < r1 {
                     let t = ((d - r0) * inv).clamp(0.0, 1.0);
-                    let a = if t < 0.5 {
-                        lerp(peak_alpha, peak_alpha * 0.35, t * 2.0)
-                    } else {
-                        lerp(peak_alpha * 0.35, 0.0, (t - 0.5) * 2.0)
-                    };
+                    let a = bloom_alpha(t, peak_alpha, peak_alpha * 0.35);
                     self.blend_px(x, y, col, a);
                 }
             }
@@ -2159,6 +2147,16 @@ fn rounded_rect_sdf(dx: f32, dy: f32, half_w: f32, half_h: f32, rad: f32) -> f32
 #[inline]
 fn lerp(a: f32, b: f32, t: f32) -> f32 {
     a + (b - a) * t
+}
+
+/// Two-step bloom falloff over `t` in 0..=1: peak to mid, then mid to nothing.
+#[inline]
+fn bloom_alpha(t: f32, peak: f32, mid: f32) -> f32 {
+    if t < 0.5 {
+        lerp(peak, mid, t * 2.0)
+    } else {
+        lerp(mid, 0.0, (t - 0.5) * 2.0)
+    }
 }
 
 #[cfg(test)]

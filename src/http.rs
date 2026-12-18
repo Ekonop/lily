@@ -340,14 +340,18 @@ pub fn site_client(
     read: Duration,
     hosts: &'static [&'static str],
 ) -> reqwest::Client {
+    site_builder(user_agent, connect, read)
+        .redirect(redirects_if(move |url| on_host(url, hosts)))
+        .build()
+        .expect("HTTP client builds")
+}
+
+fn site_builder(user_agent: &str, connect: Duration, read: Duration) -> reqwest::ClientBuilder {
     proxied(pooled(reqwest::Client::builder()))
         .http2_adaptive_window(true)
         .user_agent(user_agent)
         .connect_timeout(connect)
         .read_timeout(read)
-        .redirect(redirects_if(move |url| on_host(url, hosts)))
-        .build()
-        .expect("HTTP client builds")
 }
 
 /// For animated artwork, whose scripts and clips run to megabytes.
@@ -355,14 +359,14 @@ pub fn site_client(
 pub fn motion_client() -> &'static reqwest::Client {
     static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
     CLIENT.get_or_init(|| {
-        proxied(pooled(reqwest::Client::builder()))
-            .http2_adaptive_window(true)
-            .user_agent(crate::streams::premium::WEB_USER_AGENT)
-            .connect_timeout(Duration::from_secs(15))
-            .read_timeout(Duration::from_secs(20))
-            .redirect(redirect::Policy::none())
-            .build()
-            .expect("HTTP client builds")
+        site_builder(
+            crate::streams::premium::WEB_USER_AGENT,
+            Duration::from_secs(15),
+            Duration::from_secs(20),
+        )
+        .redirect(redirect::Policy::none())
+        .build()
+        .expect("HTTP client builds")
     })
 }
 
@@ -387,12 +391,9 @@ pub const KUGOU_LYRIC_HOST: &str = "krcs.kugou.com";
 pub fn lyrics_client() -> &'static reqwest::Client {
     static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
     CLIENT.get_or_init(|| {
-        proxied(pooled(reqwest::Client::builder()))
-            .http2_adaptive_window(true)
-            // LRCLIB asks clients to name themselves.
-            .user_agent(concat!("Lily/", env!("CARGO_PKG_VERSION")))
-            .connect_timeout(Duration::from_secs(4))
-            .read_timeout(Duration::from_secs(4))
+        // LRCLIB asks clients to name themselves.
+        let agent = concat!("Lily/", env!("CARGO_PKG_VERSION"));
+        site_builder(agent, Duration::from_secs(4), Duration::from_secs(4))
             .redirect(redirect::Policy::none())
             .build()
             .expect("HTTP client builds")
@@ -989,41 +990,14 @@ pub async fn body(response: reqwest::Response, limit: usize) -> Result<Vec<u8>, 
 }
 
 // `body`, keeping reqwest's offline flag.
-async fn fetch_body(mut response: reqwest::Response, limit: usize) -> Result<Vec<u8>, FetchError> {
-    let too_large = || FetchError::from(tr_noop!("the answer was far too large"));
-    if response.content_length().is_some_and(|n| n > limit as u64) {
-        return Err(too_large());
-    }
+async fn fetch_body(response: reqwest::Response, limit: usize) -> Result<Vec<u8>, FetchError> {
     let expected = response.content_length().unwrap_or(0).min(limit as u64) as usize;
-    let Some(first) = response.chunk().await? else {
-        return Ok(Vec::new());
-    };
-    if first.len() > limit {
-        return Err(too_large());
-    }
-    let Some(second) = response.chunk().await? else {
-        return Ok(Vec::from(first));
-    };
-    let mut total = first
-        .len()
-        .checked_add(second.len())
-        .filter(|&n| n <= limit)
-        .ok_or_else(too_large)?;
-    let cap = if expected > 0 {
-        expected.max(total)
-    } else {
-        total.max(16 * 1024).min(limit)
-    };
-    let mut bytes = Vec::with_capacity(cap);
-    bytes.extend_from_slice(&first);
-    bytes.extend_from_slice(&second);
-    while let Some(chunk) = response.chunk().await? {
-        total = total
-            .checked_add(chunk.len())
-            .filter(|&n| n <= limit)
-            .ok_or_else(too_large)?;
-        bytes.extend_from_slice(&chunk);
-    }
+    let mut bytes = Vec::with_capacity(expected);
+    read_chunks(response, limit, |chunk| {
+        bytes.extend_from_slice(chunk);
+        Ok(())
+    })
+    .await?;
     Ok(bytes)
 }
 
@@ -1310,27 +1284,6 @@ impl SyncResponse {
                 cancel: self.cancel,
             }),
             _ => Err(runtime_stopped_error()),
-        }
-    }
-
-    #[cfg(test)]
-    pub fn bytes(mut self) -> Result<Bytes, reqwest::Error> {
-        if self.is_cancelled() {
-            return Err(request_cancelled_error());
-        }
-        let SyncBody::Ready(inner) = std::mem::replace(&mut self.body, SyncBody::Stopped) else {
-            return Err(runtime_stopped_error());
-        };
-        let cancel = self.cancel.take();
-        match run_on_runtime(async move {
-            tokio::select! {
-                biased;
-                () = cancel_fired(cancel.as_deref()) => Err(request_cancelled_error()),
-                res = inner.bytes() => res,
-            }
-        }) {
-            Ok(res) => res,
-            Err(_) => Err(runtime_stopped_error()),
         }
     }
 }
@@ -1888,10 +1841,12 @@ mod tests {
                 .body("bytes")
                 .unwrap(),
         ));
-        assert_eq!(
-            ok.error_for_status().unwrap().bytes().unwrap(),
-            Bytes::from_static(b"bytes")
-        );
+        let mut body = Vec::new();
+        ok.error_for_status()
+            .unwrap()
+            .read_to_end(&mut body)
+            .unwrap();
+        assert_eq!(body, b"bytes");
 
         let err = SyncResponse::new(reqwest::Response::from(
             ::http::Response::builder().status(403).body("").unwrap(),

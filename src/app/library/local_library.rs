@@ -387,7 +387,7 @@ impl App {
             }
             state.account
         };
-        let api = self.api.clone();
+        let api = self.edit_api.borrow().pinned();
         let title = playlist.title.clone();
         self.spawn(
             async move { migrate_local_playlist_to_youtube(&api, &playlist).await },

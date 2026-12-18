@@ -2,6 +2,7 @@
 
 use std::{
     borrow::Cow,
+    hash::{BuildHasher, BuildHasherDefault, DefaultHasher},
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, PoisonError, RwLock,
@@ -144,7 +145,8 @@ impl Login {
 }
 
 struct CachedAuth {
-    cookie: String,
+    // A hash, so no copy of the cookie outlives sign-out.
+    cookie: u64,
     origin: String,
     time: u64,
     header: Option<String>,
@@ -153,12 +155,13 @@ struct CachedAuth {
 /// Reuses the derived `SAPISIDHASH` header across requests landing in the same Unix second.
 fn cached_authorization(cookie: &str, origin: &str, now: u64) -> Option<String> {
     static CACHE: Mutex<Option<CachedAuth>> = Mutex::new(None);
+    let cookie_hash = BuildHasherDefault::<DefaultHasher>::default().hash_one(cookie);
     {
         let guard = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(entry) = guard.as_ref()
             && entry.time == now
             && entry.origin == origin
-            && entry.cookie == cookie
+            && entry.cookie == cookie_hash
         {
             return entry.header.clone();
         }
@@ -166,7 +169,7 @@ fn cached_authorization(cookie: &str, origin: &str, now: u64) -> Option<String> 
     let header = authorization(cookie, origin, now);
     let mut guard = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
     *guard = Some(CachedAuth {
-        cookie: cookie.to_owned(),
+        cookie: cookie_hash,
         origin: origin.to_owned(),
         time: now,
         header: header.clone(),

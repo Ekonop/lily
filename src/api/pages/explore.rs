@@ -1,7 +1,6 @@
 //! Explore's pages, the same for every account, so asked signed out.
 
 use std::{
-    collections::HashSet,
     io::Read,
     path::PathBuf,
     time::{SystemTime, UNIX_EPOCH},
@@ -381,7 +380,6 @@ fn read_new_release_albums(page: &Browsed, language: &str, limit: usize) -> Resu
         return Ok(Vec::new());
     }
     let mut albums: Vec<Card> = Vec::with_capacity(limit);
-    let mut seen = (limit > 16).then(|| HashSet::with_capacity(limit));
     // Shelves can share an album, so each shows once.
     for list in page.sections()?.lists() {
         for card in list.items().filter_map(|item| item.card_in(language)) {
@@ -391,18 +389,7 @@ fn read_new_release_albums(page: &Browsed, language: &str, limit: usize) -> Resu
             if card.kind != CardKind::Album {
                 continue;
             }
-            let fresh = match &mut seen {
-                Some(set) => {
-                    if set.contains(&card.id) {
-                        false
-                    } else {
-                        set.insert(card.id.clone());
-                        true
-                    }
-                }
-                None => !albums.iter().any(|a| a.id == card.id),
-            };
-            if fresh {
+            if !albums.iter().any(|a| a.id == card.id) {
                 albums.push(card);
             }
         }

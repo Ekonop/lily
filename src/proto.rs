@@ -66,79 +66,45 @@ impl<'a> Iterator for Fields<'a> {
         if self.at >= self.bytes.len() {
             return None;
         }
-        let Some(tag) = read_varint(self.bytes, &mut self.at) else {
+        let field = self.read_field();
+        if field.is_none() {
+            // Stop after a malformed field rather than resuming mid-buffer.
             self.at = self.bytes.len();
-            return Some(Err(()));
-        };
+        }
+        Some(field.ok_or(()))
+    }
+}
+
+impl<'a> Fields<'a> {
+    #[inline]
+    fn read_field(&mut self) -> Option<(u64, Value<'a>)> {
+        let tag = read_varint(self.bytes, &mut self.at)?;
         let field = tag >> 3;
         if field == 0 {
-            self.at = self.bytes.len();
-            return Some(Err(()));
+            return None;
         }
         let val = match tag & 7 {
-            0 => match read_varint(self.bytes, &mut self.at) {
-                Some(v) => Value::Varint(v),
-                None => {
-                    self.at = self.bytes.len();
-                    return Some(Err(()));
-                }
-            },
-            1 => {
-                let Some(end) = self.at.checked_add(8) else {
-                    self.at = self.bytes.len();
-                    return Some(Err(()));
-                };
-                let Some(raw) = self
-                    .bytes
-                    .get(self.at..end)
-                    .and_then(|s| <[u8; 8]>::try_from(s).ok())
-                else {
-                    self.at = self.bytes.len();
-                    return Some(Err(()));
-                };
-                self.at = end;
-                Value::Fixed64(u64::from_le_bytes(raw))
-            }
+            0 => Value::Varint(read_varint(self.bytes, &mut self.at)?),
+            1 => Value::Fixed64(u64::from_le_bytes(self.take()?)),
             2 => {
-                let Some(len) =
-                    read_varint(self.bytes, &mut self.at).and_then(|n| usize::try_from(n).ok())
-                else {
-                    self.at = self.bytes.len();
-                    return Some(Err(()));
-                };
-                let Some(end) = self.at.checked_add(len) else {
-                    self.at = self.bytes.len();
-                    return Some(Err(()));
-                };
-                let Some(slice) = self.bytes.get(self.at..end) else {
-                    self.at = self.bytes.len();
-                    return Some(Err(()));
-                };
+                let len = usize::try_from(read_varint(self.bytes, &mut self.at)?).ok()?;
+                let end = self.at.checked_add(len)?;
+                let slice = self.bytes.get(self.at..end)?;
                 self.at = end;
                 Value::Bytes(slice)
             }
-            5 => {
-                let Some(end) = self.at.checked_add(4) else {
-                    self.at = self.bytes.len();
-                    return Some(Err(()));
-                };
-                let Some(raw) = self
-                    .bytes
-                    .get(self.at..end)
-                    .and_then(|s| <[u8; 4]>::try_from(s).ok())
-                else {
-                    self.at = self.bytes.len();
-                    return Some(Err(()));
-                };
-                self.at = end;
-                Value::Fixed32(u32::from_le_bytes(raw))
-            }
-            _ => {
-                self.at = self.bytes.len();
-                return Some(Err(()));
-            }
+            5 => Value::Fixed32(u32::from_le_bytes(self.take()?)),
+            _ => return None,
         };
-        Some(Ok((field, val)))
+        Some((field, val))
+    }
+
+    #[inline]
+    fn take<const N: usize>(&mut self) -> Option<[u8; N]> {
+        let end = self.at.checked_add(N)?;
+        let raw = <[u8; N]>::try_from(self.bytes.get(self.at..end)?).ok()?;
+        self.at = end;
+        Some(raw)
     }
 }
 
@@ -300,6 +266,16 @@ mod tests {
         );
         // Field 0 is rejected.
         assert!(parse_fields(&[0x00, 0x01]).is_none());
+        // A truncated fixed field errors once, then the iterator stops.
+        let mut it = iter_fields(&[0x09, 1, 2, 3, 0x08, 0x01]);
+        assert_eq!(it.next(), Some(Err(())));
+        assert_eq!(it.next(), None);
+        let mut fixed = vec![0x0d, 1, 0, 0, 0, 0x11];
+        fixed.extend_from_slice(&7u64.to_le_bytes());
+        assert_eq!(
+            parse_fields(&fixed).unwrap(),
+            vec![(1, Value::Fixed32(1)), (2, Value::Fixed64(7))]
+        );
 
         let mut packed = Vec::new();
         for v in [0, 1, 127, 128, 100_000] {

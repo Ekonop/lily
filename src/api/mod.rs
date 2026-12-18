@@ -1,5 +1,5 @@
 mod account;
-mod cache;
+pub(crate) mod cache;
 mod convert;
 pub mod export;
 mod format;

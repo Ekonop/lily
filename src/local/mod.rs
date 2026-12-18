@@ -229,7 +229,6 @@ mod compact_files {
             let id =
                 (path.to_str() != Some(song.track.id.as_str())).then_some(song.track.id.as_str());
             let by_matches_artists = match song.track.artists.as_slice() {
-                [] => song.by.is_empty(),
                 [only] => song.by == only.name,
                 _ => song.by == song.track.artist_names(),
             };

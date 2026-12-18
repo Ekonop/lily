@@ -300,7 +300,7 @@ impl SessionSave {
     }
 }
 
-/// Synthetic playlist shared by the offline session and page benchmarks.
+/// Synthetic playlist shared by the offline session and history tests.
 #[cfg(test)]
 pub(super) fn sample_playlist(count: usize) -> Vec<Track> {
     use sha1::{Digest, Sha1};

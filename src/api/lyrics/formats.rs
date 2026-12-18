@@ -167,16 +167,8 @@ impl<'a> Reader<'a> {
         match node.tag_name().name() {
             "body" => self.in_body = true,
             "agent" if !self.in_body => {
-                let (mut kind, mut id) = (None, None);
-                for attr in node.attributes() {
-                    match attr.name() {
-                        "type" if kind.is_none() => kind = Some(attr.value()),
-                        "id" if id.is_none() => id = Some(attr.value()),
-                        _ => {}
-                    }
-                }
-                if kind == Some("person") {
-                    self.persons.extend(id);
+                if attribute(node, "type") == Some("person") {
+                    self.persons.extend(attribute(node, "id"));
                 }
             }
             name @ ("translation" | "transliteration") if !self.in_body => {
@@ -201,31 +193,13 @@ impl<'a> Reader<'a> {
             }
             "p" if self.in_body => {
                 self.in_line = true;
-                let (mut begin, mut end, mut key, mut agent) = (None, None, None, None);
-                for attr in node.attributes() {
-                    match attr.name() {
-                        "begin" if begin.is_none() => begin = Some(attr.value()),
-                        "end" if end.is_none() => end = Some(attr.value()),
-                        "key" if key.is_none() => key = Some(attr.value()),
-                        "agent" if agent.is_none() => agent = Some(attr.value()),
-                        _ => {}
-                    }
-                }
-                self.begin = begin.and_then(seconds);
-                self.end = end.and_then(seconds);
-                self.key = key;
-                self.agent = agent;
+                self.begin = attribute(node, "begin").and_then(seconds);
+                self.end = attribute(node, "end").and_then(seconds);
+                self.key = attribute(node, "key");
+                self.agent = attribute(node, "agent");
             }
             "span" if self.in_line => {
-                let (mut role, mut begin, mut end) = (None, None, None);
-                for attr in node.attributes() {
-                    match attr.name() {
-                        "role" if role.is_none() => role = Some(attr.value()),
-                        "begin" if begin.is_none() => begin = Some(attr.value()),
-                        "end" if end.is_none() => end = Some(attr.value()),
-                        _ => {}
-                    }
-                }
+                let role = attribute(node, "role");
                 let kind = match role {
                     Some("x-translation") => Some(TRANSLATION),
                     Some("x-roman") => Some(ROMANISED),
@@ -249,7 +223,9 @@ impl<'a> Reader<'a> {
                     parent.has_child = true;
                 }
                 self.spans.push(Span {
-                    times: begin.and_then(seconds).zip(end.and_then(seconds)),
+                    times: attribute(node, "begin")
+                        .and_then(seconds)
+                        .zip(attribute(node, "end").and_then(seconds)),
                     has_child: false,
                 });
             }

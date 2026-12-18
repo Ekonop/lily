@@ -644,7 +644,7 @@ impl App {
                 },
             );
         }
-        let api = self.api.clone();
+        let api = self.edit_api.borrow().pinned();
         let rated = id.clone();
         // Liked music gains or loses the song.
         let liked = i64::from(rating == Rating::Like) - i64::from(before == Rating::Like);
@@ -762,7 +762,7 @@ impl App {
             (token, saved, account, track)
         };
         self.show_song_library(&id, Some(!saved));
-        let api = self.api.clone();
+        let api = self.edit_api.borrow().pinned();
         self.spawn(
             async move { api.set_song_library(&token).await },
             move |app, result| {
@@ -954,7 +954,7 @@ impl App {
             )
         };
         self.show_in_library(&route, subscribe, &id, on);
-        let api = self.api.clone();
+        let api = self.edit_api.borrow().pinned();
         let target = id.clone();
         self.spawn(
             async move { api.set_in_library(subscribe, &target, on).await },
@@ -1342,7 +1342,7 @@ impl App {
             return;
         }
         extras.set_creating(true);
-        let api = self.api.clone();
+        let api = self.edit_api.borrow().pinned();
         let name = title.clone();
         self.spawn(
             async move { api.create_playlist(&name, &[]).await },
@@ -1497,7 +1497,7 @@ impl App {
             return;
         }
 
-        let api = self.api.clone();
+        let api = self.edit_api.borrow().pinned();
         let art = local_library::card_thumb(&tracks);
         let add_count = to_add.len();
         let total = add_count + to_remove.len();

@@ -95,6 +95,11 @@ fn now_unix() -> i64 {
         .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
 }
 
+/// Which of the picks sharing a version wins: the newest, then the largest key.
+fn rank<'a>(key: &'a str, pick: &Pick) -> (i64, &'a str) {
+    (pick.picked, key)
+}
+
 impl Versions {
     pub fn load() -> Self {
         store().load(&path())
@@ -129,7 +134,7 @@ impl Versions {
         self.picks
             .iter()
             .filter(|(_, p)| p.version.id == picked_id)
-            .max_by(|(ka, a), (kb, b)| a.picked.cmp(&b.picked).then_with(|| ka.cmp(kb)))
+            .max_by_key(|&(k, p)| rank(k, p))
             .map(|(k, _)| k.clone())
     }
 
@@ -140,9 +145,7 @@ impl Versions {
                 None => true,
                 Some(prev_orig) => match self.picks.get(prev_orig) {
                     None => true,
-                    Some(prev_pick) => {
-                        (pick.picked, orig_id.as_str()) > (prev_pick.picked, prev_orig.as_str())
-                    }
+                    Some(prev_pick) => rank(orig_id, pick) > rank(prev_orig, prev_pick),
                 },
             };
             if replace {

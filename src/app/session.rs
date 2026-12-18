@@ -377,11 +377,21 @@ impl App {
             let pending = match &watch.ping {
                 Some(ping) => {
                     // shortcut: quitting loses up to 120 s coalesced; flush on exit if counts must be exact.
-                    let coalesces = from_disk
-                        || self.saving_power.get()
-                        || !self.ui_visible()
-                        || crate::platform::network::metered();
-                    let next_at = ping.due_coalesced(watch.sent, watch.last_sent, coalesces);
+                    let due_by =
+                        |coalesces| ping.due_coalesced(watch.sent, watch.last_sent, coalesces);
+                    // Runs every tick, so Windows is asked only once either deadline passed.
+                    let next_at = if flush == Flush::Due
+                        && heard
+                        && elapsed >= due_by(false).min(due_by(true))
+                    {
+                        let coalesces = from_disk
+                            || self.saving_power.get()
+                            || !self.ui_visible()
+                            || crate::platform::network::metered();
+                        due_by(coalesces)
+                    } else {
+                        Duration::MAX
+                    };
                     // Offline, stretches wait for the next ping, and a final one is dropped.
                     if watchtime_due(flush, heard, watch.sent, watched, elapsed, next_at)
                         && !crate::platform::network::offline()

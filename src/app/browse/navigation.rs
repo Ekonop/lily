@@ -1943,7 +1943,7 @@ impl App {
         let Some(account) = account else {
             return;
         };
-        let api = self.api.clone();
+        let api = self.edit_api.borrow().pinned();
         let query = query.to_owned();
         self.spawn(
             async move { api.forget_search(&query).await },

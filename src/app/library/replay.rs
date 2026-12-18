@@ -3045,7 +3045,6 @@ impl App {
 
     pub(in crate::app) fn toggle_replay_story_mute(self: &Rc<Self>) {
         self.toggle_story_soundtrack_mute();
-        self.sync_story_soundtrack_ui();
     }
 
     pub(in crate::app) fn set_replay_story_held(self: &Rc<Self>, held: bool) {
@@ -3104,7 +3103,6 @@ impl App {
         self.story_runtime.stop_timers();
         self.ui().global::<ReplayStory>().set_open(false);
         self.end_story_soundtrack(true);
-        self.sync_story_soundtrack_ui();
     }
 
     pub(in crate::app) fn save_replay_card(self: &Rc<Self>) {

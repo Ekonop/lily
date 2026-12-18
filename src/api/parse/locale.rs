@@ -65,7 +65,6 @@ const SINGLES_SHELF_FRAGMENTS: &[&str] = &[
     "сингл",
 ];
 
-const SONG_COUNT_ASCII_SUBSTRINGS: &[&str] = &[];
 const SONG_COUNT_NON_ASCII_SUBSTRINGS: &[&str] = &["曲", "곡", "首歌", "трек", "композиц"];
 const VIEW_COUNT_ASCII_SUBSTRINGS: &[&str] = &["aufruf", "visualizza"];
 const VIEW_COUNT_NON_ASCII_SUBSTRINGS: &[&str] = &[
@@ -466,7 +465,7 @@ pub fn is_song_count(text: &str) -> bool {
     matches_count(
         &lowered,
         is_song_count_word,
-        SONG_COUNT_ASCII_SUBSTRINGS,
+        &[],
         SONG_COUNT_NON_ASCII_SUBSTRINGS,
         false,
     ) && !matches_count(

@@ -145,148 +145,51 @@ fn fit_dimensions(w: u32, h: u32, nw: u32, nh: u32) -> (u32, u32) {
     )
 }
 
-/// Fast 2x integer box filter on tightly packed RGB8 bytes; LLVM auto-vectorizes the slice loop.
-fn box_halve_rgb(src: &[u8], w: u32, h: u32) -> image::RgbImage {
-    let nw = (w / 2).max(1);
-    let nh = (h / 2).max(1);
-    let stride = w as usize * 3;
-    let row_bytes = nw as usize * 6;
-    let out_stride = nw as usize * 3;
-    let mut dst = vec![0u8; out_stride * nh as usize];
-    for y in 0..nh as usize {
-        let r0 = &src[y * 2 * stride..y * 2 * stride + row_bytes];
-        let r1 = &src[(y * 2 + 1) * stride..(y * 2 + 1) * stride + row_bytes];
-        let out = &mut dst[y * out_stride..(y + 1) * out_stride];
-        let (r0_pairs, _) = r0.as_chunks::<6>();
-        let (r1_pairs, _) = r1.as_chunks::<6>();
-        let (out_px, _) = out.as_chunks_mut::<3>();
-        for ((p0, p1), dst_px) in r0_pairs.iter().zip(r1_pairs).zip(out_px) {
-            for c in 0..3 {
-                let sum = u16::from(p0[c])
-                    + u16::from(p0[c + 3])
-                    + u16::from(p1[c])
-                    + u16::from(p1[c + 3])
-                    + 2;
-                dst_px[c] = (sum >> 2) as u8;
-            }
-        }
-    }
-    image::RgbImage::from_raw(nw, nh, dst).expect("exact RGB buffer size")
-}
-
-/// Fast 2x integer box filter on tightly packed RGBA8 bytes.
-fn box_halve_rgba(src: &[u8], w: u32, h: u32) -> image::RgbaImage {
-    let nw = (w / 2).max(1);
-    let nh = (h / 2).max(1);
-    let stride = w as usize * 4;
-    let row_bytes = nw as usize * 8;
-    let out_stride = nw as usize * 4;
-    let mut dst = vec![0u8; out_stride * nh as usize];
-    for y in 0..nh as usize {
-        let r0 = &src[y * 2 * stride..y * 2 * stride + row_bytes];
-        let r1 = &src[(y * 2 + 1) * stride..(y * 2 + 1) * stride + row_bytes];
-        let out = &mut dst[y * out_stride..(y + 1) * out_stride];
-        let (r0_pairs, _) = r0.as_chunks::<8>();
-        let (r1_pairs, _) = r1.as_chunks::<8>();
-        let (out_px, _) = out.as_chunks_mut::<4>();
-        for ((p0, p1), dst_px) in r0_pairs.iter().zip(r1_pairs).zip(out_px) {
-            for c in 0..4 {
-                let sum = u16::from(p0[c])
-                    + u16::from(p0[c + 4])
-                    + u16::from(p1[c])
-                    + u16::from(p1[c + 4])
-                    + 2;
-                dst_px[c] = (sum >> 2) as u8;
-            }
-        }
-    }
-    image::RgbaImage::from_raw(nw, nh, dst).expect("exact RGBA buffer size")
-}
-
-/// 2x box filter directly from an RGB8 sub-rectangle `(cx, cy, cw, ch)` into an `RgbImage`.
-fn box_halve_crop_rgb(
+/// Fast 2x integer box filter over the `(cx, cy, cw, ch)` crop of packed `IN`-channel bytes,
+/// keeping the first `OUT` channels; the fixed-size loops let LLVM auto-vectorise.
+fn box_halve<const IN: usize, const OUT: usize, P: image::Pixel<Subpixel = u8>>(
     src: &[u8],
     src_w: u32,
     cx: u32,
     cy: u32,
     cw: u32,
     ch: u32,
-) -> image::RgbImage {
+) -> image::ImageBuffer<P, Vec<u8>> {
     let nw = (cw / 2).max(1);
     let nh = (ch / 2).max(1);
-    let stride = src_w as usize * 3;
-    let x_off = cx as usize * 3;
-    let row_bytes = nw as usize * 6;
-    let out_stride = nw as usize * 3;
+    let stride = src_w as usize * IN;
+    let x_off = cx as usize * IN;
+    let row_bytes = nw as usize * 2 * IN;
+    let out_stride = nw as usize * OUT;
     let mut dst = vec![0u8; out_stride * nh as usize];
     for y in 0..nh as usize {
         let sy = cy as usize + y * 2;
         let r0 = &src[sy * stride + x_off..sy * stride + x_off + row_bytes];
         let r1 = &src[(sy + 1) * stride + x_off..(sy + 1) * stride + x_off + row_bytes];
         let out = &mut dst[y * out_stride..(y + 1) * out_stride];
-        let (r0_pairs, _) = r0.as_chunks::<6>();
-        let (r1_pairs, _) = r1.as_chunks::<6>();
-        let (out_px, _) = out.as_chunks_mut::<3>();
-        for ((p0, p1), dst_px) in r0_pairs.iter().zip(r1_pairs).zip(out_px) {
-            for c in 0..3 {
-                let sum = u16::from(p0[c])
-                    + u16::from(p0[c + 3])
-                    + u16::from(p1[c])
-                    + u16::from(p1[c + 3])
-                    + 2;
-                dst_px[c] = (sum >> 2) as u8;
+        let (r0_pairs, _) = r0.as_chunks::<IN>().0.as_chunks::<2>();
+        let (r1_pairs, _) = r1.as_chunks::<IN>().0.as_chunks::<2>();
+        let (out_px, _) = out.as_chunks_mut::<OUT>();
+        for ((&[a0, a1], &[b0, b1]), px) in r0_pairs.iter().zip(r1_pairs).zip(out_px) {
+            for c in 0..OUT {
+                let sum =
+                    u16::from(a0[c]) + u16::from(a1[c]) + u16::from(b0[c]) + u16::from(b1[c]) + 2;
+                px[c] = (sum >> 2) as u8;
             }
         }
     }
-    image::RgbImage::from_raw(nw, nh, dst).expect("exact RGB buffer size")
+    image::ImageBuffer::from_raw(nw, nh, dst).expect("exact buffer size")
 }
 
-/// 2x box filter directly from an RGBA8 sub-rectangle `(cx, cy, cw, ch)` into an `RgbImage`.
-fn box_halve_crop_rgba_to_rgb(
-    src: &[u8],
-    src_w: u32,
-    cx: u32,
-    cy: u32,
-    cw: u32,
-    ch: u32,
-) -> image::RgbImage {
-    let nw = (cw / 2).max(1);
-    let nh = (ch / 2).max(1);
-    let stride = src_w as usize * 4;
-    let x_off = cx as usize * 4;
-    let row_bytes = nw as usize * 8;
-    let out_stride = nw as usize * 3;
-    let mut dst = vec![0u8; out_stride * nh as usize];
-    for y in 0..nh as usize {
-        let sy = cy as usize + y * 2;
-        let r0 = &src[sy * stride + x_off..sy * stride + x_off + row_bytes];
-        let r1 = &src[(sy + 1) * stride + x_off..(sy + 1) * stride + x_off + row_bytes];
-        let out = &mut dst[y * out_stride..(y + 1) * out_stride];
-        let (r0_pairs, _) = r0.as_chunks::<8>();
-        let (r1_pairs, _) = r1.as_chunks::<8>();
-        let (out_px, _) = out.as_chunks_mut::<3>();
-        for ((p0, p1), dst_px) in r0_pairs.iter().zip(r1_pairs).zip(out_px) {
-            for c in 0..3 {
-                let sum = u16::from(p0[c])
-                    + u16::from(p0[c + 4])
-                    + u16::from(p1[c])
-                    + u16::from(p1[c + 4])
-                    + 2;
-                dst_px[c] = (sum >> 2) as u8;
-            }
-        }
-    }
-    image::RgbImage::from_raw(nw, nh, dst).expect("exact RGB buffer size")
-}
-
-fn resize_rgb(
-    mut img: image::RgbImage,
+/// Box-halves while still at least twice the target, then resizes with `filter` unless exact.
+fn resize_halving<const C: usize, P: image::Pixel<Subpixel = u8> + 'static>(
+    mut img: image::ImageBuffer<P, Vec<u8>>,
     rw: u32,
     rh: u32,
     filter: image::imageops::FilterType,
-) -> image::RgbImage {
+) -> image::ImageBuffer<P, Vec<u8>> {
     while img.width() >= rw.saturating_mul(2) && img.height() >= rh.saturating_mul(2) {
-        img = box_halve_rgb(img.as_raw(), img.width(), img.height());
+        img = box_halve::<C, C, P>(img.as_raw(), img.width(), 0, 0, img.width(), img.height());
     }
     if img.width() == rw && img.height() == rh {
         img
@@ -299,15 +202,7 @@ fn resize_rgb(
 fn resize_rgba_raw(src: &[u8], w: u32, h: u32, rw: u32, rh: u32) -> image::RgbaImage {
     let filter = image::imageops::FilterType::CatmullRom;
     if w >= rw.saturating_mul(2) && h >= rh.saturating_mul(2) {
-        let mut img = box_halve_rgba(src, w, h);
-        while img.width() >= rw.saturating_mul(2) && img.height() >= rh.saturating_mul(2) {
-            img = box_halve_rgba(img.as_raw(), img.width(), img.height());
-        }
-        if img.width() == rw && img.height() == rh {
-            img
-        } else {
-            image::imageops::resize(&img, rw, rh, filter)
-        }
+        resize_halving::<4, _>(box_halve::<4, 4, _>(src, w, 0, 0, w, h), rw, rh, filter)
     } else {
         let view = RgbaView::from_raw(w, h, src).expect("exact RGBA buffer size");
         image::imageops::resize(&view, rw, rh, filter)
@@ -324,14 +219,15 @@ fn scale_image(image: image::DynamicImage, pixels: u32, edge: u32) -> image::Dyn
     let filter = image::imageops::FilterType::CatmullRom;
     match image {
         image::DynamicImage::ImageRgb8(rgb) => {
-            image::DynamicImage::ImageRgb8(resize_rgb(rgb, rw, rh, filter))
+            image::DynamicImage::ImageRgb8(resize_halving::<3, _>(rgb, rw, rh, filter))
         }
         image::DynamicImage::ImageRgba8(rgba) => {
             let (w, h) = rgba.dimensions();
             image::DynamicImage::ImageRgba8(resize_rgba_raw(rgba.as_raw(), w, h, rw, rh))
         }
         other if !other.color().has_alpha() => {
-            image::DynamicImage::ImageRgb8(resize_rgb(other.into_rgb8(), rw, rh, filter))
+            let rgb = other.into_rgb8();
+            image::DynamicImage::ImageRgb8(resize_halving::<3, _>(rgb, rw, rh, filter))
         }
         other => {
             let rgba = other.into_rgba8();
@@ -539,8 +435,8 @@ fn resize_to_fill_rgb(source: Source<'_>, nwidth: u32, nheight: u32) -> image::R
     match source {
         Source::Dynamic(image::DynamicImage::ImageRgb8(rgb)) => {
             if can_halve {
-                let half = box_halve_crop_rgb(rgb.as_raw(), w, cx, cy, cw, ch);
-                resize_rgb(half, nwidth, nheight, image::imageops::FilterType::Triangle)
+                let half = box_halve::<3, 3, _>(rgb.as_raw(), w, cx, cy, cw, ch);
+                resize_halving::<3, _>(half, nwidth, nheight, image::imageops::FilterType::Triangle)
             } else {
                 let cropped = image::imageops::crop_imm(rgb, cx, cy, cw, ch);
                 if cw == nwidth && ch == nheight {
@@ -557,8 +453,8 @@ fn resize_to_fill_rgb(source: Source<'_>, nwidth: u32, nheight: u32) -> image::R
         }
         Source::Dynamic(image::DynamicImage::ImageRgba8(rgba)) => {
             if can_halve {
-                let half = box_halve_crop_rgba_to_rgb(rgba.as_raw(), w, cx, cy, cw, ch);
-                resize_rgb(half, nwidth, nheight, image::imageops::FilterType::Triangle)
+                let half = box_halve::<4, 3, _>(rgba.as_raw(), w, cx, cy, cw, ch);
+                resize_halving::<3, _>(half, nwidth, nheight, image::imageops::FilterType::Triangle)
             } else {
                 let cropped = image::imageops::crop_imm(rgba, cx, cy, cw, ch);
                 let resized = if cw == nwidth && ch == nheight {
@@ -576,8 +472,8 @@ fn resize_to_fill_rgb(source: Source<'_>, nwidth: u32, nheight: u32) -> image::R
         }
         Source::Rgba(view) => {
             if can_halve {
-                let half = box_halve_crop_rgba_to_rgb(view.as_raw(), w, cx, cy, cw, ch);
-                resize_rgb(half, nwidth, nheight, image::imageops::FilterType::Triangle)
+                let half = box_halve::<4, 3, _>(view.as_raw(), w, cx, cy, cw, ch);
+                resize_halving::<3, _>(half, nwidth, nheight, image::imageops::FilterType::Triangle)
             } else if cw == nwidth && ch == nheight {
                 let raw = view.as_raw();
                 let mut out = Vec::with_capacity((cw * ch * 3) as usize);
@@ -603,7 +499,7 @@ fn resize_to_fill_rgb(source: Source<'_>, nwidth: u32, nheight: u32) -> image::R
             let cropped = image::imageops::crop_imm(other, cx, cy, cw, ch);
             if can_halve {
                 let rgb = image::DynamicImage::ImageRgba8(cropped.to_image()).into_rgb8();
-                resize_rgb(rgb, nwidth, nheight, image::imageops::FilterType::Triangle)
+                resize_halving::<3, _>(rgb, nwidth, nheight, image::imageops::FilterType::Triangle)
             } else {
                 let resized = image::imageops::resize(
                     &*cropped,
@@ -1338,6 +1234,19 @@ mod tests {
         let (look_accent, _, _, _) = look_from_rgba(&red_buf).unwrap();
         assert_eq!(accent, look_accent);
         assert!(accent_from_rgba(&Pixels::new(0, 0)).is_none());
+    }
+
+    #[test]
+    fn box_halve_averages_a_crop_and_drops_alpha() {
+        // 6x2 RGBA where each byte is x*10 + y*40 + channel.
+        let src: Vec<u8> = (0..2u8)
+            .flat_map(|y| (0..6u8).flat_map(move |x| (0..4u8).map(move |c| x * 10 + y * 40 + c)))
+            .collect();
+        let half: image::RgbImage = box_halve::<4, 3, _>(&src, 6, 2, 0, 4, 2);
+        assert_eq!(half.dimensions(), (2, 1));
+        assert_eq!(half.as_raw(), &[45, 46, 47, 65, 66, 67]);
+        let whole: image::RgbaImage = box_halve::<4, 4, _>(&src, 6, 0, 0, 6, 2);
+        assert_eq!(whole.as_raw()[..4], [25, 26, 27, 28]);
     }
 
     #[test]

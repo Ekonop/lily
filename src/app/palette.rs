@@ -215,7 +215,6 @@ fn remember(recent: &mut Vec<String>, action: &str, id: &str) -> bool {
     true
 }
 
-// builds Cast picker and active disconnect entries for the command palette
 fn cast_items(
     cast_icon: SharedString,
     connected_icon: SharedString,

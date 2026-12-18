@@ -308,15 +308,8 @@ fn blob_slice(blob: &'static str, (off, len): (u32, u16)) -> &'static str {
     &blob[start..start + len as usize]
 }
 
-fn string_key_index(id: &str) -> Option<usize> {
-    STRING_KEYS
-        .binary_search_by(|&span| blob_slice(STRING_KEYS_BLOB, span).cmp(id))
-        .ok()
-}
-
-fn plural_key_index(one: &str) -> Option<usize> {
-    PLURAL_KEYS
-        .binary_search_by(|&span| blob_slice(PLURAL_KEYS_BLOB, span).cmp(one))
+fn key_index(keys: &[(u32, u16)], blob: &'static str, key: &str) -> Option<usize> {
+    keys.binary_search_by(|&span| blob_slice(blob, span).cmp(key))
         .ok()
 }
 
@@ -328,7 +321,7 @@ pub fn text(id: &str) -> &str {
 
 fn text_in(lang: Option<usize>, id: &str) -> &str {
     lang.and_then(|lang| {
-        let at = string_key_index(id)?;
+        let at = key_index(&STRING_KEYS, STRING_KEYS_BLOB, id)?;
         let table = &LANG_TABLES[lang];
         let span = table.offs[at];
         (span.1 > 0).then(|| blob_slice(table.blob, span))
@@ -343,7 +336,7 @@ pub fn plural(one: &'static str, other: &'static str, n: u64) -> &'static str {
 
 fn plural_in(lang: Option<usize>, one: &'static str, other: &'static str, n: u64) -> &'static str {
     lang.and_then(|lang| {
-        let at = plural_key_index(one)?;
+        let at = key_index(&PLURAL_KEYS, PLURAL_KEYS_BLOB, one)?;
         let table = &PLURAL_TABLES[lang];
         let (first, count) = table.index[at];
         let form = plural_form(CODES[lang], n);
@@ -760,7 +753,7 @@ mod tests {
         for text in &rust {
             for ((_, id, _), rest) in calls(text, &["tr!(", "tr_noop!("]) {
                 let id = id.as_str();
-                let bundled = string_key_index(id).is_some();
+                let bundled = key_index(&STRING_KEYS, STRING_KEYS_BLOB, id).is_some();
                 assert!(bundled, "{id:?} is not bundled");
                 // None where the template is filled later.
                 let given = arguments(rest);
@@ -768,7 +761,7 @@ mod tests {
             }
             for ((_, one, other), rest) in calls(text, &["trn!("]) {
                 let one = one.as_str();
-                let bundled = plural_key_index(one).is_some();
+                let bundled = key_index(&PLURAL_KEYS, PLURAL_KEYS_BLOB, one).is_some();
                 assert!(bundled, "{one:?} is not bundled");
                 let other = other.unwrap_or_else(|| panic!("{one:?} has no plural"));
                 assert_eq!(arguments(rest), 1 + taken(&other), "{one:?}'s arguments");

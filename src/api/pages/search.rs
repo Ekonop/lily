@@ -401,41 +401,26 @@ where
     if before >= cap {
         return false;
     }
+    // Keys borrow the items, so pick first and move them in after.
     let incoming: Vec<T> = new.collect();
-    let total = before + incoming.len();
-    if total <= 16 {
-        for item in incoming {
-            if list.len() >= cap {
-                break;
-            }
-            let k = key(&item);
-            if !list.iter().any(|kept| key(kept) == k) {
-                list.push(item);
-            }
-        }
-    } else {
-        let keep = {
-            let mut seen: HashSet<&K> = HashSet::with_capacity(total.min(cap));
-            for kept in &*list {
-                seen.insert(key(kept));
-            }
-            let mut room = cap - before;
-            let mut keep = Vec::with_capacity(incoming.len());
-            for item in &incoming {
+    let keep = {
+        let mut seen: HashSet<&K> = list.iter().map(&key).collect();
+        let mut room = cap - before;
+        incoming
+            .iter()
+            .map(|item| {
                 let take = room > 0 && seen.insert(key(item));
-                keep.push(take);
-                if take {
-                    room -= 1;
-                }
-            }
-            keep
-        };
-        for (item, take) in incoming.into_iter().zip(keep) {
-            if take {
-                list.push(item);
-            }
-        }
-    }
+                room -= usize::from(take);
+                take
+            })
+            .collect::<Vec<bool>>()
+    };
+    list.extend(
+        incoming
+            .into_iter()
+            .zip(keep)
+            .filter_map(|(item, take)| take.then_some(item)),
+    );
     (before + 1..cap).contains(&list.len())
 }
 
@@ -911,7 +896,6 @@ mod tests {
         assert_eq!(list, [0, 1, 2, 3, 4], "never past the cap");
         assert!(!grow(&mut list, 5..6, 5, key), "nothing added");
 
-        // Large batches switch to HashSet deduplication with identical semantics.
         let mut big: Vec<i32> = (0..12).collect();
         assert!(grow(
             &mut big,

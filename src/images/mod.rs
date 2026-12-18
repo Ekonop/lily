@@ -29,10 +29,7 @@ use colour::{Decoded, Pixels, downscale, is_webp, look_for_edge, webp_to_jpeg};
 pub use colour::{accent_from_rgba, frost_from_rgba, frost_scrim, look_from_rgba, readable, vivid};
 pub(crate) use colour::{decode, valid_image_dimensions};
 pub use disk::{disk_dir, forget_disk_index, prune_disk};
-use disk::{
-    disk_name, has_in_index, is_index_ready, read as read_disk, save, save_toast_jpeg,
-    toast_jpeg_path,
-};
+use disk::{disk_name, has_in_index, is_index_ready, read as read_disk, save, save_toast_jpeg};
 
 // Logical sizes artwork is drawn at.
 pub const ROW: u32 = 48;
@@ -672,14 +669,9 @@ pub fn cached_file(url: &str) -> Option<PathBuf> {
     if !file_is_webp(&path) {
         return Some(path);
     }
-    let dir = disk_dir();
-    let existing = toast_jpeg_path(dir, url);
-    if existing.is_file() {
-        return Some(existing);
-    }
-    let bytes = std::fs::read(&path).ok()?;
-    let jpeg = webp_to_jpeg(&bytes)?;
-    save_toast_jpeg(dir, url, &jpeg)
+    save_toast_jpeg(disk_dir(), url, || {
+        webp_to_jpeg(&std::fs::read(&path).ok()?)
+    })
 }
 
 /// Reads cached cover bytes for offline downloads (`downloads.rs`), checking exact URL

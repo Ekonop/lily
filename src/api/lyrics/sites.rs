@@ -78,6 +78,23 @@ impl DirectCache {
 
 static DIRECT_CACHE: LazyLock<DirectCache> = LazyLock::new(|| SiteCache::new(clean));
 
+/// A direct site's lyrics through the cache, for a song with an artist and length.
+async fn direct<Fut>(
+    source: Source,
+    track: &Track,
+    fetch: impl FnOnce(Track) -> Fut,
+) -> Option<Lyrics>
+where
+    Fut: Future<Output = Option<Lyrics>> + Send + 'static,
+{
+    matching::artist(track)?;
+    track.duration?;
+    // Cloned only on a miss.
+    DIRECT_CACHE
+        .lyrics(DirectKey::new(source, track), || fetch(track.clone()))
+        .await
+}
+
 pub(super) fn trim_cache() {
     DIRECT_CACHE.trim();
 }
@@ -184,13 +201,10 @@ enum LrclibLookup {
 // shortcut: line timing only; its `lyricsfile` has word timing for many
 // songs, worth reading should lrc.red go quiet.
 pub(super) async fn lrclib(track: &Track) -> Option<Lyrics> {
-    matching::artist(track)?;
-    track.duration?;
-    let key = DirectKey::new(Source::Lrclib, track);
-    let owned = track.clone();
-    DIRECT_CACHE
-        .lyrics(key, move || async move { lrclib_uncached(&owned).await })
-        .await
+    direct(Source::Lrclib, track, |t| async move {
+        lrclib_uncached(&t).await
+    })
+    .await
 }
 
 async fn lrclib_uncached(track: &Track) -> Option<Lyrics> {
@@ -347,13 +361,10 @@ pub(super) fn lrclib_lyrics(synced: Option<&str>, plain: Option<&str>) -> Option
 
 /// Apple Music's lyrics, often word by word, as lrc.red keeps them by ISRC.
 pub(super) async fn lrc_red(track: &Track) -> Option<Lyrics> {
-    matching::artist(track)?;
-    track.duration?;
-    let key = DirectKey::new(Source::LrcRed, track);
-    let owned = track.clone();
-    DIRECT_CACHE
-        .lyrics(key, move || async move { lrc_red_uncached(&owned).await })
-        .await
+    direct(Source::LrcRed, track, |t| async move {
+        lrc_red_uncached(&t).await
+    })
+    .await
 }
 
 async fn lrc_red_uncached(track: &Track) -> Option<Lyrics> {
@@ -455,13 +466,12 @@ fn is_isrc(text: &str) -> bool {
 /// KuGou's lyrics, timed word by word, which fill in many Chinese and
 /// Japanese songs Apple Music lacks: three requests to China, in turn.
 pub(super) async fn kugou(track: &Track) -> Option<Lyrics> {
-    matching::artist(track)?;
-    track.duration?;
-    let key = DirectKey::new(Source::KuGou, track);
-    let owned = track.clone();
-    DIRECT_CACHE
-        .lyrics(key, move || async move { kugou_uncached(&owned).await })
-        .await
+    direct(
+        Source::KuGou,
+        track,
+        |t| async move { kugou_uncached(&t).await },
+    )
+    .await
 }
 
 async fn kugou_uncached(track: &Track) -> Option<Lyrics> {
@@ -644,18 +654,14 @@ fn netease_search_query(keywords: &str) -> [(&'static str, &str); 4] {
 /// NetEase Cloud Music's line-timed lyrics, strong on Chinese, Japanese and
 /// Korean songs.
 pub(super) async fn netease(track: &Track) -> Option<Lyrics> {
-    matching::artist(track)?;
-    track.duration?;
-    let key = DirectKey::new(Source::NetEase, track);
-    let owned = track.clone();
-    DIRECT_CACHE
-        .lyrics(key, move || async move { netease_uncached(&owned).await })
-        .await
+    direct(Source::NetEase, track, |t| async move {
+        netease_uncached(&t).await
+    })
+    .await
 }
 
 async fn netease_uncached(track: &Track) -> Option<Lyrics> {
     let artist = matching::artist(track)?;
-    track.duration?;
     let keywords = format!("{} {artist}", matching::title(&track.title));
     let query = netease_search_query(&keywords);
     let found = get(NETEASE_HOST, "/api/search/get", &query).await?;

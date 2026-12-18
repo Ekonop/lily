@@ -54,7 +54,6 @@ pub struct YearOverYear {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct RankedSong {
-    pub id: String,
     pub track: Track,
     pub plays: u32,
     pub minutes: u64,
@@ -76,7 +75,6 @@ pub struct RankedArtist {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct RankedAlbum {
-    pub id: String,
     pub name: String,
     pub artist_name: String,
     pub plays: u32,
@@ -383,18 +381,9 @@ impl YearGrid {
     }
 
     fn resolve_day(&self, doy: usize) -> Option<(u8, time::Date)> {
-        for slot in 0..12 {
-            let start = self.month_offsets[slot];
-            let count = self.month_counts[slot];
-            if doy >= start && doy < start + count {
-                let month = (slot + 1) as u8;
-                let m = time::Month::try_from(month).ok()?;
-                let date =
-                    time::Date::from_calendar_date(self.year, m, (doy - start + 1) as u8).ok()?;
-                return Some((month, date));
-            }
-        }
-        None
+        let ordinal = u16::try_from(doy + 1).ok()?;
+        let date = time::Date::from_ordinal_date(self.year, ordinal).ok()?;
+        Some((u8::from(date.month()), date))
     }
 
     /// Elapsed days up to `today` when inspecting the current year so mid-year listeners aren't penalised.
@@ -557,7 +546,6 @@ impl<'a> AlbumAccumulator<'a> {
 
 fn make_ranked_song(track: &Track, tally: Tally) -> RankedSong {
     RankedSong {
-        id: track.id.clone(),
         track: track.clone(),
         plays: tally.plays,
         minutes: minutes(tally.ms),
@@ -645,8 +633,7 @@ fn build_soundtrack_tracks(
     if !top_songs.is_empty() {
         return top_songs.iter().take(5).map(|s| s.track.clone()).collect();
     }
-    let mut out = Vec::with_capacity(2);
-    let mut seen: HashSet<&str> = HashSet::with_capacity(2);
+    let mut out: Vec<Track> = Vec::with_capacity(2);
     for track in [
         opening.map(|o| &o.track),
         biggest_day
@@ -656,7 +643,7 @@ fn build_soundtrack_tracks(
     .into_iter()
     .flatten()
     {
-        if seen.insert(track.id.as_str()) {
+        if out.first().is_none_or(|t| t.id != track.id) {
             out.push(track.clone());
         }
     }
@@ -1518,7 +1505,6 @@ impl Replay {
         let top_albums: Vec<RankedAlbum> = ranked(album_items, 5, |a| (a.name, a.id))
             .into_iter()
             .map(|(acc, tally)| RankedAlbum {
-                id: acc.id.to_owned(),
                 name: acc.name.to_owned(),
                 artist_name: acc.artist_name.to_owned(),
                 plays: tally.plays,
@@ -1850,6 +1836,26 @@ mod tests {
     }
 
     #[test]
+    fn resolve_day_maps_day_of_year_to_month_and_date() {
+        let leap = YearGrid::new(2024).unwrap();
+        let date = |m, d| time::Date::from_calendar_date(2024, m, d).unwrap();
+        assert_eq!(
+            leap.resolve_day(0),
+            Some((1, date(time::Month::January, 1)))
+        );
+        assert_eq!(
+            leap.resolve_day(59),
+            Some((2, date(time::Month::February, 29)))
+        );
+        assert_eq!(
+            leap.resolve_day(365),
+            Some((12, date(time::Month::December, 31)))
+        );
+        assert_eq!(leap.resolve_day(366), None);
+        assert_eq!(YearGrid::new(2026).unwrap().resolve_day(365), None);
+    }
+
+    #[test]
     fn empty_year_returns_none() {
         let mut replay = Replay::default();
         assert!(
@@ -1987,7 +1993,7 @@ mod tests {
 
         // Soundtrack tracks use top songs.
         assert_eq!(story.soundtrack_tracks.len(), 5);
-        assert_eq!(story.soundtrack_tracks[0].id, story.top_songs[0].id);
+        assert_eq!(story.soundtrack_tracks[0].id, story.top_songs[0].track.id);
 
         // Monthly arc and eras.
         assert_eq!(story.busiest_month_index, Some(10));
@@ -2027,7 +2033,7 @@ mod tests {
         assert_eq!(binge.date, date(2026, 11, 3));
         assert_eq!(binge.track_scope, BingeTrackScope::ThatDay);
         assert_eq!(binge.plays, Some(18));
-        assert_eq!(binge.top_track.as_ref().unwrap().id, "a1");
+        assert_eq!(binge.top_track.as_ref().unwrap().track.id, "a1");
 
         // Jan 2 was pruned from daily (> 100 days before Dec 10), so opening track uses month top.
         let opening = story.opening_track.as_ref().unwrap();
@@ -2299,7 +2305,7 @@ mod tests {
             story
                 .top_songs
                 .iter()
-                .map(|s| s.id.as_str())
+                .map(|s| s.track.id.as_str())
                 .collect::<Vec<_>>(),
             ["d1", "d2", "d3"]
         );

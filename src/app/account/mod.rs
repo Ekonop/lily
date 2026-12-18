@@ -399,7 +399,6 @@ impl App {
         same_login: bool,
         local_library: Option<settings::LocalLibrary>,
     ) {
-        self.end_story_soundtrack(false);
         // One made before the switch still goes with the last account.
         self.undo_with_account();
         self.cancel_upload();
@@ -549,17 +548,18 @@ impl App {
                         SwitchTarget::Channel(id, page) => api.choose_channel(id, page).await,
                     };
                     if !changed {
-                        return (false, None);
+                        return Ok((false, None));
                     }
-                    (true, finish_account_io(api.has_cookie()).await)
+                    Ok::<_, String>((true, finish_account_io(api.has_cookie()).await))
                 },
-                move |app, (changed, local_library)| {
+                move |app, result| {
                     if fallback {
                         CHANNEL_FALLBACK.set(false);
                     }
-                    if !changed {
+                    // A panicked switch counts as no change.
+                    let Ok((true, local_library)) = result else {
                         return app.account_unchanged();
-                    }
+                    };
                     let Some((active_id, active_page)) = app.api.active_identity() else {
                         return;
                     };
@@ -571,8 +571,8 @@ impl App {
                     {
                         return;
                     }
+                    app.end_story_soundtrack(false);
                     if !fallback {
-                        app.end_story_soundtrack(false);
                         app.set_paused(true);
                         app.account_changed(false, same_login, local_library);
                         return;
@@ -1439,14 +1439,16 @@ impl App {
         self.spawn(
             async move {
                 let Some(produced_rev) = api.sign_out_id(session_id).await else {
-                    return (None, None);
+                    return Ok((None, None));
                 };
-                (
+                Ok::<_, String>((
                     Some(produced_rev),
                     finish_account_io(api.has_cookie()).await,
-                )
+                ))
             },
-            move |app, (produced_rev, local_library)| {
+            move |app, result| {
+                // A panicked sign-out is stale, so `after` still runs.
+                let (produced_rev, local_library) = result.unwrap_or_default();
                 // Another change since has the last word.
                 if produced_rev != Some(app.api.store_revision()) {
                     app.account_unchanged();

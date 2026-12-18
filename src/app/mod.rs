@@ -1426,14 +1426,14 @@ impl App {
             handle.abort();
         }
         self.settings_focus_timer.stop();
-        self.settings_search_gen
-            .set(self.settings_search_gen.get().wrapping_add(1));
-        self.restore_generation
-            .set(self.restore_generation.get().wrapping_add(1));
-        self.picker_filter_gen
-            .set(self.picker_filter_gen.get().wrapping_add(1));
-        self.folder_filter_gen
-            .set(self.folder_filter_gen.get().wrapping_add(1));
+        for generation in [
+            &self.settings_search_gen,
+            &self.restore_generation,
+            &self.picker_filter_gen,
+            &self.folder_filter_gen,
+        ] {
+            browse::row_search::next_gen(generation);
+        }
         if self.screen_awake.replace(false) {
             // always release the Win32 display wake lock before exiting
             crate::platform::keep_screen_on(false);

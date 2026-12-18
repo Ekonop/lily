@@ -1000,23 +1000,6 @@ impl Replay {
         }
     }
 
-    /// Like `month_index`, deferring `tracks` pruning to a single end-of-import sweep.
-    fn month_index_deferred(&mut self, month: ReplayMonth, making: bool) -> Option<usize> {
-        if let Some(at) = self.months.iter().position(|m| m.month == month) {
-            return Some(at);
-        }
-        if !making {
-            return None;
-        }
-        let at = (self.months.iter().position(|m| m.month < month)).unwrap_or(self.months.len());
-        self.months.insert(at, MonthPlays::new(month));
-        if self.months.len() > MONTHS_KEPT {
-            self.months.pop();
-            self.bulk_revision = self.bulk_revision.wrapping_add(1);
-        }
-        (at < self.months.len()).then_some(at)
-    }
-
     fn sweep_unheld_tracks(&mut self) {
         let mut held: HashSet<&str> = HashSet::with_capacity(self.tracks.len());
         for month in &self.months {
@@ -1029,7 +1012,8 @@ impl Replay {
     }
 
     /// Finds `month`, or inserts it if `making` and within `MONTHS_KEPT`.
-    fn month_index(&mut self, month: ReplayMonth, making: bool) -> Option<usize> {
+    /// An import passes `forget: false` and sweeps `tracks` once at the end.
+    fn month_index(&mut self, month: ReplayMonth, making: bool, forget: bool) -> Option<usize> {
         if let Some(at) = self.months.iter().position(|m| m.month == month) {
             return Some(at);
         }
@@ -1042,8 +1026,10 @@ impl Replay {
         if self.months.len() > MONTHS_KEPT
             && let Some(oldest) = self.months.pop()
         {
-            for id in oldest.songs.keys() {
-                self.forget_unheld(id);
+            if forget {
+                for id in oldest.songs.keys() {
+                    self.forget_unheld(id);
+                }
             }
             self.bulk_revision = self.bulk_revision.wrapping_add(1);
         }
@@ -1063,7 +1049,7 @@ impl Replay {
         if tally == Tally::default() {
             return false;
         }
-        let Some(at) = self.month_index(month, tally.plays > 0) else {
+        let Some(at) = self.month_index(month, tally.plays > 0, true) else {
             return false;
         };
         let entry = &mut self.months[at];
@@ -1107,35 +1093,11 @@ impl Replay {
         songs: &HashMap<String, Tally>,
         mut track_of: impl FnMut(&str) -> Option<&'a Track>,
     ) {
-        // A day's slack for a change of time zone.
-        let latest = today + 1;
-        if total == Tally::default() || day > latest {
+        if total == Tally::default() {
             return;
         }
-        let newest = (self.daily.iter().map(|d| d.day))
-            .find(|&d| d <= latest)
-            .map_or(day, |d| d.max(day));
-        let oldest = newest - DAYS_KEPT as i32;
-        if day <= oldest {
+        let Some((at, oldest)) = self.day_slot(day, today) else {
             return;
-        }
-        let at = if let Some(found) = self.daily.iter().position(|d| d.day == day) {
-            found
-        } else {
-            let pos = self
-                .daily
-                .iter()
-                .position(|d| d.day < day)
-                .unwrap_or(self.daily.len());
-            self.daily.insert(
-                pos,
-                DayPlays {
-                    day,
-                    songs: HashMap::new(),
-                    total: Tally::default(),
-                },
-            );
-            pos
         };
         let kept = &mut self.daily[at];
         kept.total.add(total);
@@ -1172,6 +1134,42 @@ impl Replay {
                 }
             }
         }
+    }
+
+    /// Finds or inserts `day` in `daily` (newest first), with the window's
+    /// oldest day, or `None` when it falls outside the window.
+    fn day_slot(&mut self, day: i32, today: i32) -> Option<(usize, i32)> {
+        // A day's slack for a change of time zone.
+        let latest = today + 1;
+        if day > latest {
+            return None;
+        }
+        let newest = (self.daily.iter().map(|d| d.day))
+            .find(|&d| d <= latest)
+            .map_or(day, |d| d.max(day));
+        let oldest = newest - DAYS_KEPT as i32;
+        if day <= oldest {
+            return None;
+        }
+        let at = if let Some(found) = self.daily.iter().position(|d| d.day == day) {
+            found
+        } else {
+            let pos = self
+                .daily
+                .iter()
+                .position(|d| d.day < day)
+                .unwrap_or(self.daily.len());
+            self.daily.insert(
+                pos,
+                DayPlays {
+                    day,
+                    songs: HashMap::new(),
+                    total: Tally::default(),
+                },
+            );
+            pos
+        };
+        Some((at, oldest))
     }
 
     fn forget_unheld(&mut self, id: &str) {
@@ -1419,7 +1417,7 @@ impl Replay {
             let Some(track) = self.tracks.get(song_id) else {
                 return;
             };
-            if track.artists.iter().any(|a| eq_lowercased(&a.name, &key)) {
+            if track.artists.iter().any(|a| eq_ignore_case(&a.name, &key)) {
                 theirs.push((track, tally));
             }
         });
@@ -1580,7 +1578,7 @@ impl Replay {
             if older != newer.before()
                 || !self
                     .top_artist_in_months(std::iter::once(&pair[1]), &mut scratch)
-                    .is_some_and(|artist| eq_lowercased(artist.name, &key))
+                    .is_some_and(|artist| eq_ignore_case(artist.name, &key))
             {
                 break;
             }
@@ -2074,7 +2072,7 @@ impl Replay {
         by_month.sort_unstable_by(|(a, _), (b, _)| b.cmp(a));
         let today = today_jd();
         for (month, bucket) in by_month {
-            let Some(at) = self.month_index_deferred(month, true) else {
+            let Some(at) = self.month_index(month, true, false) else {
                 continue;
             };
             {
@@ -2110,38 +2108,14 @@ impl Replay {
                 let mut details: Vec<(u8, BorrowedDayBucket<'_>)> =
                     bucket.detail.into_iter().collect();
                 details.sort_unstable_by(|(a, _), (b, _)| b.cmp(a));
-                let latest = today + 1;
                 for (day_num, detail) in details {
                     let day = first_jd + i32::from(day_num) - 1;
-                    if detail.total == Tally::default() || day > latest {
+                    if detail.total == Tally::default() {
                         continue;
                     }
-                    let newest = (self.daily.iter().map(|d| d.day))
-                        .find(|&d| d <= latest)
-                        .map_or(day, |d| d.max(day));
-                    let oldest = newest - DAYS_KEPT as i32;
-                    if day <= oldest {
+                    let Some((day_at, oldest)) = self.day_slot(day, today) else {
                         continue;
-                    }
-                    let day_at =
-                        if let Some(found_at) = self.daily.iter().position(|d| d.day == day) {
-                            found_at
-                        } else {
-                            let pos = self
-                                .daily
-                                .iter()
-                                .position(|d| d.day < day)
-                                .unwrap_or(self.daily.len());
-                            self.daily.insert(
-                                pos,
-                                DayPlays {
-                                    day,
-                                    songs: HashMap::new(),
-                                    total: Tally::default(),
-                                },
-                            );
-                            pos
-                        };
+                    };
                     {
                         let kept = &mut self.daily[day_at];
                         kept.total.add(detail.total);
@@ -2255,23 +2229,6 @@ fn update(kept: &mut Track, played: &Track) {
     if kept.thumb.is_none() {
         kept.thumb = earlier.thumb;
     }
-}
-
-// checks whether name lowercases to lower_key without per-track heap allocations
-fn eq_lowercased(name: &str, lower_key: &str) -> bool {
-    if name == lower_key {
-        return true;
-    }
-    if name.is_ascii() {
-        return lower_key.is_ascii() && name.eq_ignore_ascii_case(lower_key);
-    }
-    if !name.contains('Σ') {
-        return name
-            .chars()
-            .flat_map(char::to_lowercase)
-            .eq(lower_key.chars());
-    }
-    name.to_lowercase() == lower_key
 }
 
 /// Lowercases `name` into a reusable buffer without allocating on ASCII or non-sigma Unicode.
@@ -3864,15 +3821,15 @@ mod tests {
         assert_eq!(ids(&picked.songs), ["s2"]);
 
         // mixed-case ASCII, accented Unicode, CJK, and Greek final sigma all match cleanly
-        assert!(eq_lowercased("Daft Punk", "daft punk"));
-        assert!(eq_lowercased("daft punk", "daft punk"));
-        assert!(!eq_lowercased("Daft Punk", "daft"));
-        assert!(!eq_lowercased("Daft", "daft\u{00e9}"));
-        assert!(eq_lowercased("Beyoncé", "beyoncé"));
-        assert!(eq_lowercased("BEYONCÉ", "beyoncé"));
-        assert!(eq_lowercased("東京", "東京"));
-        assert!(eq_lowercased("ΟΔΥΣΣΕΥΣ", "οδυσσευς"));
-        assert!(!eq_lowercased("ΟΔΥΣΣΕΥΣ", "οδυσσευσ"));
+        assert!(eq_ignore_case("Daft Punk", "daft punk"));
+        assert!(eq_ignore_case("daft punk", "daft punk"));
+        assert!(!eq_ignore_case("Daft Punk", "daft"));
+        assert!(!eq_ignore_case("Daft", "daft\u{00e9}"));
+        assert!(eq_ignore_case("Beyoncé", "beyoncé"));
+        assert!(eq_ignore_case("BEYONCÉ", "beyoncé"));
+        assert!(eq_ignore_case("東京", "東京"));
+        assert!(eq_ignore_case("ΟΔΥΣΣΕΥΣ", "οδυσσευς"));
+        assert!(!eq_ignore_case("ΟΔΥΣΣΕΥΣ", "οδυσσευσ"));
 
         let mut unicode = Replay::default();
         let bey_upper = song("u1", &[(Some("UCbey"), "BEYONCÉ")], None);

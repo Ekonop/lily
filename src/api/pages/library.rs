@@ -5,6 +5,7 @@ use std::{borrow::Cow, collections::HashSet};
 use crate::api::{
     Card, CardKind, LibraryList, LibrarySort, Result, Track, err,
     innertube::{Query, masks},
+    model::token_hash,
     of_account,
     parse::{Browsed, List, UNEXPECTED, continued},
     signed_in,
@@ -54,10 +55,10 @@ pub(super) async fn library_song_artists(q: &Query) -> Result<(HashSet<String>, 
     let lang = q.hl();
     let mut ids = HashSet::new();
     let mut names = HashSet::new();
-    let mut seen_tokens = HashSet::new();
+    let mut used = HashSet::new();
     let mut token = Some(LibraryList::Songs.token(LibrarySort::Added));
     while let Some(asked) = token {
-        if !seen_tokens.insert(asked.clone()) {
+        if !used.insert(token_hash(&asked)) {
             break;
         }
         let json = q.continuation("browse", &asked).await;

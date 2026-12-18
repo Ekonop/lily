@@ -14,7 +14,7 @@ use crate::{
 
 struct File {
     path: String,
-    /// Precomputed normalized artist credits (`matching::credits`) for fast matching.
+    /// The artist credits as `matching::credits` normalises them.
     artist_credits: Box<[Box<str>]>,
     /// The album's name as `matching::parts` has it, empty for none.
     album: String,
@@ -73,17 +73,13 @@ impl Matches {
                     if let Some(secs) = track.duration
                         && (tags::is_flac(path) || tags::is_m4a(path))
                     {
-                        let artist_credits: Box<[Box<str>]> = match track.artists.as_slice() {
-                            [] => Box::default(),
-                            [only] => matching::credits(&only.name)
-                                .into_iter()
-                                .map(String::into_boxed_str)
-                                .collect(),
-                            _ => matching::credits(&track.artist_names())
-                                .into_iter()
-                                .map(String::into_boxed_str)
-                                .collect(),
+                        // No join to build for a lone artist.
+                        let credits = match track.artists.as_slice() {
+                            [only] => matching::credits(&only.name),
+                            _ => matching::credits(&track.artist_names()),
                         };
+                        let artist_credits: Box<[Box<str>]> =
+                            credits.into_iter().map(String::into_boxed_str).collect();
                         files
                             .entry(matching::parts(&track.title))
                             .or_default()
@@ -134,55 +130,52 @@ impl Matches {
         let secs = song.duration?;
         let candidates = self.files.get(&matching::parts(&song.title))?;
         let stalled = self.stalled.lock().unwrap_or_else(PoisonError::into_inner);
-        let mut best: Option<&File> = None;
         let mut song_credits: Option<Vec<String>> = None;
         let mut song_album: Option<String> = None;
-        for f in candidates {
-            if f.secs.abs_diff(secs) > 3
-                || f.artist_credits.is_empty()
-                || (!stalled.is_empty() && stalled.contains(&f.path))
-            {
-                continue;
-            }
-            let ours = song_credits.get_or_insert_with(|| {
-                song.artists
-                    .iter()
-                    .flat_map(|a| matching::credits(&a.name))
-                    .collect()
-            });
-            if !ours
-                .iter()
-                .any(|name| f.artist_credits.iter().any(|c| c.as_ref() == name.as_str()))
-            {
-                continue;
-            }
-            best = match best {
-                None => Some(f),
-                Some(cur) => {
-                    let target_album = song_album.get_or_insert_with(|| album(song));
-                    let f_key = (
-                        !f.lossless,
-                        f.album != *target_album,
-                        f.secs.abs_diff(secs),
-                        f.path.as_str(),
-                    );
-                    let cur_key = (
-                        !cur.lossless,
-                        cur.album != *target_album,
-                        cur.secs.abs_diff(secs),
-                        cur.path.as_str(),
-                    );
-                    Some(if f_key < cur_key { f } else { cur })
+        candidates
+            .iter()
+            .filter(|f| {
+                if f.secs.abs_diff(secs) > 3
+                    || f.artist_credits.is_empty()
+                    || (!stalled.is_empty() && stalled.contains(&f.path))
+                {
+                    return false;
                 }
-            };
-        }
-        best.map(|f| (f.path.as_str(), f.loudness))
+                let ours = song_credits.get_or_insert_with(|| {
+                    song.artists
+                        .iter()
+                        .flat_map(|a| matching::credits(&a.name))
+                        .collect()
+                });
+                ours.iter()
+                    .any(|name| f.artist_credits.iter().any(|c| c.as_ref() == name.as_str()))
+            })
+            // Reduce, so a lone match never builds the album to compare.
+            .reduce(|cur, f| {
+                let target = song_album.get_or_insert_with(|| album(song));
+                if rank(f, target, secs) < rank(cur, target, secs) {
+                    f
+                } else {
+                    cur
+                }
+            })
+            .map(|f| (f.path.as_str(), f.loudness))
     }
 
     /// Passes over the file at `path` from now on.
     pub fn stall(&self, path: &str) {
         (self.stalled.lock().unwrap_or_else(PoisonError::into_inner)).insert(path.to_owned());
     }
+}
+
+/// Lossless first, then the song's album, the closest length and the path.
+fn rank<'f>(f: &'f File, album: &str, secs: u32) -> (bool, bool, u32, &'f str) {
+    (
+        !f.lossless,
+        f.album != album,
+        f.secs.abs_diff(secs),
+        f.path.as_str(),
+    )
 }
 
 fn album(track: &Track) -> String {

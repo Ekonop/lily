@@ -785,51 +785,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "offline playlist compression benchmark"]
-    fn benchmark_playlist_saves() {
-        use std::io::Read;
-        use std::time::Instant;
-
-        let mut playlist = page("Playlist", 0);
-        let Section::Tracks { tracks, .. } = &mut playlist.sections[0] else {
-            unreachable!()
-        };
-        *tracks = super::super::session::sample_playlist(1000);
-        let kept = Kept::from_page(playlist, &opts(1_000));
-        let mut old = [Duration::ZERO; 5];
-        let mut new = old;
-        let mut sizes = (0, 0);
-        let inflate = |bytes: &[u8]| {
-            let mut plain = Vec::new();
-            flate2::read::GzDecoder::new(bytes)
-                .read_to_end(&mut plain)
-                .unwrap();
-            plain
-        };
-        for (before, after) in old.iter_mut().zip(&mut new) {
-            let start = Instant::now();
-            let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
-            serde_json::to_writer(&mut enc, &kept).unwrap();
-            let original = enc.finish().unwrap();
-            *before = start.elapsed();
-
-            let start = Instant::now();
-            let encoded = super::super::files::gzip_json(PageBytes(Vec::new()), &kept)
-                .unwrap()
-                .0;
-            *after = start.elapsed();
-            sizes = (original.len(), encoded.len());
-            assert_eq!(inflate(&original), inflate(&encoded));
-        }
-        old.sort_unstable();
-        new.sort_unstable();
-        eprintln!(
-            "1,000-track playlist, median of 5 gzip encodes: {:?} -> {:?}, bytes {} -> {}",
-            old[2], new[2], sizes.0, sizes.1
-        );
-    }
-
-    #[test]
     fn an_own_playlist_read_back_is_alike_its_fresh_copy() {
         let alike =
             |a: &Page, b: &Page| kept_alike((&a.header, &a.sections), (&b.header, &b.sections));

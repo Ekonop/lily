@@ -5,7 +5,7 @@ use std::{
     future::Future,
     hash::Hash,
     sync::{
-        Arc, Mutex, PoisonError,
+        Arc, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicU64, Ordering},
     },
     time::{Duration, Instant},
@@ -57,7 +57,7 @@ fn normalise_query(query: &str) -> String {
 }
 
 /// Deduplicates concurrent async lookups by key; if the leader is cancelled, followers retry.
-struct Coalescer<K, V> {
+pub(crate) struct Coalescer<K, V> {
     inflight: Mutex<HashMap<K, watch::Receiver<Option<V>>>>,
 }
 
@@ -66,7 +66,7 @@ where
     K: Eq + Hash + Clone,
     V: Clone,
 {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             inflight: Mutex::new(HashMap::new()),
         }
@@ -84,7 +84,7 @@ where
             .and_then(|val| (*val).clone())
     }
 
-    async fn run<F, Fut>(&self, key: K, mut fetch: F) -> V
+    pub(crate) async fn run<F, Fut>(&self, key: K, mut fetch: F) -> V
     where
         F: FnMut() -> Fut,
         Fut: Future<Output = V>,
@@ -268,6 +268,16 @@ impl ApiCache {
         self.generation.load(Ordering::Acquire)
     }
 
+    /// Checks the generation under the lock, so a `clear()` racing a store always wins.
+    fn lock_current<'a, K, V>(
+        &self,
+        cache: &'a Mutex<LruCache<K, V>>,
+        expected_gen: u64,
+    ) -> Option<MutexGuard<'a, LruCache<K, V>>> {
+        let guard = cache.lock().unwrap_or_else(PoisonError::into_inner);
+        (self.generation() == expected_gen).then_some(guard)
+    }
+
     /// Clears all session caches and invalidates in-flight coalescing keys.
     pub fn clear(&self) {
         self.generation.fetch_add(1, Ordering::AcqRel);
@@ -416,12 +426,9 @@ impl ApiCache {
         browse_id: Option<String>,
         expected_gen: u64,
     ) {
-        if self.generation() != expected_gen {
-            return;
+        if let Some(mut ids) = self.lock_current(ids, expected_gen) {
+            ids.set(video_id.to_owned(), browse_id);
         }
-        ids.lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .set(video_id.to_owned(), browse_id);
     }
 
     /// Cached YouTube lyrics by browse ID: `None` = uncached, `Some(None)` = confirmed unavailable.
@@ -434,13 +441,9 @@ impl ApiCache {
     }
 
     pub fn store_timed_lyrics(&self, browse_id: &str, lyrics: Option<Lyrics>, expected_gen: u64) {
-        if self.generation() != expected_gen {
-            return;
+        if let Some(mut cache) = self.lock_current(&self.timed_lyrics, expected_gen) {
+            cache.set(browse_id.to_owned(), lyrics);
         }
-        self.timed_lyrics
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .set(browse_id.to_owned(), lyrics);
     }
 
     pub fn credits(&self, hl: &str, gl: &str, video_id: &str) -> Option<Vec<Credit>> {
@@ -460,13 +463,9 @@ impl ApiCache {
         credits: Vec<Credit>,
         expected_gen: u64,
     ) {
-        if self.generation() != expected_gen {
-            return;
+        if let Some(mut cache) = self.lock_current(&self.credits, expected_gen) {
+            cache.set((hl.to_owned(), gl.to_owned(), video_id.to_owned()), credits);
         }
-        self.credits
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .set((hl.to_owned(), gl.to_owned(), video_id.to_owned()), credits);
     }
 
     pub fn suggestions(&self, hl: &str, gl: &str, query: &str) -> Option<Vec<String>> {
@@ -486,14 +485,13 @@ impl ApiCache {
         items: Vec<String>,
         expected_gen: u64,
     ) {
-        if items.is_empty() || self.generation() != expected_gen {
+        if items.is_empty() {
             return;
         }
         let key = (hl.to_owned(), gl.to_owned(), normalise_query(query));
-        self.suggestions
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .set(key, items);
+        if let Some(mut cache) = self.lock_current(&self.suggestions, expected_gen) {
+            cache.set(key, items);
+        }
     }
 
     pub fn search_shelf(
@@ -562,19 +560,15 @@ impl ApiCache {
         expected_gen: u64,
         now: Instant,
     ) {
-        if self.generation() != expected_gen {
-            return;
-        }
         let key = SearchShelfKey {
             query: normalise_query(query),
             kind,
             hl: hl.to_owned(),
             gl: gl.to_owned(),
         };
-        let mut cache = self
-            .search_shelves
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let Some(mut cache) = self.lock_current(&self.search_shelves, expected_gen) else {
+            return;
+        };
         cache.retain(|_, (_, stored_at)| {
             now.saturating_duration_since(*stored_at) < SEARCH_SHELF_TTL
         });
@@ -611,13 +605,9 @@ impl ApiCache {
     }
 
     pub fn store_artist_thumbnail(&self, id: &str, url: Option<String>, expected_gen: u64) {
-        if self.generation() != expected_gen {
-            return;
+        if let Some(mut cache) = self.lock_current(&self.artist_thumbnails, expected_gen) {
+            cache.set(id.to_owned(), url);
         }
-        self.artist_thumbnails
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .set(id.to_owned(), url);
     }
 
     fn charts_at(&self, hl: &str, gl: &str, now: Instant) -> Option<Charts> {
@@ -637,10 +627,9 @@ impl ApiCache {
     }
 
     fn store_charts_at(&self, hl: &str, gl: &str, charts: Charts, expected_gen: u64, now: Instant) {
-        if self.generation() != expected_gen {
+        let Some(mut cache) = self.lock_current(&self.charts, expected_gen) else {
             return;
-        }
-        let mut cache = self.charts.lock().unwrap_or_else(PoisonError::into_inner);
+        };
         cache.retain(|_, (_, stored_at)| now.saturating_duration_since(*stored_at) < CHARTS_TTL);
         cache.set((hl.to_owned(), gl.to_owned()), (charts, now));
     }
@@ -669,10 +658,9 @@ impl ApiCache {
         expected_gen: u64,
         now: Instant,
     ) {
-        if self.generation() != expected_gen {
+        let Some(mut cache) = self.lock_current(&self.captions, expected_gen) else {
             return;
-        }
-        let mut cache = self.captions.lock().unwrap_or_else(PoisonError::into_inner);
+        };
         cache.retain(|_, (_, stored_at)| now.saturating_duration_since(*stored_at) < CAPTIONS_TTL);
         cache.set(video_id.to_owned(), (lyrics, now));
     }
@@ -848,11 +836,8 @@ impl ApiCache {
                 fetch,
             )
             .await?;
-        if self.generation() == generation {
-            self.related
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .set(key, sections.clone());
+        if let Some(mut cache) = self.lock_current(&self.related, generation) {
+            cache.set(key, sections.clone());
         }
         Ok(sections)
     }
@@ -876,11 +861,8 @@ impl ApiCache {
             .ai_tags_inflight
             .run((generation, video_id.to_owned()), fetch)
             .await?;
-        if self.generation() == generation {
-            self.ai_tags
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .set(video_id.to_owned(), labelled);
+        if let Some(mut cache) = self.lock_current(&self.ai_tags, generation) {
+            cache.set(video_id.to_owned(), labelled);
         }
         Ok(labelled)
     }
@@ -1012,12 +994,9 @@ impl ApiCache {
             .run((generation, video_id.to_owned()), fetch)
             .await?;
         if let Some(secs) = details.duration.filter(|&d| d > 0)
-            && self.generation() == generation
+            && let Some(mut cache) = self.lock_current(&self.durations, generation)
         {
-            self.durations
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .set(video_id.to_owned(), secs);
+            cache.set(video_id.to_owned(), secs);
         }
         match details.related_id.clone() {
             related @ Some(_) => {

@@ -73,9 +73,8 @@ impl Translated {
     }
 }
 
-/// `lines`' translations, content-addressed by language and distinct trimmed lines so
-/// switching sources or toggling uncensoring reuses cached answers; any partial cache hit
-/// asks only for missing lines so a single failed line never re-sends the whole song.
+/// `lines`' translations, kept by language and the exact set of distinct trimmed lines;
+/// a partial hit on that set asks only for the lines still missing.
 pub async fn translate(lines: &[String], want_romanise: bool) -> Translated {
     let asked = asked(lines);
     if asked.is_empty() {
@@ -175,7 +174,7 @@ async fn google_batch(
 }
 
 /// Fills in `read`'s blanks for lines in scripts only Google romanises, kept
-/// on disk by content key (reusing any partial cached answers).
+/// on disk by the exact line set, so a partial hit asks only for what's missing.
 pub async fn romanise_online(lines: &[String], read: &mut [String]) {
     let mut seen = HashSet::new();
     let asked: Vec<&str> = (lines.iter().zip(&*read))

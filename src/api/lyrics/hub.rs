@@ -94,13 +94,13 @@ pub(super) fn trim_cache() {
 /// `None` without a pass, which only a check the UI starts renews, or when the
 /// hub fails. Read as events arrive until `Answer::settled`, so a stall keeps what came.
 pub(crate) async fn lyrics(track: &Track, ignoring: &HashSet<Source>) -> Option<Found> {
-    let key = HubKey::new(track, ignoring);
-    let owned_track = track.clone();
-    let owned_ignoring = ignoring.clone();
+    // Cloned only on a miss.
+    let fetch = || {
+        let (track, ignoring) = (track.clone(), ignoring.clone());
+        async move { lyrics_uncached(&track, &ignoring).await }
+    };
     HUB_CACHE
-        .get_or_fetch(key, move || async move {
-            lyrics_uncached(&owned_track, &owned_ignoring).await
-        })
+        .get_or_fetch(HubKey::new(track, ignoring), fetch)
         .await
         .flatten()
 }

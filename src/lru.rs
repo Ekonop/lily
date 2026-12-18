@@ -87,9 +87,8 @@ impl<K: Eq + Hash + Clone, V> LruCache<K, V> {
         self.slots[idx as usize].entry.as_ref().map(|(_, v)| v)
     }
 
-    /// Updates `key` if present (moving it to MRU tail) without allocating a new key.
-    /// Returns `Ok(true)` if value or recency changed, `Ok(false)` if already newest
-    /// with an equal value, or `Err(value)` if `key` is absent.
+    /// Updates `key` in place and makes it newest; `Ok(false)` when nothing changed,
+    /// `Err(value)` when absent.
     pub fn update_existing<Q>(&mut self, key: &Q, value: V) -> Result<bool, V>
     where
         K: Borrow<Q>,

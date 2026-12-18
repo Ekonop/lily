@@ -1,6 +1,5 @@
 //! The web client gets lyrics as one block of text, while the Android app gets
-//! lines with their start times when synced, so timed lyrics are asked for as it.
-//! It's also the only client `/next` tells which songs YouTube labels AI.
+//! timed lines, so lyrics are asked for as it; `/next` also flags AI songs only to it.
 
 use serde::Deserialize;
 use serde_json::json;

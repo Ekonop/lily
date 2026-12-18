@@ -216,7 +216,7 @@ pub(super) fn artist(track: &Track) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// A track's normalized title, version bits, artist credits, and duration
+/// A track's normalised title, version bits, artist credits, and duration
 /// precomputed once to compare against many search candidates.
 pub(super) struct TrackMatch {
     name: String,
@@ -243,41 +243,44 @@ impl TrackMatch {
 
     /// The same name, the same version, a shared artist and within 3 s.
     pub(super) fn same_song(&self, title: &str, artist: &str, duration: Option<f64>) -> bool {
-        let close = matches!(
-            (self.duration, duration),
-            (Some(length), Some(duration)) if (f64::from(length) - duration).abs() <= 3.0
-        );
-        if !close {
-            return false;
-        }
-        let (theirs, their_versions) = parts(title);
-        if self.name != theirs || (self.versions ^ their_versions) & LYRIC_VERSIONS != 0 {
-            return false;
-        }
-        let theirs = credits(artist);
-        self.artists.iter().any(|name| theirs.contains(name))
+        close(self.duration, duration) && self.same_name(title, artist)
     }
+
+    fn same_name(&self, title: &str, artist: &str) -> bool {
+        same_title(&self.name, self.versions, title) && {
+            let theirs = credits(artist);
+            self.artists.iter().any(|name| theirs.contains(name))
+        }
+    }
+}
+
+/// The same name and version, checked before any credits are worked out.
+fn same_title(name: &str, versions: u32, title: &str) -> bool {
+    let (theirs, their_versions) = parts(title);
+    name == theirs && (versions ^ their_versions) & LYRIC_VERSIONS == 0
+}
+
+/// Both lengths known and within 3 s.
+fn close(ours: Option<u32>, theirs: Option<f64>) -> bool {
+    matches!((ours, theirs), (Some(ours), Some(theirs)) if (f64::from(ours) - theirs).abs() <= 3.0)
 }
 
 /// The same name, the same version, a shared artist and within 3 s. Remasters
 /// count as the same, as their words and timing are.
 pub(crate) fn same_song(track: &Track, title: &str, artist: &str, duration: Option<f64>) -> bool {
-    let close = matches!((track.duration, duration),
-        (Some(length), Some(duration)) if (f64::from(length) - duration).abs() <= 3.0);
-    close && same_name(track, title, artist)
+    close(track.duration, duration) && same_name(track, title, artist)
 }
 
 /// `same_song` for a song without a length.
 pub(in crate::api) fn same_name(track: &Track, title: &str, artist: &str) -> bool {
-    let ((ours, our_versions), (theirs, their_versions)) = (parts(&track.title), parts(title));
-    if ours != theirs || (our_versions ^ their_versions) & LYRIC_VERSIONS != 0 {
-        return false;
+    let (ours, our_versions) = parts(&track.title);
+    same_title(&ours, our_versions, title) && {
+        let theirs = credits(artist);
+        track
+            .artists
+            .iter()
+            .any(|a| credits(&a.name).iter().any(|name| theirs.contains(name)))
     }
-    let theirs = credits(artist);
-    track
-        .artists
-        .iter()
-        .any(|a| credits(&a.name).iter().any(|name| theirs.contains(name)))
 }
 
 /// Every artist `artist` credits is among the song's.
@@ -635,12 +638,7 @@ fn tokens(lyrics: &Lyrics, most: usize, mut id: impl FnMut(&str) -> usize) -> To
             }
             None => text,
         };
-        fold_into(source, &mut fold_buf);
-        if !fold_buf.is_ascii()
-            && let Cow::Owned(simple) = simplified(&fold_buf)
-        {
-            fold_buf = simple;
-        }
+        folded_into(source, &mut fold_buf);
         for word in words(&fold_buf) {
             let mut from = 0;
             for (at, c) in word.char_indices().filter(|&(_, c)| stands_alone(c)) {
@@ -667,8 +665,8 @@ fn tokens(lyrics: &Lyrics, most: usize, mut id: impl FnMut(&str) -> usize) -> To
     tokens
 }
 
-/// Length of the longest common subsequence in O(m/64) space using a single
-/// bit-row updated in place, for untimed comparisons that need no index pairs.
+/// LCS length alone, so no traceback table: one bit-row plus a match mask per
+/// id, for untimed comparisons that need no index pairs.
 fn align_len(a: &[usize], b: &[usize]) -> usize {
     let (n, m) = (a.len(), b.len());
     if n == 0 || m == 0 {
@@ -748,14 +746,20 @@ fn stands_alone(c: char) -> bool {
 /// Lower case, without accents, with full-width forms made plain and Chinese
 /// in Simplified characters, as "ROSÉ" is "rose" and 周杰倫 is 周杰伦.
 pub(crate) fn folded(text: &str) -> String {
-    let mut plain = folded_plain(text);
+    let mut plain = String::new();
+    folded_into(text, &mut plain);
+    plain
+}
+
+/// `folded` into `plain`, reusing its buffer.
+fn folded_into(text: &str, plain: &mut String) {
+    fold_into(text, plain);
     // ASCII holds no Chinese, so skip the scan.
     if !plain.is_ascii()
-        && let Cow::Owned(simple) = simplified(&plain)
+        && let Cow::Owned(simple) = simplified(plain)
     {
-        plain = simple;
+        *plain = simple;
     }
-    plain
 }
 
 /// `folded` without the Simplified Chinese step, as artist names are matched.

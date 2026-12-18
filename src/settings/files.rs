@@ -333,9 +333,8 @@ pub(crate) fn try_write_json_gz<T: Serialize + ?Sized>(path: &Path, value: &T) -
     write_atomic_parts(path, |file| gzip_json(BufWriter::new(file), value)?.flush())
 }
 
-/// History and session snapshots contain many repeated field names and artwork
-/// hosts. Keep small lists plain and use the existing transparent gzip reader
-/// for larger ones. Position-only updates never pass through the compressor.
+/// Small lists stay plain JSON; bigger ones go gzipped, as their field names
+/// and artwork hosts repeat. Position-only updates never reach the gzip.
 pub(super) fn save_track_list(
     path: &Path,
     value: &impl Serialize,
@@ -500,7 +499,7 @@ pub struct Saves {
 }
 
 impl Saves {
-    pub(super) const fn new() -> Self {
+    pub(crate) const fn new() -> Self {
         Self {
             issued: AtomicU64::new(0),
             written: Mutex::new(0),
@@ -805,7 +804,7 @@ mod tests {
 
         assert_eq!(scan(&dir, is_json).count(), 4, "directories are skipped");
 
-        // excess == 1 takes the O(N) min_by_key fast path.
+        // One over the cap, so only the oldest goes.
         assert!(prune_count(&dir, 3, is_json));
         assert!(!f1.exists());
         assert!(f2.exists() && f3.exists() && f4.exists());

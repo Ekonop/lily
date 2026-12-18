@@ -83,7 +83,6 @@ enum FindOutcome {
     Matched(Vec<Vec<usize>>),
 }
 
-// borrowed page and library data shared by find input extraction and row building
 struct FindContext<'a> {
     route: &'a Route,
     page: &'a Page,
@@ -224,7 +223,7 @@ fn collect_find_inputs(ctx: &FindContext<'_>, texts: &[(usize, Arc<[String]>)]) 
     }
 }
 
-// builds filtered Slint rows preserving original track indices and uncapping Library previews
+// Library previews are uncapped so every match shows, not only the preview's first few.
 fn build_find_rows(
     ctx: &FindContext<'_>,
     sources: &[FindSource],

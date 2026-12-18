@@ -109,11 +109,7 @@ where
                 attempt += 1;
                 pacer.wait_turn().await;
             }
-            Err(ScrobbleError::Failed(_)) if attempt < PAGE_ATTEMPTS => {
-                tokio::time::sleep(Duration::from_secs(2 * u64::from(attempt))).await;
-                attempt += 1;
-                pacer.wait_turn().await;
-            }
+            // Failed is already retried inside `lastfm::recent_tracks_in`.
             Err(err) => return Err(err),
         }
     }

@@ -86,12 +86,7 @@ fn parse_hash_name(name: &str) -> Option<[u8; 20]> {
     if bytes.len() != 40 {
         return None;
     }
-    let hex = |b: u8| match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    };
+    let hex = crate::http::hex_val;
     let mut out = [0u8; 20];
     for (i, slot) in out.iter_mut().enumerate() {
         *slot = (hex(bytes[i * 2])? << 4) | hex(bytes[i * 2 + 1])?;
@@ -210,21 +205,26 @@ pub(super) fn discard_broken(dir: &Path, hash: [u8; 20], broken: &[u8]) {
 
 /// Per-artwork JPEG path for Windows Toast notifications when cached art is WebP.
 /// The `_toast_` prefix stays outside `DiskIndex` so it never collides with hashed entries.
-pub(super) fn toast_jpeg_path(dir: &Path, key: &str) -> PathBuf {
+fn toast_jpeg_path(dir: &Path, key: &str) -> PathBuf {
     dir.join(format!("_toast_{}.jpg", hash_to_name(&disk_hash(key))))
 }
 
-/// Writes a per-artwork JPEG copy for Windows Toast notifications and prunes older copies,
-/// keeping the last few intact so quick skips never race Windows reading the previous URI.
-pub(super) fn save_toast_jpeg(dir: &Path, key: &str, jpeg: &[u8]) -> Option<PathBuf> {
+/// Writes (or reuses) a per-artwork JPEG for Windows toasts, keeping the last few so quick
+/// skips never race Windows reading them; a reused copy moves to the back of the ring too.
+pub(super) fn save_toast_jpeg(
+    dir: &Path,
+    key: &str,
+    jpeg: impl FnOnce() -> Option<Vec<u8>>,
+) -> Option<PathBuf> {
     const KEEP_TOASTS: usize = 3;
     static RECENT: OnceLock<Mutex<VecDeque<PathBuf>>> = OnceLock::new();
     static SWEPT: AtomicBool = AtomicBool::new(false);
 
     let path = toast_jpeg_path(dir, key);
     if !path.is_file() {
+        let jpeg = jpeg()?;
         std::fs::create_dir_all(dir)
-            .and_then(|()| crate::settings::write_atomic(&path, jpeg))
+            .and_then(|()| crate::settings::write_atomic(&path, &jpeg))
             .map_err(|e| log::debug!("could not keep toast artwork copy: {e}"))
             .ok()?;
     }

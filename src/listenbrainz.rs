@@ -96,7 +96,7 @@ async fn call(request: RequestBuilder, token: &str) -> Result<String, Error> {
         .timeout(crate::scrobbling::TIMEOUT)
         .send()
         .await
-        .map_err(failed)?;
+        .map_err(|e| failed(e.without_url()))?;
     let status = response.status();
     if let Some(wait) = crate::scrobbling::rate_limit_delay(status, response.headers(), true) {
         return Err(Error::RateLimited(wait));

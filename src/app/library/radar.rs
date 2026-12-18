@@ -9,16 +9,13 @@ use std::{
     time::{Duration, Instant},
 };
 
-use tokio::{
-    sync::{mpsc, watch},
-    task::JoinSet,
-};
+use tokio::{sync::mpsc, task::JoinSet};
 
 use crate::app::{App, browse::page::any_credit_run};
 use crate::{
     api::{
         self, AlbumType, ArtistRef, Card, CardKind, LibraryList, LibrarySort, More, Page, Route,
-        Section, Track,
+        Section, Track, cache::Coalescer,
     },
     http::FetchError,
     i18n::{self, tr},
@@ -65,13 +62,11 @@ fn stops_radar_refresh(error: &FetchError) -> bool {
             .is_some_and(|code| code == 429 || (500..600).contains(&code))
 }
 
-type InflightMap<V> = Mutex<HashMap<String, watch::Receiver<Option<Result<V, FetchError>>>>>;
-
 /// Coalesces and caches per-refresh lookups so collaborator artists share album and track dates.
 struct CoalescedCache<V> {
     limit: usize,
     done: Mutex<HashMap<String, V>>,
-    inflight: InflightMap<V>,
+    inflight: Coalescer<String, Result<V, FetchError>>,
 }
 
 impl<V: Clone> CoalescedCache<V> {
@@ -79,8 +74,13 @@ impl<V: Clone> CoalescedCache<V> {
         Self {
             limit,
             done: Mutex::new(HashMap::new()),
-            inflight: Mutex::new(HashMap::new()),
+            inflight: Coalescer::new(),
         }
+    }
+
+    fn cached(&self, key: &str) -> Option<V> {
+        let done = self.done.lock().unwrap_or_else(PoisonError::into_inner);
+        done.get(key).cloned()
     }
 
     async fn get_or_fetch<F, Fut>(&self, key: &str, mut fetch: F) -> Result<V, FetchError>
@@ -88,75 +88,27 @@ impl<V: Clone> CoalescedCache<V> {
         F: FnMut() -> Fut,
         Fut: Future<Output = Result<V, FetchError>>,
     {
-        loop {
-            if let Some(hit) = self
-                .done
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .get(key)
-                .cloned()
-            {
-                return Ok(hit);
-            }
-            enum Role<V> {
-                Leader(watch::Sender<Option<Result<V, FetchError>>>),
-                Follower(watch::Receiver<Option<Result<V, FetchError>>>),
-            }
-            let role = {
-                let mut map = self.inflight.lock().unwrap_or_else(PoisonError::into_inner);
-                if let Some(rx) = map.get(key) {
-                    Role::Follower(rx.clone())
-                } else {
-                    let (tx, rx) = watch::channel(None);
-                    map.insert(key.to_owned(), rx);
-                    Role::Leader(tx)
-                }
-            };
-            match role {
-                Role::Follower(mut rx) => {
-                    if let Ok(val) = rx.wait_for(Option::is_some).await
-                        && let Some(res) = (*val).clone()
-                    {
-                        return res;
-                    }
-                }
-                Role::Leader(tx) => {
-                    struct Cleanup<'a, V> {
-                        map: &'a InflightMap<V>,
-                        key: Option<String>,
-                    }
-                    impl<V> Drop for Cleanup<'_, V> {
-                        fn drop(&mut self) {
-                            if let Some(key) = self.key.take() {
-                                self.map
-                                    .lock()
-                                    .unwrap_or_else(PoisonError::into_inner)
-                                    .remove(&key);
-                            }
-                        }
-                    }
-                    let mut cleanup = Cleanup {
-                        map: &self.inflight,
-                        key: Some(key.to_owned()),
-                    };
-                    let res = fetch().await;
-                    if let Ok(ref value) = res {
-                        let mut done = self.done.lock().unwrap_or_else(PoisonError::into_inner);
-                        if done.len() < self.limit || done.contains_key(key) {
-                            done.insert(key.to_owned(), value.clone());
-                        }
-                    }
-                    if let Some(k) = cleanup.key.take() {
-                        self.inflight
-                            .lock()
-                            .unwrap_or_else(PoisonError::into_inner)
-                            .remove(&k);
-                    }
-                    let _ = tx.send(Some(res.clone()));
-                    return res;
-                }
-            }
+        if let Some(hit) = self.cached(key) {
+            return Ok(hit);
         }
+        // A re-elected leader checks `done` again, and fills it before the in-flight entry leaves.
+        let run = move || {
+            let pending = self.cached(key).ok_or_else(&mut fetch);
+            async move {
+                let res = match pending {
+                    Ok(hit) => return Ok(hit),
+                    Err(fut) => fut.await,
+                };
+                if let Ok(value) = &res {
+                    let mut done = self.done.lock().unwrap_or_else(PoisonError::into_inner);
+                    if done.len() < self.limit || done.contains_key(key) {
+                        done.insert(key.to_owned(), value.clone());
+                    }
+                }
+                res
+            }
+        };
+        self.inflight.run(key.to_owned(), run).await
     }
 }
 

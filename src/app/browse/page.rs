@@ -2379,14 +2379,10 @@ impl App {
                 self.load_local_files(generation);
             }
             _ => {
-                // Taken rather than cloned, so the reshow's edits don't copy the page.
+                // Cloned, not taken: a sort off the UI thread leaves the shown page in place.
                 let page = cached.or_else(|| {
-                    let mut state = self.state.borrow_mut();
-                    state
-                        .page
-                        .more
-                        .is_none()
-                        .then(|| std::mem::take(&mut state.page))
+                    let state = self.state.borrow();
+                    state.page.more.is_none().then(|| Rc::clone(&state.page))
                 });
                 if let Some(page) = page {
                     self.prepare_reshow();

@@ -13,7 +13,7 @@ use slint::{
     winit_030::{WinitWindowAccessor, winit},
 };
 
-use super::{App, SPEEDS, opaque, s, updates::up_to_date_status};
+use super::{App, SPEEDS, browse::row_search::next_gen, opaque, s, updates::up_to_date_status};
 use crate::{
     Api as ApiGlobal, AppWindow, CacheItem, LocaleOption, LocalePicker, LyricsExtras,
     SettingsExtras, Theme,
@@ -275,18 +275,29 @@ impl App {
 
     /// A copy taken here, written off the UI thread in ticket order.
     pub(super) fn save_settings_async(&self) {
+        self.rt
+            .spawn_blocking(self.settings_write(Settings::save_ticket));
+    }
+
+    /// Snapshots the settings under a new ticket for `save` to write.
+    fn settings_write(
+        &self,
+        save: fn(&Settings, u64) -> bool,
+    ) -> impl FnOnce() -> bool + Send + 'static {
         let snapshot = self.state.borrow().settings.clone();
         self.saved_volume.set((snapshot.volume, snapshot.muted));
         let ticket = settings::SETTINGS_SAVES.ticket();
         self.settings_pending_ticket.set(ticket);
         self.settings_dirty.set(false);
         let saved_ticket = Arc::clone(&self.settings_saved_ticket);
-        self.rt.spawn_blocking(move || {
+        move || {
             // A failed write leaves the ticket pending, so exit saves again.
-            if snapshot.save_ticket(ticket) {
+            let saved = save(&snapshot, ticket);
+            if saved {
                 saved_ticket.fetch_max(ticket, Ordering::Release);
             }
-        });
+            saved
+        }
     }
 
     /// Drops transient caches once the Settings dialog closes.
@@ -823,7 +834,7 @@ impl App {
 
     /// Each opening of Settings starts on a settings-only backup.
     pub(super) fn reset_backup_ticks(&self) {
-        self.bump_restore_generation();
+        next_gen(&self.restore_generation);
         let ui = self.ui();
         let prefs = ui.global::<SettingsExtras>();
         prefs.set_backup_locals(false);
@@ -831,13 +842,6 @@ impl App {
         prefs.set_backup_lyrics(false);
         prefs.set_backup_versions(false);
         prefs.set_backup_episodes(false);
-    }
-
-    /// So a backup read that lands after the user moved on is dropped.
-    pub(super) fn bump_restore_generation(&self) -> u64 {
-        let next = self.restore_generation.get().wrapping_add(1);
-        self.restore_generation.set(next);
-        next
     }
 
     /// The settings and any ticked stores, written off the UI thread; a store
@@ -917,7 +921,7 @@ impl App {
 
     /// Reads and checks a backup whole off the UI thread, then asks first.
     pub(super) fn restore_settings(self: &Rc<Self>) {
-        let expected = self.bump_restore_generation();
+        let expected = next_gen(&self.restore_generation);
         self.pick(
             Pick::Open,
             |path| Settings::read_backup(&path),
@@ -947,7 +951,7 @@ impl App {
 
     /// Out of memory at once, as Replay alone can be many MB.
     fn take_pending_restore(&self) -> Option<settings::ParsedBackup> {
-        self.bump_restore_generation();
+        next_gen(&self.restore_generation);
         let parsed = self.pending_restore.borrow_mut().take();
         self.ui()
             .global::<SettingsExtras>()
@@ -1285,19 +1289,7 @@ impl App {
             self.speed_changed();
         }
         self.restoring.set(false);
-        let snapshot = self.state.borrow().settings.clone();
-        let ticket = settings::SETTINGS_SAVES.ticket();
-        self.saved_volume.set((snapshot.volume, snapshot.muted));
-        self.settings_pending_ticket.set(ticket);
-        self.settings_dirty.set(false);
-        let saved_ticket = Arc::clone(&self.settings_saved_ticket);
-        writes.push(Box::new(move || {
-            let saved = snapshot.save_restored(ticket);
-            if saved {
-                saved_ticket.fetch_max(ticket, Ordering::Release);
-            }
-            saved
-        }));
+        writes.push(Box::new(self.settings_write(Settings::save_restored)));
         let locals_restored = locals_write.is_some();
         let replay_restored = replay_write.is_some();
         let write = self.rt.spawn_blocking(move || {
@@ -1556,7 +1548,7 @@ pub(super) fn size_text(bytes: u64) -> String {
 pub(super) fn file_size_text(bytes: u64) -> String {
     if bytes >= 999_500_000 {
         size_text(bytes)
-    } else if bytes >= 1_000_000 {
+    } else if bytes >= 999_500 {
         let mb = (bytes as f64 / 1e5).round() / 10.0;
         tr!("{} MB", i18n::decimal(mb.to_string()))
     } else {
@@ -1682,6 +1674,7 @@ mod tests {
         assert_eq!(file_size_text(0), "0 KB");
         assert_eq!(file_size_text(842_000), "842 KB");
         assert_eq!(file_size_text(999_499), "999 KB");
+        assert_eq!(file_size_text(999_500), "1 MB", "never 1000 KB");
         assert_eq!(file_size_text(1_000_000), "1 MB");
         assert_eq!(file_size_text(3_400_000), "3.4 MB");
         assert_eq!(file_size_text(999_499_999), "999.5 MB");

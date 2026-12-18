@@ -5,10 +5,7 @@ use std::{
     collections::{HashMap, HashSet, hash_map::Entry},
     path::{Path, PathBuf},
     rc::Rc,
-    sync::{
-        Arc, Mutex, PoisonError,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::{Arc, PoisonError, atomic::Ordering},
     time::{Duration, Instant},
 };
 
@@ -32,7 +29,7 @@ use crate::{
         file_dialog::Pick,
         network::{self, Online},
     },
-    settings::Quality,
+    settings::{Quality, Saves},
     streams::{self, ResolvedStream, sabr::Cancel},
 };
 
@@ -45,46 +42,13 @@ const DOWNLOAD_RETRIES: u32 = 4;
 /// Coalesces rapid `downloads.json` writes while a batch download is actively draining.
 const DOWNLOADS_SAVE_DEBOUNCE: Duration = Duration::from_secs(2);
 
-/// Serialises off-thread and synchronous `downloads.json` writes in ticket order so a stale
-/// background save never overwrites a newer index or a `remove_all_downloads` empty write.
-struct DownloadSaves {
-    issued: AtomicU64,
-    written: Mutex<u64>,
-}
+/// Orders `downloads.json` writes so a stale background save never overwrites a newer
+/// index or a `remove_all_downloads` empty write.
+static DOWNLOADS_SAVES: Saves = Saves::new();
 
-impl DownloadSaves {
-    const fn new() -> Self {
-        Self {
-            issued: AtomicU64::new(0),
-            written: Mutex::new(0),
-        }
-    }
-
-    fn ticket(&self) -> u64 {
-        self.issued.fetch_add(1, Ordering::Relaxed) + 1
-    }
-
-    fn save_with(&self, ticket: u64, write: impl FnOnce() -> bool) -> bool {
-        let mut written = self.written.lock().unwrap_or_else(PoisonError::into_inner);
-        if ticket < *written {
-            return true;
-        }
-        let saved = write();
-        if saved {
-            *written = ticket;
-        }
-        saved
-    }
-}
-
-static DOWNLOADS_SAVES: DownloadSaves = DownloadSaves::new();
-
-/// Reads the folders' music, saving what changed, with the library's
-/// revision. The folders are read once locked, so a scan waiting behind
-/// another never lists a folder taken away meanwhile. Blocking.
-fn scan_library(library: &Mutex<Option<local::Library>>) -> (Vec<Track>, u64) {
-    let mut library = library.lock().unwrap_or_else(PoisonError::into_inner);
-    let library = library.get_or_insert_with(local::Library::load);
+/// Reads the folders' music, saving what changed, with the library's revision. Blocking;
+/// call it under the library's lock so a waiting scan never lists a folder taken away.
+fn scan_library(library: &mut local::Library) -> (Vec<Track>, u64) {
     let (tracks, changed) = library.scan(&local::folders());
     if changed {
         library.save();
@@ -1396,7 +1360,10 @@ impl App {
             return;
         }
         let library = Arc::clone(&self.local);
-        let scan = self.rt.spawn_blocking(move || scan_library(&library));
+        let scan = self.rt.spawn_blocking(move || {
+            let mut library = library.lock().unwrap_or_else(PoisonError::into_inner);
+            scan_library(library.get_or_insert_with(local::Library::load))
+        });
         self.spawn(scan, move |app, scanned| {
             if app.state.borrow().page_generation == generation {
                 let (tracks, revision) = scanned.unwrap_or_default();
@@ -1509,11 +1476,7 @@ impl App {
             let (scanned, flacs) = if let Some(library) = scan {
                 let mut guard = library.lock().unwrap_or_else(PoisonError::into_inner);
                 let lib = guard.get_or_insert_with(local::Library::load);
-                let (tracks, changed) = lib.scan(&local::folders());
-                if changed {
-                    lib.save();
-                }
-                let revision = lib.revision();
+                let (tracks, revision) = scan_library(lib);
                 // Drop discarded track clones immediately off the UI thread when Local files isn't open.
                 let scanned = if shown {
                     Some((tracks, revision))
@@ -1544,7 +1507,7 @@ impl App {
                 if !gone.is_empty() {
                     app.remove_gone(&gone);
                 }
-                if let Some((tracks, revision)) = scanned.filter(|_| shown)
+                if let Some((tracks, revision)) = scanned
                     && revision != app.local_shown.get()
                     && app.state.borrow().page_generation == generation
                 {

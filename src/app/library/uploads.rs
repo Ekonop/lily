@@ -464,7 +464,7 @@ impl App {
             }
             state.account
         };
-        let api = self.api.clone();
+        let api = self.edit_api.borrow().pinned();
         let asked = entity.clone();
         self.spawn(
             async move { api.delete_upload(&asked).await },

@@ -547,7 +547,7 @@ impl App {
             }
             state.account
         };
-        let api = self.api.clone();
+        let api = self.edit_api.borrow().pinned();
         let name = title.clone();
         self.spawn(
             async move { api.create_playlist(&name, &[]).await },
@@ -772,7 +772,7 @@ impl App {
             "Saving {n} songs as a playlist…",
             ids.len() as u64
         ));
-        let api = self.api.clone();
+        let api = self.edit_api.borrow().pinned();
         let name = title.clone();
         let account = self.state.borrow().account;
         self.spawn(
@@ -883,7 +883,7 @@ impl App {
         if current == Some(privacy) {
             return;
         }
-        let api = self.api.clone();
+        let api = self.edit_api.borrow().pinned();
         let id = target.id.clone();
         self.spawn(
             async move { api.set_playlist_privacy(&id, privacy).await },
@@ -941,7 +941,7 @@ impl App {
             id,
             account: self.state.borrow().account,
         };
-        let api = self.api.clone();
+        let api = self.edit_api.borrow().pinned();
         let (id, title, about) = (target.id.clone(), renamed.clone(), described.clone());
         self.spawn(
             async move {
@@ -1202,7 +1202,7 @@ impl App {
             return;
         };
         self.move_row(from, to);
-        let api = self.api.clone();
+        let api = self.edit_api.borrow().pinned();
         let (id, moving) = (target.id.clone(), entry.clone());
         self.spawn(
             async move { api.move_in_playlist(&id, &moving, before.as_deref()).await },

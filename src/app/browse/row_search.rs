@@ -184,11 +184,23 @@ impl RowSearchCache {
         *self = Self::default();
     }
 
-    fn matches_inputs(&self, inputs: &[Arc<[String]>]) -> bool {
+    /// Adopts equal inputs' Arcs, so later calls take the pointer check.
+    fn matches_inputs(&mut self, inputs: &[Arc<[String]>]) -> bool {
         self.sections.len() == inputs.len()
-            && self.sections.iter().zip(inputs).all(|(section, texts)| {
-                Arc::ptr_eq(&section.texts, texts) || section.texts.as_ref() == texts.as_ref()
-            })
+            && self
+                .sections
+                .iter_mut()
+                .zip(inputs)
+                .all(|(section, texts)| {
+                    if Arc::ptr_eq(&section.texts, texts) {
+                        return true;
+                    }
+                    let equal = section.texts.as_ref() == texts.as_ref();
+                    if equal {
+                        section.texts = Arc::clone(texts);
+                    }
+                    equal
+                })
     }
 
     /// Keep folds across continuation batches and cancelled searches, discarding
@@ -542,6 +554,17 @@ mod tests {
         cache.clear();
         assert!(cache.keys.is_empty());
         assert_eq!(cache.keys.capacity(), 0);
+    }
+
+    #[test]
+    fn equal_inputs_adopt_the_new_arc() {
+        let mut cache = RowSearchCache::default();
+        let old: [Arc<[String]>; 1] = [Arc::from(["Glass".to_owned()])];
+        let new: [Arc<[String]>; 1] = [Arc::from(["Glass".to_owned()])];
+        assert!(!cache.matches_inputs(&old));
+        cache.rebuild(&old, &AtomicU64::new(1), 1).unwrap();
+        assert!(cache.matches_inputs(&new));
+        assert!(Arc::ptr_eq(&cache.sections[0].texts, &new[0]));
     }
 
     #[test]

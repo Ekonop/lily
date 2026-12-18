@@ -404,9 +404,8 @@ fn undefused(cell: &str) -> &str {
     }
 }
 
-/// The separator of the first line with any outside quotes: a semicolon when
-/// it has more of them than commas, as decimal-comma spreadsheets save. Lines
-/// with neither, such as a title above the header, are passed over.
+/// A semicolon when the first line with any outside quotes has more of them than
+/// commas, as decimal-comma spreadsheets save; lines with neither are passed over.
 fn separator(data: &[u8]) -> u8 {
     let (mut commas, mut semicolons, mut lines) = (0usize, 0usize, 0usize);
     // Quotes as `each_record` reads them: opened only at a field's start.

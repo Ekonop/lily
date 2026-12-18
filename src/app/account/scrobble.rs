@@ -163,6 +163,8 @@ pub(in crate::app) struct Scrobbler {
     loves: VecDeque<Love>,
     loving: bool,
     love_retry_at: Option<Instant>,
+    /// Whether `love_retry_at` is Last.fm's own cooldown, which new likes must wait out.
+    love_rate_limited: bool,
 }
 
 impl Scrobbler {
@@ -232,6 +234,13 @@ impl Scrobbler {
         let session = session.clone();
         self.loving = true;
         Some((session, generation, love))
+    }
+
+    /// A new like skips a failed love's wait, never a rate limit's.
+    fn skip_love_wait(&mut self) {
+        if !self.love_rate_limited {
+            self.love_retry_at = None;
+        }
     }
 
     /// Forgets the service's session, true when none is left connected.
@@ -515,7 +524,7 @@ impl App {
             state.scrobbler.enqueue_love(track, loved, enabled)
         };
         if queued {
-            self.state.borrow_mut().scrobbler.love_retry_at = None;
+            self.state.borrow_mut().scrobbler.skip_love_wait();
             self.send_next_love();
         }
     }
@@ -542,6 +551,7 @@ impl App {
         self.spawn(
             async move { lastfm::love(&session, &artist, &track, loved).await },
             move |app, result| {
+                let rate_limited = matches!(result, Err(Error::RateLimited(_)));
                 let retry_wait = {
                     let scrobbler = &mut app.state.borrow_mut().scrobbler;
                     scrobbler.loving = false;
@@ -550,11 +560,17 @@ impl App {
                         Err(Error::Failed(_)) => Some(RETRY_AFTER),
                         _ => None,
                     };
-                    wait.filter(|_| scrobbler.retry_love(love, generation))
+                    // A rate limit holds the next love back even when this one isn't retried.
+                    let retried = wait.is_some() && scrobbler.retry_love(love, generation);
+                    wait.filter(|_| retried || rate_limited)
                 };
                 app.scrobble_answered(Service::LastFm, result, generation);
                 if let Some(wait) = retry_wait {
-                    app.state.borrow_mut().scrobbler.love_retry_at = Some(Instant::now() + wait);
+                    {
+                        let scrobbler = &mut app.state.borrow_mut().scrobbler;
+                        scrobbler.love_retry_at = Some(Instant::now() + wait);
+                        scrobbler.love_rate_limited = rate_limited;
+                    }
                     app.schedule_scrobble_retry();
                 } else {
                     app.send_next_love();
@@ -1172,6 +1188,19 @@ mod tests {
         let (_, _, stale) = scrobbler.take_next_love().unwrap();
         assert!(!scrobbler.retry_love(stale, generation + 1));
         assert!(scrobbler.loves.is_empty());
+    }
+
+    #[test]
+    fn new_like_skips_a_failed_loves_wait_but_not_a_rate_limit() {
+        let mut scrobbler = Scrobbler::default();
+        let until = Instant::now() + Duration::from_secs(600);
+        scrobbler.love_retry_at = Some(until);
+        scrobbler.love_rate_limited = true;
+        scrobbler.skip_love_wait();
+        assert_eq!(scrobbler.love_retry_at, Some(until));
+        scrobbler.love_rate_limited = false;
+        scrobbler.skip_love_wait();
+        assert!(scrobbler.love_retry_at.is_none());
     }
 
     #[test]

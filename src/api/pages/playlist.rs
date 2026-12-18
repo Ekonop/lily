@@ -506,11 +506,7 @@ async fn later(
             {
                 fetched += batch.len().max(1);
                 let (rows, before) = (batch.len(), tracks.len());
-                tracks.extend(batch.into_iter().filter(|t| {
-                    t.set_video_id
-                        .as_ref()
-                        .is_none_or(|e| seen.insert(e.clone()))
-                }));
+                tracks.extend(unseen(seen, batch));
                 // Nothing new on a full page means the tokens went round in a loop.
                 if rows > 0 && tracks.len() == before {
                     break;
