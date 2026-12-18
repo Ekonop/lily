@@ -1,6 +1,7 @@
 import { Icons, Theme } from "../theme.slint";
 import { IconButton, PillButton } from "../widgets/buttons.slint";
 import { Dialog } from "dialog.slint";
+import { ReplayExtras } from "../page/replay.slint";
 
 export struct RangeDay {
     label: string,
@@ -365,15 +366,7 @@ export component ReplayRangeDialog inherits Dialog {
                     HorizontalLayout {
                         height: 20px;
                         spacing: 4px;
-                        for symbol in [
-                            @tr("Monday" => "M"),
-                            @tr("Tuesday" => "T"),
-                            @tr("Wednesday" => "W"),
-                            @tr("Thursday" => "T"),
-                            @tr("Friday" => "F"),
-                            @tr("Saturday" => "S"),
-                            @tr("Sunday" => "S"),
-                        ]: Text {
+                        for symbol in ReplayExtras.day-letters: Text {
                             width: root.cell-width;
                             text: symbol;
                             horizontal-alignment: center;

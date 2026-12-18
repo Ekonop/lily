@@ -39,7 +39,7 @@ export struct StoryTrait {
     tint: color,
 }
 
-/// Twelve-slide editorial Replay Story state driven from Rust (`src/app/library/replay.rs`).
+/// Replay Story state, set from `src/app/library/replay.rs`.
 export global ReplayStory {
     in-out property <bool> open;
     in property <int> year;
@@ -374,7 +374,7 @@ component StoryRankPill inherits Rectangle {
     }
 }
 
-/// Shared 12-slide editorial stage used by both the live dialog and 9:16 share card exporter.
+/// One stage for the live dialog and the PNG export, so both draw the same.
 export component StorySlideStage inherits Rectangle {
     in property <string> kind;
     in property <bool> compact;
@@ -729,6 +729,8 @@ export component StorySlideStage inherits Rectangle {
                         path: Icons.trending-up;
                         size: 13px;
                         color: ReplayStory.accent;
+                        // Mirrored to point down on a decline.
+                        transform-scale-y: ReplayStory.totals-yoy-negative ? -1 : 1;
                     }
 
                     Text {
@@ -1308,7 +1310,7 @@ export component StorySlideStage inherits Rectangle {
         }
     }
 
-    // Slide 6: Top albums — #1 gatefold hero sleeve + pressing spec + shelf for #2..#5.
+    // Top albums: the #1 sleeve, then a shelf for the rest.
     if root.kind == "top-albums": VerticalLayout {
         padding-left: 20px;
         padding-right: 20px;

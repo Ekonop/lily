@@ -127,6 +127,7 @@ export component EqualiserDialog inherits Dialog {
                 horizontal-stretch: 1;
                 enabled: root.equaliser;
                 value: (root.eq-gains[i] / root.eq-max-db + 1) / 2;
+                live: true;
                 accessible-role: slider;
                 accessible-label: band;
                 accessible-value: parent.db-text;

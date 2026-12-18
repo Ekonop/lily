@@ -59,11 +59,8 @@ fn check_skia_safe(lock: &str) {
     }
 }
 
-/// Rust's own strings in each language, as `i18n` looks them up: only those
-/// the template says `src/` uses, so Slint's aren't carried twice.
-/// Emitted column-major as contiguous UTF-8 blobs + `(u32, u16)` byte spans so
-/// the PE image carries O(N) relocations instead of thousands and unused
-/// languages stay cold on disk.
+/// Rust's own strings per language (only those `src/` uses), packed into one blob
+/// each with byte spans, so the exe carries a few relocations rather than thousands.
 fn bundle_strings() {
     use std::fmt::Write;
 

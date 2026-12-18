@@ -59,6 +59,8 @@ export component Slider {
     /// An A-B loop's ends as fractions, below zero when unset.
     in property <float> loop-start: -1;
     in property <float> loop-end: -1;
+    /// `changed` already applies the value, so a cancelled drag still commits it.
+    in property <bool> live;
     callback changed(float);
     callback seek(float);
     /// A right-click, at this fraction and window position.
@@ -158,9 +160,12 @@ export component Slider {
                 root.dragging = true;
                 root.drag-value = clamp(self.mouse-x / self.width, 0, 1);
                 root.changed(root.drag-value);
-            } else if ev.kind == PointerEventKind.cancel {
-                // a drag taken away was never let go, so it seeks nowhere
+            } else if ev.kind == PointerEventKind.cancel && root.dragging {
+                // a seek bar's drag taken away seeks nowhere; a live one keeps what it applied
                 root.dragging = false;
+                if root.live {
+                    root.seek(root.drag-value);
+                }
             } else if ev.button == PointerEventButton.left && ev.kind == PointerEventKind.up && root.dragging {
                 root.dragging = false;
                 root.seek(root.drag-value);
