@@ -95,11 +95,14 @@ mod tests {
     #[test]
     fn says_plainly_that_it_cannot_mint() {
         assert_eq!(cached_token("dQw4w9WgXcQ"), None);
-        assert_eq!(token_blocking("dQw4w9WgXcQ"), Some(BotGuardError::Page));
+        assert!(matches!(
+            token_blocking("dQw4w9WgXcQ"),
+            Some(Err(BotGuardError::Page))
+        ));
         assert!(!BotGuardError::Page.is_offline());
     }
 
-    fn token_blocking(video_id: &str) -> Option<BotGuardError> {
+    fn token_blocking(video_id: &str) -> Option<Result<MintedToken, BotGuardError>> {
         pollster(token(video_id))
     }
 

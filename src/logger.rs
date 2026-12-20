@@ -357,6 +357,7 @@ mod tests {
         assert_eq!(redact("no links here"), "no links here");
     }
 
+    #[cfg(windows)]
     #[test]
     fn a_crash_line_is_cut_short_not_lost() {
         let mut line = StackLine {

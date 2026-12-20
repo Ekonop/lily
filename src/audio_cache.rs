@@ -1218,8 +1218,6 @@ mod tests {
 
     #[test]
     fn remove_if_unused_guards_in_use_and_locked_audio_before_sidecar_and_index() {
-        use std::os::windows::fs::OpenOptionsExt;
-
         let cache = indexed_cache("remove-unused");
         cache.sweep();
         kept(&cache, &[1; 10], FREE);
@@ -1233,17 +1231,23 @@ mod tests {
         assert!(audio.exists() && sidecar.exists() && cache.may_hold(ID));
         drop(active);
 
-        // open handle without FILE_SHARE_DELETE triggers a sharing violation on audio
-        let locked = std::fs::OpenOptions::new()
-            .read(true)
-            .share_mode(1)
-            .open(&audio)
-            .unwrap();
-        assert!(!cache.remove_if_unused(ID));
-        assert!(audio.exists() && sidecar.exists() && cache.may_hold(ID));
-        assert!(!cache.remove(ID));
-        assert!(audio.exists() && sidecar.exists() && cache.may_hold(ID));
-        drop(locked);
+        // A file held open cannot be deleted on Windows, whose sharing mode
+        // refuses it; a Unix file can be unlinked while open, so the guard
+        // that matters there is the in-use one above.
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            let locked = std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(1)
+                .open(&audio)
+                .unwrap();
+            assert!(!cache.remove_if_unused(ID));
+            assert!(audio.exists() && sidecar.exists() && cache.may_hold(ID));
+            assert!(!cache.remove(ID));
+            assert!(audio.exists() && sidecar.exists() && cache.may_hold(ID));
+            drop(locked);
+        }
 
         assert!(cache.remove_if_unused(ID));
         assert!(!audio.exists() && !sidecar.exists() && !cache.may_hold(ID));

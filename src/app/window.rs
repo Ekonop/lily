@@ -1064,6 +1064,9 @@ mod tests {
         ));
     }
 
+    /// Windows' rectangles, and the occlusion walk that uses them, are
+    /// Windows' own; off it there is no such walk to test.
+    #[cfg(windows)]
     #[test]
     fn rect_contains_checks_full_occlusion() {
         let own = RECT {

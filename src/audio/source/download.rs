@@ -2545,7 +2545,7 @@ mod tests {
         let dir = scratch("resume-cursor");
         let path = dir.join("song.part");
         std::fs::write(&path, b"01234567").unwrap();
-        let mut file = OpenOptions::new()
+        let mut file = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
             .open(&path)

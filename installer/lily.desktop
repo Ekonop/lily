@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=Lily
+GenericName=Music Player
+Comment=A native YouTube Music client
+Exec=lily %U
+Icon=io.github.ekonop.Lily
+Terminal=false
+Categories=AudioVideo;Audio;Player;
+Keywords=music;youtube;player;streaming;
+StartupWMClass=lily
+StartupNotify=true
+MimeType=x-scheme-handler/lily;

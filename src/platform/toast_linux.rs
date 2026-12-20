@@ -38,9 +38,8 @@ mod tests {
     #[test]
     fn names_the_app_so_the_desktop_groups_it() {
         // The arguments are what a desktop reads; nothing is spawned here.
-        let command = std::process::Command::new("notify-send")
-            .arg("--app-name=Lily")
-            .arg("--replace-id=1");
+        let mut command = std::process::Command::new("notify-send");
+        command.arg("--app-name=Lily").arg("--replace-id=1");
         let args: Vec<_> = command
             .get_args()
             .map(|a| a.to_string_lossy().into_owned())

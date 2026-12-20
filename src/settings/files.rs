@@ -821,18 +821,23 @@ mod tests {
         assert!(f2.exists() && f3.exists() && f4.exists());
         assert!(dir.join("folder.json").is_dir());
 
-        // Lock f2 exclusively without FILE_SHARE_DELETE so excess == 2 deletes f3 and returns false.
-        let lock = std::fs::OpenOptions::new()
-            .read(true)
-            .share_mode(0)
-            .open(&f2)
-            .unwrap();
-        assert!(!prune_count(&dir, 1, is_json));
-        assert!(f2.exists(), "locked victim stayed");
-        assert!(!f3.exists(), "unlocked victim still deleted");
-        assert!(f4.exists(), "newest kept");
-
-        drop(lock);
+        // Windows refuses to delete a file another handle holds open, so this
+        // checks the prune moves on to the next victim; Unix unlinks it and
+        // has nothing to move on from.
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            let lock = std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(0)
+                .open(&f2)
+                .unwrap();
+            assert!(!prune_count(&dir, 1, is_json));
+            assert!(f2.exists(), "locked victim stayed");
+            assert!(!f3.exists(), "unlocked victim still deleted");
+            assert!(f4.exists(), "newest kept");
+            drop(lock);
+        }
         assert!(prune_count(&dir, 1, is_json));
         assert!(!f2.exists() && f4.exists());
         let _ = std::fs::remove_dir_all(&dir);

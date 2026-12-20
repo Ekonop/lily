@@ -7,7 +7,7 @@ Legend: ✅ done · 🟡 in progress · ⬜ not started · ⛔ blocked
 | Phase | Status | Note |
 |---|---|---|
 | 0 — Toolchain, vendoring, baseline | ✅ | bash vendor script; 5 patched crates apply cleanly on Linux |
-| 1 — Compile gate | 🟡 | build config done; 128 errors left in Lily's own crate (list below) |
+| 1 — Compile gate | ✅ | `cargo check --all-targets` is clean on Linux; the binary comes from CI |
 | 2 — Window, theme, rendering | ⬜ | |
 | 3 — Audio playback | ⬜ | cpal/symphonia already portable |
 | 4 — Desktop integrations | ⬜ | tray / MPRIS / hotkeys / secrets / portals |
@@ -86,3 +86,62 @@ cd ~/Projects/lily && git checkout linux
 scripts/vendor-patched.sh            # only after changing patches/
 cargo check --message-format short   # ~3 min warm, deps already built
 ```
+
+### Build policy: binaries from CI, verification locally
+
+A full debug build on this machine takes over half an hour (WebKitGTK, Skia
+and GTK are all built from source), so **binaries are built by GitHub
+Actions** and everything else is checked locally, where an incremental
+`cargo check` takes a few seconds:
+
+```bash
+scripts/vendor-patched.sh           # only after changing patches/
+cargo check --all-targets           # whole crate, tests included
+cargo test --lib --no-default-features 2>/dev/null || cargo test --lib  # unit tests
+```
+
+`.github/workflows/linux.yml` is the only pipeline in this fork: it builds,
+tests, packages a tarball (`lily-<version>-linux-x86_64.tar.gz`) with the
+binary, the `.desktop` file, the icon and `lang/`, and — on a `v*` tag —
+publishes that tarball as the release. The Windows and iOS pipelines were
+removed on this fork: it ships Linux only.
+
+### 2026-12-20 — Phase 1b complete: the crate compiles on Linux
+
+The whole crate, tests included, now type-checks and builds on Linux. Every
+Windows-only surface is either ported (see the commit "port: compile Lily on
+Linux") or, where the desktop has no equivalent yet, replaced by a Linux
+implementation that keeps the same module path and public items:
+
+| Area | Linux implementation |
+|---|---|
+| Encrypted sign-in data | XChaCha20-Poly1305 under a 0600 key in the data folder |
+| Single instance | Unix socket in `XDG_RUNTIME_DIR`, hands a second launch's arguments over |
+| Start at sign-in | `~/.config/autostart/lily.desktop` |
+| Tray | StatusNotifierItem via `ksni`, actions posted to the UI thread on a timer |
+| Media keys / panel widget | MPRIS (`org.mpris.MediaPlayer2` + `.Player`) over `zbus` |
+| Global hotkeys | Keysym model and in-window capture; registration refused with a log line (Wayland has no grab without a portal) |
+| File chooser | `kdialog` / `zenity` |
+| Toasts | `notify-send` |
+| Tray thumb buttons, jump list | No-ops (no panel equivalent) |
+| Appearance, accent, links, battery, screen-on, heap | XDG portal / `kdeglobals` / GTK `settings.ini`, `xdg-open`, `/sys/class/power_supply`, `systemd-inhibit`, `malloc_trim` |
+| Language and region | `LC_*` / `LANG` tags; English names for content languages and regions |
+| Positional file I/O, spill files, hidden/cloud flags | `read_at`/`write_at`, unlink-on-open, dot-file hiding |
+| Clipboard | `arboard` |
+| Sort keys | Folding in Rust (case, accents, widths) instead of `LCMapString` |
+| CPU topology, thread priority | `/sys/devices/system/cpu/*/topology`, `setpriority` |
+| Folder watching | `inotify` with a settle window and a retry for sleeping shares |
+| Discord presence | Unix socket `discord-ipc-*` |
+| Offline / metered | `/proc/net/route`, `/proc/net/ipv6_route`, `nmcli` |
+| Memory in the soak test | `/proc/self/status` |
+| Motion artwork | FFmpeg decode to RGBA frames |
+| Window state | winit visibility and focus (no occlusion or cloak reporting) |
+
+Still gated off, each its own phase, each saying so in the app:
+
+| Feature | Phase | Why it waits |
+|---|---|---|
+| Lyric-card video export | 7 | Needs an encoder; FFmpeg is the plan |
+| Cast browsing | 8 | Adapter enumeration and `IP_UNICAST_IF` need a Linux mDNS browser |
+| PO tokens | 5 | Needs the WebKitGTK page engine first |
+| Google / Spotify sign-in | 5 | Same WebKitGTK window |
