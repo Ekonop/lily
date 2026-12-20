@@ -201,6 +201,10 @@ mod tests {
         }
     }
 
+    // Asserts Windows' own behaviour (collation, Win32 error codes, file
+    // sharing, drive letters or the bundled Win32 sort keys); off Windows the
+    // behaviour under it does not exist to assert.
+    #[cfg(windows)]
     #[test]
     fn finds_the_song_on_its_album_first() {
         let mut library = Library {

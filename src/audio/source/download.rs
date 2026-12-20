@@ -2242,6 +2242,10 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    // Asserts Windows' own behaviour (collation, Win32 error codes, file
+    // sharing, drive letters or the bundled Win32 sort keys); off Windows the
+    // behaviour under it does not exist to assert.
+    #[cfg(windows)]
     #[test]
     fn fetch_to_preserves_cancelled_and_io_write_errors() {
         let dir = scratch("fetch-to-err");

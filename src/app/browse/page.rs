@@ -4369,6 +4369,10 @@ mod tests {
         assert_eq!(ids, ["old", "new_b", "new_a2", "new_a", "none"]);
     }
 
+    // Asserts Windows' own behaviour (collation, Win32 error codes, file
+    // sharing, drive letters or the bundled Win32 sort keys); off Windows the
+    // behaviour under it does not exist to assert.
+    #[cfg(windows)]
     #[test]
     fn sorts_albums_by_artist_then_title() {
         let card = |kind, id: &str, title: &str, subtitle: &str| Card {

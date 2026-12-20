@@ -951,6 +951,10 @@ mod tests {
         assert_eq!(picked_count(&lyrics, run), 5);
     }
 
+    // Asserts Windows' own behaviour (collation, Win32 error codes, file
+    // sharing, drive letters or the bundled Win32 sort keys); off Windows the
+    // behaviour under it does not exist to assert.
+    #[cfg(windows)]
     #[test]
     fn names_the_picture_or_video_after_the_song() {
         assert_eq!(

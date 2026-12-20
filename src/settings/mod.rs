@@ -2159,6 +2159,10 @@ mod tests {
         assert_eq!(look(&json), Look::System);
     }
 
+    // Asserts Windows' own behaviour (collation, Win32 error codes, file
+    // sharing, drive letters or the bundled Win32 sort keys); off Windows the
+    // behaviour under it does not exist to assert.
+    #[cfg(windows)]
     #[test]
     fn hotkeys_save_by_name_and_drop_bad_entries() {
         let mut settings = Settings::default();

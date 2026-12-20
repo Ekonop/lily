@@ -663,6 +663,10 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    // Asserts Windows' own behaviour (collation, Win32 error codes, file
+    // sharing, drive letters or the bundled Win32 sort keys); off Windows the
+    // behaviour under it does not exist to assert.
+    #[cfg(windows)]
     #[test]
     fn a_hold_lifts_only_once_the_file_is_gone() {
         let dir = std::env::temp_dir().join(format!("lily-hold-{}", std::process::id()));
@@ -690,6 +694,10 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    // Asserts Windows' own behaviour (collation, Win32 error codes, file
+    // sharing, drive letters or the bundled Win32 sort keys); off Windows the
+    // behaviour under it does not exist to assert.
+    #[cfg(windows)]
     #[test]
     fn store_blocks_saves_while_held_until_save_restored_lifts_it() {
         let dir = std::env::temp_dir().join(format!("lily-store-hold-{}", std::process::id()));

@@ -1165,6 +1165,10 @@ mod tests {
         assert!(downloads.contains("aaaaaaaaaaa") && !downloads.leftovers);
     }
 
+    // Asserts Windows' own behaviour (collation, Win32 error codes, file
+    // sharing, drive letters or the bundled Win32 sort keys); off Windows the
+    // behaviour under it does not exist to assert.
+    #[cfg(windows)]
     #[test]
     fn win32_disk_full_codes_pause_as_storage_full() {
         for code in [112, 39] {

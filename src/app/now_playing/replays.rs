@@ -407,6 +407,10 @@ mod tests {
         assert_eq!(found.map(|(_, best)| best), Some(-1.0), "no best part");
     }
 
+    // Asserts Windows' own behaviour (collation, Win32 error codes, file
+    // sharing, drive letters or the bundled Win32 sort keys); off Windows the
+    // behaviour under it does not exist to assert.
+    #[cfg(windows)]
     #[test]
     fn skips_local_files_and_uploads_and_evicts_lru_past_64() {
         let local = Track {

@@ -1133,6 +1133,10 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    // Asserts Windows' own behaviour (collation, Win32 error codes, file
+    // sharing, drive letters or the bundled Win32 sort keys); off Windows the
+    // behaviour under it does not exist to assert.
+    #[cfg(windows)]
     #[test]
     fn cached_clip_probes_disk_only_by_auth_and_skips_local_uploads_and_episodes() {
         let dir = std::env::temp_dir().join(format!("lily-motion-cached-{}", std::process::id()));

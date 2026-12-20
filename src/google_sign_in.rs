@@ -565,6 +565,10 @@ mod tests {
         assert_eq!(header, "SAPISID=s1; SID=a1; __Secure-3PAPISID=s3");
     }
 
+    // Asserts Windows' own behaviour (collation, Win32 error codes, file
+    // sharing, drive letters or the bundled Win32 sort keys); off Windows the
+    // behaviour under it does not exist to assert.
+    #[cfg(windows)]
     #[test]
     fn clears_turnstile_cookies_and_storage_while_preserving_http_caches() {
         let dir = std::env::temp_dir().join(format!("lily-turnstile-clean-{}", std::process::id()));

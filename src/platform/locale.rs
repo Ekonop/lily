@@ -43,12 +43,12 @@ pub fn ui_languages() -> &'static str {
 /// A POSIX locale name as a language tag: `de_AT.UTF-8` is `de-AT`, and
 /// `C`/`POSIX` name nothing Lily can show.
 fn normalise(tag: &str) -> String {
-    let tag = tag.trim();
+    // The codeset and any modifier come off first, so `C.UTF-8` is the `C`
+    // locale and not a language called C.
+    let tag = tag.trim().split(['.', '@']).next().unwrap_or_default();
     if tag.is_empty() || tag == "C" || tag == "POSIX" {
         return String::new();
     }
-    // Drop the codeset and any modifier after it.
-    let tag = tag.split(['.', '@']).next().unwrap_or_default();
     let tag = tag.replace('_', "-");
     // `en-US` keeps its region; a bare language stays bare.
     tag

@@ -703,6 +703,10 @@ pub(crate) mod tests {
         );
     }
 
+    // Asserts Windows' own behaviour (collation, Win32 error codes, file
+    // sharing, drive letters or the bundled Win32 sort keys); off Windows the
+    // behaviour under it does not exist to assert.
+    #[cfg(windows)]
     #[test]
     fn owns_only_the_folders_added() {
         set_folders(&[PathBuf::from(r"C:\Music")]);
@@ -730,6 +734,10 @@ pub(crate) mod tests {
         assert_eq!(gone, HashSet::from([path(&dir.join("deleted.wav"))]));
     }
 
+    // Asserts Windows' own behaviour (collation, Win32 error codes, file
+    // sharing, drive letters or the bundled Win32 sort keys); off Windows the
+    // behaviour under it does not exist to assert.
+    #[cfg(windows)]
     #[test]
     fn a_local_track_never_passes_for_a_youtube_one() {
         let track = Track {

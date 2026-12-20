@@ -10,8 +10,6 @@ use std::{
     process::{Command, Stdio},
 };
 
-use crate::i18n::tr;
-
 pub enum Pick {
     Folder,
     /// A JSON file to read.
@@ -132,7 +130,7 @@ fn zenity_args(kind: &Pick, many: bool) -> Vec<String> {
     if matches!(kind, Pick::Save(_)) {
         // The name is given; a title would be read as one.
     } else {
-        args.push(format!("--title={}", tr!("Lily")));
+        args.push(format!("--title={}", "Lily"));
     }
     args
 }

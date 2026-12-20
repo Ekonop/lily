@@ -1031,6 +1031,10 @@ mod tests {
         track("晴天", Some("周杰倫"), Some(270))
     }
 
+    // Asserts Windows' own behaviour (collation, Win32 error codes, file
+    // sharing, drive letters or the bundled Win32 sort keys); off Windows the
+    // behaviour under it does not exist to assert.
+    #[cfg(windows)]
     #[test]
     fn kugou_picks_the_nearest_recording_of_the_song() {
         let results = r#"{"data":{"info":[
@@ -1070,6 +1074,10 @@ mod tests {
         }
     }
 
+    // Asserts Windows' own behaviour (collation, Win32 error codes, file
+    // sharing, drive letters or the bundled Win32 sort keys); off Windows the
+    // behaviour under it does not exist to assert.
+    #[cfg(windows)]
     #[test]
     fn kugou_takes_the_first_lyrics_filed_under_the_song() {
         let results = r#"{"candidates":[

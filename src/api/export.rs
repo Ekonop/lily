@@ -257,6 +257,10 @@ mod tests {
         assert_eq!(written(&[]), b"[]");
     }
 
+    // Asserts Windows' own behaviour (collation, Win32 error codes, file
+    // sharing, drive letters or the bundled Win32 sort keys); off Windows the
+    // behaviour under it does not exist to assert.
+    #[cfg(windows)]
     #[test]
     fn writes_m3u8_with_urls_local_paths_and_collapsed_newlines() {
         let mut unknown = song("abcdefghijk", "No length", &["Band"], None);

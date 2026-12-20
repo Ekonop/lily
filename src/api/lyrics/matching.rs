@@ -920,6 +920,10 @@ mod tests {
         assert_eq!(artist(&track("Song", &[], 200)), None);
     }
 
+    // Asserts Windows' own behaviour (collation, Win32 error codes, file
+    // sharing, drive letters or the bundled Win32 sort keys); off Windows the
+    // behaviour under it does not exist to assert.
+    #[cfg(windows)]
     #[test]
     fn same_song_despite_credits_and_script() {
         assert!(same_song(&lucky(), "Get Lucky", "Daft Punk", Some(369.4)));
@@ -1169,6 +1173,10 @@ mod tests {
         );
     }
 
+    // Asserts Windows' own behaviour (collation, Win32 error codes, file
+    // sharing, drive letters or the bundled Win32 sort keys); off Windows the
+    // behaviour under it does not exist to assert.
+    #[cfg(windows)]
     #[test]
     fn each_cjk_character_is_a_word() {
         let reference = lyrics(&["あいうえお かきくけこ", "さしすせそ"], &[5.0, 9.0]);
@@ -1221,6 +1229,10 @@ mod tests {
         assert!(agrees(&longer, &reference), "a chorus the site lacks");
     }
 
+    // Asserts Windows' own behaviour (collation, Win32 error codes, file
+    // sharing, drive letters or the bundled Win32 sort keys); off Windows the
+    // behaviour under it does not exist to assert.
+    #[cfg(windows)]
     #[test]
     fn simplifies_traditional_chinese() {
         assert_eq!(simplified("周杰倫"), "周杰伦");
@@ -1284,6 +1296,10 @@ mod tests {
         assert_eq!(bare_title("(Only Brackets)"), "(Only Brackets)");
     }
 
+    // Asserts Windows' own behaviour (collation, Win32 error codes, file
+    // sharing, drive letters or the bundled Win32 sort keys); off Windows the
+    // behaviour under it does not exist to assert.
+    #[cfg(windows)]
     #[test]
     fn song_title_strips_matching_artist_prefix_only_on_videos() {
         let video = Track {

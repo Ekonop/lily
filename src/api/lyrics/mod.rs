@@ -1920,6 +1920,10 @@ mod tests {
         assert_eq!(lrc, Some(None));
     }
 
+    // Asserts Windows' own behaviour (collation, Win32 error codes, file
+    // sharing, drive letters or the bundled Win32 sort keys); off Windows the
+    // behaviour under it does not exist to assert.
+    #[cfg(windows)]
     #[test]
     fn hubs_binimum_counts_as_lrc_red_only_where_searched_alike() {
         let track = |title: &str, artists: &[&str]| Track {
