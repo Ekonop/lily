@@ -1,0 +1,158 @@
+vendor/i-slint-renderer-skia/lib.rs:78:15: warning: function `attachment_color_space` is never used
+vendor/i-slint-renderer-skia/lib.rs:322:4: warning: function `surface_factory` is never used
+warning: `i-slint-renderer-skia` (lib) generated 2 warnings
+    Checking lily v0.2.2 (/home/vansh/Projects/lily)
+src/audio/source/download.rs:7:9: error[E0433]: cannot find `windows` in `os`: could not find `windows` in `os`
+src/audio/source/mod.rs:15:9: error[E0433]: cannot find `windows` in `os`: could not find `windows` in `os`
+src/beat_model/weights.rs:9:9: error[E0433]: cannot find `windows` in `os`: could not find `windows` in `os`
+src/cast/mdns.rs:9:9: error[E0433]: cannot find `windows` in `os`: could not find `windows` in `os`
+src/app/now_playing/mini.rs:12:23: error[E0432]: unresolved import `slint::winit_030::winit::platform::windows`: could not find `windows` in `platform`
+src/local/mod.rs:6:9: error[E0433]: cannot find `windows` in `os`: could not find `windows` in `os`
+src/local/watcher.rs:6:9: error[E0433]: cannot find `windows` in `os`: could not find `windows` in `os`
+src/platform/jump_list.rs:5:9: error[E0433]: cannot find `windows` in `os`: could not find `windows` in `os`
+src/platform/mod.rs:21:9: error[E0433]: cannot find `windows` in `os`: could not find `windows` in `os`
+src/presence/ipc.rs:7:9: error[E0433]: cannot find `windows` in `os`: could not find `windows` in `os`
+src/settings/files.rs:485:18: error[E0433]: cannot find `windows` in `os`: could not find `windows` in `os`
+src/google_sign_in.rs:16:5: error[E0432]: unresolved import `wry::WebViewBuilderExtWindows`: no `WebViewBuilderExtWindows` in the root
+src/streams/po_token.rs:44:5: error[E0432]: unresolved imports `wry::WebViewBuilderExtWindows`, `wry::WebViewExtWindows`: no `WebViewBuilderExtWindows` in the root, no `WebViewExtWindows` in the root
+src/api/convert.rs:3:5: error[E0433]: cannot find module or crate `windows_sys` in this scope: use of unresolved module or unlinked crate `windows_sys`
+src/api/lyrics/matching.rs:9:5: error[E0433]: cannot find module or crate `windows_sys` in this scope: use of unresolved module or unlinked crate `windows_sys`
+src/api/lyrics/translate.rs:16:5: error[E0433]: cannot find module or crate `windows_sys` in this scope: use of unresolved module or unlinked crate `windows_sys`
+src/app/now_playing/lyric_video.rs:17:5: error[E0433]: cannot find module or crate `windows` in this scope: use of unresolved module or unlinked crate `windows`
+src/app/now_playing/lyric_video.rs:18:5: error[E0433]: cannot find module or crate `windows` in this scope: use of unresolved module or unlinked crate `windows`
+src/app/now_playing/lyric_video.rs:28:5: error[E0433]: cannot find module or crate `windows` in this scope: use of unresolved module or unlinked crate `windows`
+src/app/now_playing/mini.rs:17:5: error[E0433]: cannot find module or crate `windows_sys` in this scope: use of unresolved module or unlinked crate `windows_sys`
+src/app/playback/soak.rs:11:5: error[E0433]: cannot find module or crate `windows_sys` in this scope: use of unresolved module or unlinked crate `windows_sys`
+src/app/window.rs:14:5: error[E0433]: cannot find module or crate `windows_sys` in this scope: use of unresolved module or unlinked crate `windows_sys`
+src/beat_model/infer.rs:882:9: error[E0433]: cannot find module or crate `windows_sys` in this scope: use of unresolved module or unlinked crate `windows_sys`
+src/beat_model/weights.rs:15:5: error[E0433]: cannot find module or crate `windows_sys` in this scope: use of unresolved module or unlinked crate `windows_sys`
+src/cast/mdns.rs:16:5: error[E0433]: cannot find module or crate `windows_sys` in this scope: use of unresolved module or unlinked crate `windows_sys`
+src/i18n/mod.rs:12:5: error[E0433]: cannot find module or crate `windows` in this scope: use of unresolved module or unlinked crate `windows`
+src/i18n/mod.rs:13:5: error[E0433]: cannot find module or crate `windows_sys` in this scope: use of unresolved module or unlinked crate `windows_sys`
+src/local/watcher.rs:12:5: error[E0433]: cannot find module or crate `windows_sys` in this scope: use of unresolved module or unlinked crate `windows_sys`
+src/logger.rs:12:5: error[E0433]: cannot find module or crate `windows_sys` in this scope: use of unresolved module or unlinked crate `windows_sys`
+src/motion/apple.rs:376:9: error[E0433]: cannot find module or crate `windows_sys` in this scope: use of unresolved module or unlinked crate `windows_sys`
+src/motion/video.rs:13:5: error[E0433]: cannot find module or crate `windows` in this scope: use of unresolved module or unlinked crate `windows`
+src/motion/video.rs:14:5: error[E0433]: cannot find module or crate `windows` in this scope: use of unresolved module or unlinked crate `windows`
+src/motion/video.rs:24:5: error[E0433]: cannot find module or crate `windows` in this scope: use of unresolved module or unlinked crate `windows`
+src/motion/video.rs:25:5: error[E0433]: cannot find module or crate `windows` in this scope: use of unresolved module or unlinked crate `windows`
+src/motion/video.rs:26:5: error[E0433]: cannot find module or crate `windows` in this scope: use of unresolved module or unlinked crate `windows`
+src/platform/file_dialog.rs:6:5: error[E0433]: cannot find module or crate `windows` in this scope: use of unresolved module or unlinked crate `windows`
+src/platform/hotkeys.rs:7:5: error[E0433]: cannot find module or crate `windows_sys` in this scope: use of unresolved module or unlinked crate `windows_sys`
+src/platform/jump_list.rs:10:5: error[E0433]: cannot find module or crate `windows` in this scope: use of unresolved module or unlinked crate `windows`
+src/platform/jump_list.rs:26:5: error[E0433]: cannot find module or crate `windows_sys` in this scope: use of unresolved module or unlinked crate `windows_sys`
+src/platform/media_controls.rs:10:5: error[E0433]: cannot find module or crate `windows` in this scope: use of unresolved module or unlinked crate `windows`
+src/platform/media_foundation.rs:5:5: error[E0433]: cannot find module or crate `windows` in this scope: use of unresolved module or unlinked crate `windows`
+src/platform/network.rs:13:5: error[E0433]: cannot find module or crate `windows_sys` in this scope: use of unresolved module or unlinked crate `windows_sys`
+src/main.rs:49:23: error[E0432]: unresolved import `slint::winit_030::winit::platform::windows`: could not find `windows` in `platform`
+src/platform/romanise.rs:11:5: error[E0433]: cannot find module or crate `windows` in this scope: use of unresolved module or unlinked crate `windows`
+src/platform/network.rs:13:5: error[E0432]: unresolved import `windows_sys`: use of unresolved module or unlinked crate `windows_sys`
+src/platform/secret.rs:6:5: error[E0433]: cannot find module or crate `windows_sys` in this scope: use of unresolved module or unlinked crate `windows_sys`
+src/platform/single_instance.rs:4:5: error[E0433]: cannot find module or crate `windows_sys` in this scope: use of unresolved module or unlinked crate `windows_sys`
+src/platform/thumbbar.rs:11:5: error[E0433]: cannot find module or crate `windows` in this scope: use of unresolved module or unlinked crate `windows`
+src/platform/toast.rs:5:5: error[E0433]: cannot find module or crate `windows` in this scope: use of unresolved module or unlinked crate `windows`
+src/platform/tray.rs:11:5: error[E0433]: cannot find module or crate `windows_sys` in this scope: use of unresolved module or unlinked crate `windows_sys`
+src/platform/mod.rs:26:5: error[E0433]: cannot find module or crate `windows_sys` in this scope: use of unresolved module or unlinked crate `windows_sys`
+src/presence/ipc.rs:14:5: error[E0433]: cannot find module or crate `windows_sys` in this scope: use of unresolved module or unlinked crate `windows_sys`
+src/streams/po_token.rs:28:5: error[E0433]: cannot find module or crate `windows` in this scope: use of unresolved module or unlinked crate `windows`
+src/streams/po_token.rs:29:5: error[E0433]: cannot find module or crate `windows_sys` in this scope: use of unresolved module or unlinked crate `windows_sys`
+src/main.rs:54:5: error[E0433]: cannot find module or crate `windows_sys` in this scope: use of unresolved module or unlinked crate `windows_sys`
+src/platform/romanise.rs:15:5: error[E0432]: unresolved import `windows_sys`: use of unresolved module or unlinked crate `windows_sys`
+src/beat_model/infer.rs:827:13: error[E0433]: cannot find module or crate `windows_sys` in this scope: use of unresolved module or unlinked crate `windows_sys`
+src/app/now_playing/lyric_card.rs:896:17: error[E0433]: cannot find module or crate `clipboard_win` in this scope: use of unresolved module or unlinked crate `clipboard_win`
+src/app/now_playing/lyric_card.rs:897:5: error[E0433]: cannot find module or crate `clipboard_win` in this scope: use of unresolved module or unlinked crate `clipboard_win`
+src/app/now_playing/lyric_card.rs:897:29: error[E0433]: cannot find module or crate `clipboard_win` in this scope: use of unresolved module or unlinked crate `clipboard_win`
+src/app/now_playing/lyric_card.rs:898:27: error[E0433]: cannot find module or crate `clipboard_win` in this scope: use of unresolved module or unlinked crate `clipboard_win`
+src/app/now_playing/lyric_card.rs:899:9: error[E0433]: cannot find module or crate `clipboard_win` in this scope: use of unresolved module or unlinked crate `clipboard_win`
+src/app/now_playing/lyric_video.rs:301:43: error[E0433]: cannot find module or crate `windows` in this scope: use of unresolved module or unlinked crate `windows`
+src/app/now_playing/lyric_video.rs:409:15: error[E0433]: cannot find module or crate `windows` in this scope: use of unresolved module or unlinked crate `windows`
+src/cast/mdns.rs:223:42: error[E0408]: variable `WSAENETRESET` is not bound in all patterns: pattern doesn't bind `WSAENETRESET`
+src/cast/mdns.rs:223:56: error[E0408]: variable `WSAENETDOWN` is not bound in all patterns: pattern doesn't bind `WSAENETDOWN`
+src/i18n/mod.rs:111:45: error[E0433]: cannot find module or crate `windows` in this scope: use of unresolved module or unlinked crate `windows`
+src/i18n/mod.rs:128:51: error[E0433]: cannot find module or crate `windows` in this scope: use of unresolved module or unlinked crate `windows`
+src/motion/video.rs:86:43: error[E0433]: cannot find module or crate `windows` in this scope: use of unresolved module or unlinked crate `windows`
+src/platform/hotkeys.rs:88:9: error[E0408]: variable `VK_CONTROL` is not bound in all patterns: pattern doesn't bind `VK_CONTROL`, pattern doesn't bind `VK_CONTROL`, pattern doesn't bind `VK_CONTROL`, pattern doesn't bind `VK_CONTROL`, pattern doesn't bind `VK_CONTROL`, pattern doesn't bind `VK_CONTROL`, pattern doesn't bind `VK_CONTROL`, pattern doesn't bind `VK_CONTROL`, pattern doesn't bind `VK_CONTROL`, pattern doesn't bind `VK_CONTROL`
+src/platform/hotkeys.rs:88:9: error[E0408]: variable `VK_MENU` is not bound in all patterns: pattern doesn't bind `VK_MENU`, pattern doesn't bind `VK_MENU`, pattern doesn't bind `VK_MENU`, pattern doesn't bind `VK_MENU`, pattern doesn't bind `VK_MENU`, pattern doesn't bind `VK_MENU`, pattern doesn't bind `VK_MENU`, pattern doesn't bind `VK_MENU`, pattern doesn't bind `VK_MENU`, pattern doesn't bind `VK_MENU`
+src/platform/hotkeys.rs:88:9: error[E0408]: variable `VK_LSHIFT` is not bound in all patterns: pattern doesn't bind `VK_LSHIFT`, pattern doesn't bind `VK_LSHIFT`, pattern doesn't bind `VK_LSHIFT`, pattern doesn't bind `VK_LSHIFT`, pattern doesn't bind `VK_LSHIFT`, pattern doesn't bind `VK_LSHIFT`, pattern doesn't bind `VK_LSHIFT`, pattern doesn't bind `VK_LSHIFT`, pattern doesn't bind `VK_LSHIFT`, pattern doesn't bind `VK_LSHIFT`
+src/platform/hotkeys.rs:88:9: error[E0408]: variable `VK_RSHIFT` is not bound in all patterns: pattern doesn't bind `VK_RSHIFT`, pattern doesn't bind `VK_RSHIFT`, pattern doesn't bind `VK_RSHIFT`, pattern doesn't bind `VK_RSHIFT`, pattern doesn't bind `VK_RSHIFT`, pattern doesn't bind `VK_RSHIFT`, pattern doesn't bind `VK_RSHIFT`, pattern doesn't bind `VK_RSHIFT`, pattern doesn't bind `VK_RSHIFT`, pattern doesn't bind `VK_RSHIFT`
+src/platform/hotkeys.rs:88:9: error[E0408]: variable `VK_LCONTROL` is not bound in all patterns: pattern doesn't bind `VK_LCONTROL`, pattern doesn't bind `VK_LCONTROL`, pattern doesn't bind `VK_LCONTROL`, pattern doesn't bind `VK_LCONTROL`, pattern doesn't bind `VK_LCONTROL`, pattern doesn't bind `VK_LCONTROL`, pattern doesn't bind `VK_LCONTROL`, pattern doesn't bind `VK_LCONTROL`, pattern doesn't bind `VK_LCONTROL`, pattern doesn't bind `VK_LCONTROL`
+src/platform/hotkeys.rs:88:9: error[E0408]: variable `VK_RCONTROL` is not bound in all patterns: pattern doesn't bind `VK_RCONTROL`, pattern doesn't bind `VK_RCONTROL`, pattern doesn't bind `VK_RCONTROL`, pattern doesn't bind `VK_RCONTROL`, pattern doesn't bind `VK_RCONTROL`, pattern doesn't bind `VK_RCONTROL`, pattern doesn't bind `VK_RCONTROL`, pattern doesn't bind `VK_RCONTROL`, pattern doesn't bind `VK_RCONTROL`, pattern doesn't bind `VK_RCONTROL`
+src/platform/hotkeys.rs:88:9: error[E0408]: variable `VK_LMENU` is not bound in all patterns: pattern doesn't bind `VK_LMENU`, pattern doesn't bind `VK_LMENU`, pattern doesn't bind `VK_LMENU`, pattern doesn't bind `VK_LMENU`, pattern doesn't bind `VK_LMENU`, pattern doesn't bind `VK_LMENU`, pattern doesn't bind `VK_LMENU`, pattern doesn't bind `VK_LMENU`, pattern doesn't bind `VK_LMENU`, pattern doesn't bind `VK_LMENU`
+src/platform/hotkeys.rs:88:9: error[E0408]: variable `VK_RMENU` is not bound in all patterns: pattern doesn't bind `VK_RMENU`, pattern doesn't bind `VK_RMENU`, pattern doesn't bind `VK_RMENU`, pattern doesn't bind `VK_RMENU`, pattern doesn't bind `VK_RMENU`, pattern doesn't bind `VK_RMENU`, pattern doesn't bind `VK_RMENU`, pattern doesn't bind `VK_RMENU`, pattern doesn't bind `VK_RMENU`, pattern doesn't bind `VK_RMENU`
+src/platform/hotkeys.rs:88:9: error[E0408]: variable `VK_LWIN` is not bound in all patterns: pattern doesn't bind `VK_LWIN`, pattern doesn't bind `VK_LWIN`, pattern doesn't bind `VK_LWIN`, pattern doesn't bind `VK_LWIN`, pattern doesn't bind `VK_LWIN`, pattern doesn't bind `VK_LWIN`, pattern doesn't bind `VK_LWIN`, pattern doesn't bind `VK_LWIN`, pattern doesn't bind `VK_LWIN`, pattern doesn't bind `VK_LWIN`
+src/platform/hotkeys.rs:88:9: error[E0408]: variable `VK_RWIN` is not bound in all patterns: pattern doesn't bind `VK_RWIN`, pattern doesn't bind `VK_RWIN`, pattern doesn't bind `VK_RWIN`, pattern doesn't bind `VK_RWIN`, pattern doesn't bind `VK_RWIN`, pattern doesn't bind `VK_RWIN`, pattern doesn't bind `VK_RWIN`, pattern doesn't bind `VK_RWIN`, pattern doesn't bind `VK_RWIN`, pattern doesn't bind `VK_RWIN`
+src/platform/hotkeys.rs:89:15: error[E0408]: variable `VK_SHIFT` is not bound in all patterns: pattern doesn't bind `VK_SHIFT`, pattern doesn't bind `VK_SHIFT`, pattern doesn't bind `VK_SHIFT`, pattern doesn't bind `VK_SHIFT`, pattern doesn't bind `VK_SHIFT`, pattern doesn't bind `VK_SHIFT`, pattern doesn't bind `VK_SHIFT`, pattern doesn't bind `VK_SHIFT`, pattern doesn't bind `VK_SHIFT`, pattern doesn't bind `VK_SHIFT`
+src/platform/hotkeys.rs:167:34: error[E0408]: variable `VK_DELETE` is not bound in all patterns: pattern doesn't bind `VK_DELETE`, pattern doesn't bind `VK_DELETE`
+src/platform/hotkeys.rs:167:34: error[E0408]: variable `VK_DIVIDE` is not bound in all patterns: pattern doesn't bind `VK_DIVIDE`, pattern doesn't bind `VK_DIVIDE`
+src/platform/hotkeys.rs:167:46: error[E0408]: variable `VK_INSERT` is not bound in all patterns: pattern doesn't bind `VK_INSERT`, pattern doesn't bind `VK_INSERT`
+src/platform/hotkeys.rs:299:9: error[E0408]: variable `WM_SYSKEYDOWN` is not bound in all patterns: pattern doesn't bind `WM_SYSKEYDOWN`
+src/platform/hotkeys.rs:299:22: error[E0408]: variable `WM_KEYDOWN` is not bound in all patterns: pattern doesn't bind `WM_KEYDOWN`
+src/platform/hotkeys.rs:302:52: error[E0408]: variable `VK_PACKET` is not bound in all patterns: pattern doesn't bind `VK_PACKET`
+src/platform/hotkeys.rs:302:68: error[E0408]: variable `VK_PROCESSKEY` is not bound in all patterns: pattern doesn't bind `VK_PROCESSKEY`
+src/settings/files.rs:488:22: error[E0433]: cannot find module or crate `windows_sys` in this scope: use of unresolved module or unlinked crate `windows_sys`
+src/app/browse/actions.rs:1218:15: error[E0433]: cannot find module or crate `clipboard_win` in this scope: use of unresolved module or unlinked crate `clipboard_win`
+src/app/dialogs.rs:1362:15: error[E0433]: cannot find module or crate `clipboard_win` in this scope: use of unresolved module or unlinked crate `clipboard_win`
+src/app/dialogs.rs:1437:15: error[E0433]: cannot find module or crate `clipboard_win` in this scope: use of unresolved module or unlinked crate `clipboard_win`
+src/app/now_playing/mini.rs:35:10: error[E0599]: no method named `with_skip_taskbar` found for struct `WindowAttributes` in the current scope: method not found in `WindowAttributes`
+src/app/self_test.rs:150:15: error[E0433]: cannot find module or crate `clipboard_win` in this scope: use of unresolved module or unlinked crate `clipboard_win`
+src/audio/source/download.rs:1270:14: error[E0599]: no method named `share_mode` found for mutable reference `&mut std::fs::OpenOptions` in the current scope: method not found in `&mut std::fs::OpenOptions`
+src/audio/source/download.rs:1287:22: error[E0599]: no method named `seek_write` found for reference `&std::fs::File` in the current scope
+src/audio/source/download.rs:1302:22: error[E0599]: no method named `seek_read` found for reference `&std::fs::File` in the current scope
+src/audio/source/mod.rs:701:25: error[E0599]: no method named `seek_read` found for reference `&std::fs::File` in the current scope
+src/audio/source/mod.rs:711:26: error[E0599]: no method named `seek_read` found for struct `Arc<std::fs::File>` in the current scope
+src/audio/source/mod.rs:828:30: error[E0599]: no method named `seek_read` found for reference `&std::fs::File` in the current scope
+src/audio/source/mod.rs:843:35: error[E0599]: no method named `seek_read` found for struct `Arc<std::fs::File>` in the current scope
+src/beat_model/weights.rs:51:14: error[E0599]: no method named `share_mode` found for mutable reference `&mut std::fs::OpenOptions` in the current scope: method not found in `&mut std::fs::OpenOptions`
+src/cast/mdns.rs:394:18: error[E0599]: no method named `as_raw_socket` found for reference `&Socket` in the current scope
+src/google_sign_in.rs:194:10: error[E0599]: no method named `with_additional_browser_args` found for struct `WebViewBuilder<'a>` in the current scope: method not found in `WebViewBuilder<'_>`
+src/local/watcher.rs:90:43: error[E0599]: no method named `encode_wide` found for reference `&OsStr` in the current scope: method not found in `&OsStr`
+src/local/watcher.rs:240:10: error[E0599]: no method named `encode_wide` found for reference `&OsStr` in the current scope: method not found in `&OsStr`
+src/local/mod.rs:455:42: error[E0599]: no method named `file_attributes` found for struct `std::fs::Metadata` in the current scope
+src/local/mod.rs:488:29: error[E0599]: no method named `file_attributes` found for struct `std::fs::Metadata` in the current scope
+src/motion/video.rs:149:30: error[E0689]: can't call method `saturating_sub` on ambiguous numeric type `{integer}`
+src/platform/autostart.rs:26:20: error[E0433]: cannot find module or crate `windows_registry` in this scope: use of unresolved module or unlinked crate `windows_registry`
+src/platform/autostart.rs:31:26: error[E0277]: the size for values of type `[u8]` cannot be known at compilation time: doesn't have a size known at compile-time
+src/platform/autostart.rs:36:33: error[E0277]: the size for values of type `str` cannot be known at compilation time: doesn't have a size known at compile-time
+src/platform/autostart.rs:40:20: error[E0433]: cannot find module or crate `windows_registry` in this scope: use of unresolved module or unlinked crate `windows_registry`
+src/platform/jump_list.rs:77:10: error[E0599]: no method named `creation_flags` found for mutable reference `&mut std::process::Command` in the current scope: method not found in `&mut std::process::Command`
+src/platform/mod.rs:66:30: error[E0599]: no method named `encode_wide` found for reference `&OsStr` in the current scope: method not found in `&OsStr`
+src/platform/mod.rs:131:5: error[E0433]: cannot find module or crate `windows_registry` in this scope: use of unresolved module or unlinked crate `windows_registry`
+src/presence/ipc.rs:128:22: error[E0599]: no method named `security_qos_flags` found for mutable reference `&mut std::fs::OpenOptions` in the current scope
+src/presence/ipc.rs:236:27: error[E0599]: no method named `as_raw_handle` found for struct `std::fs::File` in the current scope
+src/self_test.rs:581:9: error[E0433]: cannot find module or crate `windows_registry` in this scope: use of unresolved module or unlinked crate `windows_registry`
+src/settings/files.rs:488:10: error[E0599]: no method named `access_mode` found for struct `std::fs::OpenOptions` in the current scope: method not found in `std::fs::OpenOptions`
+src/streams/po_token.rs:947:22: error[E0599]: no method named `webview` found for reference `&WebView` in the current scope: private field, not a method
+src/streams/po_token.rs:976:22: error[E0599]: no method named `webview` found for reference `&WebView` in the current scope: private field, not a method
+src/streams/po_token.rs:977:23: error[E0599]: no method named `environment` found for reference `&WebView` in the current scope: method not found in `&WebView`
+src/streams/po_token.rs:1012:51: error[E0277]: the size for values of type `str` cannot be known at compilation time: doesn't have a size known at compile-time
+src/streams/po_token.rs:1180:10: error[E0599]: no method named `with_additional_browser_args` found for struct `WebViewBuilder<'a>` in the current scope: method not found in `WebViewBuilder<'_>`
+src/main.rs:272:29: error[E0599]: no associated function or constant named `from_resource` found for struct `slint::winit_030::winit::window::Icon` in the current scope: associated function or constant not found in `slint::winit_030::winit::window::Icon`
+src/main.rs:275:10: error[E0599]: no method named `with_taskbar_icon` found for struct `WindowAttributes` in the current scope: method not found in `WindowAttributes`
+src/main.rs:426:22: error[E0599]: no method named `with_drag_and_drop` found for struct `WindowAttributes` in the current scope: method not found in `WindowAttributes`
+src/cast/mdns.rs:223:56: warning: unreachable pattern: no value can reach this
+src/cast/mdns.rs:223:42: warning: unused variable: `WSAENETDOWN`: help: if this is intentional, prefix it with an underscore: `_WSAENETDOWN`
+src/cast/mdns.rs:223:56: warning: unused variable: `WSAENETRESET`: help: if this is intentional, prefix it with an underscore: `_WSAENETRESET`
+src/platform/hotkeys.rs:89:15: warning: unreachable pattern: no value can reach this
+src/platform/hotkeys.rs:90:15: warning: unreachable pattern: no value can reach this
+src/platform/hotkeys.rs:91:15: warning: unreachable pattern: no value can reach this
+src/platform/hotkeys.rs:92:15: warning: unreachable pattern: no value can reach this
+src/platform/hotkeys.rs:93:15: warning: unreachable pattern: no value can reach this
+src/platform/hotkeys.rs:94:15: warning: unreachable pattern: no value can reach this
+src/platform/hotkeys.rs:95:15: warning: unreachable pattern: no value can reach this
+src/platform/hotkeys.rs:96:15: warning: unreachable pattern: no value can reach this
+src/platform/hotkeys.rs:97:15: warning: unreachable pattern: no value can reach this
+src/platform/hotkeys.rs:98:15: warning: unreachable pattern: no value can reach this
+src/platform/hotkeys.rs:88:9: warning: unused variable: `VK_SHIFT`: help: if this is intentional, prefix it with an underscore: `_VK_SHIFT`
+src/platform/hotkeys.rs:89:15: warning: unused variable: `VK_CONTROL`: help: if this is intentional, prefix it with an underscore: `_VK_CONTROL`
+src/platform/hotkeys.rs:90:15: warning: unused variable: `VK_MENU`: help: if this is intentional, prefix it with an underscore: `_VK_MENU`
+src/platform/hotkeys.rs:91:15: warning: unused variable: `VK_LSHIFT`: help: if this is intentional, prefix it with an underscore: `_VK_LSHIFT`
+src/platform/hotkeys.rs:92:15: warning: unused variable: `VK_RSHIFT`: help: if this is intentional, prefix it with an underscore: `_VK_RSHIFT`
+src/platform/hotkeys.rs:93:15: warning: unused variable: `VK_LCONTROL`: help: if this is intentional, prefix it with an underscore: `_VK_LCONTROL`
+src/platform/hotkeys.rs:94:15: warning: unused variable: `VK_RCONTROL`: help: if this is intentional, prefix it with an underscore: `_VK_RCONTROL`
+src/platform/hotkeys.rs:95:15: warning: unused variable: `VK_LMENU`: help: if this is intentional, prefix it with an underscore: `_VK_LMENU`
+src/platform/hotkeys.rs:96:15: warning: unused variable: `VK_RMENU`: help: if this is intentional, prefix it with an underscore: `_VK_RMENU`
+src/platform/hotkeys.rs:97:15: warning: unused variable: `VK_LWIN`: help: if this is intentional, prefix it with an underscore: `_VK_LWIN`
+src/platform/hotkeys.rs:98:15: warning: unused variable: `VK_RWIN`: help: if this is intentional, prefix it with an underscore: `_VK_RWIN`
+src/platform/mod.rs:130:32: error[E0433]: cannot find module or crate `windows_registry` in this scope: use of unresolved module or unlinked crate `windows_registry`
+warning: `lily` (bin "lily") generated 24 warnings
+error: could not compile `lily` (bin "lily") due to 128 previous errors; 24 warnings emitted

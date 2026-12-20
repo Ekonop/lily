@@ -753,3 +753,19 @@ index 18555a4..d3e6039 100644
      }
  
      #[cfg(feature = "raw-window-handle-06")]
+--- a/build.rs
++++ b/build.rs
+@@ -15,9 +15,12 @@
+        enable_femtovg_renderer: { any(feature = "renderer-femtovg", feature = "renderer-femtovg-wgpu") },
+        enable_accesskit: { all(feature = "accessibility", not(target_arch = "wasm32")) },
+        supports_opengl: { all(any(feature = "renderer-skia-opengl", feature = "renderer-femtovg"), not(ios_and_friends)) },
+        supports_metal: { all(target_vendor = "apple", enable_skia_wgpu) },
+        supports_direct3d: { all(target_family = "windows", enable_skia_wgpu) },
+-       supports_vulkan: { all(enable_skia_wgpu, any(all(target_family = "unix", not(target_vendor = "apple")), all(any(target_vendor = "apple", target_family = "windows"), feature = "renderer-skia-vulkan"))) },
++       // Vulkan through WGPU is only built when it is asked for. Linux renders
++       // through OpenGL, whose path stays compiled in either way, so the default
++       // build has no Vulkan surface factory for the winit backend to call.
++       supports_vulkan: { all(enable_skia_wgpu, feature = "renderer-skia-vulkan") },
+        xdg_desktop_settings: { not(any(target_family = "windows", target_vendor = "apple", target_arch = "wasm32", target_os = "android")) },
+        muda: { all(feature = "muda", any(target_os = "windows", target_os = "macos")) },
+     }

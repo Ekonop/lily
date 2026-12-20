@@ -53,7 +53,6 @@ serde = { version = "1.0.229", features = ["derive", "rc"] }
 serde_json = { version = "1.0", features = ["raw_value"] }
 sha1 = "0.10"
 sha2 = "0.10"
-slint = { version = "1.19.0", default-features = false, features = ["std", "backend-winit", "renderer-skia", "accessibility", "compat-1-2", "raw-window-handle-06", "unstable-winit-030"] }
 # Already built for tokio; multicast UDP sockets to find Cast devices over mDNS.
 socket2 = "0.6"
 # Local files bring the other formats. Never `id3v1` or `ape`: their readers
@@ -68,6 +67,7 @@ url = "2.5"
 
 # Platform-only dependencies. The Linux port keeps the same crates elsewhere.
 [target.'cfg(windows)'.dependencies]
+slint = { version = "1.19.0", default-features = false, features = ["std", "backend-winit", "renderer-skia", "accessibility", "compat-1-2", "raw-window-handle-06", "unstable-winit-030"] }
 # Already built for Slint's own copy and paste.
 clipboard-win = "5.4.3"
 # Win32_System_Registry is only there because SHELLEXECUTEINFOW carries an HKEY.
@@ -79,10 +79,13 @@ windows-registry = "0.6"
 windows = { version = "0.62.2", features = ["Data_Xml_Dom", "Foundation_Collections", "Globalization", "Media", "Storage_Streams", "UI_Notifications", "Win32_Media_MediaFoundation", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Variant", "Win32_System_WinRT", "Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_UI_Shell_PropertiesSystem", "Win32_UI_WindowsAndMessaging"] }
 
 [target.'cfg(not(target_os = "windows"))'.dependencies]
+# Skia through OpenGL: the renderer patch drops the WGPU Vulkan factory, and
+# GL works on both X11 and Wayland.
+slint = { version = "1.19.0", default-features = false, features = ["std", "backend-winit", "renderer-skia-opengl", "accessibility", "compat-1-2", "raw-window-handle-06", "unstable-winit-030"] }
 # Clipboard text and images without Win32.
 arboard = "3.6"
 # WebKitGTK is wry's Linux webview backend.
-wry = { version = "0.57", default-features = false, features = ["webkit2gtk"] }
+wry = { version = "0.57", default-features = false, features = ["linux-body"] }
 
 [profile.release]
 # Speed over size (about 56 MB against 38 MB at "z"): level 3 is what lets LTO vectorise.
