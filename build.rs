@@ -262,6 +262,14 @@ fn main() {
         .with_bundled_translations("lang");
     slint_build::compile_with_config("ui/app.slint", config).expect("Slint UI compiles");
 
+    #[cfg(windows)]
+    windows_resources();
+}
+
+/// Icons, version info and the segment-heap manifest, which only a Windows
+/// PE file carries.
+#[cfg(windows)]
+fn windows_resources() {
     // winresource doesn't tell Cargo to watch the icon.
     println!("cargo:rerun-if-changed=icons/icon.ico");
     let mut res = winresource::WindowsResource::new();
