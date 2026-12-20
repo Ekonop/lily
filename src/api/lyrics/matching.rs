@@ -6,7 +6,14 @@ use icu_normalizer::{
     ComposingNormalizerBorrowed, DecomposingNormalizerBorrowed,
     properties::CanonicalCombiningClassMapBorrowed,
 };
+#[cfg(windows)]
 use windows_sys::Win32::Globalization::LCMAP_SIMPLIFIED_CHINESE;
+
+/// Asking for Simplified Chinese characters. Off Windows nothing simplifies
+/// them, so the flag only names the intent and the common characters below
+/// still fold.
+#[cfg(not(windows))]
+const LCMAP_SIMPLIFIED_CHINESE: u32 = 0;
 
 use super::{Lyrics, Word};
 use crate::api::{Track, convert::map_string};

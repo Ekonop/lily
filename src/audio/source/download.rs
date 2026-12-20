@@ -2,9 +2,8 @@
 //! out a lost connection, and asking for a fresh URL once googlevideo refuses one.
 
 use std::{
-    fs::{File, OpenOptions},
+    fs::File,
     io::{self, BufWriter, Read, Seek, Write},
-    os::windows::fs::{FileExt, OpenOptionsExt},
     path::Path,
     sync::{
         Arc, PoisonError,
@@ -16,6 +15,8 @@ use std::{
 };
 
 use reqwest::StatusCode;
+
+use crate::platform::fs::SeekReadWrite;
 
 use super::{
     CHUNK, Download, DownloadState, FILE_CHUNK, INITIAL_RANGE_LEN, KEEP_AHEAD, Keep, LiveTransfer,
@@ -1263,14 +1264,7 @@ fn create_spill_file() -> io::Result<File> {
     for _ in 0..8 {
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         let path = dir.join(format!("lily-spill-{pid}-{id}.tmp"));
-        match OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
-            .custom_flags(FILE_FLAG_DELETE_ON_CLOSE)
-            .open(&path)
-        {
+        match crate::platform::fs::scratch_file(&path) {
             Ok(file) => return Ok(file),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(e),

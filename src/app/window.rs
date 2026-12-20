@@ -11,6 +11,7 @@ use slint::{
     CloseRequestResponse, ComponentHandle, Timer,
     winit_030::{WinitWindowAccessor, winit::window::Window},
 };
+#[cfg(windows)]
 use windows_sys::Win32::{
     Foundation::{HWND, RECT},
     Graphics::Dwm::{
@@ -51,7 +52,13 @@ const SMALL_ICON: f32 = 16.0;
 /// How long the cursor sits still over the full player before it hides.
 const HIDE_CURSOR_AFTER: Duration = Duration::from_millis(2500);
 
+/// Off, going to the tray and back is immediate. Only DWM animates a window's
+/// show and hide, so other desktops have nothing to switch off.
+#[cfg(not(windows))]
+fn set_animated(_window: &Window, _on: bool) {}
+
 /// Off, going to the tray and back is immediate.
+#[cfg(windows)]
 fn set_animated(window: &Window, on: bool) {
     let Some(hwnd) = crate::hwnd(window) else {
         return;
@@ -127,6 +134,7 @@ pub(super) fn is_shown(ui: &AppWindow) -> bool {
     ui.window().is_visible() && !crate::is_minimized(ui)
 }
 
+#[cfg(windows)]
 fn hwnd_is_cloaked(hwnd: HWND) -> bool {
     let mut cloaked = 0u32;
     // SAFETY: `hwnd` is a non-null Win32 window handle; DWM writes one DWORD into
@@ -142,6 +150,7 @@ fn hwnd_is_cloaked(hwnd: HWND) -> bool {
     hr >= 0 && cloaked != 0
 }
 
+#[cfg(windows)]
 fn rect_contains(outer: &RECT, inner: &RECT) -> bool {
     outer.left <= inner.left
         && outer.top <= inner.top
@@ -149,7 +158,16 @@ fn rect_contains(outer: &RECT, inner: &RECT) -> bool {
         && outer.bottom >= inner.bottom
 }
 
+/// Cloaked, as on another virtual desktop, which neither hides nor minimises
+/// it. No desktop off Windows reports this, so a window counted as visible
+/// here is one the compositor throttles if nobody can see it.
+#[cfg(not(windows))]
+pub(super) fn is_cloaked(_ui: &AppWindow) -> bool {
+    false
+}
+
 /// Cloaked, as on another virtual desktop, which neither hides nor minimises it.
+#[cfg(windows)]
 pub(super) fn is_cloaked(ui: &AppWindow) -> bool {
     ui.window()
         .with_winit_window(|window| {
@@ -160,7 +178,16 @@ pub(super) fn is_cloaked(ui: &AppWindow) -> bool {
         .unwrap_or(false)
 }
 
+/// Whether another window covers Lily's. Off Windows the compositor keeps no
+/// list Lily may read, so a window that is shown counts as seen; the
+/// compositor stops sending frames to a covered one anyway.
+#[cfg(not(windows))]
+pub(in crate::app) fn is_occluded(_ui: &AppWindow) -> bool {
+    false
+}
+
 /// True when any single opaque higher top-level window completely covers Lily's window rect.
+#[cfg(windows)]
 pub(in crate::app) fn is_occluded(ui: &AppWindow) -> bool {
     const MAX_WALK: usize = 64;
     let Some(hwnd) = ui.window().with_winit_window(crate::hwnd).flatten() else {
@@ -306,6 +333,20 @@ impl App {
     }
 
     /// Shown and holding the keyboard.
+    #[cfg(not(windows))]
+    pub(super) fn in_front(&self) -> bool {
+        // A compositor tells an app whether its window has the keyboard, but
+        // not which window is in front, and focus is what the callers mean.
+        is_shown(&self.ui())
+            && self
+                .ui()
+                .window()
+                .with_winit_window(|window| window.has_focus())
+                .unwrap_or(false)
+    }
+
+    /// Shown and holding the keyboard.
+    #[cfg(windows)]
     pub(super) fn in_front(&self) -> bool {
         // SAFETY: no arguments; it only reads which window is in front.
         let front = unsafe { GetForegroundWindow() };

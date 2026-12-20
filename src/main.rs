@@ -38,6 +38,8 @@ mod update;
 
 use std::{rc::Rc, time::Duration};
 
+#[cfg(windows)]
+use slint::winit_030::winit::platform::windows::{IconExtWindows, WindowAttributesExtWindows};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use slint::{
     ComponentHandle, PhysicalPosition, PhysicalSize,
@@ -46,11 +48,12 @@ use slint::{
         winit::{
             dpi,
             event::{ElementState, MouseButton, Touch, TouchPhase, WindowEvent},
-            platform::windows::{IconExtWindows, WindowAttributesExtWindows},
+
             window::{Fullscreen, Icon, Window, WindowAttributes},
         },
     },
 };
+#[cfg(windows)]
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetSystemMetrics, MB_ICONERROR, MB_OK, MessageBoxW, SM_CXSMICON, SWP_NOACTIVATE, SWP_NOZORDER,
     SetWindowPos,
@@ -123,6 +126,15 @@ pub(crate) fn is_minimized(ui: &AppWindow) -> bool {
 /// G-Sync then follows the app's frame rate, which swings between idle and a
 /// lyric line's glide, flickering the screen and slowing the cursor.
 fn keep_composed(window: &Window, size: dpi::PhysicalSize<u32>) {
+    #[cfg(not(windows))]
+    {
+        // Nothing to do: compositors off Windows do not hand an exactly
+        // covering window to the display, which is what this works around.
+        let _ = (window, size);
+        return;
+    }
+    #[cfg(windows)]
+    {
     // winit names the monitor while making the window cover it.
     let Some(Fullscreen::Borderless(Some(monitor))) = window.fullscreen() else {
         return;
@@ -148,6 +160,7 @@ fn keep_composed(window: &Window, size: dpi::PhysicalSize<u32>) {
             SWP_NOZORDER | SWP_NOACTIVATE,
         )
     };
+    }
 }
 
 /// Watches winit's events, letting each still do its own work; a window keeps
@@ -264,8 +277,34 @@ fn watch_window_events(ui: &AppWindow, app: &Rc<App>) {
     });
 }
 
+/// Lily's own icon, so the desktop draws the window's icon in its panel and
+/// task switcher.
+#[cfg(not(windows))]
+fn with_exe_icon(attributes: WindowAttributes) -> WindowAttributes {
+    const SVG: &[u8] = include_bytes!("../icons/icon.svg");
+    let icon = || {
+        let tree = resvg::usvg::Tree::from_data(SVG, &resvg::usvg::Options::default()).ok()?;
+        let side = 256u32;
+        let mut pixmap = resvg::tiny_skia::Pixmap::new(side, side)?;
+        let scale = side as f32 / tree.size().width();
+        resvg::render(
+            &tree,
+            resvg::tiny_skia::Transform::from_scale(scale, scale),
+            &mut pixmap.as_mut(),
+        );
+        let mut rgba = Vec::with_capacity((side * side * 4) as usize);
+        for pixel in pixmap.pixels() {
+            let c = pixel.demultiply();
+            rgba.extend_from_slice(&[c.red(), c.green(), c.blue(), c.alpha()]);
+        }
+        Icon::from_rgba(rgba, side, side).ok()
+    };
+    attributes.with_window_icon(icon())
+}
+
 /// The exe's own icon (resource 1), so Windows picks the drawn frame for each
 /// size rather than scaling one image down, as Slint's `icon` property would.
+#[cfg(windows)]
 fn with_exe_icon(attributes: WindowAttributes) -> WindowAttributes {
     // SAFETY: GetSystemMetrics takes no pointers and only reads a system setting.
     let small = unsafe { GetSystemMetrics(SM_CXSMICON) } as u32;
@@ -285,16 +324,26 @@ fn start_failed(problem: &str, error: impl std::fmt::Display) -> ! {
         ),
         None => problem.to_owned(),
     };
-    let (text, caption) = (platform::wide(&text), platform::wide("Lily"));
-    // SAFETY: both strings are null-terminated and outlive the call; no owner window.
-    unsafe {
-        MessageBoxW(
-            std::ptr::null_mut(),
-            text.as_ptr(),
-            caption.as_ptr(),
-            MB_OK | MB_ICONERROR,
-        )
-    };
+    #[cfg(not(windows))]
+    {
+        // A terminal shows the problem itself, and the log keeps it for a
+        // launch from the desktop's menu.
+        eprintln!("{text}");
+        std::process::exit(1);
+    }
+    #[cfg(windows)]
+    {
+        let (text, caption) = (platform::wide(&text), platform::wide("Lily"));
+        // SAFETY: both strings are null-terminated and outlive the call; no owner window.
+        unsafe {
+            MessageBoxW(
+                std::ptr::null_mut(),
+                text.as_ptr(),
+                caption.as_ptr(),
+                MB_OK | MB_ICONERROR,
+            )
+        };
+    }
     std::process::exit(1);
 }
 
@@ -422,15 +471,26 @@ fn main() {
             .backend_name("winit".into())
             .renderer_name("skia".into())
             .with_winit_window_attributes_hook(move |attributes| {
-                let attributes = app::mini_window_attributes(with_exe_icon(attributes))
-                    .with_drag_and_drop(false);
-                if main_window.replace(false) {
+                let attributes = app::mini_window_attributes(with_exe_icon(attributes));
+                #[cfg(not(windows))]
+                let _ = &title_bar;
+                #[cfg(not(windows))]
+                let attributes = {
+                    let _ = main_window.replace(false);
+                    // No drag-and-drop to turn off, and no WM_CLASS or title
+                    // bar theme to set: winit's own defaults suit the desktop.
                     attributes
+                };
+                #[cfg(windows)]
+                let attributes = if main_window.replace(false) {
+                    attributes
+                        .with_drag_and_drop(false)
                         .with_theme(Some(title_bar))
                         .with_class_name(WINDOW_CLASS)
                 } else {
-                    attributes
-                }
+                    attributes.with_drag_and_drop(false)
+                };
+                attributes
             })
             .select()
     {

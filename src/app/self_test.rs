@@ -147,7 +147,7 @@ impl App {
             }
             self_test::format_report(&state.results, time::OffsetDateTime::now_utc())
         };
-        match clipboard_win::set_clipboard_string(&report) {
+        match crate::platform::clipboard::set_text(&report) {
             Ok(()) => self.toast(tr!("Copied")),
             Err(e) => self.toast(tr!("Couldn't copy the report: {}", e)),
         }

@@ -8,6 +8,7 @@ use std::{
 };
 
 use slint::{Timer, TimerMode};
+#[cfg(windows)]
 use windows_sys::Win32::System::{
     ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX},
     Threading::GetCurrentProcess,
@@ -51,6 +52,28 @@ impl App {
 }
 
 /// The process's private bytes (commit) and working set.
+/// Private and resident memory, read from `/proc/self/status` as Task Manager
+/// would count them.
+#[cfg(not(windows))]
+fn memory() -> (usize, usize) {
+    let Ok(status) = std::fs::read_to_string("/proc/self/status") else {
+        return (0, 0);
+    };
+    let field = |name: &str| {
+        status
+            .lines()
+            .find(|line| line.starts_with(name))
+            .and_then(|line| line.split_whitespace().nth(1))
+            .and_then(|value| value.parse::<usize>().ok())
+            .map(|kb| kb * 1024)
+            .unwrap_or(0)
+    };
+    // VmRSS is what is resident; a private count is not in status, so
+    // anonymous memory stands in for it.
+    (field("RssAnon:"), field("VmRSS:"))
+}
+
+#[cfg(windows)]
 fn memory() -> (usize, usize) {
     let mut counters = PROCESS_MEMORY_COUNTERS_EX {
         cb: size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32,

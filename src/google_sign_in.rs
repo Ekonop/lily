@@ -13,9 +13,11 @@ use slint::ComponentHandle;
 use url::Url;
 use wry::{
     NewWindowResponse, PageLoadEvent, Rect, WebContext, WebView, WebViewBuilder,
-    WebViewBuilderExtWindows,
     dpi::{LogicalPosition, PhysicalSize},
 };
+
+#[cfg(windows)]
+use wry::WebViewBuilderExtWindows;
 
 use crate::SignInWindow;
 
@@ -35,7 +37,9 @@ const BROWSER_ARGS: &str = "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreen
     DeviceBoundSessions,DeviceBoundSessionsForRestrictedSites,EnableBoundSessionCredentials";
 
 /// With the user's proxy, which WebView2 would otherwise go around for
-/// Windows' own.
+/// Windows' own. WebKitGTK follows the session's proxy itself, so there is
+/// nothing to pass it.
+#[cfg(windows)]
 fn browser_args() -> String {
     match crate::http::proxy_server_arg() {
         Some(proxy) => format!("{BROWSER_ARGS} {proxy}"),
@@ -188,11 +192,13 @@ fn build_web_view<'a>(
     url: &str,
     incognito: bool,
 ) -> WebViewBuilder<'a> {
-    WebViewBuilder::new_with_web_context(context)
+    let builder = WebViewBuilder::new_with_web_context(context)
         .with_url(url)
         .with_incognito(incognito)
-        .with_additional_browser_args(browser_args())
-        .with_download_started_handler(|_, _| false)
+        .with_download_started_handler(|_, _| false);
+    #[cfg(windows)]
+    let builder = builder.with_additional_browser_args(browser_args());
+    builder
 }
 
 /// In private mode a page's cookies stay in memory; the folder only keeps
@@ -222,6 +228,34 @@ fn lyrics_pass_dir() -> PathBuf {
 
 /// Removes Turnstile cookies and DOM storage while keeping `Cache` and `Code Cache`;
 /// returns `true` when no target files or folders remain.
+///
+/// WebKitGTK keeps cookies and DOM storage together in the profile's site
+/// data, apart from its network cache, so this wins that folder.
+#[cfg(not(windows))]
+pub fn clear_lyrics_pass_site_data(dir: &Path) -> bool {
+    let mut clean = true;
+    for path in [
+        dir.join("site-data"),
+        dir.join("cookies.sqlite"),
+        dir.join("localstorage"),
+        dir.join("databases"),
+    ] {
+        if !path.exists() {
+            continue;
+        }
+        let removed = if path.is_dir() {
+            std::fs::remove_dir_all(&path)
+        } else {
+            std::fs::remove_file(&path)
+        };
+        if removed.is_err() {
+            clean = false;
+        }
+    }
+    clean
+}
+
+#[cfg(windows)]
 pub fn clear_lyrics_pass_site_data(dir: &Path) -> bool {
     let default = dir.join("EBWebView").join("Default");
     let mut clean = true;

@@ -9,11 +9,13 @@ use slint::{
         EventResult, WinitWindowAccessor,
         winit::{
             event::WindowEvent,
-            platform::windows::{CornerPreference, WindowAttributesExtWindows},
             window::{WindowAttributes, WindowLevel},
         },
     },
 };
+#[cfg(windows)]
+use slint::winit_030::winit::platform::windows::{CornerPreference, WindowAttributesExtWindows};
+#[cfg(windows)]
 use windows_sys::Win32::UI::WindowsAndMessaging::{SW_SHOWNOACTIVATE, ShowWindow};
 
 use crate::app::App;
@@ -30,10 +32,14 @@ pub fn window_attributes(attributes: WindowAttributes) -> WindowAttributes {
     if !MAKING.get() {
         return attributes;
     }
-    attributes
-        .with_window_level(WindowLevel::AlwaysOnTop)
+    let attributes = attributes.with_window_level(WindowLevel::AlwaysOnTop);
+    // Which panel a window is listed in, and how its corners are cut, belong
+    // to the window manager off Windows.
+    #[cfg(windows)]
+    let attributes = attributes
         .with_skip_taskbar(true)
-        .with_corner_preference(CornerPreference::Round)
+        .with_corner_preference(CornerPreference::Round);
+    attributes
 }
 
 impl App {
@@ -139,13 +145,17 @@ impl App {
                 {
                     let weak_mini = weak_mini.clone();
                     slint::Timer::single_shot(Duration::ZERO, move || {
-                        if let Some(hwnd) = weak_mini
-                            .upgrade()
-                            .and_then(|mini| crate::hwnd(&mini.window().window_handle()))
-                        {
+                        let Some(mini) = weak_mini.upgrade() else { return };
+                        #[cfg(windows)]
+                        if let Some(hwnd) = crate::hwnd(&mini.window().window_handle()) {
                             // SAFETY: `hwnd` is the live mini player's, read just now on its thread.
                             unsafe { ShowWindow(hwnd, SW_SHOWNOACTIVATE) };
                         }
+                        // Off Windows a minimised window is restored through
+                        // winit itself, which unhides without taking the focus.
+                        #[cfg(not(windows))]
+                        mini.window()
+                            .with_winit_window(|window| window.set_minimized(false));
                     });
                 }
                 _ => {}

@@ -884,59 +884,23 @@ fn png(picture: &Picture, encoder: PngEncoder<impl Write>) -> io::Result<()> {
         .map_err(io::Error::other)
 }
 
-/// As a bitmap, which every app takes, and as the PNG browsers and chat
-/// apps prefer.
+/// As a picture: Windows takes the bitmap every app reads and the PNG that
+/// browsers and chat apps prefer, other desktops take the pixels themselves.
 fn copy(picture: Picture) -> Result<(), String> {
     let mut encoded = Vec::new();
     let fast = PngEncoder::new_with_quality(&mut encoded, CompressionType::Fast, FilterType::Sub);
     png(&picture, fast).map_err(|e| e.to_string())?;
-    let bitmap = dib(&picture);
+    let (width, height) = (picture.width() as usize, picture.height() as usize);
+    let rgba: Vec<u8> = picture
+        .as_slice()
+        .iter()
+        .flat_map(|p| [p.r, p.g, p.b, p.a])
+        .collect();
     // Drop the full RGBA snapshot before holding the clipboard open.
     drop(picture);
-    let _open = clipboard_win::Clipboard::new_attempts(10).map_err(|e| e.to_string())?;
-    clipboard_win::raw::set(clipboard_win::formats::CF_DIB, &bitmap).map_err(|e| e.to_string())?;
-    if let Some(format) = clipboard_win::raw::register_format("PNG") {
-        clipboard_win::raw::set_without_clear(format.get(), &encoded).map_err(|e| e.to_string())?;
-    }
-    Ok(())
+    crate::platform::clipboard::set_picture(&rgba, width, height, &encoded)
 }
 
-/// A 32-bit device-independent bitmap: its header, then the rows from the
-/// bottom up in blue, green, red and alpha.
-fn dib(picture: &Picture) -> Vec<u8> {
-    const HEADER: u32 = 40;
-    let (width, height) = (picture.width(), picture.height());
-    let pixels = picture.as_slice();
-    let mut dib = Vec::with_capacity(HEADER as usize + pixels.len() * 4);
-    for field in [HEADER, width, height] {
-        dib.extend_from_slice(&field.to_le_bytes());
-    }
-    // One plane of 32 bits.
-    dib.extend_from_slice(&1u16.to_le_bytes());
-    dib.extend_from_slice(&32u16.to_le_bytes());
-    // Uncompressed, its size, no resolution, and no palette.
-    for field in [0, width * height * 4, 0, 0, 0, 0] {
-        dib.extend_from_slice(&field.to_le_bytes());
-    }
-    let body_offset = dib.len();
-    dib.resize(body_offset + pixels.len() * 4, 0);
-    let row_bytes = width as usize * 4;
-    if row_bytes > 0 {
-        for (src_row, dst_row) in pixels
-            .chunks_exact(width as usize)
-            .rev()
-            .zip(dib[body_offset..].chunks_exact_mut(row_bytes))
-        {
-            for (pixel, out) in src_row.iter().zip(dst_row.as_chunks_mut::<4>().0) {
-                out[0] = pixel.b;
-                out[1] = pixel.g;
-                out[2] = pixel.r;
-                out[3] = pixel.a;
-            }
-        }
-    }
-    dib
-}
 
 #[cfg(test)]
 mod tests {
@@ -997,18 +961,6 @@ mod tests {
         assert_eq!(file_name("<>", false), "Lily lyrics.png");
         assert_eq!(file_name("Midnight", true), "Midnight lyrics.mp4");
         assert_eq!(file_name("<>", true), "Lily lyrics.mp4");
-    }
-
-    #[test]
-    fn bitmaps_run_from_the_bottom_in_bgra() {
-        let mut picture = Picture::new(1, 2);
-        picture.make_mut_slice()[0] = Rgba8Pixel::new(1, 2, 3, 255);
-        picture.make_mut_slice()[1] = Rgba8Pixel::new(4, 5, 6, 255);
-        let dib = dib(&picture);
-        assert_eq!(dib.len(), 40 + 8);
-        assert_eq!(dib[..4], 40u32.to_le_bytes());
-        assert_eq!(dib[8..12], 2u32.to_le_bytes(), "positive height, bottom up");
-        assert_eq!(dib[40..], [6, 5, 4, 255, 3, 2, 1, 255]);
     }
 
     #[test]

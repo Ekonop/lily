@@ -9,7 +9,9 @@ use std::{
     },
 };
 
+#[cfg(windows)]
 use windows::Globalization::{GeographicRegion, Language};
+#[cfg(windows)]
 use windows_sys::Win32::Globalization::{GetUserPreferredUILanguages, MUI_LANGUAGE_NAME};
 
 #[cfg(test)]
@@ -107,13 +109,7 @@ pub fn youtube_language_for(code: &str) -> &'static str {
 pub fn content_language_name(code: &str) -> String {
     static CACHE: [OnceLock<String>; CONTENT_LANGUAGES.len()] =
         [const { OnceLock::new() }; CONTENT_LANGUAGES.len()];
-    let lookup = || {
-        let raw = Language::CreateLanguage(&windows::core::HSTRING::from(code))
-            .and_then(|lang| lang.DisplayName())
-            .map(|s| s.to_string_lossy())
-            .unwrap_or_else(|_| code.to_owned());
-        capitalise_first(&raw, display_name_language())
-    };
+    let lookup = || language_name(code);
     match CONTENT_LANGUAGES.iter().position(|&c| c == code) {
         Some(i) => CACHE[i].get_or_init(lookup).clone(),
         None => lookup(),
@@ -124,18 +120,43 @@ pub fn content_language_name(code: &str) -> String {
 pub fn content_region_name(code: &str) -> String {
     static CACHE: [OnceLock<String>; CONTENT_REGIONS.len()] =
         [const { OnceLock::new() }; CONTENT_REGIONS.len()];
-    let lookup = || {
-        GeographicRegion::CreateGeographicRegion(&windows::core::HSTRING::from(code))
-            .and_then(|region| region.DisplayName())
-            .map(|s| s.to_string_lossy())
-            .unwrap_or_else(|_| code.to_owned())
-    };
+    let lookup = || region_name(code);
     match CONTENT_REGIONS.binary_search(&code) {
         Ok(i) => CACHE[i].get_or_init(lookup).clone(),
         Err(_) => lookup(),
     }
 }
 
+/// What Windows calls a content language: its own name for it, in the
+/// display language. Linux names it in English; see `platform::locale`.
+#[cfg(windows)]
+fn language_name(code: &str) -> String {
+    let raw = Language::CreateLanguage(&windows::core::HSTRING::from(code))
+        .and_then(|lang| lang.DisplayName())
+        .map(|s| s.to_string_lossy())
+        .unwrap_or_else(|_| code.to_owned());
+    capitalise_first(&raw, display_name_language())
+}
+
+#[cfg(not(windows))]
+fn language_name(code: &str) -> String {
+    crate::platform::locale::language_name(code)
+}
+
+#[cfg(windows)]
+fn region_name(code: &str) -> String {
+    GeographicRegion::CreateGeographicRegion(&windows::core::HSTRING::from(code))
+        .and_then(|region| region.DisplayName())
+        .map(|s| s.to_string_lossy())
+        .unwrap_or_else(|_| code.to_owned())
+}
+
+#[cfg(not(windows))]
+fn region_name(code: &str) -> String {
+    crate::platform::locale::region_name(code)
+}
+
+#[cfg(windows)]
 fn display_name_language() -> &'static str {
     let win = windows_languages().split('\0').next().unwrap_or_default();
     if win.is_empty() { code() } else { win }
@@ -219,6 +240,12 @@ pub fn apply_to_ui() {
 }
 
 /// The user's display languages in order, NUL-separated (cached once per process).
+#[cfg(not(windows))]
+fn windows_languages() -> &'static str {
+    crate::platform::locale::ui_languages()
+}
+
+#[cfg(windows)]
 fn windows_languages() -> &'static str {
     static LANGUAGES: OnceLock<String> = OnceLock::new();
     LANGUAGES.get_or_init(|| {

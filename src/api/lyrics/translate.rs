@@ -13,6 +13,7 @@ use std::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha1::{Digest, Sha1};
+#[cfg(windows)]
 use windows_sys::Win32::Globalization::{GetUserDefaultUILanguage, LCIDToLocaleName};
 
 use super::is_break;
@@ -323,10 +324,23 @@ fn asked(lines: &[String]) -> Vec<&str> {
         .collect()
 }
 
-/// Windows' display language, as the services name it.
+/// The desktop's display language, as the services name it.
 fn target() -> &'static str {
     static TARGET: OnceLock<String> = OnceLock::new();
     TARGET.get_or_init(|| {
+        #[cfg(not(windows))]
+        {
+            // The first tag of `LANG` and the like, which is already the
+            // form the services want.
+            let tag = crate::platform::locale::ui_languages()
+                .split('\0')
+                .next()
+                .unwrap_or_default()
+                .to_owned();
+            return language(&tag);
+        }
+        #[cfg(windows)]
+        {
         // LOCALE_NAME_MAX_LENGTH.
         let mut name = [0u16; 85];
         // SAFETY: writes at most the buffer's given length.
@@ -341,6 +355,7 @@ fn target() -> &'static str {
         // The length counts the closing null.
         let length = usize::try_from(length - 1).unwrap_or(0);
         language(&String::from_utf16_lossy(&name[..length]))
+        }
     })
 }
 

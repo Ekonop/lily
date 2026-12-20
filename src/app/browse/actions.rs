@@ -1215,7 +1215,7 @@ impl App {
 
     fn copy_link(self: &Rc<Self>, link: Option<String>) {
         let Some(link) = link else { return };
-        match clipboard_win::set_clipboard_string(&link) {
+        match crate::platform::clipboard::set_text(&link) {
             Ok(()) => self.toast(tr!("Link copied")),
             Err(e) => self.toast(tr!("Couldn't copy the link: {}", e)),
         }

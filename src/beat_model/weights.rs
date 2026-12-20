@@ -1,17 +1,23 @@
 //! Beat This! (`final0` int8) weights, used in place from the mapped `lily-beat-v1.bin`.
 
 use std::{
-    ffi::c_void,
-    fs::{File, OpenOptions},
-    io,
+    fs::File,
     marker::PhantomData,
     ops::Deref,
-    os::windows::{fs::OpenOptionsExt, io::AsRawHandle},
     path::Path,
-    ptr,
     sync::Arc,
 };
 
+#[cfg(windows)]
+use std::{
+    ffi::c_void,
+    fs::OpenOptions,
+    io,
+    os::windows::{fs::OpenOptionsExt, io::AsRawHandle},
+    ptr,
+};
+
+#[cfg(windows)]
 use windows_sys::Win32::{
     Foundation::CloseHandle,
     Storage::FileSystem::FILE_SHARE_READ,
@@ -32,6 +38,7 @@ const VERSION: u32 = 1;
 const ALIGN: usize = 64;
 
 // Read-only Windows file mapping that keeps the view alive without private commit.
+#[cfg(windows)]
 pub(crate) struct ReadOnlyMapping {
     view: MEMORY_MAPPED_VIEW_ADDRESS,
     len: usize,
@@ -39,11 +46,14 @@ pub(crate) struct ReadOnlyMapping {
 }
 
 // SAFETY: the mapped view is read-only and stays immutable until dropped.
+#[cfg(windows)]
 unsafe impl Send for ReadOnlyMapping {}
 
 // SAFETY: concurrent reads from a read-only mapped view are data-race free.
+#[cfg(windows)]
 unsafe impl Sync for ReadOnlyMapping {}
 
+#[cfg(windows)]
 impl ReadOnlyMapping {
     fn open(path: &Path, expected_len: u64) -> Result<Self, String> {
         let file = OpenOptions::new()
@@ -104,6 +114,7 @@ impl ReadOnlyMapping {
     }
 }
 
+#[cfg(windows)]
 impl Drop for ReadOnlyMapping {
     fn drop(&mut self) {
         // SAFETY: `self.view` came from `MapViewOfFile` and is unmapped once here.
@@ -113,6 +124,7 @@ impl Drop for ReadOnlyMapping {
 
 // Best-effort sequential page-in hint so cold weight loads issue large sequential reads
 // instead of thousands of 4 KB demand faults.
+#[cfg(windows)]
 fn prefetch_view(addr: *mut c_void, len: usize) {
     let entry = WIN32_MEMORY_RANGE_ENTRY {
         VirtualAddress: addr,
@@ -121,6 +133,54 @@ fn prefetch_view(addr: *mut c_void, len: usize) {
     // SAFETY: a valid pseudo-handle, and `entry` describes the live mapped view for the call.
     unsafe {
         let _ = PrefetchVirtualMemory(GetCurrentProcess(), 1, ptr::from_ref(&entry), 0);
+    }
+}
+
+/// Read-only mapping of the weights file, so the three models share pages with
+/// the page cache instead of each holding a private copy in memory.
+#[cfg(not(windows))]
+pub(crate) struct ReadOnlyMapping {
+    map: memmap2::Mmap,
+    len: usize,
+}
+
+// SAFETY: the mapping is read-only for as long as it lives.
+unsafe impl Send for ReadOnlyMapping {}
+
+// SAFETY: concurrent reads from a read-only mapping are data-race free.
+unsafe impl Sync for ReadOnlyMapping {}
+
+#[cfg(not(windows))]
+impl ReadOnlyMapping {
+    fn open(path: &Path, expected_len: u64) -> Result<Self, String> {
+        let file = File::open(path).map_err(|e| format!("couldn't read weights: {e}"))?;
+        let file_len = file
+            .metadata()
+            .map_err(|e| format!("couldn't read weights: {e}"))?
+            .len();
+        if file_len != expected_len {
+            return Err(format!(
+                "expected {expected_len} weight bytes, got {file_len}"
+            ));
+        }
+        let len =
+            usize::try_from(file_len).map_err(|_| "weights file too large".to_owned())?;
+        if len == 0 {
+            return Err("weights file is empty".into());
+        }
+        // SAFETY: the file stays open for this call only, which mmap allows:
+        // the mapping keeps its own reference to the inode.
+        let map = unsafe { memmap2::Mmap::map(&file) }
+            .map_err(|e| format!("couldn't map weights view: {e}"))?;
+        // Best-effort sequential hint, as the Windows path prefetches: Linux
+        // faults pages in as they are read, and MADV_WILLNEED asks for large
+        // reads up front.
+        let _ = map.advise(memmap2::Advice::WillNeed);
+        Ok(Self { map, len })
+    }
+
+    fn as_bytes(&self) -> &[u8] {
+        &self.map[..self.len]
     }
 }
 
@@ -147,7 +207,7 @@ impl<T: Plain> Mapped<T> {
     fn new(map: Arc<ReadOnlyMapping>, offset: usize, len: usize) -> Option<Self> {
         let end = len.checked_mul(size_of::<T>())?.checked_add(offset)?;
         // Views are allocation-granularity aligned, so a 64-byte offset aligns every `Plain` type.
-        assert!(offset.is_multiple_of(ALIGN) && map.view.Value.addr().is_multiple_of(ALIGN));
+        assert!(offset.is_multiple_of(ALIGN));
         (end <= map.len).then_some(Self {
             map,
             offset,
@@ -165,12 +225,7 @@ impl<T: Plain> Deref for Mapped<T> {
         // SAFETY: `new` checked the range lies inside the read-only view and is aligned for `T`, and `Plain` makes any bytes valid.
         unsafe {
             std::slice::from_raw_parts(
-                self.map
-                    .view
-                    .Value
-                    .cast::<u8>()
-                    .add(self.offset)
-                    .cast::<T>(),
+                self.map.as_bytes().as_ptr().add(self.offset).cast::<T>(),
                 self.len,
             )
         }

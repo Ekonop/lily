@@ -1359,7 +1359,7 @@ impl App {
         if text.is_empty() {
             return;
         }
-        match clipboard_win::set_clipboard_string(&text) {
+        match crate::platform::clipboard::set_text(&text) {
             Ok(()) => self.toast(tr!("Copied")),
             Err(e) => self.toast(tr!("Couldn't copy: {}", e)),
         }
@@ -1434,7 +1434,7 @@ impl App {
         if text.is_empty() {
             return;
         }
-        match clipboard_win::set_clipboard_string(&text) {
+        match crate::platform::clipboard::set_text(&text) {
             Ok(()) => self.toast(tr!("Stats copied")),
             Err(e) => self.toast(tr!("Couldn't copy: {}", e)),
         }

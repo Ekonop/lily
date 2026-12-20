@@ -84,6 +84,16 @@ windows = { version = "0.62.2", features = ["Data_Xml_Dom", "Foundation_Collecti
 slint = { version = "1.19.0", default-features = false, features = ["std", "backend-winit", "renderer-skia-opengl", "accessibility", "compat-1-2", "raw-window-handle-06", "unstable-winit-030"] }
 # Clipboard text and images without Win32.
 arboard = "3.6"
+# Read-only weights mapping, in place of CreateFileMappingW.
+memmap2 = "0.9"
+# MPRIS media controls and the tray's status notifier, both over D-Bus.
+zbus = { version = "5", default-features = false, features = ["tokio", "blocking-api"] }
+ksni = { version = "0.3", default-features = false, features = ["blocking", "tokio"] }
+# The music folders are watched with inotify.
+inotify = "0.11"
+# Sign-in data is sealed with a key of Lily's own off Windows.
+chacha20poly1305 = "0.10"
+libc = "0.2"
 # WebKitGTK is wry's Linux webview backend.
 wry = { version = "0.57", default-features = false, features = ["linux-body"] }
 

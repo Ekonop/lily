@@ -482,13 +482,24 @@ fn scan(
 /// Marks a kept file as just used, for the prune's order; false when there
 /// is none.
 pub fn touch(path: &Path) -> bool {
-    use std::os::windows::fs::OpenOptionsExt;
-    // Attributes only, which a decoder's open of the same file shares.
-    std::fs::File::options()
-        .access_mode(windows_sys::Win32::Storage::FileSystem::FILE_WRITE_ATTRIBUTES)
-        .open(path)
-        .and_then(|file| file.set_modified(SystemTime::now()))
-        .is_ok()
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // Attributes only, which a decoder's open of the same file shares.
+        return std::fs::File::options()
+            .access_mode(windows_sys::Win32::Storage::FileSystem::FILE_WRITE_ATTRIBUTES)
+            .open(path)
+            .and_then(|file| file.set_modified(SystemTime::now()))
+            .is_ok();
+    }
+    // Unix sets the times on an open handle, which an owner may do on a file
+    // it opened only for reading.
+    #[cfg(not(windows))]
+    {
+        std::fs::File::open(path)
+            .and_then(|file| file.set_modified(SystemTime::now()))
+            .is_ok()
+    }
 }
 
 /// Numbers one file's saves, which run off the UI thread and can finish
@@ -782,7 +793,7 @@ mod tests {
 
     #[test]
     fn prune_count_skips_directories_removes_oldest_and_reports_locked_victims() {
-        use std::{os::windows::fs::OpenOptionsExt, time::UNIX_EPOCH};
+        use std::time::UNIX_EPOCH;
 
         let dir = std::env::temp_dir().join(format!("lily-prune-count-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);

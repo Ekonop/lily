@@ -12,7 +12,6 @@ use std::{
     fs::File,
     io::{self, Read, Seek, SeekFrom},
     ops::{Deref, DerefMut},
-    os::windows::fs::FileExt,
     path::{Path, PathBuf},
     sync::{
         Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, Weak,
@@ -23,6 +22,7 @@ use std::{
 };
 
 use blocks::State;
+use crate::platform::fs::SeekReadWrite;
 pub use download::FetchFileError;
 use symphonia::core::io::MediaSource;
 

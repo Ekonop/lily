@@ -1,5 +1,6 @@
 use std::{borrow::Cow, fmt::Write, ptr};
 
+#[cfg(windows)]
 use windows_sys::Win32::{
     Foundation::{ERROR_INSUFFICIENT_BUFFER, GetLastError},
     Globalization::{
@@ -7,6 +8,18 @@ use windows_sys::Win32::{
         LOCALE_NAME_INVARIANT, NORM_IGNOREWIDTH, SORT_DIGITSASNUMBERS,
     },
 };
+
+/// What a sort key is asked for: case and accents folded, widths normalised.
+#[cfg(not(windows))]
+pub(super) const NORM_IGNOREWIDTH: u32 = 0x0000_0001;
+#[cfg(not(windows))]
+pub(super) const LINGUISTIC_IGNORECASE: u32 = 0x0000_0010;
+#[cfg(not(windows))]
+pub(super) const LINGUISTIC_IGNOREDIACRITIC: u32 = 0x0000_0020;
+#[cfg(not(windows))]
+pub(super) const SORT_DIGITSASNUMBERS: u32 = 0x0000_0008;
+#[cfg(not(windows))]
+pub(super) const LCMAP_SORTKEY: u32 = 0x0000_0400;
 
 use super::{
     ArtistRef, Card, CardKind, CardLayout, QueueMode, Section, Track, format::year, parse::DOT,
@@ -308,12 +321,79 @@ pub fn sort_key(text: &str) -> Vec<u8> {
 }
 
 /// What `map_string` fills: a sort key's bytes, or UTF-16 units.
-pub(super) trait MapUnit: Copy + Default {}
-impl MapUnit for u8 {}
-impl MapUnit for u16 {}
+pub(super) trait MapUnit: Copy + Default {
+    /// One unit of the mapped text, from a UTF-16 unit or a byte.
+    #[cfg(not(windows))]
+    fn from_unit(unit: u16) -> Self;
+}
+impl MapUnit for u8 {
+    #[cfg(not(windows))]
+    fn from_unit(unit: u16) -> Self {
+        unit as u8
+    }
+}
+impl MapUnit for u16 {
+    #[cfg(not(windows))]
+    fn from_unit(unit: u16) -> Self {
+        unit
+    }
+}
+
+/// `text` folded the way a sort key folds it: lowercase, without accents or
+/// wide forms, and with its digits kept in order. Off Windows there is no
+/// locale database to ask, so the folding is what both callers need — a
+/// stable order for the music lists, and the same key for text that differs
+/// only in case or accents.
+#[cfg(not(windows))]
+pub(super) fn map_string<T: MapUnit>(text: &str, flags: u32, _invariant: bool) -> Vec<T> {
+    if text.is_empty() {
+        return Vec::new();
+    }
+    let ignore_marks = flags & LINGUISTIC_IGNOREDIACRITIC != 0;
+    let ignore_case = flags & LINGUISTIC_IGNORECASE != 0;
+    let mut folded = String::with_capacity(text.len());
+    for c in text.chars() {
+        // Consistency with Windows' width folding: fullwidth forms to ASCII.
+        let c = if flags & NORM_IGNOREWIDTH != 0 {
+            match u32::from(c) {
+                0xFF01..=0xFF5E => char::from_u32(u32::from(c) - 0xFEE0).unwrap_or(c),
+                0x3000 => ' ',
+                _ => c,
+            }
+        } else {
+            c
+        };
+        let c = if ignore_case {
+            c.to_lowercase().next().unwrap_or(c)
+        } else {
+            c
+        };
+        if ignore_marks {
+            // Decomposed letters carry their accents as separate marks.
+            for part in c.to_string().chars() {
+                let mark = matches!(u32::from(part), 0x0300..=0x036F | 0x1AB0..=0x1AFF | 0x20D0..=0x20FF);
+                if !mark {
+                    folded.push(part);
+                }
+            }
+        } else {
+            folded.push(c);
+        }
+    }
+    // A sort key is bytes on Windows; the folded text's units are its own.
+    if flags & LCMAP_SORTKEY != 0 {
+        let bytes: Vec<u8> = folded.bytes().collect();
+        let mut out = Vec::with_capacity(bytes.len());
+        out.extend(bytes.into_iter().map(|b| T::from_unit(u16::from(b))));
+        return out;
+    }
+    let units: Vec<u16> = folded.encode_utf16().collect();
+    units.into_iter().map(T::from_unit).collect()
+}
 
 /// `text` mapped by Windows with `flags`, for the invariant locale or the
 /// user's; empty should Windows refuse it.
+#[cfg(windows)]
 pub(super) fn map_string<T: MapUnit>(text: &str, flags: u32, invariant: bool) -> Vec<T> {
     const STACK_IN: usize = 128;
     const STACK_OUT: usize = 256;

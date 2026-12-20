@@ -816,6 +816,35 @@ fn check_cancel(is_cancelled: &impl Fn() -> bool) -> Result<(), String> {
     }
 }
 
+#[cfg(not(windows))]
+fn physical_core_count() -> Option<usize> {
+    // Count distinct (package, core) pairs: SMT siblings share one core, and
+    // inference wants cores, not threads.
+    let mut cores: Vec<(u32, u32)> = Vec::new();
+    let cpus = std::fs::read_dir("/sys/devices/system/cpu").ok()?;
+    for entry in cpus.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if !name.starts_with("cpu") || !name[3..].chars().all(|c| c.is_ascii_digit()) {
+            continue;
+        }
+        let topology = entry.path().join("topology");
+        let read = |file: &str| {
+            std::fs::read_to_string(topology.join(file))
+                .ok()
+                .and_then(|text| text.trim().parse::<u32>().ok())
+        };
+        let (Some(package), Some(core)) = (read("physical_package_id"), read("core_id")) else {
+            continue;
+        };
+        if !cores.contains(&(package, core)) {
+            cores.push((package, core));
+        }
+    }
+    (!cores.is_empty()).then_some(cores.len())
+}
+
+#[cfg(windows)]
 fn physical_core_count() -> Option<usize> {
     type GetLogicalProcInfoExFn = unsafe extern "system" fn(u32, *mut u8, *mut u32) -> i32;
     const RELATION_PROCESSOR_CORE: u32 = 0;
@@ -878,6 +907,7 @@ pub(super) fn worker_count() -> usize {
         .clamp(1, 8)
 }
 
+#[cfg(windows)]
 fn lower_thread_priority() {
     use windows_sys::Win32::System::Threading::{
         GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
@@ -885,6 +915,17 @@ fn lower_thread_priority() {
     // SAFETY: GetCurrentThread returns a valid pseudo-handle for this thread.
     unsafe {
         SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    }
+}
+
+/// Nice's per-thread value on Linux, so inference yields to playback and the
+/// UI, as `THREAD_PRIORITY_BELOW_NORMAL` does on Windows.
+#[cfg(not(windows))]
+fn lower_thread_priority() {
+    // SAFETY: `setpriority` with the calling thread's own id only lowers this
+    // thread's share of the CPU, which is always allowed.
+    unsafe {
+        libc::setpriority(libc::PRIO_PROCESS, 0, 5);
     }
 }
 

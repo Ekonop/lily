@@ -370,9 +370,17 @@ pub async fn clip_media(
     )
 }
 
-/// Windows' region as Apple's storefront, lowercase two letters, "us" if
-/// unknown.
+/// The desktop's region as Apple's storefront, lowercase two letters, "us"
+/// if unknown.
 pub fn storefront() -> String {
+    #[cfg(not(windows))]
+    {
+        // The locale's own country, which is the same answer Windows' GeoName
+        // gives; "us" where the locale names none, as Apple's default.
+        return crate::platform::locale::country().unwrap_or_else(|| "us".to_owned());
+    }
+    #[cfg(windows)]
+    {
     use windows_sys::Win32::Globalization::GetUserDefaultGeoName;
     let mut name = [0u16; 16];
     // SAFETY: the buffer is valid for writes of the length passed with it.
@@ -387,6 +395,7 @@ pub fn storefront() -> String {
             code.to_ascii_lowercase()
         }
         _ => "us".to_owned(),
+    }
     }
 }
 

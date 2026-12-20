@@ -575,7 +575,24 @@ async fn probe_lyrics_hub() -> Outcome {
     .await
 }
 
+/// The desktop's name and version, as the report names the system it ran on.
+#[cfg(not(windows))]
+pub fn windows_version() -> String {
+    let os = std::fs::read_to_string("/etc/os-release").unwrap_or_default();
+    let field = |name: &str| {
+        os.lines()
+            .find_map(|line| line.strip_prefix(&format!("{name}=")))
+            .map(|value| value.trim_matches('"').to_owned())
+    };
+    match (field("NAME"), field("VERSION_ID")) {
+        (Some(name), Some(version)) => format!("{name} {version}"),
+        (Some(name), None) => name,
+        _ => format!("{} {}", std::env::consts::OS, std::env::consts::ARCH),
+    }
+}
+
 /// Reads the Windows build from the registry (e.g. `Windows 11 (26100.2605)`).
+#[cfg(windows)]
 pub fn windows_version() -> String {
     let Ok(key) =
         windows_registry::LOCAL_MACHINE.open(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion")

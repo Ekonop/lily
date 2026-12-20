@@ -3,7 +3,6 @@
 
 use std::{
     collections::{HashMap, HashSet},
-    os::windows::fs::MetadataExt,
     path::{Component, Path, PathBuf},
     sync::{
         PoisonError, RwLock,
@@ -29,9 +28,13 @@ pub use watcher::{Watcher, watch};
 /// `FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM`, both set on folders such
 /// as `$RECYCLE.BIN` that hold no music of the user's. System alone is often
 /// set on an album's folder to give it a picture.
+#[cfg(windows)]
+#[cfg(windows)]
 const HIDDEN_AND_SYSTEM: u32 = 0x2 | 0x4;
 /// `FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS`, on a file OneDrive keeps online
 /// only, which reading would download.
+#[cfg(windows)]
+#[cfg(windows)]
 const ONLINE_ONLY: u32 = 0x0040_0000;
 
 static FOLDERS: RwLock<Vec<PathBuf>> = RwLock::new(Vec::new());
@@ -450,10 +453,7 @@ impl Library {
                     continue;
                 };
                 if kind.is_dir() {
-                    if entry
-                        .metadata()
-                        .is_ok_and(|m| m.file_attributes() & HIDDEN_AND_SYSTEM != HIDDEN_AND_SYSTEM)
-                    {
+                    if !crate::platform::fs::hidden(&entry.path()) {
                         dirs.push(entry.path());
                     }
                     continue;
@@ -485,7 +485,7 @@ impl Library {
                     surviving.insert(path);
                     continue;
                 }
-                if metadata.file_attributes() & ONLINE_ONLY != 0 {
+                if crate::platform::fs::online_only(&path) {
                     online.extend(song(&path, Tags::default(), false, false, None));
                     continue;
                 }

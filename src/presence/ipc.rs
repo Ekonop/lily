@@ -2,15 +2,21 @@
 //! never comes, so replies are polled for and a silent Discord counts as lost.
 
 use std::{
-    fs::{File, OpenOptions},
     io::{self, Read, Write},
-    os::windows::{fs::OpenOptionsExt, io::AsRawHandle},
     thread,
     time::{Duration, Instant},
 };
 
 use serde::{Serialize, Serializer};
 use serde_json::Value;
+
+#[cfg(windows)]
+use std::{
+    fs::{File, OpenOptions},
+    os::windows::{fs::OpenOptionsExt, io::AsRawHandle},
+};
+
+#[cfg(windows)]
 use windows_sys::Win32::{
     Storage::FileSystem::SECURITY_IDENTIFICATION, System::Pipes::PeekNamedPipe,
 };
@@ -111,14 +117,29 @@ struct SetActivity<'a> {
     activity: Option<&'a Activity<'a>>,
 }
 
+/// Discord's socket for one of its ten slots: in the session's runtime
+/// directory, else the temporary folder it falls back to.
+#[cfg(not(windows))]
+fn discord_socket(slot: u32) -> std::path::PathBuf {
+    let base = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    base.join(format!("discord-ipc-{slot}"))
+}
+
 pub(super) struct Ipc {
+    #[cfg(windows)]
     pipe: File,
+    /// Discord listens on a Unix socket in the session's runtime directory.
+    #[cfg(not(windows))]
+    pipe: std::os::unix::net::UnixStream,
     nonce: u64,
 }
 
 impl Ipc {
     /// Opens the first of Discord's pipes and completes the handshake.
     pub(super) fn connect(client_id: &str) -> io::Result<Self> {
+        #[cfg(windows)]
         let pipe = (0..PIPES)
             .find_map(|i| {
                 OpenOptions::new()
@@ -129,6 +150,13 @@ impl Ipc {
                     .open(format!(r"\\?\pipe\discord-ipc-{i}"))
                     .ok()
             })
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "Discord is not running"))?;
+        // Discord's sockets live in the session's runtime directory, which
+        // only this user can reach, so their permissions are the check that a
+        // Windows pipe's impersonation guard is.
+        #[cfg(not(windows))]
+        let pipe = (0..PIPES)
+            .find_map(|i| std::os::unix::net::UnixStream::connect(discord_socket(i)).ok())
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "Discord is not running"))?;
         let mut ipc = Self { pipe, nonce: 0 };
         ipc.send(OP_HANDSHAKE, &Handshake { v: 1, client_id })?;
@@ -206,6 +234,20 @@ impl Ipc {
     }
 
     /// Fills `buf` once that much has arrived, never blocking past `deadline`.
+    #[cfg(not(windows))]
+    fn read_by(&mut self, buf: &mut [u8], deadline: Instant) -> io::Result<()> {
+        let remaining = deadline
+            .checked_duration_since(Instant::now())
+            .filter(|d| !d.is_zero())
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::TimedOut, "Discord stopped answering")
+            })?;
+        // A socket waits by itself, so no polling is needed here.
+        self.pipe.set_read_timeout(Some(remaining))?;
+        self.pipe.read_exact(buf)
+    }
+
+    #[cfg(windows)]
     fn read_by(&mut self, buf: &mut [u8], deadline: Instant) -> io::Result<()> {
         let mut step = 0usize;
         while self.available()? < buf.len() {
@@ -226,6 +268,7 @@ impl Ipc {
     }
 
     /// Bytes waiting in the pipe. Fails once Discord has closed its end.
+    #[cfg(windows)]
     fn available(&self) -> io::Result<usize> {
         let mut available = 0;
         // SAFETY: the handle is the open pipe `self.pipe` owns, and the call

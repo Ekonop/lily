@@ -9,6 +9,7 @@ use std::{
 };
 
 use log::{LevelFilter, Log, Metadata, Record};
+#[cfg(windows)]
 use windows_sys::Win32::{
     Foundation::HMODULE,
     System::{
@@ -115,9 +116,18 @@ fn with_sink_tried(then: impl FnOnce(MutexGuard<Option<Sink>>)) {
 }
 
 /// Whatever filter was there before ours, handed the crash after it's logged.
+#[cfg(windows)]
 static PREVIOUS_FILTER: OnceLock<LPTOP_LEVEL_EXCEPTION_FILTER> = OnceLock::new();
 
+/// Crashes that skip the panic hook are caught on Windows, whose filter runs
+/// on the faulting thread with the process still alive. Linux signals run
+/// where only async-signal-safe calls are allowed, so a Rust panic message
+/// is what the log holds there; a segfault's address goes to the kernel log.
+#[cfg(not(windows))]
+fn catch_crashes() {}
+
 /// Logs native crashes (access violations and the like) that skip the panic hook.
+#[cfg(windows)]
 fn catch_crashes() {
     // SAFETY: `on_crash` has the signature Windows calls and lives for the whole run.
     let previous = unsafe { SetUnhandledExceptionFilter(Some(on_crash)) };
@@ -125,11 +135,13 @@ fn catch_crashes() {
 }
 
 /// A line built on the stack, as the heap may be what broke.
+#[cfg(windows)]
 struct StackLine {
     buf: [u8; 512],
     len: usize,
 }
 
+#[cfg(windows)]
 impl std::fmt::Write for StackLine {
     fn write_str(&mut self, s: &str) -> std::fmt::Result {
         // Cut short rather than failed, so the start still gets logged.
@@ -142,6 +154,7 @@ impl std::fmt::Write for StackLine {
 
 /// Appends the exception code and the faulting module and offset to the log
 /// without touching the heap, then lets Windows carry on as it would.
+#[cfg(windows)]
 unsafe extern "system" fn on_crash(info: *const EXCEPTION_POINTERS) -> i32 {
     // SAFETY: Windows hands the filter valid pointers for the length of the call.
     let record = unsafe { &*(*info).ExceptionRecord };
