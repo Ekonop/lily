@@ -22,6 +22,10 @@ catalogues.
 Verified on KDE Plasma (Wayland, PipeWire): the window, the home feed, playback,
 MPRIS metadata and control, the tray icon and single-instance handover.
 
+New in this build: signing in to YouTube Music and Spotify opens the site's
+own page in a window of its own, and the Cast picker finds receivers on the
+local network.
+
 - Home, Library, search, playlists, albums, artists and history, signed out
   or — once the sign-in window is ported — signed in.
 - Playback through the desktop's sound server (PipeWire, PulseAudio or ALSA),

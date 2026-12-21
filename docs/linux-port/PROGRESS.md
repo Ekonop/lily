@@ -182,3 +182,23 @@ Phases 5, 7 and 8 of the plan: the WebKitGTK page engine (Google/Spotify
 sign-in windows and PO tokens), Cast browsing, and the portal-based global
 shortcuts. Everything else is ported and, where it could be, verified on a
 running app.
+
+### 2026-12-21 — sign-in and Cast browsing ported
+
+- **Sign-in** (`google_sign_in.rs`): wry hosts a Linux page in a GTK
+  container, and GTK lives on one thread, so the page now gets a window, a
+  webview and a toolkit loop of its own; the app asks it for its address and
+  cookies over a channel and reads the same `PageState` the Windows child
+  view produces. Both session checks (Google's cookie header, Spotify's
+  `sp_dc`) read that record, `SignIn::present()` raises whichever window
+  holds the page, and a page closed from the desktop runs the app's own close
+  path through the Slint window's `CloseRequested`.
+- **Cast browsing** (`cast/mdns_linux.rs`): binds the shared 5353 port, joins
+  the multicast group on each IPv4 interface, asks
+  `_googlecast._tcp.local` for PTR/SRV/TXT/A records and folds them into
+  `CastDevice`s that expire after two minutes of silence. The name reader
+  (compression pointers included), the record fold and the device assembly
+  have tests, and all five were run standalone against the module's own code.
+
+Still to port: PO tokens and the lyrics-pass Turnstile page (both need this
+same WebKitGTK host), and the portal-based global shortcuts.
