@@ -6,7 +6,7 @@ use std::{
     ops::RangeInclusive,
     path::{Path, PathBuf},
     sync::{
-        Arc, OnceLock,
+        Arc,
         atomic::{AtomicBool, Ordering},
         mpsc::{Receiver, SyncSender, sync_channel},
     },
@@ -20,6 +20,7 @@ use crate::settings;
 
 /// Typed export failure so `lyric_card` formats and translates user messages.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(dead_code)] // kept so every desktop shares one error type; FFmpeg reports Encode.
 pub(in crate::app::now_playing) enum VideoError {
     MissingMediaFoundation,
     Cancelled,
@@ -28,7 +29,9 @@ pub(in crate::app::now_playing) enum VideoError {
 }
 
 pub(in crate::app::now_playing) const FPS: u32 = 30;
+#[allow(dead_code)] // the Windows encoder's rate; FFmpeg is asked for CRF instead.
 const BITRATE: u32 = 8_000_000;
+#[allow(dead_code)] // Media Foundation's time unit, kept with the shared maths.
 const TICKS_PER_SEC: i64 = 10_000_000;
 
 // BT.709 limited-range (Y 16..235, Cb/Cr 16..240) fixed-point coefficients, scaled by 65536.
@@ -139,7 +142,8 @@ impl StillNv12 {
         })
     }
 
-fn byte_len(&self) -> usize {
+#[allow(dead_code)] // kept beside the buffer it measures.
+    fn byte_len(&self) -> usize {
         self.nv12.len()
     }
 
@@ -468,7 +472,7 @@ fn write_mp4(
 ) -> std::result::Result<(), VideoError> {
     let (width, height) = (base.width as u32, base.height as u32);
     let mut child = std::process::Command::new("ffmpeg")
-        .args(["-v", "error", "-nostdin", "-y"])
+        .args(["-v", "error", "-y"])
         // Raw 4:2:0 frames arrive on standard input, at the video's own size.
         .args(["-f", "rawvideo", "-pix_fmt", "yuv420p"])
         .args(["-s", &format!("{width}x{height}")])
@@ -482,7 +486,7 @@ fn write_mp4(
         .arg(temp)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
         .spawn()
         .map_err(|e| VideoError::Encode(format!("FFmpeg is needed to export a video: {e}")))?;
     let Some(mut stdin) = child.stdin.take() else {
@@ -529,11 +533,18 @@ fn write_mp4(
     }
     // Closing standard input is what tells FFmpeg the video is complete.
     drop(stdin);
-    let status = child.wait().map_err(|e| VideoError::Encode(e.to_string()))?;
-    if !status.success() {
-        return Err(VideoError::Encode(format!(
-            "FFmpeg gave up on the video ({status})"
-        )));
+    let output = child
+        .wait_with_output()
+        .map_err(|e| VideoError::Encode(e.to_string()))?;
+    if !output.status.success() {
+        // FFmpeg explains itself on standard error, which is worth keeping.
+        let said = String::from_utf8_lossy(&output.stderr);
+        let said = said.trim();
+        return Err(VideoError::Encode(if said.is_empty() {
+            format!("FFmpeg gave up on the video ({})", output.status)
+        } else {
+            format!("FFmpeg gave up on the video: {said}")
+        }));
     }
     Ok(())
 }

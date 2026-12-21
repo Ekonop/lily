@@ -123,13 +123,15 @@ fn probe(path: &PathBuf) -> Result<(u32, u32, f64), String> {
 
 type Pixel = SharedPixelBuffer<Rgba8Pixel>;
 
+#[allow(dead_code)] // read from the frame buffer's own size below.
 fn run(
     path: &PathBuf,
     frames: &SyncSender<Frame>,
     recycle: &Receiver<Pixel>,
 ) -> Result<(), String> {
     let (width, height, fps) = probe(path)?;
-    let frame_len = (width as usize)
+    // Guard against a size whose bytes overflow a `usize`.
+    (width as usize)
         .checked_mul(height as usize)
         .and_then(|n| n.checked_mul(4))
         .ok_or("the clip is too large")?;

@@ -1,10 +1,9 @@
 use std::{
-    fmt::Write as _,
     fs::{self, File, OpenOptions},
     io::{self, Write},
     panic::PanicHookInfo,
     path::{Path, PathBuf},
-    sync::{Mutex, MutexGuard, OnceLock, PoisonError, TryLockError},
+    sync::{Mutex, MutexGuard, PoisonError, TryLockError},
     time::Duration,
 };
 

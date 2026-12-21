@@ -18,6 +18,7 @@ use std::{
 
 /// Lily's identifier on the desktop: the app id in its `.desktop` file, its
 /// D-Bus name and its port's name.
+#[allow(dead_code)] // part of the platform API; see docs/linux-port/PLAN.md
 pub const APP_ID: &str = "io.github.ekonop.Lily";
 
 /// Nothing to do: the app id comes from the desktop file that started Lily,
@@ -191,6 +192,7 @@ pub fn apps_light() -> bool {
 }
 
 /// The panel is as light as the apps are; there is no separate taskbar.
+#[allow(dead_code)] // the Windows taskbar's own colour; the tray asks through apps_light.
 pub fn taskbar_light() -> bool {
     apps_light()
 }

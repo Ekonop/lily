@@ -1,4 +1,4 @@
-use std::{borrow::Cow, fmt::Write, ptr};
+use std::{borrow::Cow, fmt::Write};
 
 #[cfg(windows)]
 use windows_sys::Win32::{

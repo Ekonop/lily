@@ -604,6 +604,7 @@ pub fn windows_version() -> String {
     format_windows_version(build.as_deref(), ubr)
 }
 
+#[allow(dead_code)] // the Windows report's own formatting.
 fn format_windows_version(build: Option<&str>, ubr: Option<u32>) -> String {
     let Some(build_str) = build.map(str::trim).filter(|s| !s.is_empty()) else {
         return "Windows".to_owned();

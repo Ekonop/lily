@@ -170,6 +170,7 @@ pub fn base_language(code: &str) -> &str {
         .map_or(trimmed, |(base, _)| base)
 }
 
+#[allow(dead_code)] // Windows' own capitalisation of a display name.
 fn capitalise_first(text: &str, lang: &str) -> String {
     let mut chars = text.chars();
     let Some(first) = chars.next() else {

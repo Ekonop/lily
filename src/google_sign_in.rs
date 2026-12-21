@@ -33,6 +33,7 @@ const BOUND_SESSION_COOKIE: &str = "PSIDRTS";
 /// only WebView2 holds, so Google would sign out the app's copy. The runtime
 /// ignores names it lacks, so each variant is listed. These replace wry's
 /// arguments, so its flags are repeated, except autoplay, as sign-in plays nothing.
+#[allow(dead_code)] // part of the platform API; see docs/linux-port/PLAN.md
 const BROWSER_ARGS: &str = "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,\
     DeviceBoundSessions,DeviceBoundSessionsForRestrictedSites,EnableBoundSessionCredentials";
 
@@ -212,6 +213,7 @@ pub fn web_view<'a>(context: &'a mut WebContext, url: &str) -> WebViewBuilder<'a
     build_web_view(context, url, true)
 }
 
+#[allow(dead_code)] // part of the platform API; see docs/linux-port/PLAN.md
 const LYRICS_PASS_STORAGE: &[&str] = &[
     "Local Storage",
     "Session Storage",

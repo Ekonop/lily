@@ -92,6 +92,7 @@ const XK_F1: u16 = 0xffbe;
 const XK_F12: u16 = 0xffc9;
 const XK_F13: u16 = 0xffca;
 const XK_F24: u16 = 0xffd5;
+#[allow(dead_code)] // used by capture, which the portal phase switches on.
 const XK_ESCAPE: u16 = 0xff1b;
 
 fn is_modifier(key: u16) -> bool {
@@ -221,6 +222,7 @@ fn key_name(key: u16) -> String {
 
 /// Why a hotkey was turned down.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // X11 sessions report it once grabs land (PLAN.md phase 4).
 pub enum Refused {
     /// Another app holds it.
     Taken,
@@ -284,6 +286,7 @@ pub fn stop_capture(_window: HWND) {
 ///
 /// Returns whether the key was taken by the capture, so the UI can swallow it
 /// instead of letting it act on the page.
+#[allow(dead_code)] // the UI feeds keys to capture once the portal phase lands.
 pub fn feed_key(key: u16, modifiers: u8) -> bool {
     let capturing = CAPTURE.with_borrow(|c| c.is_some());
     if !capturing {
@@ -304,6 +307,7 @@ pub fn feed_key(key: u16, modifiers: u8) -> bool {
     true
 }
 
+#[allow(dead_code)] // as above: the end of a capture.
 fn finish(key: Option<Hotkey>) {
     let done = CAPTURE.take();
     // After this event, so the app's state is never borrowed inside a key handler.
@@ -313,12 +317,14 @@ fn finish(key: Option<Hotkey>) {
 }
 
 /// The modifiers the window is holding, for a key event that carries none.
+#[allow(dead_code)] // as above: the modifiers capture is holding.
 pub fn modifiers() -> u8 {
     HELD.get()
 }
 
 /// The keysym a UI key name stands for, as the UI reports arrows and letters
 /// by name. `None` when the character names no keysym Lily maps.
+#[allow(dead_code)] // as above: a UI key name to a keysym.
 pub fn keysym(name: &str) -> Option<u16> {
     let mut chars = name.chars();
     let first = chars.next()?;

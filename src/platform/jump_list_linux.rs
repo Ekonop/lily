@@ -16,6 +16,7 @@ pub fn ensure_updated() {}
 pub fn write_now() {}
 
 /// Where the stamp would live, kept so settings can sweep it.
+#[allow(dead_code)] // part of the platform API; see docs/linux-port/PLAN.md
 pub fn stamp_path(data_dir: &PathBuf) -> PathBuf {
     data_dir.join(STAMP)
 }

@@ -20,6 +20,7 @@ pub(crate) struct MintedToken {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(dead_code)] // the shared error type; this desktop reports Page.
 pub(crate) enum BotGuardError {
     Page,
     Vm,

@@ -24,6 +24,7 @@ use crate::i18n::tr;
 pub const CLASS: &str = "io.github.ekonop.Lily";
 
 #[derive(Clone)]
+#[allow(dead_code)] // the panel's menu reaches the rest; hotkeys and power add the others in phase 4.
 pub enum Action {
     Toggle,
     Show,

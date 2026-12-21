@@ -49,7 +49,7 @@ use slint::{
             dpi,
             event::{ElementState, MouseButton, Touch, TouchPhase, WindowEvent},
 
-            window::{Fullscreen, Icon, Window, WindowAttributes},
+            window::{Icon, Window, WindowAttributes},
         },
     },
 };
@@ -315,6 +315,19 @@ fn with_exe_icon(attributes: WindowAttributes) -> WindowAttributes {
 }
 
 /// Says why Lily couldn't start, as the release build has no console to show it, then exits.
+/// The problem, in the log and where a person will see it: a terminal's own
+/// error output, or a message box when there is no terminal to read.
+#[cfg(not(windows))]
+fn start_failed(problem: &str, error: impl std::fmt::Display) -> ! {
+    log::error!("{problem}: {error}");
+    eprintln!("{problem}: {error}");
+    if let Some(log) = logger::file_path() {
+        eprintln!("{}", i18n::tr!("The details are in {}", log.display()));
+    }
+    std::process::exit(1);
+}
+
+#[cfg(windows)]
 fn start_failed(problem: &str, error: impl std::fmt::Display) -> ! {
     log::error!("{problem}: {error}");
     let text = match logger::file_path() {
@@ -324,26 +337,16 @@ fn start_failed(problem: &str, error: impl std::fmt::Display) -> ! {
         ),
         None => problem.to_owned(),
     };
-    #[cfg(not(windows))]
-    {
-        // A terminal shows the problem itself, and the log keeps it for a
-        // launch from the desktop's menu.
-        eprintln!("{text}");
-        std::process::exit(1);
-    }
-    #[cfg(windows)]
-    {
-        let (text, caption) = (platform::wide(&text), platform::wide("Lily"));
-        // SAFETY: both strings are null-terminated and outlive the call; no owner window.
-        unsafe {
-            MessageBoxW(
-                std::ptr::null_mut(),
-                text.as_ptr(),
-                caption.as_ptr(),
-                MB_OK | MB_ICONERROR,
-            )
-        };
-    }
+    let (text, caption) = (platform::wide(&text), platform::wide("Lily"));
+    // SAFETY: both strings are null-terminated and outlive the call; no owner window.
+    unsafe {
+        MessageBoxW(
+            std::ptr::null_mut(),
+            text.as_ptr(),
+            caption.as_ptr(),
+            MB_OK | MB_ICONERROR,
+        )
+    };
     std::process::exit(1);
 }
 

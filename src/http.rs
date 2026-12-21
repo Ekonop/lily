@@ -198,7 +198,9 @@ pub fn proxy_off() -> bool {
     matches!(PROXY.get(), Some(None))
 }
 
-/// WebView2's flag for the proxy choice in use.
+/// WebView2's flag for the proxy choice in use. WebKitGTK reads the
+/// session's proxy itself, so only the Windows build uses this.
+#[allow(dead_code)]
 pub fn proxy_server_arg() -> Option<String> {
     Some(match PROXY.get()? {
         Some((url, _)) => proxy_server_flag(url),
@@ -208,6 +210,7 @@ pub fn proxy_server_arg() -> Option<String> {
 
 /// Built from the parsed parts, never the text typed, as it joins a command
 /// line. Chromium takes no password, and resolves names through SOCKS5 itself.
+#[allow(dead_code)] // as above: only a WebView2 argument uses it.
 fn proxy_server_flag(url: &Url) -> String {
     let address = proxy_address(url).replacen("socks5h://", "socks5://", 1);
     format!("--proxy-server={address}")
@@ -737,6 +740,9 @@ pub async fn send_unless_busy(
 const GITHUB_HOSTS: &[&str] = &["raw.githubusercontent.com"];
 
 /// Whether `url` is one of Google's BotGuard interpreter scripts.
+/// Only the PO token page asks this, and that page is ported with WebKitGTK
+/// in phase 5 of the Linux plan.
+#[allow(dead_code)]
 pub fn is_botguard_script(url: &Url) -> bool {
     url.scheme() == "https"
         && url.host_str() == Some("www.google.com")
@@ -758,6 +764,7 @@ pub fn is_botguard_script(url: &Url) -> bool {
 }
 
 /// Fetches a BotGuard script from `www.google.com/js/th/`, with no redirects.
+#[allow(dead_code)] // as above: the PO token page, ported in phase 5.
 pub async fn botguard_script(
     url: &Url,
     user_agent: &str,

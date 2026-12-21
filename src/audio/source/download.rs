@@ -33,9 +33,13 @@ const READ_BUF: usize = 64 * 1024;
 // Bytes streamed from a cold range before opening the pipelined next range.
 const AHEAD_AFTER: u64 = 64 * 1024;
 const FILE_WRITE_BUF: usize = 256 * 1024;
+#[cfg(windows)]
 const FILE_FLAG_DELETE_ON_CLOSE: u32 = 0x0400_0000;
+#[cfg(windows)]
 const FILE_SHARE_READ: u32 = 0x0000_0001;
+#[cfg(windows)]
 const FILE_SHARE_WRITE: u32 = 0x0000_0002;
+#[cfg(windows)]
 const FILE_SHARE_DELETE: u32 = 0x0000_0004;
 const MAX_RETRIES: u32 = 4;
 /// How long a connection that stops answering is retried, so one that

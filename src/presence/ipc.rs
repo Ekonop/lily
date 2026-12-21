@@ -3,7 +3,6 @@
 
 use std::{
     io::{self, Read, Write},
-    thread,
     time::{Duration, Instant},
 };
 
@@ -23,6 +22,7 @@ use windows_sys::Win32::{
 
 /// Discord answers within milliseconds when it is answering at all.
 const REPLY_TIMEOUT: Duration = Duration::from_secs(5);
+#[allow(dead_code)] // Windows polls a pipe; a Unix socket waits by itself.
 const POLL_BACKOFF_MS: [u64; 5] = [1, 2, 5, 15, 40];
 /// Discord's own replies are a few kilobytes at most.
 const MAX_FRAME: usize = 64 * 1024;
