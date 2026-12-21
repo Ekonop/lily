@@ -468,11 +468,16 @@ fn main() {
     };
     let main_window = std::cell::Cell::new(true);
     // Skia on Direct3D 12 takes scrolling off the CPU for about 50 MB of
-    // driver memory; without a usable GPU it draws into a CPU buffer.
+    // driver memory; without a usable GPU it draws into a CPU buffer. Off
+    // Windows the window is FemtoVG's, over OpenGL.
+    #[cfg(windows)]
+    let renderer = "skia";
+    #[cfg(not(windows))]
+    let renderer = "femtovg";
     if std::env::var_os("SLINT_BACKEND").is_none()
         && let Err(e) = slint::BackendSelector::new()
             .backend_name("winit".into())
-            .renderer_name("skia".into())
+            .renderer_name(renderer.into())
             .with_winit_window_attributes_hook(move |attributes| {
                 let attributes = app::mini_window_attributes(with_exe_icon(attributes));
                 #[cfg(not(windows))]

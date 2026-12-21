@@ -19,6 +19,9 @@ catalogues.
 
 ## What works
 
+Verified on KDE Plasma (Wayland, PipeWire): the window, the home feed, playback,
+MPRIS metadata and control, the tray icon and single-instance handover.
+
 - Home, Library, search, playlists, albums, artists and history, signed out
   or — once the sign-in window is ported — signed in.
 - Playback through the desktop's sound server (PipeWire, PulseAudio or ALSA),
@@ -35,11 +38,16 @@ catalogues.
 Each of these is a phase in [`docs/linux-port/PLAN.md`](docs/linux-port/PLAN.md)
 and says so in the app rather than failing quietly:
 
-- Media Foundation video (lyric-card video export). Motion artwork does play,
-  through FFmpeg.
+- Sign-in windows and PO tokens, which need the WebKitGTK page engine.
 - Cast browsing.
 - PO tokens for Premium streams; playback uses the streams that need none.
-- The Google and Spotify sign-in windows (WebKitGTK).
+
+
+Video export and motion artwork need **FFmpeg** installed:
+
+```bash
+sudo apt install ffmpeg        # or: pacman -S ffmpeg, dnf install ffmpeg
+```
 
 ## Build
 

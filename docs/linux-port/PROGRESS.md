@@ -145,3 +145,40 @@ Still gated off, each its own phase, each saying so in the app:
 | Cast browsing | 8 | Adapter enumeration and `IP_UNICAST_IF` need a Linux mDNS browser |
 | PO tokens | 5 | Needs the WebKitGTK page engine first |
 | Google / Spotify sign-in | 5 | Same WebKitGTK window |
+
+### 2026-12-21 — the binary runs on Linux, verified on a real desktop
+
+CI build #5 (`758187c`, 27m15s) is green: build, 1679 tests, package, upload.
+The tarball was downloaded, its SHA-256 checked, and run on this machine
+(KDE Plasma, Wayland + PipeWire):
+
+| Check | Result |
+|---|---|
+| Window opens and draws | ✅ FemtoVG over OpenGL |
+| Home feed from YouTube Music | ✅ trending and new releases loaded |
+| Playback | ✅ `pactl` shows a `PipeWire ALSA [lily]` sink-input |
+| Now playing | ✅ 0:34 / 3:34, OPUS 137 |
+| MPRIS | ✅ `org.mpris.MediaPlayer2.lily` on the bus, metadata and art URL correct |
+| MPRIS control | ✅ `Pause` → "Paused", `Play` → "Playing" |
+| Tray | ✅ `org.kde.StatusNotifierItem-547458-1` registered with the Plasma watcher |
+| Single instance | ✅ a second `lily --play …` exited and handed the song over |
+| Log | ✅ one line, "Lily 0.2.2 started"; no errors, no panics |
+
+Two things this run caught that the test suite could not:
+
+1. **The vendored Skia renderer has no Linux surface.** The Windows patch keeps
+   only Direct3D 12, so the window refused to open with "Only the native
+   Direct3D 12 Skia surface is enabled in this build". Off Windows the window is
+   now drawn by **FemtoVG** over OpenGL, Slint's own Linux renderer. Skia is no
+   longer in the Linux dependency tree, which also shortens the build.
+2. **FFmpeg needed three fixes**: `-nostdin` made it ignore the frame pipe, its
+   stderr was being discarded (so a failed export said nothing useful), and CI
+   did not install it. All three are fixed and the encode test exercises the
+   real binary.
+
+### What is left
+
+Phases 5, 7 and 8 of the plan: the WebKitGTK page engine (Google/Spotify
+sign-in windows and PO tokens), Cast browsing, and the portal-based global
+shortcuts. Everything else is ported and, where it could be, verified on a
+running app.
