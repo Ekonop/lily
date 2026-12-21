@@ -3307,6 +3307,7 @@ dependencies = [
  "clipboard-win",
  "cpal",
  "flate2",
+ "gtk",
  "http",
  "http-body",
  "icu_normalizer",

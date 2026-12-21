@@ -95,6 +95,9 @@ inotify = "0.11"
 # Sign-in data is sealed with a key of Lily's own off Windows.
 chacha20poly1305 = "0.10"
 libc = "0.2"
+# GTK hosts the sign-in page in a window of its own, which is how wry
+# embeds WebKitGTK on Linux.
+gtk = { version = "0.18", default-features = false }
 # WebKitGTK is wry's Linux webview backend.
 wry = { version = "0.57", default-features = false, features = ["linux-body"] }
 

@@ -865,7 +865,9 @@ impl App {
         if let Some(open) = self.sign_in_window.borrow().as_ref()
             && std::ptr::eq(open.site(), site)
         {
-            let _ = open.window().show();
+            // Brings back whichever window holds the page, which off Windows
+            // is the page's own.
+            open.present();
             return;
         }
         self.close_sign_in();

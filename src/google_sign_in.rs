@@ -8,13 +8,18 @@ use std::{
     time::Duration,
 };
 
+#[cfg(windows)]
 use raw_window_handle::HasWindowHandle;
 use slint::ComponentHandle;
 use url::Url;
+#[cfg(windows)]
+use wry::{NewWindowResponse, PageLoadEvent, WebView};
+#[cfg(windows)]
 use wry::{
-    NewWindowResponse, PageLoadEvent, Rect, WebContext, WebView, WebViewBuilder,
+    Rect,
     dpi::{LogicalPosition, PhysicalSize},
 };
+use wry::{WebContext, WebViewBuilder};
 
 #[cfg(windows)]
 use wry::WebViewBuilderExtWindows;
@@ -117,18 +122,43 @@ fn is_spotify_allowed(url: &Url) -> bool {
             .is_some_and(|host| SPOTIFY_HOSTS.contains(&host) || is_google_sign_in_host(host))
 }
 
+/// Where a signed-in page is, and the cookies it holds there: what the
+/// session check reads, gathered from the page on whichever desktop it runs.
+pub(crate) struct PageState {
+    /// The address the page is on now.
+    pub(crate) url: String,
+    /// The session URL's cookies, by name and value.
+    pub(crate) cookies: Vec<(String, String)>,
+}
+
+impl PageState {
+    pub(crate) fn cookie(&self, name: &str) -> Option<&str> {
+        self.cookies
+            .iter()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value.as_str())
+    }
+
+    pub(crate) fn has_cookie(&self, name: &str) -> bool {
+        self.cookies.iter().any(|(key, _)| key == name)
+    }
+}
+
 /// A site whose own page signs in, and what its cookies hand the app.
 pub struct Site {
     /// Named in the window's title.
     name: &'static str,
     start: &'static str,
+    /// The page whose cookies carry the session.
+    session_url: &'static str,
     allows: fn(&Url) -> bool,
-    session: fn(&WebView) -> Option<String>,
+    session: fn(&PageState) -> Option<String>,
 }
 
 pub static GOOGLE: Site = Site {
     name: "YouTube Music",
     start: START_URL,
+    session_url: MUSIC_URL,
     allows: is_allowed,
     session: google_session,
 };
@@ -136,6 +166,7 @@ pub static GOOGLE: Site = Site {
 pub static SPOTIFY: Site = Site {
     name: "Spotify",
     start: SPOTIFY_START_URL,
+    session_url: SPOTIFY_PLAYER_URL,
     allows: is_spotify_allowed,
     session: spotify_session,
 };
@@ -204,11 +235,13 @@ fn build_web_view<'a>(
 
 /// In private mode a page's cookies stay in memory; the folder only keeps
 /// WebView2's own files out of the exe's directory.
+#[cfg(windows)]
 pub fn web_context() -> WebContext {
     WebContext::new(Some(crate::settings::data_dir().join("webview")))
 }
 
 /// Sign-in WebView2: private, without downloads, and with consistent Chromium flags.
+#[cfg(windows)]
 pub fn web_view<'a>(context: &'a mut WebContext, url: &str) -> WebViewBuilder<'a> {
     build_web_view(context, url, true)
 }
@@ -362,8 +395,20 @@ pub fn lyrics_pass_view<'a>(context: &'a mut WebContext, url: &str) -> WebViewBu
 pub struct SignIn {
     site: &'static Site,
     window: SignInWindow,
+    /// Windows fills the app's own window with the page.
+    #[cfg(windows)]
     webview: Option<WebView>,
+    #[cfg(windows)]
     context: WebContext,
+    /// Elsewhere the page opens a window of its own, which wry builds over
+    /// the desktop's own toolkit, and the app is told of a loaded page from
+    /// its own thread.
+    #[cfg(not(windows))]
+    page: Option<linux::Page>,
+    #[cfg(not(windows))]
+    loaded: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    #[cfg(not(windows))]
+    on_page: std::rc::Rc<std::cell::RefCell<Option<Box<dyn Fn()>>>>,
 }
 
 impl SignIn {
@@ -371,15 +416,59 @@ impl SignIn {
     pub fn open(site: &'static Site) -> Result<Self, String> {
         let window = SignInWindow::new().map_err(|e| e.to_string())?;
         window.set_site(site.name.into());
+        // Windows fills this window with the page, so it is shown first.
+        // Elsewhere the page has a window of its own, and this one only
+        // carries the app's close and size handling.
+        #[cfg(windows)]
         window.show().map_err(|e| e.to_string())?;
-        Ok(Self {
+        Ok(Self::blank(site, window))
+    }
+
+    #[cfg(windows)]
+    fn blank(site: &'static Site, window: SignInWindow) -> Self {
+        Self {
             site,
             window,
             webview: None,
             context: web_context(),
-        })
+        }
     }
 
+    #[cfg(not(windows))]
+    fn blank(site: &'static Site, window: SignInWindow) -> Self {
+        Self {
+            site,
+            window,
+            page: None,
+            loaded: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            on_page: std::rc::Rc::new(std::cell::RefCell::new(None)),
+        }
+    }
+
+    pub fn window(&self) -> &SignInWindow {
+        &self.window
+    }
+
+    pub fn site(&self) -> &'static Site {
+        self.site
+    }
+
+    /// Brings the sign-in page in front of the user again.
+    pub fn present(&self) {
+        #[cfg(windows)]
+        let _ = self.window.show();
+        #[cfg(not(windows))]
+        if let Some(page) = &self.page {
+            page.present();
+        } else {
+            let _ = self.window.show();
+        }
+    }
+}
+
+/// Windows: the page is a child of the app's own window, as WebView2 asks.
+#[cfg(windows)]
+impl SignIn {
     /// Returns `false` until Windows has created the window. `on_page` runs
     /// inside WebView2's page-load event, so it should only schedule work.
     pub fn attach(&mut self, on_page: impl Fn() + 'static) -> Result<bool, String> {
@@ -406,45 +495,98 @@ impl SignIn {
         Ok(true)
     }
 
-    pub fn window(&self) -> &SignInWindow {
-        &self.window
-    }
-
     pub fn fit(&self) {
         if let Some(webview) = &self.webview {
             let _ = webview.set_bounds(bounds(&self.window));
         }
     }
 
-    pub fn site(&self) -> &'static Site {
-        self.site
+    /// The session the site hands over, once its page is signed in.
+    pub fn session(&self) -> Option<String> {
+        let webview = self.webview.as_ref()?;
+        let cookies = webview
+            .cookies_for_url(self.site.session_url)
+            .ok()?
+            .into_iter()
+            .map(|c| (c.name().to_owned(), c.value().to_owned()))
+            .collect();
+        let page = PageState {
+            url: webview.url().ok()?,
+            cookies,
+        };
+        (self.site.session)(&page)
     }
+}
+
+/// Elsewhere: the page is a window of its own, on a thread with its own
+/// toolkit loop, because a Linux webview may not cross threads.
+#[cfg(not(windows))]
+impl SignIn {
+    /// Opens the page's window. `on_page` runs inside the webview's load
+    /// handler, so it is handed to the UI thread to schedule work there.
+    pub fn attach(&mut self, on_page: impl Fn() + 'static) -> Result<bool, String> {
+        if self.page.is_some() {
+            self.present();
+            return Ok(true);
+        }
+        let allows = self.site.allows;
+        let loaded = self.loaded.clone();
+        let page = linux::Page::open(
+            self.site.start,
+            self.site.name,
+            Box::new(move |url| on_navigation(url, allows)),
+            Box::new(move || loaded.store(true, std::sync::atomic::Ordering::Relaxed)),
+        )?;
+        *self.on_page.borrow_mut() = Some(Box::new(on_page));
+        self.page = Some(page);
+        Ok(true)
+    }
+
+    /// The page's window is the desktop's to size.
+    pub fn fit(&self) {}
 
     /// The session the site hands over, once its page is signed in.
     pub fn session(&self) -> Option<String> {
-        (self.site.session)(self.webview.as_ref()?)
+        let page = self.page.as_ref()?;
+        if page.closed() {
+            // Closed from the desktop: the app's own close path runs, as it
+            // would for a window the app owned.
+            self.window
+                .window()
+                .dispatch_event(slint::platform::WindowEvent::CloseRequested);
+            return None;
+        }
+        if self.loaded.swap(false, std::sync::atomic::Ordering::Relaxed)
+            && let Some(on_page) = self.on_page.borrow().as_ref()
+        {
+            on_page();
+        }
+        let state = page.state(self.site.session_url)?;
+        (self.site.session)(&state)
     }
 }
 
 /// The session's `Cookie` header, once the page is on YouTube Music signed in.
-fn google_session(webview: &WebView) -> Option<String> {
-    if !webview.url().ok()?.starts_with(MUSIC_URL) {
+fn google_session(page: &PageState) -> Option<String> {
+    if !page.url.starts_with(MUSIC_URL) {
         return None;
     }
-    let cookies = webview.cookies_for_url(MUSIC_URL).ok()?;
-    if !cookies.iter().any(|c| SESSION_COOKIES.contains(&c.name())) {
+    if !SESSION_COOKIES.iter().any(|name| page.has_cookie(name)) {
         return None;
     }
-    if cookies
+    if page
+        .cookies
         .iter()
-        .any(|c| c.name().ends_with(BOUND_SESSION_COOKIE))
+        .any(|(name, _)| name.ends_with(BOUND_SESSION_COOKIE))
     {
         // BROWSER_ARGS did not take (renamed feature, policy or env
         // override). Kept rather than refused, as it works for a while.
         log::warn!("Google bound the sign-in to the sign-in window, so it will lapse");
     }
     Some(format_google_cookies(
-        cookies.iter().map(|c| (c.name(), c.value())),
+        page.cookies
+            .iter()
+            .map(|(name, value)| (name.as_str(), value.as_str())),
     ))
 }
 
@@ -459,19 +601,17 @@ fn format_google_cookies<'a>(cookies: impl IntoIterator<Item = (&'a str, &'a str
 }
 
 /// The `sp_dc` cookie's value, once the page is on the web player.
-fn spotify_session(webview: &WebView) -> Option<String> {
-    let url = Url::parse(&webview.url().ok()?).ok()?;
+fn spotify_session(page: &PageState) -> Option<String> {
+    let url = Url::parse(&page.url).ok()?;
     if url.host_str() != Some(SPOTIFY_PLAYER_HOST) {
         return None;
     }
-    webview
-        .cookies_for_url(SPOTIFY_PLAYER_URL)
-        .ok()?
-        .into_iter()
-        .find(|c| c.name() == SPOTIFY_SESSION_COOKIE && !c.value().is_empty())
-        .map(|c| c.value().to_owned())
+    page.cookie(SPOTIFY_SESSION_COOKIE)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
 }
 
+#[cfg(windows)]
 fn bounds(window: &SignInWindow) -> Rect {
     let size = window.window().size();
     Rect {
@@ -635,5 +775,206 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// The sign-in page's own window on a desktop whose webview is WebKitGTK.
+///
+/// wry hands a Linux page a GTK container to live in, and GTK may only be
+/// called from one thread, so the window, the page and GTK's loop all live on
+/// a thread of their own. The app asks it questions over a channel.
+#[cfg(not(windows))]
+mod linux {
+    use std::{
+        cell::Cell,
+        rc::Rc,
+        sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+            mpsc::{Receiver, Sender, channel},
+        },
+        thread,
+        time::Duration,
+    };
+
+    use gtk::prelude::*;
+    use wry::{NewWindowResponse, PageLoadEvent, WebView, WebViewBuilder, WebViewBuilderExtUnix};
+
+    use super::PageState;
+
+    /// A command for the page's own thread.
+    enum Cmd {
+        /// Where the page is and the cookies it holds there.
+        State {
+            url: String,
+            reply: Sender<PageState>,
+        },
+        /// Bring the window to the front.
+        Present,
+        /// Close the window, as the app's own close button does.
+        Close,
+    }
+
+    /// The handle the app holds: the page lives on its own thread.
+    pub(super) struct Page {
+        commands: Sender<Cmd>,
+        closed: Arc<AtomicBool>,
+    }
+
+    impl Page {
+        /// Opens the page in a window of its own, or says why it could not.
+        pub(super) fn open(
+            start: &'static str,
+            title: &'static str,
+            allows: Box<dyn Fn(&str) -> bool + Send + 'static>,
+            on_page: Box<dyn Fn() + Send + 'static>,
+        ) -> Result<Self, String> {
+            let (commands, inbox) = channel::<Cmd>();
+            let (ready, opened) = channel::<Result<(), String>>();
+            let closed = Arc::new(AtomicBool::new(false));
+            let page_closed = closed.clone();
+            thread::Builder::new()
+                .name("lily-sign-in".into())
+                .spawn(move || {
+                    let outcome = run(start, title, allows, on_page, inbox, page_closed, ready);
+                    if let Err(e) = outcome {
+                        log::debug!("the sign-in page stopped: {e}");
+                    }
+                })
+                .map_err(|e| format!("could not start {title}'s sign-in page: {e}"))?;
+            match opened.recv() {
+                Ok(Ok(())) => Ok(Self { commands, closed }),
+                Ok(Err(e)) => Err(e),
+                Err(_) => Err(format!("{title}'s sign-in page closed at once")),
+            }
+        }
+
+        /// Where the page is and its cookies, asked of the thread that owns it.
+        /// `None` while the page has not answered, so nothing blocks the UI.
+        pub(super) fn state(&self, session_url: &str) -> Option<PageState> {
+            let (reply, answer) = channel();
+            self.commands
+                .send(Cmd::State {
+                    url: session_url.to_owned(),
+                    reply,
+                })
+                .ok()?;
+            answer.recv_timeout(Duration::from_millis(250)).ok()
+        }
+
+        pub(super) fn present(&self) {
+            let _ = self.commands.send(Cmd::Present);
+        }
+
+        /// Whether the user closed the page's window.
+        pub(super) fn closed(&self) -> bool {
+            self.closed.load(Ordering::Relaxed)
+        }
+    }
+
+    impl Drop for Page {
+        fn drop(&mut self) {
+            let _ = self.commands.send(Cmd::Close);
+        }
+    }
+
+    /// The page's whole life on its own thread: GTK, the window and the page.
+    fn run(
+        start: &'static str,
+        title: &'static str,
+        allows: Box<dyn Fn(&str) -> bool + Send + 'static>,
+        on_page: Box<dyn Fn() + Send + 'static>,
+        inbox: Receiver<Cmd>,
+        closed: Arc<AtomicBool>,
+        ready: Sender<Result<(), String>>,
+    ) -> Result<(), String> {
+        let started = || -> Result<(::gtk::Window, WebView), String> {
+        gtk::init().map_err(|e| format!("GTK didn't start: {e}"))?;
+        let window = gtk::Window::new(gtk::WindowType::Toplevel);
+        window.set_title(title);
+        window.set_default_size(1000, 720);
+        let holder = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        window.add(&holder);
+
+        let page = WebViewBuilder::new()
+            .with_url(start)
+            .with_incognito(true)
+            .with_download_started_handler(|_, _| false)
+            .with_on_page_load_handler(move |event, _| {
+                if matches!(event, PageLoadEvent::Finished) {
+                    on_page();
+                }
+            })
+            .with_navigation_handler(move |url| allows(&url))
+            .with_new_window_req_handler(|url, _| {
+                super::open_in_browser(&url);
+                NewWindowResponse::Deny
+            })
+            .build_gtk(&holder)
+            .map_err(|e| format!("could not open {title}'s sign-in page: {e}"))?;
+
+        window.show_all();
+        Ok((window, page))
+        };
+        let (window, page) = match started() {
+            Ok(page) => {
+                let _ = ready.send(Ok(()));
+                page
+            }
+            Err(e) => {
+                let _ = ready.send(Err(e.clone()));
+                return Err(e);
+            }
+        };
+        let user_closed = Rc::new(Cell::new(false));
+        let flag = user_closed.clone();
+        // The window stays until the loop below lets go of it, so the page
+        // goes with it rather than out from under a closing callback.
+        window.connect_delete_event(move |_, _| {
+            flag.set(true);
+            gtk::glib::Propagation::Proceed
+        });
+
+        // The page answers questions on this thread. Its own cookie lookup
+        // runs GTK's loop, so commands are handled out here between turns.
+        let answer = |cmd: Cmd, page: &WebView| match cmd {
+            Cmd::State { url, reply } => {
+                let cookies = page
+                    .cookies_for_url(&url)
+                    .map(|cookies| {
+                        cookies
+                            .into_iter()
+                            .map(|c| (c.name().to_owned(), c.value().to_owned()))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let _ = reply.send(PageState {
+                    url: page.url().unwrap_or_default(),
+                    cookies,
+                });
+            }
+            Cmd::Present => window.present(),
+            Cmd::Close => {
+                let _ = window.close();
+            }
+        };
+
+        while !user_closed.get() {
+            while let Ok(cmd) = inbox.try_recv() {
+                answer(cmd, &page);
+            }
+            if user_closed.get() {
+                break;
+            }
+            if gtk::events_pending() {
+                gtk::main_iteration_do(false);
+            } else {
+                // Nothing to draw: sleep a moment rather than spin.
+                thread::sleep(Duration::from_millis(8));
+            }
+        }
+        closed.store(true, Ordering::Relaxed);
+        drop(page);
+        Ok(())
     }
 }
