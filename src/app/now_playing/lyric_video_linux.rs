@@ -338,7 +338,22 @@ mod tests {
         assert_eq!(second, out);
     }
 
+    /// Whether this machine has the encoder the export needs.
+    fn ffmpeg_here() -> bool {
+        std::process::Command::new("ffmpeg")
+            .arg("-version")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success())
+    }
+
     fn encode_synthetic(tag: &str, width: u32, height: u32) {
+        if !ffmpeg_here() {
+            // A machine without FFmpeg exports no video, which the app says
+            // in the export error; there is nothing here to hold it to.
+            return;
+        }
         let path =
             std::env::temp_dir().join(format!("lily-lyric-video-{tag}-{}.mp4", std::process::id()));
         let _ = std::fs::remove_file(&path);
@@ -352,13 +367,12 @@ mod tests {
                     px[y * width as usize + x] = Rgba8Pixel::new(255, 255, 255, 255);
                 }
             }
-            export
-                .frames
-                .send(VideoFrame {
-                    picture: lines,
-                    count: if i == 4 { 2 } else { 1 },
-                })
-                .unwrap();
+            // A send that fails means the encoder stopped early, which the
+            // `done` result below reports with its reason.
+            let _ = export.frames.send(VideoFrame {
+                picture: lines,
+                count: if i == 4 { 2 } else { 1 },
+            });
         }
         drop(export.frames);
         let result = export.done.blocking_recv().unwrap();

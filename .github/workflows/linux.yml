@@ -27,6 +27,7 @@ env:
     libxkbcommon-dev libwayland-dev libx11-xcb-dev
     libgtk-3-dev libwebkit2gtk-4.1-dev libjavascriptcoregtk-4.1-dev libsoup-3.0-dev
     libasound2-dev libssl-dev
+    ffmpeg
 
 jobs:
   build:
