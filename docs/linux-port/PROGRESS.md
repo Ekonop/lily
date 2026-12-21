@@ -210,6 +210,13 @@ running app.
   window of its own; its answer arrives on the page's thread and is collected
   on the UI thread by a timer.
 
+### Released
+
+- `v0.2.2-linux.1` — first Linux build (FemtoVG, PipeWire, MPRIS, tray, single instance).
+- `v0.2.2-linux.2` — sign-in window, Cast browsing over mDNS.
+- `v0.2.2-linux.3` — PO tokens and the Better Lyrics Cloudflare check in hidden
+  WebKitGTK pages (CI: 1700 tests green, tarball 23.9 MB).
+
 ### What remains
 
 One item: **global shortcuts on Wayland**. `platform/hotkeys_linux.rs` holds
