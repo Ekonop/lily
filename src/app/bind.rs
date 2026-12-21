@@ -423,6 +423,15 @@ impl App {
         on!(prefs.on_open_self_test, |app| app.open_self_test());
         on!(prefs.on_capture_hotkey, |app, index| app
             .capture_hotkey(index));
+        // Windows reads capture from the tray window's own key messages; other
+        // desktops have no such window, and the UI feeds the keys instead.
+        #[cfg(not(windows))]
+        on!(prefs.on_feed_hotkey, |_app, text, control, alt, shift, meta| {
+            use crate::platform::hotkeys;
+            if let Some(key) = hotkeys::keysym(&text) {
+                hotkeys::feed_key(key, hotkeys::modifiers_from(control, alt, shift, meta));
+            }
+        });
         on!(prefs.on_set_hotkey, |app, index, on| app
             .set_hotkey_on(index, on));
         on!(prefs.on_set_resume_on_open, |app, on| app

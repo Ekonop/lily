@@ -78,6 +78,10 @@ impl App {
         self.ui()
             .global::<SettingsExtras>()
             .set_hotkey_capturing(index);
+        // Windows captures through the tray window's own messages; elsewhere
+        // the window's key scope must hold focus to hear the key.
+        #[cfg(not(windows))]
+        self.ui().invoke_focus_keys();
         let weak = Rc::downgrade(self);
         hotkeys::capture(window, move |key| {
             if let Some(app) = weak.upgrade() {

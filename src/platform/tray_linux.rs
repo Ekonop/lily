@@ -194,6 +194,12 @@ pub fn launch(command: crate::launch::Command) {
     post(Action::Launch(command));
 }
 
+/// Runs an action from outside the tray: the global-shortcut portal's thread
+/// posts the command a shortcut stands for.
+pub(crate) fn post_action(action: Action) {
+    post(action);
+}
+
 fn post(action: Action) {
     let sender = match ACTIONS.lock() {
         Ok(sender) => sender.clone(),

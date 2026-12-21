@@ -155,6 +155,9 @@ export global SettingsExtras {
     callback open-self-test();
     /// -1 stops recording.
     callback capture-hotkey(index: int);
+    // A key pressed in the window while a shortcut is being captured, for
+    // desktops that read capture from the window rather than a system hook.
+    callback feed-hotkey(text: string, control: bool, alt: bool, shift: bool, meta: bool);
     callback set-hotkey(index: int, on: bool);
     callback set-auto-download-updates(value: bool);
     callback show-update-notes();

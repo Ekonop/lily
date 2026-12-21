@@ -1,16 +1,21 @@
 //! System-wide shortcuts and the capture Settings records a new one with.
 //!
-//! A key is an X11 keysym, which is what an X11 grab takes and what the UI's
-//! `Key` names come from. Wayland gives an app no way to grab a key of its
-//! own without a portal session, so there registration is refused and Lily's
-//! media keys and MPRIS take over; capture still works, from the window's own
-//! key events.
+//! A key is an X11 keysym, which is what the UI's `Key` names come from and
+//! what the shortcuts dialog shows. Holding a key of the app's own is the
+//! desktop's call: on Wayland (and on X11 desktops that run one) that is the
+//! `org.freedesktop.portal.GlobalShortcuts` portal, which `portal.rs` drives.
+//! Where no portal answers, registration is refused and Settings says so;
+//! media keys and MPRIS still control playback either way. Capture always
+//! works, from the window's own key events.
 
 use std::{cell::RefCell, time::Duration};
 
 use serde::{Deserialize, Serialize};
 
 use crate::i18n::tr;
+
+#[path = "portal_shortcuts_linux.rs"]
+mod portal;
 
 /// A stand-in for the window a hotkey is registered on. X11 grabs are held by
 /// the connection rather than a window, so nothing is passed on to the grab.
@@ -92,7 +97,6 @@ const XK_F1: u16 = 0xffbe;
 const XK_F12: u16 = 0xffc9;
 const XK_F13: u16 = 0xffca;
 const XK_F24: u16 = 0xffd5;
-#[allow(dead_code)] // used by capture, which the portal phase switches on.
 const XK_ESCAPE: u16 = 0xff1b;
 
 fn is_modifier(key: u16) -> bool {
@@ -222,9 +226,9 @@ fn key_name(key: u16) -> String {
 
 /// Why a hotkey was turned down.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[allow(dead_code)] // X11 sessions report it once grabs land (PLAN.md phase 4).
 pub enum Refused {
-    /// Another app holds it.
+    /// Another app holds it. Only Windows can tell: the portal just refuses.
+    #[allow(dead_code)]
     Taken,
     /// Reserved, or this desktop gives no way to hold it at all.
     NotAllowed,
@@ -233,38 +237,98 @@ pub enum Refused {
 /// Each command's refusal, by `Command::ALL`'s order.
 pub type Refusals = [Option<Refused>; Command::ALL.len()];
 
-/// Registers each set and on shortcut.
+/// Registers each set and on shortcut through the desktop's shortcut portal.
 ///
-/// A Wayland session has no way for an app to grab a key without a portal
-/// session, so every shortcut is refused there and Settings says so; media
-/// keys and MPRIS still control playback.
+/// A key the desktop does not take comes back refused, and Settings says so;
+/// media keys and MPRIS still control playback.
 pub fn register(_hwnd: HWND, keys: &Hotkeys) -> Refusals {
     let mut refused = [None; Command::ALL.len()];
-    let wayland = std::env::var("XDG_SESSION_TYPE").is_ok_and(|t| t.eq_ignore_ascii_case("wayland"))
-        || std::env::var_os("WAYLAND_DISPLAY").is_some();
+    let mut wanted: Vec<(String, String, String)> = Vec::new();
+    let mut slots: Vec<usize> = Vec::new();
     for (id, (command, key)) in Command::ALL.into_iter().zip(keys).enumerate() {
         if key.on && key.valid() {
-            let _ = command;
+            wanted.push((portal::id_for(command), command.name().to_owned(), trigger(*key)));
+            slots.push(id);
+        }
+    }
+    if wanted.is_empty() {
+        portal::clear();
+        return refused;
+    }
+    if !portal::available() {
+        for id in slots {
             refused[id] = Some(Refused::NotAllowed);
-            if id == 0 {
-                if wayland {
-                    log::info!("global hotkeys need an X11 session; Wayland has no grab without a portal");
-                } else {
-                    log::warn!("global hotkeys are not grabbed yet on X11; use media keys or MPRIS");
-                }
-            }
+        }
+        log::info!(
+            "global hotkeys need the desktop's GlobalShortcuts portal, which this desktop does not offer; media keys and MPRIS still work"
+        );
+        return refused;
+    }
+    let bound = portal::bind(&wanted);
+    for (id, (bound_id, _, _)) in slots.into_iter().zip(&wanted) {
+        if !bound.iter().any(|taken| taken == bound_id) {
+            refused[id] = Some(Refused::NotAllowed);
         }
     }
     refused
 }
 
-pub fn unregister(_hwnd: HWND) {}
+pub fn unregister(_hwnd: HWND) {
+    portal::clear();
+}
+
+/// A shortcut as the portal writes one: `CTRL+ALT+p`, with the modifiers in
+/// the desktop entry spec's names and the key as GLib names it.
+fn trigger(key: Hotkey) -> String {
+    let mut out = String::new();
+    for (flag, name) in [
+        (MOD_CONTROL, "CTRL"),
+        (MOD_ALT, "ALT"),
+        (MOD_SHIFT, "SHIFT"),
+        (MOD_WIN, "LOGO"),
+    ] {
+        if key.modifiers & flag != 0 {
+            out += name;
+            out.push('+');
+        }
+    }
+    out + &trigger_key(key.key)
+}
+
+/// The XDG/GDK name of a keysym, which is not quite the label the UI shows:
+/// the modifiers of page up are spelled with an underscore and printable
+/// keys are the character itself.
+fn trigger_key(key: u16) -> String {
+    match key {
+        0x20 => "space".into(),
+        // GDK takes letters as typed: lowercase for a plain key, and the
+        // desktop matches the layout's own key.
+        k if (0x21..=0x7e).contains(&k) => (k as u8 as char).to_ascii_lowercase().to_string(),
+        0xff08 => "BackSpace".into(),
+        0xff09 => "Tab".into(),
+        0xff0d => "Return".into(),
+        0xff1b => "Escape".into(),
+        0xff50 => "Home".into(),
+        0xff51 => "Left".into(),
+        0xff52 => "Up".into(),
+        0xff53 => "Right".into(),
+        0xff54 => "Down".into(),
+        0xff55 => "Page_Up".into(),
+        0xff56 => "Page_Down".into(),
+        0xff57 => "End".into(),
+        0xff63 => "Insert".into(),
+        0xffff => "Delete".into(),
+        0xff61 => "Print".into(),
+        k if (XK_F1..=XK_F24).contains(&k) => format!("F{}", k - XK_F1 + 1),
+        // Anything else falls back to the keysym's own name.
+        k => key_name(k),
+    }
+}
 
 type Captured = Box<dyn FnOnce(Option<Hotkey>)>;
 
 thread_local! {
     static CAPTURE: RefCell<Option<Captured>> = const { RefCell::new(None) };
-    static HELD: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
 }
 
 /// Hands `done` the next combination pressed in `window`, or `None` for Esc
@@ -286,15 +350,14 @@ pub fn stop_capture(_window: HWND) {
 ///
 /// Returns whether the key was taken by the capture, so the UI can swallow it
 /// instead of letting it act on the page.
-#[allow(dead_code)] // the UI feeds keys to capture once the portal phase lands.
 pub fn feed_key(key: u16, modifiers: u8) -> bool {
     let capturing = CAPTURE.with_borrow(|c| c.is_some());
     if !capturing {
         return false;
     }
     if is_modifier(key) {
-        // Modifiers pass, so the window keeps track of them.
-        HELD.set(modifiers);
+        // A modifier on its own is not a shortcut; the event carries the
+        // modifiers of the key it accompanies.
         return true;
     }
     let cancel = key == XK_ESCAPE && modifiers == 0;
@@ -307,7 +370,6 @@ pub fn feed_key(key: u16, modifiers: u8) -> bool {
     true
 }
 
-#[allow(dead_code)] // as above: the end of a capture.
 fn finish(key: Option<Hotkey>) {
     let done = CAPTURE.take();
     // After this event, so the app's state is never borrowed inside a key handler.
@@ -316,15 +378,24 @@ fn finish(key: Option<Hotkey>) {
     }
 }
 
-/// The modifiers the window is holding, for a key event that carries none.
-#[allow(dead_code)] // as above: the modifiers capture is holding.
-pub fn modifiers() -> u8 {
-    HELD.get()
+/// The `MOD_*` bits for the four modifier flags a UI key event carries.
+pub fn modifiers_from(control: bool, alt: bool, shift: bool, win: bool) -> u8 {
+    let mut modifiers = 0;
+    for (held, flag) in [
+        (control, MOD_CONTROL),
+        (alt, MOD_ALT),
+        (shift, MOD_SHIFT),
+        (win, MOD_WIN),
+    ] {
+        if held {
+            modifiers |= flag;
+        }
+    }
+    modifiers
 }
 
 /// The keysym a UI key name stands for, as the UI reports arrows and letters
 /// by name. `None` when the character names no keysym Lily maps.
-#[allow(dead_code)] // as above: a UI key name to a keysym.
 pub fn keysym(name: &str) -> Option<u16> {
     let mut chars = name.chars();
     let first = chars.next()?;
@@ -332,7 +403,7 @@ pub fn keysym(name: &str) -> Option<u16> {
         return Some(first.to_ascii_lowercase() as u16);
     }
     Some(match name {
-        "Space" => 0x20,
+        " " | "Space" => 0x20,
         "Tab" => 0xff09,
         "Backspace" => 0xff08,
         "Return" => 0xff0d,

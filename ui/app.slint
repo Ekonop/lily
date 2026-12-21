@@ -826,8 +826,17 @@ export component AppWindow inherits Window {
     // Seconds the arrow keys have asked to seek since one went down.
     property <float> seek-pending;
     forward-focus: keys;
+    // Shortcut capture takes focus to the key scope, so keys pressed in the
+    // window reach it rather than whatever dialog had focus.
+    public function focus-keys() {
+        keys.focus();
+    }
     keys := FocusScope {
         key-pressed(ev) => {
+            if SettingsExtras.hotkey-capturing >= 0 {
+                SettingsExtras.feed-hotkey(ev.text, ev.modifiers.control, ev.modifiers.alt, ev.modifiers.shift, ev.modifiers.meta);
+                return accept;
+            }
             if ev.text == Key.Escape && CastState.open {
                 CastState.close-picker();
                 return accept;
