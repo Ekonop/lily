@@ -542,13 +542,15 @@ mod tests {
 
     #[test]
     fn a_pointer_inside_a_name_is_followed() {
-        // `a.b` at 0, then a pointer to it at 4.
+        // `a.b` at 0 (five bytes with its terminator), then a pointer to it.
         let mut packet = Vec::new();
         write_name(&mut packet, "a.b");
+        let pointer_at = packet.len();
         packet.extend_from_slice(&[0xc0, 0x00]);
-        let (name, next) = read_name(&packet, 4).unwrap();
+        let (name, next) = read_name(&packet, pointer_at).unwrap();
         assert_eq!(name, "a.b");
-        assert_eq!(next, 6);
+        // The name ends after the pointer, not after what it points at.
+        assert_eq!(next, pointer_at + 2);
     }
 
     #[test]
