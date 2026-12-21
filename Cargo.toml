@@ -1,6 +1,6 @@
 [package]
 name = "lily"
-version = "0.2.2-linux.2"
+version = "0.2.2-linux.3"
 description = "Lily, a native YouTube Music client for Windows and Linux"
 license = "GPL-3.0-only"
 repository = "https://github.com/Visxoz/lily"

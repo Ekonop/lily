@@ -22,9 +22,9 @@ catalogues.
 Verified on KDE Plasma (Wayland, PipeWire): the window, the home feed, playback,
 MPRIS metadata and control, the tray icon and single-instance handover.
 
-New in this build: signing in to YouTube Music and Spotify opens the site's
-own page in a window of its own, and the Cast picker finds receivers on the
-local network.
+New in this build: PO tokens are minted in a hidden WebKitGTK page, and the
+Better Lyrics Cloudflare check passes in one too, beside the sign-in window
+and Cast browsing the previous build added.
 
 - Home, Library, search, playlists, albums, artists and history, signed out
   or — once the sign-in window is ported — signed in.

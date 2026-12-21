@@ -210,5 +210,11 @@ running app.
   window of its own; its answer arrives on the page's thread and is collected
   on the UI thread by a timer.
 
-Still to port: the portal-based global shortcuts (Wayland has no key grab
-without one).
+### What remains
+
+One item: **global shortcuts on Wayland**. `platform/hotkeys_linux.rs` holds
+the key model and the capture path, and registration is refused with a log
+line; the next step is an `org.freedesktop.portal.GlobalShortcuts` session
+(CreateSession → BindShortcuts → the Activated signal), which is how a
+Wayland app asks the desktop for a shortcut at all. On X11 the same module
+would grab the key directly.
