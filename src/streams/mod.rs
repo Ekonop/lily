@@ -3,12 +3,6 @@
 //! break one client at a time. Premium streams go through `premium`.
 
 mod head;
-#[cfg(windows)]
-#[path = "po_token_windows.rs"]
-pub(crate) mod po_token;
-
-#[cfg(not(windows))]
-#[path = "po_token_linux.rs"]
 pub(crate) mod po_token;
 pub mod premium;
 pub(crate) mod response;

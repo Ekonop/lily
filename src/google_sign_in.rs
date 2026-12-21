@@ -19,6 +19,7 @@ use wry::{
     Rect,
     dpi::{LogicalPosition, PhysicalSize},
 };
+#[cfg(windows)]
 use wry::{WebContext, WebViewBuilder};
 
 #[cfg(windows)]
@@ -219,6 +220,7 @@ fn open_in_browser(url: &str) {
     }
 }
 
+#[cfg(windows)]
 fn build_web_view<'a>(
     context: &'a mut WebContext,
     url: &str,
@@ -380,6 +382,7 @@ pub fn clear_lyrics_pass_site_data_async() {
 }
 
 /// Dedicated non-incognito context for Turnstile, cleared of cookies/storage before launch.
+#[cfg(windows)]
 pub fn lyrics_pass_context() -> WebContext {
     LYRICS_PASS_GEN.fetch_add(1, Ordering::AcqRel);
     let dir = lyrics_pass_dir();
@@ -388,6 +391,7 @@ pub fn lyrics_pass_context() -> WebContext {
 }
 
 /// Turnstile WebView2 sharing the persistent HTTP disk cache with downloads disabled.
+#[cfg(windows)]
 pub fn lyrics_pass_view<'a>(context: &'a mut WebContext, url: &str) -> WebViewBuilder<'a> {
     build_web_view(context, url, false)
 }

@@ -200,5 +200,15 @@ running app.
   (compression pointers included), the record fold and the device assembly
   have tests, and all five were run standalone against the module's own code.
 
-Still to port: PO tokens and the lyrics-pass Turnstile page (both need this
-same WebKitGTK host), and the portal-based global shortcuts.
+- **PO tokens** (`streams/po_token.rs`): the Windows offscreen WebView2 host
+  moved behind `cfg(windows)`, and a WebKitGTK host took its place — a hidden
+  GTK window on its own thread, the embed page for the YouTube origin, the
+  same IPC protocol, caches, challenge fetch and JavaScript steps. The
+  challenge host page is `CHALLENGE_URL` (the embed) rather than a blank
+  custom-scheme document, because wry cannot override `https` on Linux.
+- **Lyrics pass** (`lyrics_pass.rs`): the Turnstile page is a hidden GTK
+  window of its own; its answer arrives on the page's thread and is collected
+  on the UI thread by a timer.
+
+Still to port: the portal-based global shortcuts (Wayland has no key grab
+without one).
