@@ -79,9 +79,10 @@ windows-registry = "0.6"
 windows = { version = "0.62.2", features = ["Data_Xml_Dom", "Foundation_Collections", "Globalization", "Media", "Storage_Streams", "UI_Notifications", "Win32_Media_MediaFoundation", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Variant", "Win32_System_WinRT", "Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_UI_Shell_PropertiesSystem", "Win32_UI_WindowsAndMessaging"] }
 
 [target.'cfg(not(target_os = "windows"))'.dependencies]
-# Skia through OpenGL: the renderer patch drops the WGPU Vulkan factory, and
-# GL works on both X11 and Wayland.
-slint = { version = "1.19.0", default-features = false, features = ["std", "backend-winit", "renderer-skia-opengl", "accessibility", "compat-1-2", "raw-window-handle-06", "unstable-winit-030"] }
+# FemtoVG over OpenGL: the Skia renderer this project vendors keeps only
+# Windows' Direct3D 12 surface, so off Windows the window needs a renderer of
+# its own. FemtoVG is Slint's own Linux backend and draws the same elements.
+slint = { version = "1.19.0", default-features = false, features = ["std", "backend-winit", "renderer-femtovg", "accessibility", "compat-1-2", "raw-window-handle-06", "unstable-winit-030"] }
 # Clipboard text and images without Win32.
 arboard = "3.6"
 # Read-only weights mapping, in place of CreateFileMappingW.
