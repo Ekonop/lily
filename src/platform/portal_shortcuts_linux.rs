@@ -3,27 +3,29 @@
 //!
 //! The portal's `org.freedesktop.portal.GlobalShortcuts` takes a session and a
 //! list of shortcuts (`BindShortcuts`), and reports each press as an
-//! `Activated` signal on that session. Both are asynchronous: every method
-//! answers with a request object whose `Response` signal carries the result.
-//! So the work runs on threads of its own, and the UI thread only posts what
-//! the shortcuts should be and reads back which of them the desktop took.
+//! `Activated` signal on that session's object. Both are asynchronous: every
+//! method answers with a request object whose `Response` signal carries the
+//! result, and the `Activated` signal is addressed to the connection that
+//! opened the session. So the whole of it — session, binds and presses — runs
+//! as one task on the app's runtime, over one connection.
+//!
+//! The UI thread only posts what the shortcuts should be and reads back which
+//! of them the desktop took.
 
 use std::{
     collections::{HashMap, HashSet},
     sync::{
         Mutex, OnceLock,
-        atomic::{AtomicU32, Ordering},
         mpsc::{Receiver, Sender, channel},
     },
-    thread,
     time::Duration,
 };
 
+use futures_util::StreamExt;
 use zbus::{
-    MatchRule,
-    blocking::{Connection, MessageIterator},
+    MatchRule, MessageStream,
     message::Type,
-    zvariant::{OwnedObjectPath, OwnedValue, Value},
+    zvariant::{ObjectPath, OwnedObjectPath, OwnedValue, Value},
 };
 
 use crate::platform::{hotkeys::Command, tray::{self, Action}};
@@ -33,11 +35,11 @@ const OBJECT: &str = "/org/freedesktop/portal/desktop";
 const INTERFACE: &str = "org.freedesktop.portal.GlobalShortcuts";
 const REQUEST_INTERFACE: &str = "org.freedesktop.portal.Request";
 
-/// How long a bind answer is awaited, so Settings never hangs on a desktop
-/// that takes its time.
+/// How long a bind answer is awaited on the UI thread, so Settings never hangs
+/// on a desktop that takes its time.
 const REPLY_LIMIT: Duration = Duration::from_secs(2);
 
-/// What the UI thread asks the portal thread to do.
+/// What the UI thread asks the portal task to do.
 enum Cmd {
     /// The shortcuts to hold: (id, description, trigger).
     Set(Vec<(String, String, String)>),
@@ -45,62 +47,65 @@ enum Cmd {
     Clear,
 }
 
-struct Worker {
-    cmd: Sender<Cmd>,
-    reply: Mutex<Receiver<Vec<String>>>,
-}
-
-static WORKER: OnceLock<Option<Worker>> = OnceLock::new();
+static CMD: OnceLock<Option<tokio::sync::mpsc::Sender<Cmd>>> = OnceLock::new();
+static REPLY: Mutex<Option<Receiver<Vec<String>>>> = Mutex::new(None);
 /// The ids the desktop is holding right now; an `Activated` for any other is
 /// from a binding that has since been cleared or replaced.
 static BOUND: Mutex<Option<HashSet<String>>> = Mutex::new(None);
-static TOKENS: AtomicU32 = AtomicU32::new(0);
 
 /// Whether this desktop offers the GlobalShortcuts portal at all, read once by
 /// asking for the interface's version property.
 pub fn available() -> bool {
     static AVAILABLE: OnceLock<bool> = OnceLock::new();
-    *AVAILABLE.get_or_init(|| match connect() {
-        Ok(conn) => match conn.call_method(
-            Some(DESTINATION),
-            OBJECT,
-            Some("org.freedesktop.DBus.Properties"),
-            "Get",
-            &("org.freedesktop.portal.GlobalShortcuts", "version"),
-        ) {
-            Ok(reply) => reply
-                .body()
-                .deserialize::<OwnedValue>()
-                .is_ok_and(|v| u32::try_from(v).is_ok_and(|v| v >= 1)),
+    *AVAILABLE.get_or_init(|| {
+        let Some(handle) = crate::http::runtime() else {
+            return false;
+        };
+        let probed = handle.block_on(async {
+            let conn = zbus::Connection::session().await?;
+            let reply = conn
+                .call_method(
+                    Some(DESTINATION),
+                    OBJECT,
+                    Some("org.freedesktop.DBus.Properties"),
+                    "Get",
+                    &("org.freedesktop.portal.GlobalShortcuts", "version"),
+                )
+                .await?;
+            let version = reply.body().deserialize::<OwnedValue>()?;
+            zbus::Result::Ok(u32::try_from(version).is_ok_and(|v| v >= 1))
+        });
+        match probed {
+            Ok(true) => true,
+            Ok(false) => {
+                log::info!("this desktop's GlobalShortcuts portal is too old (no version 1)");
+                false
+            }
             Err(e) => {
                 log::info!("this desktop has no GlobalShortcuts portal: {e}");
                 false
             }
-        },
-        Err(e) => {
-            log::info!("no session bus for global shortcuts: {e}");
-            false
         }
     })
 }
 
 /// Replaces the held shortcuts and returns the ids the desktop bound.
 ///
-/// The desktop answers on a thread of its own; this waits a moment for the
+/// The desktop answers on the app's runtime; this waits a moment for the
 /// answer so Settings can mark the keys it refused, and takes the requested
 /// set as bound if the answer is slower than that.
 pub fn bind(shortcuts: &[(String, String, String)]) -> Vec<String> {
     let wanted: Vec<String> = shortcuts.iter().map(|(id, _, _)| id.clone()).collect();
-    let Some(worker) = worker() else {
+    let Some(sender) = worker() else {
         return wanted;
     };
-    if worker.cmd.send(Cmd::Set(shortcuts.to_vec())).is_err() {
+    if sender.blocking_send(Cmd::Set(shortcuts.to_vec())).is_err() {
         return wanted;
     }
-    let reply = worker
-        .reply
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let reply = REPLY.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let Some(reply) = reply.as_ref() else {
+        return wanted;
+    };
     match reply.recv_timeout(REPLY_LIMIT) {
         Ok(ids) => ids,
         Err(_) => wanted,
@@ -113,106 +118,140 @@ pub fn clear() {
     if let Ok(mut bound) = BOUND.lock() {
         *bound = None;
     }
-    if let Some(Some(worker)) = WORKER.get() {
-        let _ = worker.cmd.send(Cmd::Clear);
+    if let Some(Some(sender)) = CMD.get() {
+        let _ = sender.try_send(Cmd::Clear);
     }
 }
 
-fn worker() -> Option<&'static Worker> {
-    WORKER
-        .get_or_init(|| {
-            let (cmd_tx, cmd_rx) = channel::<Cmd>();
-            let (reply_tx, reply_rx) = channel::<Vec<String>>();
-            thread::Builder::new()
-                .name("lily-global-shortcuts".into())
-                .spawn(move || {
-                    if let Err(e) = run(cmd_rx, reply_tx) {
-                        log::info!("the global-shortcuts portal thread stopped: {e}");
-                    }
-                })
-                .ok()?;
-            Some(Worker {
-                cmd: cmd_tx,
-                reply: Mutex::new(reply_rx),
-            })
-        })
-        .as_ref()
+/// The channel to the portal task, started on first use.
+fn worker() -> Option<&'static tokio::sync::mpsc::Sender<Cmd>> {
+    CMD.get_or_init(|| {
+        let handle = crate::http::runtime()?;
+        let (cmd_tx, cmd_rx) = tokio::sync::mpsc::channel::<Cmd>(8);
+        let (reply_tx, reply_rx) = channel::<Vec<String>>();
+        if let Ok(mut slot) = REPLY.lock() {
+            *slot = Some(reply_rx);
+        }
+        handle.spawn(async move {
+            if let Err(e) = run(cmd_rx, reply_tx).await {
+                log::info!("the global-shortcuts portal stopped: {e}");
+            }
+        });
+        Some(cmd_tx)
+    })
+    .as_ref()
 }
 
-fn connect() -> zbus::Result<Connection> {
-    Connection::session()
-}
+/// The portal task: one session for the life of the process, bound again each
+/// time the shortcuts change, and the `Activated` signals that come back.
+async fn run(
+    mut cmd_rx: tokio::sync::mpsc::Receiver<Cmd>,
+    reply: Sender<Vec<String>>,
+) -> zbus::Result<()> {
+    let conn = zbus::Connection::session().await?;
+    let session = new_session(&conn).await?;
+    let mut activated = activated_stream(&conn, &session).await?;
 
-/// The portal thread: one session for the life of the process, bound again
-/// each time the shortcuts change.
-fn run(cmd_rx: Receiver<Cmd>, reply_tx: Sender<Vec<String>>) -> zbus::Result<()> {
-    let conn = connect()?;
-    let session = new_session(&conn)?;
-    spawn_listener(session.clone());
-
-    while let Ok(cmd) = cmd_rx.recv() {
-        let answer = match cmd {
-            Cmd::Set(shortcuts) => {
-                let ids = bind_shortcuts(&conn, &session, &shortcuts).unwrap_or_else(|e| {
-                    let message = e.to_string();
-                    if message.contains("An app id is required") {
-                        log::info!(
-                            "the desktop asked for an app id: global shortcuts work when Lily is                              started from its desktop entry, not from a terminal ({e})"
-                        );
-                    } else {
-                        log::info!("the desktop refused the shortcuts: {e}");
+    loop {
+        tokio::select! {
+            // A shortcut the desktop fired.
+            signal = activated.next() => {
+                let Some(Ok(message)) = signal else {
+                    log::info!("the desktop closed the global-shortcuts session");
+                    return Ok(());
+                };
+                if let Some(action) = action_from(&message) {
+                    tray::post_action(action);
+                }
+            }
+            // The app asking for a new set.
+            command = cmd_rx.recv() => {
+                let answer = match command {
+                    Some(Cmd::Set(shortcuts)) => {
+                        let ids = bind_shortcuts(&conn, &session, &shortcuts).await
+                            .unwrap_or_else(|e| {
+                                report_refusal(&e);
+                                Vec::new()
+                            });
+                        if let Ok(mut bound) = BOUND.lock() {
+                            *bound = Some(ids.iter().cloned().collect());
+                        }
+                        ids
                     }
-                    Vec::new()
-                });
-                if let Ok(mut bound) = BOUND.lock() {
-                    *bound = Some(ids.iter().cloned().collect());
-                }
-                ids
+                    Some(Cmd::Clear) => {
+                        let _ = bind_shortcuts(&conn, &session, &[]).await;
+                        if let Ok(mut bound) = BOUND.lock() {
+                            *bound = None;
+                        }
+                        Vec::new()
+                    }
+                    None => return Ok(()),
+                };
+                let _ = reply.send(answer);
             }
-            Cmd::Clear => {
-                let _ = bind_shortcuts(&conn, &session, &[]);
-                if let Ok(mut bound) = BOUND.lock() {
-                    *bound = None;
-                }
-                Vec::new()
-            }
-        };
-        let _ = reply_tx.send(answer);
+        }
     }
-    Ok(())
 }
 
-/// A handle token no earlier request used, so the request paths never collide.
+fn report_refusal(e: &zbus::Error) {
+    let message = e.to_string();
+    if message.contains("An app id is required") {
+        log::info!(
+            "the desktop asked for an app id: global shortcuts work when Lily is started \
+             from its desktop entry, not from a terminal ({message})"
+        );
+    } else {
+        log::info!("the desktop refused the shortcuts: {message}");
+    }
+}
+
+/// The `Activated` signals of a session, as a stream.
+async fn activated_stream(conn: &zbus::Connection, session: &str) -> zbus::Result<MessageStream> {
+    let rule = MatchRule::builder()
+        .msg_type(Type::Signal)
+        .interface(INTERFACE)?
+        .member("Activated")?
+        .path(session)?
+        .build();
+    Ok(MessageStream::for_match_rule(rule, conn, Some(32)).await?)
+}
+
+/// A handle token no earlier request used, so request paths never collide.
 fn next_token() -> String {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static TOKENS: AtomicU32 = AtomicU32::new(0);
     format!("lily_shortcuts_{}", TOKENS.fetch_add(1, Ordering::Relaxed))
 }
 
-/// The request object path the portal will answer on for `token`.
-fn request_path(conn: &Connection, token: &str) -> String {
+/// Subscribes to a request's `Response` before the request is made, so a fast
+/// answer is never missed.
+async fn response_stream(
+    conn: &zbus::Connection,
+    token: &str,
+) -> zbus::Result<MessageStream> {
     let sender = conn.unique_name().map(|n| n.to_string()).unwrap_or_default();
     let sender = sender.trim_start_matches(':').replace('.', "_");
-    format!("/org/freedesktop/portal/desktop/request/{sender}/{token}")
-}
-
-/// Subscribes to the `Response` of a request before it is made, so a fast
-/// answer is never missed.
-fn response_stream(conn: &Connection, token: &str) -> zbus::Result<MessageIterator> {
-    let path = request_path(conn, token);
+    let path = format!("/org/freedesktop/portal/desktop/request/{sender}/{token}");
     let rule = MatchRule::builder()
         .msg_type(Type::Signal)
         .interface(REQUEST_INTERFACE)?
         .member("Response")?
         .path(path.as_str())?
         .build();
-    MessageIterator::for_match_rule(rule, conn, Some(1))
+    MessageStream::for_match_rule(rule, conn, Some(4)).await
 }
 
-/// Reads a request's `Response` signal: the result dictionary, or the portal's
+/// Reads a request's `Response` signal: its result dictionary, or the portal's
 /// refusal.
-fn await_response(responses: &mut MessageIterator, method: &str) -> zbus::Result<HashMap<String, OwnedValue>> {
+async fn await_response(
+    responses: &mut MessageStream,
+    method: &str,
+) -> zbus::Result<HashMap<String, OwnedValue>> {
     let signal = responses
         .next()
-        .ok_or_else(|| zbus::Error::Failure(format!("the portal closed the {method} request")))??;
+        .await
+        .ok_or_else(|| zbus::Error::Failure(format!("the portal closed the {method} request")))??
+        ;
     let (code, results): (u32, HashMap<String, OwnedValue>) = signal.body().deserialize()?;
     if code != 0 {
         return Err(zbus::Error::Failure(format!(
@@ -223,9 +262,9 @@ fn await_response(responses: &mut MessageIterator, method: &str) -> zbus::Result
 }
 
 /// Creates the session and returns its object path.
-fn new_session(conn: &Connection) -> zbus::Result<String> {
+async fn new_session(conn: &zbus::Connection) -> zbus::Result<String> {
     let token = next_token();
-    let mut responses = response_stream(conn, &token)?;
+    let mut responses = response_stream(conn, &token).await?;
     let mut options: HashMap<String, Value> = HashMap::new();
     options.insert("handle_token".into(), Value::from(token));
     options.insert(
@@ -238,8 +277,9 @@ fn new_session(conn: &Connection) -> zbus::Result<String> {
         Some(INTERFACE),
         "CreateSession",
         &options,
-    )?;
-    let results = await_response(&mut responses, "CreateSession")?;
+    )
+    .await?;
+    let results = await_response(&mut responses, "CreateSession").await?;
     results
         .get("session_handle")
         .and_then(|v| String::try_from(v.try_clone().ok()?).ok())
@@ -247,13 +287,13 @@ fn new_session(conn: &Connection) -> zbus::Result<String> {
 }
 
 /// Binds the shortcuts to the session; returns the ids the desktop took.
-fn bind_shortcuts(
-    conn: &Connection,
+async fn bind_shortcuts(
+    conn: &zbus::Connection,
     session: &str,
     shortcuts: &[(String, String, String)],
 ) -> zbus::Result<Vec<String>> {
     let token = next_token();
-    let mut responses = response_stream(conn, &token)?;
+    let mut responses = response_stream(conn, &token).await?;
 
     let mut entries: Vec<(String, HashMap<String, Value>)> = Vec::new();
     for (id, description, trigger) in shortcuts {
@@ -269,15 +309,16 @@ fn bind_shortcuts(
 
     // The portal's signature is `oa(sa{sv})sa{sv}`: the session is an object
     // path, not the string `CreateSession` handed back.
-    let session = zbus::zvariant::ObjectPath::try_from(session)?;
+    let session = ObjectPath::try_from(session)?;
     conn.call_method(
         Some(DESTINATION),
         OBJECT,
         Some(INTERFACE),
         "BindShortcuts",
         &(&session, entries, "", options),
-    )?;
-    let results = await_response(&mut responses, "BindShortcuts")?;
+    )
+    .await?;
+    let results = await_response(&mut responses, "BindShortcuts").await?;
     let bound: Vec<(String, HashMap<String, OwnedValue>)> = results
         .get("shortcuts")
         .and_then(|v| v.try_clone().ok())
@@ -286,47 +327,20 @@ fn bind_shortcuts(
     Ok(bound.into_iter().map(|(id, _)| id).collect())
 }
 
-/// Listens for `Activated` on the session, on a connection and thread of its
-/// own so the portal thread stays free to bind again.
-fn spawn_listener(session: String) {
-    let _ = thread::Builder::new()
-        .name("lily-global-shortcuts-listener".into())
-        .spawn(move || {
-            let Ok(conn) = Connection::session() else {
-                return;
-            };
-            let Ok(rule) = (|| -> zbus::Result<_> {
-                Ok(MatchRule::builder()
-                    .msg_type(Type::Signal)
-                    .interface(INTERFACE)?
-                    .member("Activated")?
-                    .path(session.as_str())?
-                    .build())
-            })() else {
-                return;
-            };
-            let Ok(iterator) = MessageIterator::for_match_rule(rule, &conn, Some(32)) else {
-                return;
-            };
-            for message in iterator.flatten() {
-                let Ok((_session, id, _timestamp, _options)): zbus::Result<(
-                    OwnedObjectPath,
-                    String,
-                    u64,
-                    HashMap<String, OwnedValue>,
-                )> = message.body().deserialize()
-                else {
-                    continue;
-                };
-                let held = BOUND
-                    .lock()
-                    .ok()
-                    .is_some_and(|bound| bound.as_ref().is_some_and(|ids| ids.contains(&id)));
-                if held && let Some(action) = action_for(&id) {
-                    tray::post_action(action);
-                }
-            }
-        });
+/// The action an `Activated` message stands for, if its id is one this app
+/// asked for and still holds.
+fn action_from(message: &zbus::Message) -> Option<Action> {
+    let (_session, id, _timestamp, _options): (
+        OwnedObjectPath,
+        String,
+        u64,
+        HashMap<String, OwnedValue>,
+    ) = message.body().deserialize().ok()?;
+    let held = BOUND
+        .lock()
+        .ok()
+        .is_some_and(|bound| bound.as_ref().is_some_and(|ids| ids.contains(&id)));
+    if held { action_for(&id) } else { None }
 }
 
 /// The id a shortcut is bound under: `cmd` and the command's place in

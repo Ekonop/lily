@@ -88,13 +88,58 @@ fn moved_data_dir(old: PathBuf, new: PathBuf) -> PathBuf {
     if new.exists() && std::fs::remove_dir(&new).is_err() {
         return old;
     }
-    match std::fs::rename(&old, &new) {
+    match move_tree(&old, &new) {
         Ok(()) => new,
         Err(e) => {
             log::warn!("could not move {} to {}: {e}", old.display(), new.display());
             old
         }
     }
+}
+
+/// Moves a folder, copying across filesystems: the old folder was off Windows
+/// the temp directory, and a rename out of `tmpfs` onto the home disk fails
+/// with `EXDEV`. A copy that fails part way is removed again, so the old
+/// folder stays the one in use.
+fn move_tree(old: &Path, new: &Path) -> io::Result<()> {
+    match std::fs::rename(old, new) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::CrossesDevices => {
+            copy_dir(old, new)?;
+            std::fs::remove_dir_all(old)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+fn copy_dir(from: &Path, to: &Path) -> io::Result<()> {
+    let copied = (|| {
+        std::fs::create_dir_all(to)?;
+        for entry in std::fs::read_dir(from)? {
+            let entry = entry?;
+            let source = entry.path();
+            let target = to.join(entry.file_name());
+            let kind = entry.file_type()?;
+            if kind.is_dir() {
+                copy_dir(&source, &target)?;
+            } else if kind.is_symlink() {
+                let link = std::fs::read_link(&source)?;
+                #[cfg(unix)]
+                std::os::unix::fs::symlink(link, &target)?;
+                #[cfg(windows)]
+                if std::os::windows::fs::symlink_dir(&link, &target).is_err() {
+                    std::os::windows::fs::symlink_file(&link, &target)?;
+                }
+            } else {
+                std::fs::copy(&source, &target)?;
+            }
+        }
+        Ok(())
+    })();
+    if copied.is_err() {
+        let _ = std::fs::remove_dir_all(to);
+    }
+    copied
 }
 
 /// Renames a temporary file over `path`, so a failed write leaves the old file
