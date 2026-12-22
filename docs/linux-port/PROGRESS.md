@@ -236,6 +236,19 @@ running app.
   `$XDG_DATA_HOME`/`~/.local/share`, and a folder left in the temp directory
   is moved across on start.
 
+### Building while porting
+
+The bin crate is large and a `dev` build it takes ~15 min (~4 min for a
+`cargo check`). Two shortcuts, both verified here:
+
+- Type-check with `cargo check --all-targets` (seconds to a minute).
+- Run with `cargo build --profile ci --bin lily` — no debug info, no
+  optimisation: ~58 s to rebuild after a change, its deps ~6 min once. Use
+  the `dev` profile (or a CI release artifact) only when audio or rendering
+  speed matters.
+- Test with `cargo test --profile ci --bin lily <filter>` or, for new pure
+  logic, in a small workspace crate so the test builds in seconds.
+
 ### Known defects found at runtime (2026-12-22)
 
 - **PO tokens / Cloudflare check**: their hidden WebKitGTK pages each call

@@ -65,7 +65,9 @@ jobs:
         run: cargo build --release --locked
 
       - name: Test
-        run: cargo test --release --locked --no-fail-fast
+        # The `ci` profile is the quickest to compile: no debug info, no
+        # optimisation, and the one the manifest reserves for tests.
+        run: cargo test --profile ci --locked --no-fail-fast
 
       - name: Package
         id: package
