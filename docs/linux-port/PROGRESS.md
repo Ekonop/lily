@@ -217,11 +217,28 @@ running app.
 - `v0.2.2-linux.3` — PO tokens and the Better Lyrics Cloudflare check in hidden
   WebKitGTK pages (CI: 1700 tests green, tarball 23.9 MB).
 
+### Global shortcuts on Linux
+
+- `platform/portal_shortcuts_linux.rs` holds a session on
+  `org.freedesktop.portal.GlobalShortcuts` (one per process), binds the
+  configured set with `BindShortcuts`, and turns `Activated` signals back into
+  tray actions. A desktop without the portal is detected once and reported.
+- `platform/hotkeys_linux.rs` maps keysyms to the portal's trigger names
+  (`CTRL+ALT+p`, `LOGO+F5`).
+- Capture is fed from the window: `SettingsExtras.feed-hotkey` +
+  `AppWindow.focus-keys()`, since Linux has no hidden window to hook.
+- The portal needs an app id: it works when Lily is started from its desktop
+  entry (`io.github.ekonop.Lily.desktop`, systemd scope
+  `app-io.github.ekonop.Lily-<pid>.scope`), and a launch from a terminal is
+  refused with that said in the log.
+- Data folder: settings and caches were landing in the temp directory off
+  Windows (`APPDATA` is Windows-only); they now live under
+  `$XDG_DATA_HOME`/`~/.local/share`, and a folder left in the temp directory
+  is moved across on start.
+
 ### What remains
 
-One item: **global shortcuts on Wayland**. `platform/hotkeys_linux.rs` holds
-the key model and the capture path, and registration is refused with a log
-line; the next step is an `org.freedesktop.portal.GlobalShortcuts` session
-(CreateSession → BindShortcuts → the Activated signal), which is how a
-Wayland app asks the desktop for a shortcut at all. On X11 the same module
-would grab the key directly.
+Nothing from the Windows feature set is left unported. Known limits, all
+stated where they bite rather than hidden: the portal needs an app id (start
+Lily from its desktop entry for hotkeys), and a desktop without the
+GlobalShortcuts portal refuses shortcuts with a Settings note.
