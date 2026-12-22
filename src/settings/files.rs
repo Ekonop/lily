@@ -17,10 +17,19 @@ use serde::{Serialize, de::DeserializeOwned};
 
 static DATA_DIR: OnceLock<PathBuf> = OnceLock::new();
 
+/// Where the app folders sit: `%APPDATA%` on Windows, and the XDG data
+/// directory everywhere else, so settings and caches outlive a reboot.
 fn app_data() -> PathBuf {
-    std::env::var_os("APPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir)
+    if let Some(appdata) = std::env::var_os("APPDATA") {
+        return PathBuf::from(appdata);
+    }
+    if let Some(xdg) = std::env::var_os("XDG_DATA_HOME").filter(|dir| !dir.is_empty()) {
+        return PathBuf::from(xdg);
+    }
+    if let Some(home) = std::env::var_os("HOME").filter(|dir| !dir.is_empty()) {
+        return PathBuf::from(home).join(".local/share");
+    }
+    std::env::temp_dir()
 }
 
 const DIR: &str = if cfg!(debug_assertions) {
@@ -37,16 +46,21 @@ pub fn data_dir() -> PathBuf {
         .unwrap_or_else(|| app_data().join(DIR))
 }
 
-/// Moves the folder of the versions named ytm-native to `%APPDATA%\Lily`.
-/// Run once from `main` while holding the single-instance lock, so no other
-/// copy has files open; should the move fail, the old folder stays in use.
+/// Moves the folder of the versions named ytm-native to `%APPDATA%\Lily`,
+/// and off Windows carries a folder left in the temp directory to the XDG
+/// data directory. Run once from `main` while holding the single-instance
+/// lock, so no other copy has files open; should the move fail, the old
+/// folder stays in use.
 pub fn move_data_dir() {
     let new = app_data().join(DIR);
-    let _ = DATA_DIR.set(if cfg!(debug_assertions) {
+    let settled = if cfg!(debug_assertions) {
         new
     } else {
         moved_data_dir(app_data().join("ytm-native"), new)
-    });
+    };
+    #[cfg(not(windows))]
+    let settled = moved_data_dir(std::env::temp_dir().join(DIR), settled);
+    let _ = DATA_DIR.set(settled);
 }
 
 /// The folder `move_data_dir` settled on, handed to a helper process.

@@ -154,7 +154,14 @@ fn run(cmd_rx: Receiver<Cmd>, reply_tx: Sender<Vec<String>>) -> zbus::Result<()>
         let answer = match cmd {
             Cmd::Set(shortcuts) => {
                 let ids = bind_shortcuts(&conn, &session, &shortcuts).unwrap_or_else(|e| {
-                    log::info!("the desktop refused the shortcuts: {e}");
+                    let message = e.to_string();
+                    if message.contains("An app id is required") {
+                        log::info!(
+                            "the desktop asked for an app id: global shortcuts work when Lily is                              started from its desktop entry, not from a terminal ({e})"
+                        );
+                    } else {
+                        log::info!("the desktop refused the shortcuts: {e}");
+                    }
                     Vec::new()
                 });
                 if let Ok(mut bound) = BOUND.lock() {
@@ -260,12 +267,15 @@ fn bind_shortcuts(
     let mut options: HashMap<String, Value> = HashMap::new();
     options.insert("handle_token".into(), Value::from(token));
 
+    // The portal's signature is `oa(sa{sv})sa{sv}`: the session is an object
+    // path, not the string `CreateSession` handed back.
+    let session = zbus::zvariant::ObjectPath::try_from(session)?;
     conn.call_method(
         Some(DESTINATION),
         OBJECT,
         Some(INTERFACE),
         "BindShortcuts",
-        &(session, entries, "", options),
+        &(&session, entries, "", options),
     )?;
     let results = await_response(&mut responses, "BindShortcuts")?;
     let bound: Vec<(String, HashMap<String, OwnedValue>)> = results
