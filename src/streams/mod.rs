@@ -3,6 +3,7 @@
 //! break one client at a time. Premium streams go through `premium`.
 
 mod head;
+pub(crate) mod monochrome;
 pub(crate) mod po_token;
 pub mod premium;
 pub(crate) mod response;

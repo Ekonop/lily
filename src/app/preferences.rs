@@ -985,6 +985,7 @@ impl App {
         let ui = self.ui();
         // set once since the switches hold them while their confirm dialogs ask
         ui.set_block_ai(new.block_ai);
+        ui.set_lossless(new.lossless);
         ui.set_animated_art(new.animated_art);
         if new.look != old.look {
             self.apply_theme(&ui);
@@ -1192,6 +1193,9 @@ impl App {
         }
         if new.block_ai != old.block_ai {
             self.set_block_ai(new.block_ai);
+        }
+        if new.lossless != old.lossless {
+            self.set_lossless(new.lossless);
         }
         if new.own_flacs != old.own_flacs {
             self.set_own_flacs(new.own_flacs);

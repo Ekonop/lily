@@ -389,6 +389,38 @@ pub const NETEASE_HOST: &str = "music.163.com";
 pub const KUGOU_SEARCH_HOST: &str = "mobileservice.kugou.com";
 pub const KUGOU_LYRIC_HOST: &str = "krcs.kugou.com";
 
+/// Monochrome's lossless service.
+pub const MONOCHROME_HOST: &str = "conductor.monochrome.st";
+
+/// Monochrome's lossless API: its own client, short timeouts as songs wait on
+/// it, and no redirects (its answers never redirect).
+pub fn monochrome_client() -> &'static reqwest::Client {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    CLIENT.get_or_init(|| {
+        let agent = concat!("Lily/", env!("CARGO_PKG_VERSION"));
+        site_builder(agent, Duration::from_secs(4), Duration::from_secs(8))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .expect("HTTP client builds")
+    })
+}
+
+/// Lossless audio from whatever host Monochrome names: any public https host,
+/// so no proxy and no redirects, with byte ranges exact (no gzip).
+pub fn lossless_client() -> &'static reqwest::Client {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .user_agent("Lily")
+            .connect_timeout(Duration::from_secs(4))
+            .timeout(Duration::from_secs(8))
+            .no_gzip()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .expect("HTTP client builds")
+    })
+}
+
 /// For lyrics sites, whose hub answer streams in site by site; short, as
 /// lyrics wait on them. Redirects are checked in `send_unless_busy`.
 pub fn lyrics_client() -> &'static reqwest::Client {

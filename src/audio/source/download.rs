@@ -1401,7 +1401,7 @@ fn file_connection_delay(drops: u32, offline: bool) -> Option<Duration> {
 }
 
 fn check_host(url: &str) -> Result<(), String> {
-    if crate::http::allowed(url) {
+    if crate::http::allowed(url) || crate::streams::monochrome::allows_host(url) {
         return Ok(());
     }
     log::warn!("refused a stream from a host YouTube does not use");

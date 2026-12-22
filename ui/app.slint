@@ -15,7 +15,7 @@ import { PlaylistPicker } from "dialogs/playlist-picker.slint";
 import { RangeDay, ReplayRange, ReplayRangeDialog } from "dialogs/replay-range.slint";
 import { ReplayCardWindow, ReplayStory, ReplayStoryDialog, StoryDaypart, StoryEra, StoryMetric, StoryRow, StoryTrait } from "dialogs/replay-story.slint";
 import { SelfTest, SelfTestDialog, SelfTestRow } from "dialogs/self-test.slint";
-import { AnimatedArtDialog, BlockAiDialog, BlockedSongItem, CacheItem, HiddenCardItem, HotkeyRow, OtherAccountItem, RemoveAutomixModelsDialog, RestoreBackupDialog, SettingSearchResult, SettingsDialog, SettingsExtras } from "dialogs/settings.slint";
+import { AnimatedArtDialog, BlockAiDialog, LosslessDialog, BlockedSongItem, CacheItem, HiddenCardItem, HotkeyRow, OtherAccountItem, RemoveAutomixModelsDialog, RestoreBackupDialog, SettingSearchResult, SettingsDialog, SettingsExtras } from "dialogs/settings.slint";
 import { SignInDialog } from "dialogs/sign-in.slint";
 import { SleepTimerDialog } from "dialogs/sleep-timer.slint";
 import { StatsForNerdsDialog } from "dialogs/stats-for-nerds.slint";
@@ -378,6 +378,8 @@ export component AppWindow inherits Window {
     // Set by the switch too, so it can be put back off.
     in-out property <bool> block-ai;
     property <bool> block-ai-open;
+    in-out property <bool> lossless;
+    property <bool> lossless-open;
 
     in property <string> toast;
     /// The toast's button, as Undo, or none.
@@ -443,6 +445,7 @@ export component AppWindow inherits Window {
     callback set-own-flacs(value: bool);
     callback unblock-artist(index: int);
     callback set-block-ai(value: bool);
+    callback set-lossless(value: bool);
     /// In Explorer, for the log.
     callback open-data-folder();
     /// Through a file the user picks.
@@ -557,7 +560,7 @@ export component AppWindow inherits Window {
         }
     }
     // take focus off Settings' search box when a dialog without a text field opens over it
-    property <bool> keyless-over-settings: root.block-ai-open || root.animated-art-open || root.remove-automix-models-open || SettingsExtras.restore-backup-open || SelfTest.open || WhatsNew.open;
+    property <bool> keyless-over-settings: root.block-ai-open || root.lossless-open || root.animated-art-open || root.remove-automix-models-open || SettingsExtras.restore-backup-open || SelfTest.open || WhatsNew.open;
     changed keyless-over-settings => {
         if root.keyless-over-settings {
             keys.focus();
@@ -607,7 +610,7 @@ export component AppWindow inherits Window {
 
     property <bool> dialog-open: root.settings-open || root.other-dialog-open;
     /// Any dialog but Settings, so Settings is on top when this is off.
-    property <bool> other-dialog-open: root.sign-in-open || root.picker-open || root.eq-open || root.eq-naming || root.hp-open || root.rename-open || root.delete-open || root.delete-upload-open || root.clear-replay-open || root.remove-downloads-open || root.block-ai-open || root.animated-art-open || root.remove-automix-models-open || SettingsExtras.restore-backup-open || root.sleep-timer-open || LocalePicker.open || SelfTest.open || HistoryImport.open || LyricShare.open || PlaylistImport.open || ReplayStory.open || ReplayRange.open || CreditsDialogState.open || VersionsDialogState.open || LocalMatchState.open || FolderDialogState.open || AboutTextState.open || ConfirmDedupState.open || WhatsNew.open || StatsDialogState.open || LyricsSearchState.open || CommandPalette.open || CastState.open;
+    property <bool> other-dialog-open: root.sign-in-open || root.picker-open || root.eq-open || root.eq-naming || root.hp-open || root.rename-open || root.delete-open || root.delete-upload-open || root.clear-replay-open || root.remove-downloads-open || root.block-ai-open || root.lossless-open || root.animated-art-open || root.remove-automix-models-open || SettingsExtras.restore-backup-open || root.sleep-timer-open || LocalePicker.open || SelfTest.open || HistoryImport.open || LyricShare.open || PlaylistImport.open || ReplayStory.open || ReplayRange.open || CreditsDialogState.open || VersionsDialogState.open || LocalMatchState.open || FolderDialogState.open || AboutTextState.open || ConfirmDedupState.open || WhatsNew.open || StatsDialogState.open || LyricsSearchState.open || CommandPalette.open || CastState.open;
     /// Typing and dialogs keep their keys.
     property <bool> keys-free: !TextInputInterface.text-input-focused && !root.dialog-open;
 
@@ -747,6 +750,9 @@ export component AppWindow inherits Window {
     block-ai-linger := Linger {
         open: root.block-ai-open;
     }
+    lossless-linger := Linger {
+        open: root.lossless-open;
+    }
     animated-art-linger := Linger {
         open: root.animated-art-open;
     }
@@ -882,6 +888,11 @@ export component AppWindow inherits Window {
             if ev.text == Key.Escape && root.block-ai-open {
                 root.block-ai-open = false;
                 root.block-ai = false;
+                return accept;
+            }
+            if ev.text == Key.Escape && root.lossless-open {
+                root.lossless-open = false;
+                root.lossless = false;
                 return accept;
             }
             if ev.text == Key.Escape && root.animated-art-open {
@@ -1416,6 +1427,9 @@ export component AppWindow inherits Window {
             block-ai <=> root.block-ai;
             block-ai-open <=> root.block-ai-open;
             set-block-ai(v) => { root.set-block-ai(v); }
+            lossless <=> root.lossless;
+            lossless-open <=> root.lossless-open;
+            set-lossless(v) => { root.set-lossless(v); }
             open-data-folder => { root.open-data-folder(); }
             back-up-settings => { root.back-up-settings(); }
             restore-settings => { root.restore-settings(); }
@@ -1427,6 +1441,12 @@ export component AppWindow inherits Window {
             asking <=> root.block-ai-open;
             confirm => { root.set-block-ai(true); }
             cancelled => { root.block-ai = false; }
+        }
+
+        if lossless-linger.shown: LosslessDialog {
+            asking <=> root.lossless-open;
+            confirm => { root.set-lossless(true); }
+            cancelled => { root.lossless = false; }
         }
 
         if animated-art-linger.shown: AnimatedArtDialog {

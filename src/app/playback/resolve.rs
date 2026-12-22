@@ -719,6 +719,15 @@ impl Resolver {
                 .map_err(Into::into);
         }
         let visitor = self.api.visitor_data(false).await?;
+        if itag == streams::monochrome::ITAG {
+            // The lossless copy broke off partway: play the song from YouTube
+            // and don't ask Monochrome for it again for a while.
+            streams::monochrome::missed(video_id);
+            return self
+                .free(&visitor, None, WebAttempt::NotTried, false, true)
+                .await
+                .map_err(Into::into);
+        }
         if !was_premium {
             return self
                 .free(&visitor, Some(itag), WebAttempt::NotTried, false, true)
@@ -944,13 +953,17 @@ impl App {
         let held = prefetched
             .as_ref()
             .is_some_and(|s| self.player.holds(&s.url));
-        let (quality, signed_in) = {
+        let (quality, signed_in, lossless) = {
             let state = self.state.borrow();
             (
                 state.settings.quality_now(network::metered),
                 state.signed_in,
+                state.settings.lossless,
             )
         };
+        // Lossless is tried beside YouTube, so a slow Monochrome never holds
+        // the song up: its answer is used only if it is ready with one.
+        let lossless_track = (lossless && !guess && !track.video && !track.upload).then(|| track.clone());
         let resolver = Resolver {
             guess,
             ..self.resolver_for(track, quality)
@@ -983,10 +996,21 @@ impl App {
             }
             match prefetched {
                 Some(stream) => Ok(stream),
-                None => match resolver.resolve().await {
+                None => {
+                    let lossless_lookup = async {
+                        match &lossless_track {
+                            Some(track) => streams::monochrome::lookup(track).await,
+                            None => None,
+                        }
+                    };
+                    let (answer, found) = tokio::join!(resolver.resolve(), lossless_lookup);
+                    match answer {
                     Ok((stream, settled)) => Ok(ResolvedStream {
                         asked: (!stream.is_lesser()).then_some((quality, want_premium && settled)),
-                        ..stream
+                        ..match found {
+                            Some(found) => streams::monochrome::resolved(found, &stream),
+                            None => stream,
+                        }
                     }),
                     // Offline, any whole cached copy plays rather than failing.
                     Err(e) if e.offline => {
@@ -1002,6 +1026,7 @@ impl App {
                         }
                     }
                     Err(e) => Err(e.into()),
+                }
                 },
             }
         }
@@ -1081,12 +1106,12 @@ impl App {
         let mut stream = opening_stream(remembered);
         let file = stream.file.take();
         // Before the opening takes the mime, which the copy kept is filed with.
-        let keep = should_keep_stream(file.is_some(), start_at)
+        let lossless = stream.itag == streams::monochrome::ITAG;
+        let keep = (should_keep_stream(file.is_some(), start_at) && !lossless)
             .then(|| AudioCache::default().keep(video_id, &stream))
             .flatten();
         let quality = (stream.asked).map_or(self.state.borrow().settings.quality, |(q, _)| q);
-        let transfer = file
-            .is_none()
+        let transfer = (file.is_none() && !lossless)
             .then(|| self.join_live_transfer(video_id, &stream, quality))
             .flatten();
         let redirected_url = stream.redirected_url.get().cloned();

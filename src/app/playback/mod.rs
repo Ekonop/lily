@@ -1008,6 +1008,7 @@ impl App {
                 self.playback_failed(&title, message);
             }
             "check-lyrics-pass" => self.check_lyrics_pass(),
+            "check-lossless-pass" => self.check_lossless_pass(),
             _ => {}
         }
     }

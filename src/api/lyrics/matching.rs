@@ -83,7 +83,7 @@ const CREDIT_JOINS: [&str; 8] = [
 
 /// The title as a lyrics site files it: without credits or upload labels, but
 /// keeping a version such as "(Live)", lest another recording's lyrics be taken.
-pub(in crate::api) fn title(title: &str) -> String {
+pub(crate) fn title(title: &str) -> String {
     tidy(title, &cut(title).0)
 }
 
@@ -539,7 +539,7 @@ fn version_bits(text: &str) -> u32 {
         .fold(0, |set, i| set | 1 << i)
 }
 
-fn without_topic(name: &str) -> &str {
+pub(crate) fn without_topic(name: &str) -> &str {
     let trimmed = name.trim_end();
     trimmed.strip_suffix(" - Topic").unwrap_or(trimmed).trim()
 }

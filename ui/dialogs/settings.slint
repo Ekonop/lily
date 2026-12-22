@@ -755,6 +755,8 @@ export component SettingsDialog inherits Dialog {
     in property <[string]> blocked-artists;
     in-out property <bool> block-ai;
     in-out property <bool> block-ai-open;
+    in-out property <bool> lossless;
+    in-out property <bool> lossless-open;
     callback set-quality(value: int);
     callback set-metered-quality(value: int);
     callback set-normalise(value: int);
@@ -800,6 +802,7 @@ export component SettingsDialog inherits Dialog {
     callback set-own-flacs(value: bool);
     callback unblock-artist(index: int);
     callback set-block-ai(value: bool);
+    callback set-lossless(value: bool);
     callback open-data-folder();
     callback back-up-settings();
     callback restore-settings();
@@ -1343,6 +1346,20 @@ export component SettingsDialog inherits Dialog {
         if SettingsExtras.hidden-listen-again.length > 0: HiddenListenAgainList {
             items: SettingsExtras.hidden-listen-again;
             restore(i) => { SettingsExtras.restore-listen-again(i); }
+        }
+
+        ToggleRow {
+            setting-id: "lossless";
+            label: @tr("Lossless");
+            detail: @tr("Plays a FLAC copy of a song when Monochrome, a third-party service, has one.");
+            checked <=> root.lossless;
+            toggled(v) => {
+                if v {
+                    root.lossless-open = true;
+                } else {
+                    root.set-lossless(false);
+                }
+            }
         }
 
         ToggleRow {
@@ -2244,6 +2261,13 @@ export component SettingsDialog inherits Dialog {
             wrap: word-wrap;
         }
     }
+}
+
+/// Asks before Lossless turns on: Monochrome is a third-party service.
+export component LosslessDialog inherits ConfirmDialog {
+    title: @tr("Lossless");
+    message: @tr("Plays a lossless FLAC copy of a song when Monochrome, a third-party service not run or vetted by Lily, has one. Monochrome is sent each song's title, first artist and your IP address, and the audio comes from servers it names, which see your IP address too. Not every song has a copy, and songs take a little longer to start. A Cloudflare check runs in a small window when a session is needed; turning Lossless off deletes the session and what the check left.");
+    action: @tr("Turn on");
 }
 
 /// Asks before Block AI music turns on.

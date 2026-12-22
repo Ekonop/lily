@@ -9,6 +9,7 @@ mod dialogs;
 mod headphones;
 mod hotkeys;
 mod library;
+mod lossless;
 mod now_playing;
 mod palette;
 mod playback;
@@ -233,6 +234,7 @@ pub struct App {
     sign_in_window: RefCell<Option<SignIn>>,
     sign_in_timer: Timer,
     lyrics_pass: RefCell<Option<now_playing::lyrics::PassCheck>>,
+    lossless_pass: RefCell<Option<lossless::LosslessCheck>>,
     motion: Arc<crate::motion::Motion>,
     /// The full player's animated artwork, while one plays.
     motion_playing: RefCell<Option<now_playing::motion::Playing>>,
@@ -600,6 +602,7 @@ impl App {
             sign_in_window: RefCell::new(None),
             sign_in_timer: Timer::default(),
             lyrics_pass: RefCell::new(None),
+            lossless_pass: RefCell::new(None),
             motion: Arc::new(crate::motion::Motion::new()),
             motion_playing: RefCell::new(None),
             motion_timer: Timer::default(),
@@ -724,6 +727,14 @@ impl App {
                 ui.invoke_player_event("check-lyrics-pass".into(), SharedString::new())
             });
         });
+        // let Monochrome's check ask the UI thread to run it when lossless needs a session
+        let lossless_ui = ui.as_weak();
+        crate::streams::monochrome::set_checker(move || {
+            let _ = lossless_ui.upgrade_in_event_loop(|ui| {
+                ui.invoke_player_event("check-lossless-pass".into(), SharedString::new())
+            });
+        });
+        crate::streams::monochrome::set_enabled(app.state.borrow().settings.lossless);
         app.attach_tray();
         app.apply_hotkeys();
         let languages: Vec<SharedString> = i18n::choices().into_iter().map(s).collect();
@@ -747,6 +758,7 @@ impl App {
         extras.set_translate_only(translation == LyricsTranslation::Only);
         // Once, as the switches then hold them.
         ui.set_block_ai(app.state.borrow().settings.block_ai);
+        ui.set_lossless(app.state.borrow().settings.lossless);
         ui.set_animated_art(app.state.borrow().settings.animated_art);
         ui.set_spotify_signed_in(app.motion.spotify_signed_in());
         let (proxy, off) = (crate::http::proxy_in_use(), crate::http::proxy_off());

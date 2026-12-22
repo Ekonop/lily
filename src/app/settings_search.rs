@@ -227,6 +227,13 @@ const SPECS: &[SettingSpec] = &[
         visible: always,
     },
     SettingSpec {
+        id: "lossless",
+        tab: 0,
+        title: tr_noop!("Lossless"),
+        keywords: "flac lossless monochrome quality audio",
+        visible: always,
+    },
+    SettingSpec {
         id: "block-ai",
         tab: 0,
         title: tr_noop!("Block AI music"),

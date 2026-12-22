@@ -930,6 +930,8 @@ pub struct Settings {
     /// Leaves out songs YouTube Music labels AI and the artists a community
     /// list names as making AI music.
     pub block_ai: bool,
+    /// Lossless FLAC from Monochrome, a third-party service, when it has a copy.
+    pub lossless: bool,
     /// Explicit track handling: off, skip in queues, or hide from pages too.
     pub explicit_filter: ExplicitFilter,
     /// The command palette's last picks as "action:id", newest first.
@@ -1349,6 +1351,7 @@ impl Default for Settings {
             blocked_songs: BlockedSongs::default(),
             hidden_from_listen_again: HiddenListenAgain::default(),
             block_ai: false,
+            lossless: false,
             explicit_filter: ExplicitFilter::Off,
             palette_recent: Vec::new(),
         }
