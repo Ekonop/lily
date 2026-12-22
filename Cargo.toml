@@ -53,6 +53,12 @@ serde = { version = "1.0.229", features = ["derive", "rc"] }
 serde_json = { version = "1.0", features = ["raw_value"] }
 sha1 = "0.10"
 sha2 = "0.10"
+# Jam: the invite code names a room by SHA-256, and messages agree on keys
+# with X25519 and HKDF before sealing them with ChaCha20-Poly1305.
+chacha20poly1305 = "0.10"
+hkdf = "0.12"
+x25519-dalek = { version = "2", features = ["static_secrets"] }
+getrandom = "0.2"
 # Already built for tokio; multicast UDP sockets to find Cast devices over mDNS.
 socket2 = "0.6"
 # Local files bring the other formats. Never `id3v1` or `ape`: their readers
@@ -94,8 +100,6 @@ futures-util = { version = "0.3", default-features = false, features = ["std"] }
 ksni = { version = "0.3", default-features = false, features = ["blocking", "tokio"] }
 # The music folders are watched with inotify.
 inotify = "0.11"
-# Sign-in data is sealed with a key of Lily's own off Windows.
-chacha20poly1305 = "0.10"
 libc = "0.2"
 # GTK hosts the sign-in page in a window of its own, which is how wry
 # embeds WebKitGTK on Linux.

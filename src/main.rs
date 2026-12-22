@@ -13,6 +13,7 @@ mod downloads;
 mod google_sign_in;
 mod http;
 mod i18n;
+mod jam;
 mod images;
 mod lastfm;
 mod launch;

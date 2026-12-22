@@ -236,6 +236,49 @@ running app.
   `$XDG_DATA_HOME`/`~/.local/share`, and a folder left in the temp directory
   is moved across on start.
 
+### Lossless (Monochrome)
+
+- Settings > Playback > Lossless (with a consent dialog naming Monochrome as
+  a third party not vetted by Lily): `set_lossless` saves the setting and
+  turns `streams::monochrome` on or off; off deletes the stored session.
+- The session comes from Monochrome's Cloudflare challenge
+  (`https://monochrome.st/challenge`) run in a small window on the shared GTK
+  thread. The page only talks to an embedder through `window.parent`, so an
+  injected shim parent catches its `done` token. A hidden page cannot be
+  tapped, hence the visible window; closing it ends the check at once.
+- `src/streams/monochrome.rs` ports `Monochrome.swift`: catalogue search and
+  matching (title, artist, length ±3 s, explicit rule), signed link held to
+  https and a 3 h expiry, a 42-byte range probe that parses FLAC STREAMINFO
+  and checks the file length fits it, and public-address-only resolution.
+  Sessions are kept encrypted (`monochrome-session.bin`), renewed an hour
+  before lapsing, backed off after refusals.
+- Playback resolves lossless beside YouTube and swaps the stream when found;
+  the engine accepts the probed host (`monochrome::allows_host`), plays FLAC
+  (bit depth shown in Stats for nerds) and refreshes to YouTube if it breaks
+  off partway. Verified live on KDE: check passed, session stored, FLAC
+  played (`playing audio/flac at 44100 Hz, 2 ch`).
+- Note: wry's GTK navigation handler runs for every frame, not just the top
+  one, so a check page must allow `challenges.cloudflare.com` beside its own
+  host or Turnstile's iframe is denied and the page stays blank.
+
+### Jam (in progress)
+
+Ported so far, with tests (12 passing): `src/jam/{invite, crypto, frame,
+message, clock, host, outbox}` — the invite code (base64url of version +
+16-byte secret + host public key, room = SHA-256 prefix, link and paste
+detection), the X25519 + HKDF-SHA256 + ChaCha20-Poly1305 channel with the
+nonce replay window, the relay's frames and commands, the protobuf messages
+(roster/queue/state/refused/knock/request), clock estimation and rate-limit
+buckets, the host's knock/approve/online accounting, and the outbox that
+keeps the latest state per guest.
+
+Still to build for Jam: the WebSocket transport (tokio-tungstenite to
+`wss://jam.visx.red/v1/room/<hex>`, subprotocol `lily-jam.1`), the session
+loop (welcome/knock/joined/away/left/time/ping/reconnect/resume as in
+`JamSession.swift`), the player sync (host publishes state, guests follow,
+requests go up), and the Slint UI (Jam sheet, room view, invite share, QR),
+behind a settings switch since iOS ships Jam disabled (`enabled = false`).
+
 ### Building while porting
 
 The bin crate is large and a `dev` build it takes ~15 min (~4 min for a
