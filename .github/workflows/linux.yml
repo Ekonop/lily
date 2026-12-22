@@ -75,6 +75,7 @@ jobs:
           mkdir -p "dist/$name"
           install -Dm755 target/release/lily "dist/$name/lily"
           install -Dm644 installer/lily.desktop "dist/$name/lily.desktop"
+          install -Dm755 installer/install-linux.sh "dist/$name/install-linux.sh"
           install -Dm644 installer/lily.svg "dist/$name/io.github.ekonop.Lily.svg"
           install -Dm644 LICENSE "dist/$name/LICENSE"
           cp -r lang "dist/$name/lang"

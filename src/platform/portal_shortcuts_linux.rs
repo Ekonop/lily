@@ -150,7 +150,8 @@ async fn run(
 ) -> zbus::Result<()> {
     let conn = zbus::Connection::session().await?;
     let session = new_session(&conn).await?;
-    let mut activated = activated_stream(&conn, &session).await?;
+    log::debug!("portal shortcut session {session}");
+    let mut activated = activated_stream(&conn).await?;
 
     loop {
         tokio::select! {
@@ -160,7 +161,8 @@ async fn run(
                     log::info!("the desktop closed the global-shortcuts session");
                     return Ok(());
                 };
-                if let Some(action) = action_from(&message) {
+                log::debug!("portal signal {}", message.header().member().map(|m| m.to_string()).unwrap_or_default());
+                if let Some(action) = action_from(&message, &session) {
                     tray::post_action(action);
                 }
             }
@@ -205,13 +207,17 @@ fn report_refusal(e: &zbus::Error) {
     }
 }
 
-/// The `Activated` signals of a session, as a stream.
-async fn activated_stream(conn: &zbus::Connection, session: &str) -> zbus::Result<MessageStream> {
+/// The `Activated` signals of the portal, as a stream.
+///
+/// The signal's object path is the portal's own object: the session it belongs
+/// to is the first argument, so the session is checked when the message is
+/// read rather than in the match rule.
+async fn activated_stream(conn: &zbus::Connection) -> zbus::Result<MessageStream> {
     let rule = MatchRule::builder()
         .msg_type(Type::Signal)
         .interface(INTERFACE)?
         .member("Activated")?
-        .path(session)?
+        .path(OBJECT)?
         .build();
     Ok(MessageStream::for_match_rule(rule, conn, Some(32)).await?)
 }
@@ -329,17 +335,21 @@ async fn bind_shortcuts(
 
 /// The action an `Activated` message stands for, if its id is one this app
 /// asked for and still holds.
-fn action_from(message: &zbus::Message) -> Option<Action> {
-    let (_session, id, _timestamp, _options): (
+fn action_from(message: &zbus::Message, session: &str) -> Option<Action> {
+    let (fired, id, _timestamp, _options): (
         OwnedObjectPath,
         String,
         u64,
         HashMap<String, OwnedValue>,
     ) = message.body().deserialize().ok()?;
+    if fired.as_str() != session {
+        return None;
+    }
     let held = BOUND
         .lock()
         .ok()
         .is_some_and(|bound| bound.as_ref().is_some_and(|ids| ids.contains(&id)));
+    log::debug!("portal shortcut {id} activated (held: {held})");
     if held { action_for(&id) } else { None }
 }
 

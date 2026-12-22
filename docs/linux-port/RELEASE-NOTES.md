@@ -8,26 +8,28 @@ A native YouTube Music client, built from
 ```bash
 tar -xzf lily-<version>-linux-x86_64.tar.gz
 cd lily-<version>-linux-x86_64
-install -Dm755 lily ~/.local/bin/lily
-install -Dm644 lily.desktop ~/.local/share/applications/lily.desktop
-install -Dm644 io.github.ekonop.Lily.svg ~/.local/share/icons/hicolor/scalable/apps/
-update-desktop-database ~/.local/share/applications
+./install-linux.sh
 ```
 
-Keep the `lang` folder beside the binary: it holds the translation
-catalogues.
+The script puts the binary in `~/.local/bin`, the menu entry in
+`~/.local/share/applications` and the icon in the hicolor theme, so the app
+menu, the window list, notifications and the tray show Lily's own icon.
+`./install-linux.sh --prefix DIR` installs elsewhere and
+`./install-linux.sh --uninstall` takes it back out.
+
+Start Lily from the app menu rather than a terminal: the desktop gives the
+window its app id from the menu entry, and global shortcuts need it.
+
+The `lang` folder holds the translation catalogues.
 
 ## What works
 
 Verified on KDE Plasma (Wayland, PipeWire): the window, the home feed, playback,
-MPRIS metadata and control, the tray icon and single-instance handover.
+MPRIS metadata and control, the tray icon, single-instance handover, the XDG
+data folder, and the installer.
 
-New in this build: PO tokens are minted in a hidden WebKitGTK page, and the
-Better Lyrics Cloudflare check passes in one too, beside the sign-in window
-and Cast browsing the previous build added.
-
-- Home, Library, search, playlists, albums, artists and history, signed out
-  or — once the sign-in window is ported — signed in.
+- Home, Library, search, playlists, albums, artists and history; sign-in with a
+  Google or Spotify account in its own window.
 - Playback through the desktop's sound server (PipeWire, PulseAudio or ALSA),
   with gapless joins, crossfade, EQ and AutoEq corrections.
 - Local music folders, watched with `inotify`.
@@ -36,22 +38,27 @@ and Cast browsing the previous build added.
 - The tray (StatusNotifierItem), media keys and panel widgets (**MPRIS**),
   desktop notifications, the file chooser, start-at-sign-in, and one running
   copy per session.
+- **Global shortcuts** through the desktop's `GlobalShortcuts` portal: Settings
+  holds the keys, the portal owns them, and a press reaches playback.
+- Data lives in `$XDG_DATA_HOME/lily` (`~/.local/share/Lily`), and a folder an
+  earlier build left in `/tmp` is moved across on start.
 
-## What is not ported yet
+New in this build: the installer and its icons, the XDG data folder, and global
+shortcuts. The previous build added sign-in, Cast browsing, PO tokens and the
+Better Lyrics checks.
 
-Each of these is a phase in [`docs/linux-port/PLAN.md`](docs/linux-port/PLAN.md)
-and says so in the app rather than failing quietly:
+## Known limits
 
-- Sign-in windows and PO tokens, which need the WebKitGTK page engine.
-- Cast browsing.
-- PO tokens for Premium streams; playback uses the streams that need none.
+- PO tokens and the Better Lyrics Cloudflare check are ported but do not run
+  yet on Linux: their hidden WebKitGTK pages fight GTK's single-thread rule
+  when two open, and BotGuard's script is blocked by YouTube's Trusted Types
+  policy on the embed page. Playback falls back to streams that need no token.
+- Keyboard media keys come from the desktop, not from Lily.
+- Video export and motion artwork need **FFmpeg** installed:
 
-
-Video export and motion artwork need **FFmpeg** installed:
-
-```bash
-sudo apt install ffmpeg        # or: pacman -S ffmpeg, dnf install ffmpeg
-```
+  ```bash
+  sudo apt install ffmpeg        # or: pacman -S ffmpeg, dnf install ffmpeg
+  ```
 
 ## Build
 

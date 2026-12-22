@@ -236,6 +236,25 @@ running app.
   `$XDG_DATA_HOME`/`~/.local/share`, and a folder left in the temp directory
   is moved across on start.
 
+### Known defects found at runtime (2026-12-22)
+
+- **PO tokens / Cloudflare check**: their hidden WebKitGTK pages each call
+  `gtk::init` on a thread of their own, and GTK refuses a second thread
+  (`Attempted to initialize GTK from two different threads`, seen as a panic
+  in the `botguard-webview` thread). They need one shared GTK thread.
+  BotGuard's script also hits YouTube's Trusted Types CSP
+  (`Refused to evaluate a string as JavaScript`), as the Linux host loads the
+  embed page instead of a blank document.
+  Playback still works: it falls back to the VISIONOS client, which serves
+  no-token streams.
+- **Global shortcuts**: twice fixed against the desktop. `BindShortcuts`
+  takes the session as an object path, and the portal's `Activated` signal
+  has the portal's own path as its message path (the session is argument 0),
+  so the match rule must not filter on the session path. The second fix was
+  made after the trace showed the signal reaching Lily's connection; the
+  binding and the session were verified live, the action on a press still
+  needs a run on an unlocked desktop with the fixed binary.
+
 ### What remains
 
 Nothing from the Windows feature set is left unported. Known limits, all

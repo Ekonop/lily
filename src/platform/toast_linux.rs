@@ -12,11 +12,16 @@ pub fn show(title: &str, artist: &str, cover: Option<&Path>) {
     command
         .arg("--app-name=Lily")
         .arg("--replace-id=1")
+        // Names the desktop entry, so the notification carries Lily's icon and
+        // opens Lily from its own entry.
+        .arg("--hint=string:desktop-entry:io.github.ekonop.Lily")
         .arg("--hint=string:x-dunst-stack-tag:lily-song")
         .arg("--expire-time=4000");
-    if let Some(cover) = cover {
-        command.arg(format!("--icon={}", cover.display()));
-    }
+    match cover {
+        Some(cover) => command.arg(format!("--icon={}", cover.display())),
+        // The installed icon, by the name the icon theme holds it under.
+        None => command.arg("--icon=io.github.ekonop.Lily"),
+    };
     let body = if artist.is_empty() {
         String::new()
     } else {

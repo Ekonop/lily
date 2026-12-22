@@ -109,8 +109,9 @@ impl ksni::Tray for Item {
     }
 
     fn icon_name(&self) -> String {
-        // A name the panel can find in the icon theme, as a fallback.
-        "lily".to_owned()
+        // A panel that ignores the pixmap above looks this name up in the
+        // icon theme, where the installed desktop entry's icon lives.
+        crate::platform::APP_ID.to_owned()
     }
 
     fn activate(&mut self, _x: i32, _y: i32) {
