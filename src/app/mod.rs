@@ -502,6 +502,7 @@ impl App {
             settings.equaliser(settings.output_device.as_ref().map(|d| d.id.as_str())),
         );
         player.set_crossfeed(settings.crossfeed);
+        player.set_widen(settings.widen);
         player.set_mono(settings.mono);
         player.set_balance(settings.balance);
         player.set_reverb(settings.reverb);

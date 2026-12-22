@@ -101,6 +101,8 @@ export global SettingsExtras {
     in property <bool> skip-disliked;
     /// Off, Light, Medium or Strong, by index.
     in property <int> crossfeed;
+    /// Spreads the highs further out to each side, keeping the bass centred.
+    in property <bool> widen;
     /// From 0 to 1, with 0.5 the space's own level.
     in property <float> reverb-mix;
     in property <string> proxy-detail;
@@ -171,6 +173,7 @@ export global SettingsExtras {
     callback set-launch-at-sign-in(index: int);
     callback set-skip-disliked(value: bool);
     callback set-crossfeed(index: int);
+    callback set-widen(value: bool);
     /// The mix slider moved; `done` once it is let go.
     callback set-reverb-mix(value: float, done: bool);
     /// Saves a proxy for the next start, answering why the address won't do, or nothing.
@@ -1468,6 +1471,14 @@ export component SettingsDialog inherits Dialog {
                 menu-width: 140px;
                 picked(i) => { SettingsExtras.set-crossfeed(i); }
             }
+        }
+
+        ToggleRow {
+            setting-id: "widen";
+            label: @tr("Wide stereo");
+            detail: @tr("Spreads the sound further out to each side, keeping the bass centred.");
+            checked: SettingsExtras.widen;
+            toggled(v) => { SettingsExtras.set-widen(v); }
         }
 
         ToggleRow {

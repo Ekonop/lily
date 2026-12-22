@@ -225,6 +225,10 @@ impl App {
             app.set_eq_band(band as usize, db, done);
         });
         let prefs = ui.global::<SettingsExtras>();
+        on!(prefs.on_set_widen, |app, on| {
+            app.update_settings(|s| s.widen = on);
+            app.player.set_widen(on);
+        });
         on!(prefs.on_set_crossfeed, |app, index| {
             let crossfeed = crate::audio::Crossfeed::from_index(index);
             app.update_settings(|s| s.crossfeed = crossfeed);

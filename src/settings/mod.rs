@@ -834,6 +834,8 @@ pub struct Settings {
     pub headphones: Vec<Headphones>,
     #[serde(deserialize_with = "level_or_bool")]
     pub crossfeed: crate::audio::Crossfeed,
+    /// Spreads the highs further out to each side, keeping the bass centred.
+    pub widen: bool,
     pub mono: bool,
     /// From -1, the left side alone, to 1, the right.
     pub balance: f32,
@@ -1304,6 +1306,7 @@ impl Default for Settings {
             equaliser_presets: Vec::new(),
             headphones: Vec::new(),
             crossfeed: crate::audio::Crossfeed::Off,
+            widen: false,
             mono: false,
             balance: 0.0,
             reverb: crate::audio::Reverb::Off,

@@ -763,6 +763,10 @@ impl Player {
         self.shared.output.lock().unwrap().stereo.crossfeed = crossfeed;
     }
 
+    pub fn set_widen(&self, on: bool) {
+        self.shared.output.lock().unwrap().stereo.widen = on;
+    }
+
     pub fn set_mono(&self, on: bool) {
         self.shared.output.lock().unwrap().stereo.mono = on;
     }

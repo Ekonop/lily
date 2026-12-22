@@ -118,6 +118,7 @@ impl App {
         prefs.set_skip_silence(settings.skip_silence);
         prefs.set_skip_disliked(settings.skip_disliked);
         prefs.set_crossfeed(settings.crossfeed.index());
+        prefs.set_widen(settings.widen);
         prefs.set_reverb_mix(settings.reverb_mix);
         prefs.set_lyrics_offset(settings.lyrics_offset.into());
         prefs.set_max_lyrics_offset(crate::settings::MAX_LYRICS_OFFSET.into());
@@ -1031,6 +1032,7 @@ impl App {
         player.set_normalise(new.normalise);
         self.apply_equaliser();
         player.set_crossfeed(new.crossfeed);
+        player.set_widen(new.widen);
         player.set_mono(new.mono);
         player.set_balance(new.balance);
         player.set_reverb(new.reverb);

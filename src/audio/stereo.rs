@@ -48,18 +48,24 @@ impl Crossfeed {
     }
 }
 
+/// How much of the highs' side difference is pushed onto each side, raising
+/// the side signal by half (3.5 dB) while the low-passed bass stays centred.
+const WIDEN: f32 = 0.25;
+
 #[derive(Debug)]
 pub(super) struct Stereo {
     pub(super) crossfeed: Crossfeed,
+    /// Spreads the highs further out to each side, keeping the bass centred.
+    pub(super) widen: bool,
     pub(super) mono: bool,
     /// -1 is the left side alone, 1 the right.
     pub(super) balance: f32,
-    /// The feed, mono and balance heard, moving towards the settings a step
-    /// a frame; all zero is idle.
-    now: [f32; 3],
+    /// The feed, widening, mono and balance heard, moving towards the
+    /// settings a step a frame; all zero is idle.
+    now: [f32; 4],
     /// Each side's gain for the balance heard, worked out only as it moves.
     gains: [f32; 2],
-    /// Each side low-passed, for the crossfeed.
+    /// Each side low-passed, for the crossfeed and the widening.
     lows: [f32; 2],
     /// The low-pass's coefficient, for `rate`.
     pole: f32,
@@ -70,9 +76,10 @@ impl Default for Stereo {
     fn default() -> Self {
         Self {
             crossfeed: Crossfeed::Off,
+            widen: false,
             mono: false,
             balance: 0.0,
-            now: [0.0; 3],
+            now: [0.0; 4],
             gains: [1.0; 2],
             lows: [0.0; 2],
             pole: 0.0,
@@ -90,20 +97,34 @@ fn sides(balance: f32) -> [f32; 2] {
     [1.0 - balance, 1.0 + balance].map(|x| (x * FRAC_PI_4).sin() * SQRT_2)
 }
 
+/// One frame's step towards `target`, as the ramp runs.
+fn toward(now: f32, target: f32, step: f32) -> f32 {
+    if now < target {
+        (now + step).min(target)
+    } else {
+        (now - step).max(target)
+    }
+}
+
 impl Stereo {
     pub(super) fn reset(&mut self) {
         self.lows = [0.0; 2];
     }
 
-    pub(super) fn process(&mut self, samples: &mut [f32], rate: u32, channels: usize) {
-        let target = [
+    fn target(&self) -> [f32; 4] {
+        [
             self.crossfeed.feed(),
+            f32::from(u8::from(self.widen)),
             f32::from(u8::from(self.mono)),
             self.balance,
-        ];
+        ]
+    }
+
+    pub(super) fn process(&mut self, samples: &mut [f32], rate: u32, channels: usize) {
+        let target = self.target();
         // shortcut: a mono track opens a 1-channel device, so none of this
         // applies to it; open a stereo device for it should balance matter.
-        if channels != 2 || rate == 0 || (target == [0.0; 3] && self.now == [0.0; 3]) {
+        if channels != 2 || rate == 0 || (target == [0.0; 4] && self.now == [0.0; 4]) {
             self.lows = [0.0; 2];
             return;
         }
@@ -113,74 +134,38 @@ impl Stereo {
         }
         let mut frames = samples.as_chunks_mut::<2>().0;
         if self.now != target {
-            const SUB_BLOCK: usize = 16;
             let step = 1.0 / (RAMP_SECS * rate as f32);
-            while !frames.is_empty() && self.now != target {
-                let panning = self.now[2] != target[2];
-                let sub = if panning {
-                    let gap = (target[2] - self.now[2]).abs();
-                    let steps_left = (gap / step).ceil() as usize;
-                    frames.len().min(SUB_BLOCK).min(steps_left.max(1))
-                } else {
-                    frames.len().min(SUB_BLOCK)
-                };
-                let (block, rest) = frames.split_at_mut(sub);
-                frames = rest;
-                let g0 = self.gains;
-                let (g1, dg) = if panning {
-                    let gap = target[2] - self.now[2];
-                    let delta = step * sub as f32;
-                    let b_end = if gap.abs() <= delta {
-                        target[2]
-                    } else {
-                        self.now[2] + delta.copysign(gap)
-                    };
-                    self.now[2] = b_end;
-                    let g1 = sides(b_end);
-                    self.gains = g1;
-                    let inv = 1.0 / sub as f32;
-                    (g1, [(g1[0] - g0[0]) * inv, (g1[1] - g0[1]) * inv])
-                } else {
-                    (g0, [0.0, 0.0])
-                };
-                let pole = self.pole;
-                let [mut feed, mut mono] = [self.now[0], self.now[1]];
-                let [mut low_l, mut low_r] = self.lows;
-                let run_lpf = feed != 0.0 || target[0] != 0.0;
-                for (i, frame) in block.iter_mut().enumerate() {
-                    feed = if feed < target[0] {
-                        (feed + step).min(target[0])
-                    } else {
-                        (feed - step).max(target[0])
-                    };
-                    mono = if mono < target[1] {
-                        (mono + step).min(target[1])
-                    } else {
-                        (mono - step).max(target[1])
-                    };
-                    let [gl, gr] = if !panning {
-                        g0
-                    } else if i + 1 == sub {
-                        g1
-                    } else {
-                        let k = (i + 1) as f32;
-                        [g0[0] + dg[0] * k, g0[1] + dg[1] * k]
-                    };
-                    let [mut l, mut r] = *frame;
-                    if run_lpf {
-                        low_l += pole * (l - low_l);
-                        low_r += pole * (r - low_r);
-                        let shift = feed * (low_r - low_l);
-                        (l, r) = (l + shift, r - shift);
-                    }
-                    let shift = mono * 0.5 * (r - l);
-                    let (l, r) = (l + shift, r - shift);
-                    *frame = [l * gl, r * gr];
+            let pole = self.pole;
+            let mut now = self.now;
+            let [mut gl, mut gr] = self.gains;
+            let [mut low_l, mut low_r] = self.lows;
+            let mut at = 0;
+            while at < frames.len() && now != target {
+                let before = now[3];
+                for (value, goal) in now.iter_mut().zip(target) {
+                    *value = toward(*value, goal, step);
                 }
-                self.now[0] = feed;
-                self.now[1] = mono;
-                self.lows = if run_lpf { [low_l, low_r] } else { [0.0; 2] };
+                if now[3] != before {
+                    [gl, gr] = sides(now[3]);
+                }
+                let [l, r] = frames[at];
+                low_l += pole * (l - low_l);
+                low_r += pole * (r - low_r);
+                let mut shift = now[0] * (low_r - low_l);
+                if now[1] != 0.0 {
+                    shift += now[1] * WIDEN * ((l - low_l) - (r - low_r));
+                }
+                let (mut left, mut right) = (l + shift, r - shift);
+                let shift = now[2] * 0.5 * (right - left);
+                left += shift;
+                right -= shift;
+                frames[at] = [left * gl, right * gr];
+                at += 1;
             }
+            self.now = now;
+            self.gains = [gl, gr];
+            self.lows = [low_l, low_r];
+            frames = &mut frames[at..];
         }
         if !frames.is_empty() {
             self.process_steady(frames);
@@ -193,11 +178,12 @@ impl Stereo {
     }
 
     fn process_steady(&mut self, frames: &mut [[f32; 2]]) {
-        let [feed, mono, _] = self.now;
+        let [feed, widen, mono, _] = self.now;
         let [gl, gr] = self.gains;
         let neutral_gains = gl == 1.0 && gr == 1.0;
-        // Crossfeed cancels in mono since (l + shift) + (r - shift) == l + r.
-        if feed == 0.0 || mono == 1.0 {
+        // Crossfeed and widening cancel in mono, since (l + shift) + (r - shift)
+        // is l + r either way.
+        if (feed == 0.0 && widen == 0.0) || mono == 1.0 {
             self.lows = [0.0; 2];
             if mono == 0.0 {
                 if !neutral_gains {
@@ -230,48 +216,26 @@ impl Stereo {
             return;
         }
         let pole = self.pole;
+        let widen_gain = widen * WIDEN;
+        let m_half = mono * 0.5;
         let [mut low_l, mut low_r] = self.lows;
-        if mono == 0.0 {
-            if neutral_gains {
-                for frame in frames {
-                    let [l, r] = *frame;
-                    low_l += pole * (l - low_l);
-                    low_r += pole * (r - low_r);
-                    let shift = feed * (low_r - low_l);
-                    *frame = [l + shift, r - shift];
-                }
-            } else {
-                for frame in frames {
-                    let [l, r] = *frame;
-                    low_l += pole * (l - low_l);
-                    low_r += pole * (r - low_r);
-                    let shift = feed * (low_r - low_l);
-                    *frame = [(l + shift) * gl, (r - shift) * gr];
-                }
+        for frame in frames {
+            let [l, r] = *frame;
+            low_l += pole * (l - low_l);
+            low_r += pole * (r - low_r);
+            // Both sides move by the same amount, so a centred sound is kept:
+            // lows across for the crossfeed, highs apart for the widening.
+            let mut shift = feed * (low_r - low_l);
+            if widen_gain != 0.0 {
+                shift += widen_gain * ((l - low_l) - (r - low_r));
             }
-        } else {
-            let m_half = mono * 0.5;
-            if neutral_gains {
-                for frame in frames {
-                    let [l, r] = *frame;
-                    low_l += pole * (l - low_l);
-                    low_r += pole * (r - low_r);
-                    let shift = feed * (low_r - low_l);
-                    let (l, r) = (l + shift, r - shift);
-                    let shift = m_half * (r - l);
-                    *frame = [l + shift, r - shift];
-                }
-            } else {
-                for frame in frames {
-                    let [l, r] = *frame;
-                    low_l += pole * (l - low_l);
-                    low_r += pole * (r - low_r);
-                    let shift = feed * (low_r - low_l);
-                    let (l, r) = (l + shift, r - shift);
-                    let shift = m_half * (r - l);
-                    *frame = [(l + shift) * gl, (r - shift) * gr];
-                }
+            let (mut left, mut right) = (l + shift, r - shift);
+            if mono != 0.0 {
+                let shift = m_half * (right - left);
+                left += shift;
+                right -= shift;
             }
+            *frame = [left * gl, right * gr];
         }
         self.lows = [low_l, low_r];
     }
@@ -420,5 +384,41 @@ mod tests {
         assert!((settled[0] - 0.4 * gl).abs() < 1e-6);
         assert!((settled[1] - 0.4 * gr).abs() < 1e-6);
         assert_eq!(stereo.lows, [0.0; 2], "crossfeed LPF stays cleared in mono");
+    }
+
+    #[test]
+    fn wide_stereo_spreads_the_highs_and_leaves_the_centre_and_bass() {
+        let mut stereo = Stereo {
+            widen: true,
+            ..Default::default()
+        };
+        // A centred sound moves neither side.
+        let [l, r] = run(&mut stereo, [0.4, 0.4]);
+        assert!((l - 0.4).abs() < 1e-6 && (r - 0.4).abs() < 1e-6, "{l} {r}");
+
+        // A steady side-only tone is bass, held by the low-pass, so it stays.
+        let [l, r] = run(&mut stereo, [0.4, 0.0]);
+        assert!((l - 0.4).abs() < 1e-3 && r.abs() < 1e-3, "{l} {r}");
+
+        // Highs on one side widen by half the side signal: 0.25 * (l - r)
+        // added to the left and taken from the right.
+        let mut samples: Vec<f32> = (0..9_600)
+            .flat_map(|i| [if i % 2 == 0 { 0.5 } else { -0.5 }, 0.0])
+            .collect();
+        stereo.process(&mut samples, RATE, 2);
+        let tail = &samples[9_600..];
+        let peak = |side: usize| {
+            tail.iter()
+                .skip(side)
+                .step_by(2)
+                .fold(0f32, |m, s| m.max(s.abs()))
+        };
+        assert!((peak(0) - 0.625).abs() < 0.01, "{}", peak(0));
+        assert!((peak(1) - 0.125).abs() < 0.01, "{}", peak(1));
+
+        // Mono keeps its sum: the widening cancels the way crossfeed does.
+        stereo.mono = true;
+        let [l, r] = run(&mut stereo, [0.6, 0.2]);
+        assert!((l - 0.4).abs() < 1e-6 && (r - 0.4).abs() < 1e-6, "{l} {r}");
     }
 }

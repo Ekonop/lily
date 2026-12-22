@@ -298,6 +298,13 @@ const SPECS: &[SettingSpec] = &[
         visible: always,
     },
     SettingSpec {
+        id: "widen",
+        tab: 1,
+        title: tr_noop!("Wide stereo"),
+        keywords: "stereo width spacious wide",
+        visible: always,
+    },
+    SettingSpec {
         id: "mono",
         tab: 1,
         title: tr_noop!("Mono"),
