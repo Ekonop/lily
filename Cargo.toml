@@ -100,8 +100,10 @@ libc = "0.2"
 # GTK hosts the sign-in page in a window of its own, which is how wry
 # embeds WebKitGTK on Linux.
 gtk = { version = "0.18", default-features = false }
-# WebKitGTK is wry's Linux webview backend.
+# WebKitGTK is wry's Linux webview backend; the crate itself is needed to
+# load a page with a base URI (which fixes the document's origin).
 wry = { version = "0.57", default-features = false, features = ["linux-body"] }
+webkit2gtk = "2.0"
 
 [profile.release]
 # Speed over size (about 56 MB against 38 MB at "z"): level 3 is what lets LTO vectorise.

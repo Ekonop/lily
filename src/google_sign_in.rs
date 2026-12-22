@@ -785,8 +785,8 @@ mod tests {
 /// The sign-in page's own window on a desktop whose webview is WebKitGTK.
 ///
 /// wry hands a Linux page a GTK container to live in, and GTK may only be
-/// called from one thread, so the window, the page and GTK's loop all live on
-/// a thread of their own. The app asks it questions over a channel.
+/// called from one thread, so the window and the page run on the app's shared
+/// GTK thread (`platform::gtk_host`). The app asks it questions over a channel.
 #[cfg(not(windows))]
 mod linux {
     use std::{
@@ -797,14 +797,14 @@ mod linux {
             atomic::{AtomicBool, Ordering},
             mpsc::{Receiver, Sender, channel},
         },
-        thread,
         time::Duration,
     };
 
     use gtk::prelude::*;
-    use wry::{NewWindowResponse, PageLoadEvent, WebView, WebViewBuilder, WebViewBuilderExtUnix};
+    use wry::{NewWindowResponse, PageLoadEvent, WebViewBuilder, WebViewBuilderExtUnix};
 
     use super::PageState;
+    use crate::platform::gtk_host::{self, Tick};
 
     /// A command for the page's own thread.
     enum Cmd {
@@ -819,7 +819,7 @@ mod linux {
         Close,
     }
 
-    /// The handle the app holds: the page lives on its own thread.
+    /// The handle the app holds: the page lives on the GTK thread.
     pub(super) struct Page {
         commands: Sender<Cmd>,
         closed: Arc<AtomicBool>,
@@ -837,15 +837,12 @@ mod linux {
             let (ready, opened) = channel::<Result<(), String>>();
             let closed = Arc::new(AtomicBool::new(false));
             let page_closed = closed.clone();
-            thread::Builder::new()
-                .name("lily-sign-in".into())
-                .spawn(move || {
-                    let outcome = run(start, title, allows, on_page, inbox, page_closed, ready);
-                    if let Err(e) = outcome {
-                        log::debug!("the sign-in page stopped: {e}");
-                    }
-                })
-                .map_err(|e| format!("could not start {title}'s sign-in page: {e}"))?;
+            gtk_host::spawn("sign-in", move |ticks| {
+                start_page(
+                    start, title, allows, on_page, inbox, page_closed, ready, ticks,
+                );
+            })
+            .map_err(|e| format!("could not start {title}'s sign-in page: {e}"))?;
             match opened.recv() {
                 Ok(Ok(())) => Ok(Self { commands, closed }),
                 Ok(Err(e)) => Err(e),
@@ -882,8 +879,9 @@ mod linux {
         }
     }
 
-    /// The page's whole life on its own thread: GTK, the window and the page.
-    fn run(
+    /// The page's whole life, as a step on the shared GTK thread.
+    #[allow(clippy::too_many_arguments)]
+    fn start_page(
         start: &'static str,
         title: &'static str,
         allows: Box<dyn Fn(&str) -> bool + Send + 'static>,
@@ -891,16 +889,15 @@ mod linux {
         inbox: Receiver<Cmd>,
         closed: Arc<AtomicBool>,
         ready: Sender<Result<(), String>>,
-    ) -> Result<(), String> {
-        let started = || -> Result<(::gtk::Window, WebView), String> {
-        gtk::init().map_err(|e| format!("GTK didn't start: {e}"))?;
+        ticks: &mut Vec<Tick>,
+    ) {
         let window = gtk::Window::new(gtk::WindowType::Toplevel);
         window.set_title(title);
         window.set_default_size(1000, 720);
         let holder = gtk::Box::new(gtk::Orientation::Vertical, 0);
         window.add(&holder);
 
-        let page = WebViewBuilder::new()
+        let page = match WebViewBuilder::new()
             .with_url(start)
             .with_incognito(true)
             .with_download_started_handler(|_, _| false)
@@ -915,70 +912,79 @@ mod linux {
                 NewWindowResponse::Deny
             })
             .build_gtk(&holder)
-            .map_err(|e| format!("could not open {title}'s sign-in page: {e}"))?;
+        {
+            Ok(page) => page,
+            Err(e) => {
+                let message = format!("could not open {title}'s sign-in page: {e}");
+                let _ = ready.send(Err(message.clone()));
+                log::debug!("the sign-in page stopped: {message}");
+                return;
+            }
+        };
 
         window.show_all();
-        Ok((window, page))
-        };
-        let (window, page) = match started() {
-            Ok(page) => {
-                let _ = ready.send(Ok(()));
-                page
-            }
-            Err(e) => {
-                let _ = ready.send(Err(e.clone()));
-                return Err(e);
-            }
-        };
+        let _ = ready.send(Ok(()));
+
         let user_closed = Rc::new(Cell::new(false));
         let flag = user_closed.clone();
-        // The window stays until the loop below lets go of it, so the page
+        // The window stays until the step below lets go of it, so the page
         // goes with it rather than out from under a closing callback.
         window.connect_delete_event(move |_, _| {
             flag.set(true);
             gtk::glib::Propagation::Proceed
         });
 
-        // The page answers questions on this thread. Its own cookie lookup
-        // runs GTK's loop, so commands are handled out here between turns.
-        let answer = |cmd: Cmd, page: &WebView| match cmd {
-            Cmd::State { url, reply } => {
-                let cookies = page
-                    .cookies_for_url(&url)
-                    .map(|cookies| {
-                        cookies
-                            .into_iter()
-                            .map(|c| (c.name().to_owned(), c.value().to_owned()))
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                let _ = reply.send(PageState {
-                    url: page.url().unwrap_or_default(),
-                    cookies,
-                });
+        let mut window = Some(window);
+        let mut page = Some(page);
+        ticks.push(Box::new(move || {
+            if user_closed.get() {
+                closed.store(true, Ordering::Relaxed);
+                drop(page.take());
+                drop(window.take());
+                return false;
             }
-            Cmd::Present => window.present(),
-            Cmd::Close => {
-                let _ = window.close();
-            }
-        };
-
-        while !user_closed.get() {
+            let (Some(win), Some(view)) = (window.as_ref(), page.as_ref()) else {
+                return false;
+            };
             while let Ok(cmd) = inbox.try_recv() {
-                answer(cmd, &page);
+                match cmd {
+                    // The page answers questions on this thread. Its own
+                    // cookie lookup runs GTK's loop, so commands are handled
+                    // out here between turns.
+                    Cmd::State { url, reply } => {
+                        let cookies = view
+                            .cookies_for_url(&url)
+                            .map(|cookies| {
+                                cookies
+                                    .into_iter()
+                                    .map(|c| (c.name().to_owned(), c.value().to_owned()))
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        let _ = reply.send(PageState {
+                            url: view.url().unwrap_or_default(),
+                            cookies,
+                        });
+                    }
+                    Cmd::Present => win.present(),
+                    Cmd::Close => {
+                        let _ = win.close();
+                    }
+                }
             }
             if user_closed.get() {
-                break;
+                closed.store(true, Ordering::Relaxed);
+                drop(page.take());
+                drop(window.take());
+                return false;
             }
             if gtk::events_pending() {
                 gtk::main_iteration_do(false);
             } else {
                 // Nothing to draw: sleep a moment rather than spin.
-                thread::sleep(Duration::from_millis(8));
+                std::thread::sleep(Duration::from_millis(8));
             }
-        }
-        closed.store(true, Ordering::Relaxed);
-        drop(page);
-        Ok(())
+            true
+        }));
     }
 }

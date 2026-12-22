@@ -150,7 +150,7 @@ impl Check {
     }
 }
 
-/// Linux: the Turnstile page in a hidden GTK window, on a thread of its own.
+/// Linux: the Turnstile page in a hidden GTK window, on the app's GTK thread.
 #[cfg(not(windows))]
 mod linux {
     use std::{
@@ -158,7 +158,6 @@ mod linux {
             Arc,
             atomic::{AtomicBool, Ordering},
         },
-        thread,
         time::Duration,
     };
 
@@ -166,6 +165,7 @@ mod linux {
     use wry::{NewWindowResponse, PermissionResponse, WebViewBuilder, WebViewBuilderExtUnix, http::Request};
 
     use super::{LISTENER, is_hub};
+    use crate::platform::gtk_host::{self, Tick};
 
     /// Starts the page and returns the flag that stops it.
     pub(super) fn open(
@@ -175,15 +175,9 @@ mod linux {
         let stop = Arc::new(AtomicBool::new(false));
         let stopping = stop.clone();
         let (ready, opened) = std::sync::mpsc::channel::<Result<(), String>>();
-        thread::Builder::new()
-            .name("lily-lyrics-pass".into())
-            .spawn(move || {
-                let outcome = run(url, on_message, stopping, ready);
-                if let Err(e) = outcome {
-                    log::debug!("the Turnstile page stopped: {e}");
-                }
-            })
-            .map_err(|e| e.to_string())?;
+        gtk_host::spawn("Turnstile", move |ticks| {
+            start(url, on_message, stopping, ready, ticks);
+        })?;
         match opened.recv() {
             Ok(Ok(())) => Ok(stop),
             Ok(Err(e)) => Err(e),
@@ -191,58 +185,59 @@ mod linux {
         }
     }
 
-    fn run(
+    fn start(
         url: &'static str,
         on_message: impl Fn(&Request<String>) + 'static,
         stop: Arc<AtomicBool>,
         ready: std::sync::mpsc::Sender<Result<(), String>>,
-    ) -> Result<(), String> {
-        let started = || -> Result<(gtk::Window, wry::WebView), String> {
-            gtk::init().map_err(|e| e.to_string())?;
-            let window = gtk::Window::new(gtk::WindowType::Toplevel);
-            window.set_title("Lily");
-            window.set_default_size(1, 1);
-            window.set_decorated(false);
-            window.set_skip_taskbar_hint(true);
-            window.set_skip_pager_hint(true);
-            let holder = gtk::Box::new(gtk::Orientation::Vertical, 0);
-            window.add(&holder);
-            let view = WebViewBuilder::new()
-                .with_url(url)
-                .with_incognito(true)
-                .with_visible(false)
-                .with_focused(false)
-                .with_transparent(true)
-                .with_initialization_script(LISTENER)
-                .with_ipc_handler(move |request: Request<String>| on_message(&request))
-                .with_navigation_handler(|url| {
-                    url::Url::parse(&url).is_ok_and(|url| is_hub(Some(url.scheme()), url.host_str()))
-                })
-                .with_new_window_req_handler(|_, _| NewWindowResponse::Deny)
-                .with_permission_handler(|_| PermissionResponse::Deny)
-                .build_gtk(&holder)
-                .map_err(|e| e.to_string())?;
-            Ok((window, view))
-        };
-        let (window, view) = match started() {
-            Ok(pair) => {
-                let _ = ready.send(Ok(()));
-                pair
-            }
+        ticks: &mut Vec<Tick>,
+    ) {
+        let window = gtk::Window::new(gtk::WindowType::Toplevel);
+        window.set_title("Lily");
+        window.set_default_size(1, 1);
+        window.set_decorated(false);
+        window.set_skip_taskbar_hint(true);
+        window.set_skip_pager_hint(true);
+        let holder = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        window.add(&holder);
+        let view = match WebViewBuilder::new()
+            .with_url(url)
+            .with_incognito(true)
+            .with_visible(false)
+            .with_focused(false)
+            .with_transparent(true)
+            .with_initialization_script(LISTENER)
+            .with_ipc_handler(move |request: Request<String>| on_message(&request))
+            .with_navigation_handler(|url| {
+                url::Url::parse(&url).is_ok_and(|url| is_hub(Some(url.scheme()), url.host_str()))
+            })
+            .with_new_window_req_handler(|_, _| NewWindowResponse::Deny)
+            .with_permission_handler(|_| PermissionResponse::Deny)
+            .build_gtk(&holder)
+        {
+            Ok(view) => view,
             Err(e) => {
-                let _ = ready.send(Err(e.clone()));
-                return Err(e);
+                let _ = ready.send(Err(e.to_string()));
+                log::debug!("the Turnstile page stopped: {e}");
+                return;
             }
         };
-        while !stop.load(Ordering::Relaxed) {
+        let _ = ready.send(Ok(()));
+        let mut view = Some(view);
+        let mut window = Some(window);
+        ticks.push(Box::new(move || {
+            // The window and page live as long as this step does.
+            if stop.load(Ordering::Relaxed) {
+                drop(view.take());
+                drop(window.take());
+                return false;
+            }
             while gtk::events_pending() {
                 gtk::main_iteration_do(false);
             }
-            thread::sleep(Duration::from_millis(10));
-        }
-        drop(view);
-        drop(window);
-        Ok(())
+            std::thread::sleep(Duration::from_millis(10));
+            true
+        }));
     }
 }
 

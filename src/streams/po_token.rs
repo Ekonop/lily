@@ -2580,20 +2580,28 @@ use host::{WakeEvent, run_webview_thread};
 
 /// Linux: the same minter, in a hidden GTK window with a WebKitGTK page.
 ///
-/// WebKitGTK gives a page a GTK container rather than a Win32 host window, and
-/// GTK lives on one thread, so the page, its window and GTK's loop run on a
-/// thread of their own, as the sign-in page does. The page is the real
-/// YouTube origin, which is what the BotGuard script expects to run in.
+/// The page runs on the app's one GTK thread (`platform::gtk_host`). It is a
+/// blank document of Lily's own, loaded at the YouTube origin: the origin is
+/// what the BotGuard script checks, and a document of Lily's own has no
+/// YouTube CSP, so BotGuard's `new Function` is allowed where the real embed
+/// page refuses it under Trusted Types.
 #[cfg(not(windows))]
 mod host {
     use super::*;
 
-    use std::{cell::Cell, rc::Rc, thread, time::Duration};
+    use std::{rc::Rc, sync::Mutex};
 
     use gtk::prelude::*;
+    use webkit2gtk::WebViewExt as _;
     use wry::{
-        NewWindowResponse, PageLoadEvent, PermissionResponse, WebViewBuilder, WebViewBuilderExtUnix,
+        NewWindowResponse, PermissionResponse, WebViewBuilder, WebViewBuilderExtUnix, WebViewExtUnix,
     };
+
+    use crate::platform::gtk_host::{self, Tick};
+
+    /// A document with nothing in it: BotGuard runs as an evaluation, not as
+    /// part of the page.
+    const BLANK_PAGE: &str = "<!DOCTYPE html><html><head></head><body></body></html>";
 
     /// Signalled by sending a command; the loop polls, so there is nothing to wake.
     pub(crate) struct WakeEvent;
@@ -2606,6 +2614,18 @@ mod host {
         pub(crate) fn signal(&self) {}
     }
 
+    /// Held open until the page has closed, so a restart waits for the old
+    /// page rather than building a second one beside it.
+    type Exit = Arc<Mutex<Option<oneshot::Sender<()>>>>;
+
+    fn finish_exit(exit: &Exit) {
+        if let Ok(mut slot) = exit.lock()
+            && let Some(tx) = slot.take()
+        {
+            let _ = tx.send(());
+        }
+    }
+
     pub(crate) fn run_webview_thread(
         cmd_rx: mpsc::Receiver<Cmd>,
         ready_tx: oneshot::Sender<Result<String, String>>,
@@ -2613,34 +2633,25 @@ mod host {
         terminated: Arc<AtomicBool>,
         exit_tx: oneshot::Sender<()>,
     ) {
-        struct ExitGuard(Option<oneshot::Sender<()>>);
-        impl Drop for ExitGuard {
-            fn drop(&mut self) {
-                if let Some(tx) = self.0.take() {
-                    let _ = tx.send(());
-                }
-            }
+        let exit: Exit = Arc::new(Mutex::new(Some(exit_tx)));
+        let on_exit = exit.clone();
+        let stopping = terminated.clone();
+        if let Err(e) = gtk_host::spawn("BotGuard", move |ticks| {
+            start_page(cmd_rx, ready_tx, &terminated, ticks, on_exit);
+        }) {
+            log::debug!("BotGuard WebKitGTK page ended: {e}");
+            stopping.store(true, Ordering::Release);
+            finish_exit(&exit);
         }
-        let _exit = ExitGuard(Some(exit_tx));
-
-        if let Err(e) = run_webview_inner(cmd_rx, ready_tx, &terminated) {
-            log::debug!("BotGuard WebKitGTK thread ended: {e}");
-        }
-        terminated.store(true, Ordering::Release);
     }
 
-    fn run_webview_inner(
+    fn start_page(
         cmd_rx: mpsc::Receiver<Cmd>,
         ready_tx: oneshot::Sender<Result<String, String>>,
         terminated: &Arc<AtomicBool>,
-    ) -> Result<(), String> {
-        gtk::init().map_err(|e| e.to_string())?;
-
-        let page_ready = Rc::new(Cell::new(false));
-        let page_failed = Rc::new(Cell::new(false));
-        let page_ready_load = page_ready.clone();
-        let page_failed_load = page_failed.clone();
-
+        ticks: &mut Vec<Tick>,
+        exit: Exit,
+    ) {
         let pending: PendingReplies = Rc::new(RefCell::new(HashMap::new()));
         let pending_ipc = pending.clone();
         let ready_tx = Rc::new(RefCell::new(Some(ready_tx)));
@@ -2656,10 +2667,8 @@ mod host {
         let holder = gtk::Box::new(gtk::Orientation::Vertical, 0);
         window.add(&holder);
 
-        // The embed page carries the origin the BotGuard script expects without
-        // the weight of the home page, and without its consent redirect.
         let webview = WebViewBuilder::new()
-            .with_url(CHALLENGE_URL)
+            .with_html(BLANK_PAGE)
             .with_incognito(true)
             .with_visible(false)
             .with_focused(false)
@@ -2667,15 +2676,6 @@ mod host {
             .with_permission_handler(|_| PermissionResponse::Deny)
             .with_download_started_handler(|_, _| false)
             .with_navigation_handler(|url| url.starts_with(ORIGIN))
-            .with_on_page_load_handler(move |event, url| {
-                if matches!(event, PageLoadEvent::Finished) {
-                    if url.starts_with(ORIGIN) {
-                        page_ready_load.set(true);
-                    } else {
-                        page_failed_load.set(true);
-                    }
-                }
-            })
             .with_ipc_handler(move |request: Request<String>| {
                 if request.body().len() > MAX_IPC_MSG {
                     return;
@@ -2711,63 +2711,47 @@ mod host {
                 if let Some(tx) = ready_tx.borrow_mut().take() {
                     let _ = tx.send(Err(e.to_string()));
                 }
-                return Err(format!("could not open the BotGuard page: {e}"));
+                log::debug!("could not open the BotGuard page: {e}");
+                finish_exit(&exit);
+                return;
             }
         };
+        // The blank document at the YouTube origin. The page `with_html` made
+        // is not the one BotGuard runs in, so nothing is asked of it.
+        webview.webview().load_html(BLANK_PAGE, Some(ORIGIN));
 
-        // Drain immediately so a Close sent before or during the build never hangs.
-        if drain_cmds(&cmd_rx, &webview, &pending) {
-            pending.borrow_mut().clear();
-            drop(webview);
-            return Ok(());
-        }
-
+        let terminated = terminated.clone();
         let mut asked_ua = false;
-        let ask_ua = |wv: &wry::WebView, asked: &mut bool| {
-            if *asked {
-                return;
-            }
-            if page_failed.get() {
-                *asked = true;
-                if let Some(tx) = ready_tx.borrow_mut().take() {
-                    let _ = tx.send(Err("BotGuard host page failed to load".into()));
-                }
-                return;
-            }
-            if !page_ready.get() {
-                return;
-            }
-            *asked = true;
-            let script = "window.ipc.postMessage(JSON.stringify(\
-                location.origin === 'https://www.youtube.com' \
-                ? { id: 0, ok: navigator.userAgent } \
-                : { id: 0, err: 'unexpected origin' }));";
-            if let Err(e) = wv.evaluate_script(script)
-                && let Some(tx) = ready_tx.borrow_mut().take()
-            {
-                let _ = tx.send(Err(e.to_string()));
-            }
-        };
-
-        while !terminated.load(Ordering::Acquire) {
+        ticks.push(Box::new(move || {
             // The page's own GTK work, then the app's commands.
             while gtk::events_pending() {
                 gtk::main_iteration_do(false);
             }
-            ask_ua(&webview, &mut asked_ua);
-            if drain_cmds(&cmd_rx, &webview, &pending) {
-                break;
+            if !asked_ua {
+                if webview.url().is_ok_and(|url| url.starts_with(ORIGIN)) {
+                    asked_ua = true;
+                    let script = "window.ipc.postMessage(JSON.stringify(\
+                        location.origin === 'https://www.youtube.com' \
+                        ? { id: 0, ok: navigator.userAgent } \
+                        : { id: 0, err: 'unexpected origin' }));";
+                    if let Err(e) = webview.evaluate_script(script)
+                        && let Some(tx) = ready_tx.borrow_mut().take()
+                    {
+                        let _ = tx.send(Err(e.to_string()));
+                    }
+                }
             }
-            // Nothing to do: wait a moment, so the loop does not spin.
-            thread::sleep(Duration::from_millis(5));
-        }
-        if let Some(tx) = ready_tx.borrow_mut().take() {
-            let _ = tx.send(Err("BotGuard page stopped".into()));
-        }
-        pending.borrow_mut().clear();
-        drop(webview);
-        drop(window);
-        Ok(())
+            if terminated.load(Ordering::Acquire) || drain_cmds(&cmd_rx, &webview, &pending) {
+                if let Some(tx) = ready_tx.borrow_mut().take() {
+                    let _ = tx.send(Err("BotGuard page stopped".into()));
+                }
+                pending.borrow_mut().clear();
+                terminated.store(true, Ordering::Release);
+                finish_exit(&exit);
+                return false;
+            }
+            true
+        }));
     }
 }
 

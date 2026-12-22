@@ -10,6 +10,8 @@ pub mod autostart;
 pub mod clipboard;
 pub mod file_dialog;
 pub mod fs;
+#[cfg(not(windows))]
+pub mod gtk_host;
 pub mod hotkeys;
 pub mod jump_list;
 pub mod locale;

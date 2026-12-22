@@ -3343,6 +3343,7 @@ dependencies = [
  "tokio-native-tls",
  "unsafe-libopus",
  "url",
+ "webkit2gtk",
  "windows",
  "windows-registry",
  "windows-sys 0.61.2",
