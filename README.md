@@ -135,6 +135,7 @@ On Linux, everything in this README works natively (Rust + Slint on FemtoVG, Pip
 - **Lossless** FLAC from Monochrome (Settings ▸ Playback, opt-in behind a consent dialog)
 - **Wide stereo** beside crossfeed, mono and balance (Settings ▸ Sound)
 - Desktop notifications, portal media keys, single-instance handover, data in `$XDG_DATA_HOME/lily`
+- A **local MCP server** for coding agents: `lily --mcp` (stdio) with tools to search, play, queue, pause, skip, seek and set volume in the running app
 
 Not yet on Linux: Jam's UI (its protocol and session are ported and tested, but not wired to the player).
 

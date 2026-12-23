@@ -51,11 +51,28 @@ handover, the XDG data folder, the installer, global shortcuts and Lossless.
 - Data lives in `$XDG_DATA_HOME/lily` (`~/.local/share/Lily`), and a folder an
   earlier build left in `/tmp` is moved across on start.
 
-New in this build: Lossless from Monochrome, wide stereo, and the fixes they
-brought — one shared GTK thread for every WebKitGTK page (the check pages and
-sign-in no longer fight GTK's single-thread rule), the BotGuard blank page
-(no Trusted Types refusal), Cloudflare's widget frames allowed in check pages,
-and the portal's `Activated` signal matched on the portal's own path.
+New in this build: **a local MCP server** so any coding agent can pick and
+play songs in the running Lily (see below), on top of Lossless from Monochrome,
+wide stereo, and the fixes they brought — one shared GTK thread for every
+WebKitGTK page (the check pages and sign-in no longer fight GTK's single-thread
+rule), the BotGuard blank page (no Trusted Types refusal), Cloudflare's widget
+frames allowed in check pages, and the portal's `Activated` signal matched on
+the portal's own path.
+
+### MCP server for agents
+
+`lily --mcp` is a stdio MCP server (protocol 2024-11-05) that talks to the
+running app over `$XDG_RUNTIME_DIR/lily-mcp.sock` (mode 0600). Add it to any
+agent as a stdio server:
+
+```json
+{ "command": "/home/you/.local/bin/lily", "args": ["--mcp"] }
+```
+
+Tools: `lily_status`, `lily_search`, `lily_play` (song name, video id or song
+link), `lily_queue` (append or play next), `lily_pause`, `lily_resume`,
+`lily_next`, `lily_previous`, `lily_seek`, `lily_volume`. Lily must be running
+for them to answer.
 
 ## Known limits
 

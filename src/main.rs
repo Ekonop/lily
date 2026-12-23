@@ -24,6 +24,8 @@ mod listenbrainz;
 mod local;
 mod logger;
 mod lru;
+#[cfg(unix)]
+mod mcp;
 mod lyrics_cache;
 mod lyrics_pass;
 mod motion;
@@ -373,6 +375,11 @@ fn should_resume_on_open(command: Option<&launch::Command>) -> bool {
 }
 
 fn main() {
+    // A stdio MCP server for agents, talking to the running app.
+    #[cfg(unix)]
+    if std::env::args_os().skip(1).any(|arg| arg == "--mcp") {
+        std::process::exit(mcp::serve_stdio());
+    }
     // First, so the jump list helper below writes under the same ID.
     platform::set_app_id();
     let mut args = std::env::args_os().skip(1);

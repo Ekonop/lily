@@ -10,6 +10,7 @@ mod headphones;
 mod hotkeys;
 mod library;
 mod lossless;
+mod mcp;
 mod now_playing;
 mod palette;
 mod playback;
@@ -235,6 +236,8 @@ pub struct App {
     sign_in_timer: Timer,
     lyrics_pass: RefCell<Option<now_playing::lyrics::PassCheck>>,
     lossless_pass: RefCell<Option<lossless::LosslessCheck>>,
+    /// Answers the local MCP bridge's tool calls on the UI thread.
+    mcp_pump: RefCell<Option<Timer>>,
     motion: Arc<crate::motion::Motion>,
     /// The full player's animated artwork, while one plays.
     motion_playing: RefCell<Option<now_playing::motion::Playing>>,
@@ -603,6 +606,7 @@ impl App {
             sign_in_timer: Timer::default(),
             lyrics_pass: RefCell::new(None),
             lossless_pass: RefCell::new(None),
+            mcp_pump: RefCell::new(None),
             motion: Arc::new(crate::motion::Motion::new()),
             motion_playing: RefCell::new(None),
             motion_timer: Timer::default(),
@@ -735,6 +739,7 @@ impl App {
             });
         });
         crate::streams::monochrome::set_enabled(app.state.borrow().settings.lossless);
+        app.attach_mcp();
         app.attach_tray();
         app.apply_hotkeys();
         let languages: Vec<SharedString> = i18n::choices().into_iter().map(s).collect();

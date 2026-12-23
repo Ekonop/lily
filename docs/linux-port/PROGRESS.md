@@ -287,6 +287,20 @@ sheet, room view, invite share, QR), behind a settings switch since iOS
 ships Jam disabled (`enabled = false`). The `src/jam` modules are compiled
 with `#[allow(dead_code)]` until then.
 
+### Local MCP server
+
+- `src/mcp.rs`: `lily --mcp` speaks MCP over stdio (initialize, ping,
+  tools/list, tools/call) and forwards each call to the running app over a
+  Unix socket at `$XDG_RUNTIME_DIR/lily-mcp.sock` (0600). The app listens on
+  its Tokio runtime and answers on the UI thread via a Slint timer
+  (`src/app/mcp.rs`), so tools act on the live player and queue.
+- Tools: `lily_status`, `lily_search`, `lily_play`, `lily_queue`, `lily_pause`,
+  `lily_resume`, `lily_next`, `lily_previous`, `lily_seek`, `lily_volume`.
+- Verified against a running build: initialize/tools/list answered,
+  `lily_status` reported the playing track and queue, `lily_search` returned
+  matches, `lily_play` started a song (log: `playing audio/webm`),
+  `lily_queue` added the next song, and pause/resume/volume answered.
+
 ### Building while porting
 
 The bin crate is large and a `dev` build it takes ~15 min (~4 min for a

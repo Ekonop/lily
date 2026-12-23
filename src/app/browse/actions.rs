@@ -489,7 +489,7 @@ impl App {
     }
 
     /// Play next or Add to queue, leaving out songs already waiting when the setting asks.
-    fn enqueue_tracks(self: &Rc<Self>, tracks: Vec<Track>, next: bool) {
+    pub(in crate::app) fn enqueue_tracks(self: &Rc<Self>, tracks: Vec<Track>, next: bool) {
         if tracks.is_empty() {
             return;
         }
