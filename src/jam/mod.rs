@@ -15,6 +15,8 @@ pub mod host;
 pub mod invite;
 pub mod message;
 pub mod outbox;
+pub mod session;
+pub mod transport;
 
 /// Fills `buf` from the OS's random source, for codes and nonces.
 pub fn random<const N: usize>() -> [u8; N] {

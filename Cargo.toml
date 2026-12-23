@@ -59,6 +59,9 @@ chacha20poly1305 = "0.10"
 hkdf = "0.12"
 x25519-dalek = { version = "2", features = ["static_secrets"] }
 getrandom = "0.2"
+# Jam's relay: a WebSocket with the system's TLS.
+tokio-tungstenite = { version = "0.24", features = ["native-tls"] }
+futures-util = { version = "0.3", default-features = false, features = ["std", "sink"] }
 # Already built for tokio; multicast UDP sockets to find Cast devices over mDNS.
 socket2 = "0.6"
 # Local files bring the other formats. Never `id3v1` or `ape`: their readers

@@ -272,12 +272,19 @@ nonce replay window, the relay's frames and commands, the protobuf messages
 buckets, the host's knock/approve/online accounting, and the outbox that
 keeps the latest state per guest.
 
-Still to build for Jam: the WebSocket transport (tokio-tungstenite to
-`wss://jam.visx.red/v1/room/<hex>`, subprotocol `lily-jam.1`), the session
-loop (welcome/knock/joined/away/left/time/ping/reconnect/resume as in
-`JamSession.swift`), the player sync (host publishes state, guests follow,
-requests go up), and the Slint UI (Jam sheet, room view, invite share, QR),
-behind a settings switch since iOS ships Jam disabled (`enabled = false`).
+Since then: `src/jam/transport.rs` (WebSocket with the `lily-jam.1`
+subprotocol) and `src/jam/session.rs` (the host/guest loop: open or knock,
+welcome/wait, knock approval, joined/away/left, sealed messages both ways,
+host-away/host-back, ping, relay clock, reconnect with backoff). Verified
+against the live relay `jam.visx.red` by an ignored test
+(`jam::session::tests::hosts_and_guests_meet_through_the_relay`): host
+opens, guest knocks, host approves, both join, the host's sealed roster and
+state reach the guest, and the guest's sealed request reaches the host.
+
+Still to build for Jam: the player sync (host publishes queue and state,
+guests follow and send requests) and the Slint UI (Jam sheet, room view,
+invite share, QR), behind a settings switch since iOS ships Jam disabled
+(`enabled = false`).
 
 ### Building while porting
 
