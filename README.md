@@ -117,6 +117,29 @@ Lily speaks the language Windows shows, or one picked in Settings: English, Braz
 
 ## Install
 
+### Linux
+
+This fork ships Linux builds only, from the [Linux releases](https://github.com/Ekonop/lily/releases). Unpack and run its installer:
+
+```bash
+tar -xzf lily-<version>-linux-x86_64.tar.gz
+cd lily-<version>-linux-x86_64
+./install-linux.sh        # the binary, the menu entry and the icon
+```
+
+`./install-linux.sh --prefix DIR` installs elsewhere and `--uninstall` removes it. Start Lily from the app menu so the desktop knows its app id (global shortcuts need it). See [`docs/linux-port/`](docs/linux-port/) for the port's notes.
+
+On Linux, everything in this README works natively (Rust + Slint on FemtoVG, PipeWire/PulseAudio/ALSA audio, MPRIS, the StatusNotifierItem tray, the file chooser, start at sign-in), plus:
+
+- **Global shortcuts** through the desktop's `GlobalShortcuts` portal (Settings ▸ Hotkeys)
+- **Lossless** FLAC from Monochrome (Settings ▸ Playback, opt-in behind a consent dialog)
+- **Wide stereo** beside crossfeed, mono and balance (Settings ▸ Sound)
+- Desktop notifications, portal media keys, single-instance handover, data in `$XDG_DATA_HOME/lily`
+
+Not yet on Linux: Jam's UI (its protocol and session are ported and tested, but not wired to the player).
+
+### Windows and macOS
+
 Grab one from the [latest release](https://github.com/Visxoz/lily/releases/latest):
 
 - **Installer**, `lily_<version>_x64-setup.exe`: installs for your account only, with no admin prompt.

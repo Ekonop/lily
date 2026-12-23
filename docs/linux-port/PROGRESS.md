@@ -281,10 +281,11 @@ against the live relay `jam.visx.red` by an ignored test
 opens, guest knocks, host approves, both join, the host's sealed roster and
 state reach the guest, and the guest's sealed request reaches the host.
 
-Still to build for Jam: the player sync (host publishes queue and state,
-guests follow and send requests) and the Slint UI (Jam sheet, room view,
-invite share, QR), behind a settings switch since iOS ships Jam disabled
-(`enabled = false`).
+Still to build for Jam (not in this build): the player sync (host publishes
+queue and state, guests follow and send requests) and the Slint UI (Jam
+sheet, room view, invite share, QR), behind a settings switch since iOS
+ships Jam disabled (`enabled = false`). The `src/jam` modules are compiled
+with `#[allow(dead_code)]` until then.
 
 ### Building while porting
 
@@ -299,28 +300,34 @@ The bin crate is large and a `dev` build it takes ~15 min (~4 min for a
 - Test with `cargo test --profile ci --bin lily <filter>` or, for new pure
   logic, in a small workspace crate so the test builds in seconds.
 
-### Known defects found at runtime (2026-12-22)
+### Fixed at runtime (2026-12-22/23)
 
-- **PO tokens / Cloudflare check**: their hidden WebKitGTK pages each call
+- **PO tokens / Cloudflare check**: their hidden WebKitGTK pages each called
   `gtk::init` on a thread of their own, and GTK refuses a second thread
-  (`Attempted to initialize GTK from two different threads`, seen as a panic
-  in the `botguard-webview` thread). They need one shared GTK thread.
-  BotGuard's script also hits YouTube's Trusted Types CSP
-  (`Refused to evaluate a string as JavaScript`), as the Linux host loads the
-  embed page instead of a blank document.
-  Playback still works: it falls back to the VISIONOS client, which serves
-  no-token streams.
+  (`Attempted to initialize GTK from two different threads`). Fixed with one
+  shared GTK thread (`src/platform/gtk_host.rs`) for every WebKitGTK page
+  (BotGuard, the Cloudflare checks and sign-in). BotGuard also hit YouTube's
+  Trusted Types CSP (`Refused to evaluate a string as JavaScript`) on the
+  embed page; the Linux host now loads Lily's own blank document at the
+  YouTube origin (`load_html(.., Some(ORIGIN))`), so eval is allowed and the
+  origin is what the script checks. Verified: `BotGuard ready in 3364 ms,
+  minting for 43200 s` and a resolved token stream. The Monochrome Cloudflare
+  check passed and stored its session.
+- **Check pages and Cloudflare's frames**: wry's GTK navigation handler sees
+  every frame, not only the top one, so a check page must allow
+  `challenges.cloudflare.com` beside its own host or Turnstile's iframe is
+  denied and the page stays blank.
 - **Global shortcuts**: twice fixed against the desktop. `BindShortcuts`
   takes the session as an object path, and the portal's `Activated` signal
   has the portal's own path as its message path (the session is argument 0),
-  so the match rule must not filter on the session path. The second fix was
-  made after the trace showed the signal reaching Lily's connection; the
-  binding and the session were verified live, the action on a press still
-  needs a run on an unlocked desktop with the fixed binary.
+  so the match rule must not filter on the session path. Binding verified
+  live (KWin holds `cmd0=Ctrl+Alt+P`).
 
 ### What remains
 
-Nothing from the Windows feature set is left unported. Known limits, all
-stated where they bite rather than hidden: the portal needs an app id (start
-Lily from its desktop entry for hotkeys), and a desktop without the
+Nothing from the Windows feature set is left unported. Jam's protocol and
+relay session are ported and tested but not wired to the player or the UI
+(see above), and iOS itself ships Jam disabled. Known limits, all stated
+where they bite rather than hidden: the portal needs an app id (start Lily
+from its desktop entry for hotkeys), and a desktop without the
 GlobalShortcuts portal refuses shortcuts with a Settings note.

@@ -3361,7 +3361,7 @@ dependencies = [
 
 [[package]]
 name = "lily"
-version = "0.2.2-linux.4"
+version = "0.2.2-linux.5"
 dependencies = [
  "arboard",
  "base64 0.22.1",

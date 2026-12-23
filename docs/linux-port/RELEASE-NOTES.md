@@ -24,36 +24,48 @@ The `lang` folder holds the translation catalogues.
 
 ## What works
 
-Verified on KDE Plasma (Wayland, PipeWire): the window, the home feed, playback,
-MPRIS metadata and control, the tray icon, single-instance handover, the XDG
-data folder, and the installer.
+Verified on KDE Plasma (Wayland, PipeWire): the window, the home feed,
+playback, MPRIS metadata and control, the tray icon, single-instance
+handover, the XDG data folder, the installer, global shortcuts and Lossless.
 
 - Home, Library, search, playlists, albums, artists and history; sign-in with a
   Google or Spotify account in its own window.
 - Playback through the desktop's sound server (PipeWire, PulseAudio or ALSA),
-  with gapless joins, crossfade, EQ and AutoEq corrections.
+  with gapless joins, crossfade, EQ and AutoEq corrections, volume levelling,
+  reverb, crossfeed, mono, balance and **wide stereo**.
+- **Lossless** (Settings ▸ Playback): plays a FLAC copy from Monochrome, a
+  third-party service, when it has one, with a consent dialog naming what it
+  sees. The session behind it comes from Monochrome's Cloudflare check, run in
+  a small window; turning Lossless off deletes it.
 - Local music folders, watched with `inotify`.
-- **Automix**, including its neural vocal and event models: the download,
-  the SHA-256 check and the pure-Rust AVX2+FMA inference all run unchanged.
+- **Automix**, including its neural vocal and event models: the download, the
+  SHA-256 check and the pure-Rust AVX2+FMA inference all run unchanged.
 - The tray (StatusNotifierItem), media keys and panel widgets (**MPRIS**),
   desktop notifications, the file chooser, start-at-sign-in, and one running
   copy per session.
 - **Global shortcuts** through the desktop's `GlobalShortcuts` portal: Settings
   holds the keys, the portal owns them, and a press reaches playback.
+- PO tokens are minted in a hidden WebKitGTK page on a blank document at the
+  YouTube origin (no Trusted Types refusal), so signed-out streams that need
+  one resolve without falling back.
 - Data lives in `$XDG_DATA_HOME/lily` (`~/.local/share/Lily`), and a folder an
   earlier build left in `/tmp` is moved across on start.
 
-New in this build: the installer and its icons, the XDG data folder, and global
-shortcuts. The previous build added sign-in, Cast browsing, PO tokens and the
-Better Lyrics checks.
+New in this build: Lossless from Monochrome, wide stereo, and the fixes they
+brought — one shared GTK thread for every WebKitGTK page (the check pages and
+sign-in no longer fight GTK's single-thread rule), the BotGuard blank page
+(no Trusted Types refusal), Cloudflare's widget frames allowed in check pages,
+and the portal's `Activated` signal matched on the portal's own path.
 
 ## Known limits
 
-- PO tokens and the Better Lyrics Cloudflare check are ported but do not run
-  yet on Linux: their hidden WebKitGTK pages fight GTK's single-thread rule
-  when two open, and BotGuard's script is blocked by YouTube's Trusted Types
-  policy on the embed page. Playback falls back to streams that need no token.
-- Keyboard media keys come from the desktop, not from Lily.
+- **Jam** (listening together) is not reachable yet: its protocol, keys and
+  relay session are ported and tested in `src/jam/` (`11` unit tests and a
+  live-relay test), but the player sync and the UI screens are not built, and
+  upstream ships Jam switched off while testing continues.
+- The two hidden WebKitGTK check pages (PO tokens and Cloudflare) and the
+  Monochrome challenge window all share one GTK thread; a page that hangs can
+  delay the others.
 - Video export and motion artwork need **FFmpeg** installed:
 
   ```bash

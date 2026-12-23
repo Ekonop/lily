@@ -13,6 +13,9 @@ mod downloads;
 mod google_sign_in;
 mod http;
 mod i18n;
+// Jam's protocol and session are ported and tested but not yet wired to the
+// player or the UI, so their entry points are unused in this build.
+#[allow(dead_code)]
 mod jam;
 mod images;
 mod lastfm;
