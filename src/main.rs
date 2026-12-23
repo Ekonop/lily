@@ -46,6 +46,10 @@ use std::{rc::Rc, time::Duration};
 
 #[cfg(windows)]
 use slint::winit_030::winit::platform::windows::{IconExtWindows, WindowAttributesExtWindows};
+#[cfg(target_os = "linux")]
+use slint::winit_030::winit::platform::{
+    wayland::WindowAttributesExtWayland, x11::WindowAttributesExtX11,
+};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use slint::{
     ComponentHandle, PhysicalPosition, PhysicalSize,
@@ -496,9 +500,14 @@ fn main() {
                 #[cfg(not(windows))]
                 let attributes = {
                     let _ = main_window.replace(false);
-                    // No drag-and-drop to turn off, and no WM_CLASS or title
-                    // bar theme to set: winit's own defaults suit the desktop.
-                    attributes
+                    // The Window's app id (Wayland) and WM_CLASS (X11) name the
+                    // desktop entry, so KDE finds Lily's icon for the task
+                    // manager, switcher, title bar and pinned launchers. The
+                    // desktop entry's StartupWMClass matches it too.
+                    let app_id = platform::APP_ID;
+                    let attributes =
+                        WindowAttributesExtWayland::with_name(attributes, app_id, app_id);
+                    WindowAttributesExtX11::with_name(attributes, app_id, app_id)
                 };
                 #[cfg(windows)]
                 let attributes = if main_window.replace(false) {

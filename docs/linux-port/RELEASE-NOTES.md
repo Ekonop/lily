@@ -13,7 +13,10 @@ cd lily-<version>-linux-x86_64
 
 The script puts the binary in `~/.local/bin`, the menu entry in
 `~/.local/share/applications` and the icon in the hicolor theme, so the app
-menu, the window list, notifications and the tray show Lily's own icon.
+menu, the window list, notifications and the tray show Lily's own icon. The
+window's Wayland app id and X11 WM_CLASS are `io.github.ekonop.Lily`, the
+desktop entry's own name, so KDE shows the icon in the task manager, the
+window switcher, the title bar button and pinned launchers.
 `./install-linux.sh --prefix DIR` installs elsewhere and
 `./install-linux.sh --uninstall` takes it back out.
 
@@ -51,7 +54,8 @@ handover, the XDG data folder, the installer, global shortcuts and Lossless.
 - Data lives in `$XDG_DATA_HOME/lily` (`~/.local/share/Lily`), and a folder an
   earlier build left in `/tmp` is moved across on start.
 
-New in this build: **a local MCP server** so any coding agent can pick and
+New in this build: the window names its desktop entry (`io.github.ekonop.Lily`)
+so every KDE surface shows Lily's icon, and **a local MCP server** so any coding agent can pick and
 play songs in the running Lily (see below), on top of Lossless from Monochrome,
 wide stereo, and the fixes they brought — one shared GTK thread for every
 WebKitGTK page (the check pages and sign-in no longer fight GTK's single-thread

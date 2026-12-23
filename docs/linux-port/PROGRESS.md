@@ -301,6 +301,21 @@ with `#[allow(dead_code)]` until then.
   matches, `lily_play` started a song (log: `playing audio/webm`),
   `lily_queue` added the next song, and pause/resume/volume answered.
 
+### App icon across KDE
+
+- The hicolor icon (`io.github.ekonop.Lily.svg`) and the desktop entry cover
+  the app menu, KRunner, pinned launchers, System Settings and MPRIS/e.g.
+  notifications; the tray draws its own pixmaps and names the same icon.
+- The window's Wayland app id (`xdg_toplevel.set_app_id`) and X11 WM_CLASS are
+  now `io.github.ekonop.Lily` (via winit's `WindowAttributesExtWayland` and
+  `WindowAttributesExtX11`), matching the desktop entry's file name and its
+  `StartupWMClass`, so KDE's task manager, window switcher, title bar and
+  rules find the icon. Verified with `WAYLAND_DEBUG=1`: the client sends
+  `set_app_id("io.github.ekonop.Lily")`.
+- The PulseAudio/PipeWire stream icon (Audio Volume applet) comes from the
+  stream's `application.icon_name` property, which cpal doesn't let the app
+  set; that one place keeps the generic audio icon.
+
 ### Building while porting
 
 The bin crate is large and a `dev` build it takes ~15 min (~4 min for a

@@ -8,6 +8,6 @@ Icon=io.github.ekonop.Lily
 Terminal=false
 Categories=AudioVideo;Audio;Player;
 Keywords=music;youtube;player;streaming;
-StartupWMClass=lily
+StartupWMClass=io.github.ekonop.Lily
 StartupNotify=true
 MimeType=x-scheme-handler/lily;
