@@ -4860,3 +4860,23 @@ msgstr ""
 #: src/app/library/replay.rs
 msgid "“{0}” led your year with {1} plays, {2}% of your total."
 msgstr ""
+
+#: src/app/settings_search.rs ui/dialogs/settings.slint
+msgid "Wide stereo"
+msgstr ""
+
+#: src/app/settings_search.rs ui/dialogs/settings.slint
+msgid "Lossless"
+msgstr ""
+
+#: ui/dialogs/settings.slint
+msgid "Spreads the sound further out to each side, keeping the bass centred."
+msgstr ""
+
+#: ui/dialogs/settings.slint
+msgid "Plays a FLAC copy of a song when Monochrome, a third-party service, has one."
+msgstr ""
+
+#: ui/dialogs/settings.slint
+msgid "Plays a lossless FLAC copy of a song when Monochrome, a third-party service not run or vetted by Lily, has one. Monochrome is sent each song's title, first artist and your IP address, and the audio comes from servers it names, which see your IP address too. Not every song has a copy, and songs take a little longer to start. A Cloudflare check runs in a small window when a session is needed; turning Lossless off deletes the session and what the check left."
+msgstr ""
