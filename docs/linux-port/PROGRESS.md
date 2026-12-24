@@ -316,6 +316,18 @@ with `#[allow(dead_code)]` until then.
   stream's `application.icon_name` property, which cpal doesn't let the app
   set; that one place keeps the generic audio icon.
 
+### Sign-in completion on Linux (fixed 2026-12-24)
+
+- The GTK sign-in page's load callback only raised a flag (`loaded`), and the
+  session was read by a UI-thread check that only ran from that callback on
+  Windows. On Linux nothing polled after the window opened, so the page
+  reached YouTube Music signed in and the window stayed open with the dialog
+  spinning. Now, once the page is attached, a 300 ms UI timer asks the page
+  for its session while the window is open; when the URL is on YouTube Music
+  and holds `SAPISID`/`__Secure-3PAPISID`, the cookies are taken and the
+  window closes. Re-attaching no longer calls `present()`, so the poll does
+  not raise the window every tick.
+
 ### Building while porting
 
 The bin crate is large and a `dev` build it takes ~15 min (~4 min for a

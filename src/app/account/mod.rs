@@ -946,6 +946,12 @@ impl App {
                     Err(e) => app.sign_in_failed(site, &e),
                 }
                 app.sign_in_timer.stop();
+                // Off Windows the page's load callback only raises a flag its
+                // own thread can't turn into a UI check: poll for the session
+                // here, so the window closes and the cookies are taken as soon
+                // as the page reaches the session URL signed in.
+                #[cfg(not(windows))]
+                app.watch_sign_in_window();
             });
     }
 
@@ -963,6 +969,23 @@ impl App {
         } else {
             self.toast(tr!("Couldn't sign in to Spotify: {}", error));
         }
+    }
+
+    /// Off Windows: asks the page for its session a few times a second while
+    /// its window is open, for sign-in completion (the page thread can't
+    /// call back into the UI).
+    #[cfg(not(windows))]
+    fn watch_sign_in_window(self: &Rc<Self>) {
+        let weak = Rc::downgrade(self);
+        self.sign_in_timer
+            .start(TimerMode::Repeated, Duration::from_millis(300), move || {
+                let Some(app) = weak.upgrade() else { return };
+                if app.sign_in_window.borrow().is_none() {
+                    app.sign_in_timer.stop();
+                    return;
+                }
+                app.check_sign_in_window();
+            });
     }
 
     fn check_sign_in_window(self: &Rc<Self>) {

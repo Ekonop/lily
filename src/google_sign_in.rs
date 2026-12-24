@@ -529,8 +529,9 @@ impl SignIn {
     /// Opens the page's window. `on_page` runs inside the webview's load
     /// handler, so it is handed to the UI thread to schedule work there.
     pub fn attach(&mut self, on_page: impl Fn() + 'static) -> Result<bool, String> {
+        // Already open: the app's polling timer asks again, without stealing
+        // the window's focus each time.
         if self.page.is_some() {
-            self.present();
             return Ok(true);
         }
         let allows = self.site.allows;

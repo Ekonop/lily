@@ -54,7 +54,10 @@ handover, the XDG data folder, the installer, global shortcuts and Lossless.
 - Data lives in `$XDG_DATA_HOME/lily` (`~/.local/share/Lily`), and a folder an
   earlier build left in `/tmp` is moved across on start.
 
-New in this build: the window names its desktop entry (`io.github.ekonop.Lily`)
+New in this build: Google sign-in now completes on Linux — the cookies are
+taken and the sign-in window closes once its page reaches YouTube Music
+signed in (a 300 ms poll replaced a callback that only ran on Windows); the
+window names its desktop entry (`io.github.ekonop.Lily`)
 so every KDE surface shows Lily's icon, and **a local MCP server** so any coding agent can pick and
 play songs in the running Lily (see below), on top of Lossless from Monochrome,
 wide stereo, and the fixes they brought — one shared GTK thread for every
